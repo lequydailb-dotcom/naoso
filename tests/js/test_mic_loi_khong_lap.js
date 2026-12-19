@@ -1,132 +1,152 @@
-// Mic hong thi PHAI DUNG, khong duoc thu lai vo tan.
-//
-//     node tests/js/test_mic_loi_khong_lap.js
-//
-// Loi that, nguoi dung bao: hop thoai "Ban can cap quyen microphone cho
-// trang nay" hien LIEN TUC va khong tat di duoc, phai dong tab.
-//
-// Co HAI vong lap, va phai chan ca hai:
-//
-//   1. `onend` tu mo lai phien khi `userStopped` con false. Loi 'not-allowed' khong dat co do,
-//      nen: start -> onerror -> alert -> onend -> start -> onerror -> ...
-//   2. Vong giu mic cua che do ranh tay trong app.js chay 500ms MOT LAN. Alert la hop CHAN,
-//      nen bam OK xong nua giay sau no no tiep - khong con duong nao bam vao trang nua.
-//
-// Test nay NAP THAT voice.js va cho chay voi mot SpeechRecognition gia luon bao 'not-allowed'.
-// Canary quet chu khong bat duoc loai loi nay: ma nguon van "co ve" dung.
+/* Khi mic không dùng được, voice.js phải dừng hẳn chứ không mở lại phiên nghe mãi.
+
+       node tests/js/test_mic_loi_khong_lap.js
+
+   Người dùng gặp thật: hộp "Bạn cần cấp quyền microphone cho trang này" bật lên không ngừng,
+   bấm OK xong lại hiện, chỉ còn cách đóng tab.
+
+   Có hai nguồn gây lặp, test chặn cả hai:
+   - onend thấy người dùng chưa bấm dừng nên tự start lại; lỗi quyền không bật cờ dừng, thế là
+     start, onerror, alert, onend, start... quay vòng.
+   - Chế độ rảnh tay trong app.js cứ nửa giây lại kiểm và mở mic. Alert chặn cả trang, nên vừa
+     đóng hộp thì hộp mới đã tới.
+
+   Ở đây voice.js được chạy thật với một bộ nhận dạng giả luôn báo lỗi. Chỉ dò chữ trong mã thì
+   không thấy được lỗi kiểu này, vì mã nhìn vẫn có vẻ đúng. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const repoRoot = path.resolve(__dirname, '..', '..');
+const readDashboard = (name) => fs.readFileSync(path.join(repoRoot, 'dashboard', name), 'utf8');
+
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-// ---- SpeechRecognition gia: start() luon that bai voi ma loi dat truoc ----
-function nhanDangGia(maLoi) {
-  const d = { soLanStart: 0 };
-  class SRGia {
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Bộ nhận dạng giả: mỗi lần start đều hỏng với errorCode, rồi kết thúc phiên như trình duyệt thật.
+function brokenRecognizer(errorCode) {
+  const counter = { starts: 0 };
+  class AlwaysFailingRecognition {
     start() {
-      d.soLanStart++;
-      // Trinh duyet that bao loi roi ket thuc phien - dung thu tu do.
-      setTimeout(() => {
-        if (this.onerror) this.onerror({ error: maLoi });
-        if (this.onend) this.onend();
-      }, 0);
+      counter.starts++;
+      setTimeout(() => this.failAndEnd(), 0);
+    }
+    // Trình duyệt thật báo lỗi trước rồi mới đóng phiên.
+    failAndEnd() {
+      if (this.onerror) this.onerror({ error: errorCode });
+      if (this.onend) this.onend();
     }
     stop() {}
     abort() {}
   }
-  return { SRGia, d };
+  return { Recognition: AlwaysFailingRecognition, counter };
 }
 
-function napVoice(SRGia) {
-  const win = {
-    SpeechRecognition: SRGia,
+// Chạy voice.js trong môi trường trình duyệt dựng tay, trả về lớp NaotaVoice của nó.
+function loadNaotaVoice(Recognition) {
+  const storage = { getItem: () => null, setItem() {} };
+  const browserWindow = {
+    SpeechRecognition: Recognition,
     speechSynthesis: { getVoices: () => [], cancel() {}, speak() {} },
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: storage,
     AudioContext: null,
     isSecureContext: true,
   };
-  const doc = { addEventListener() {}, createElement: () => ({ play: () => Promise.resolve() }) };
-  const src = fs.readFileSync(path.join(ROOT, 'dashboard', 'voice.js'), 'utf8');
-  return new Function(
+  const browserDocument = {
+    addEventListener() {},
+    createElement: () => ({ play: () => Promise.resolve() }),
+  };
+  const browserNavigator = { userAgent: 'node', platform: 'x', mediaDevices: null };
+  const build = new Function(
     'window',
     'localStorage',
     'navigator',
     'document',
-    src + '; return NaotaVoice;',
-  )(win, win.localStorage, { userAgent: 'node', platform: 'x', mediaDevices: null }, doc);
+    readDashboard('voice.js') + '; return NaotaVoice;',
+  );
+  return build(browserWindow, storage, browserNavigator, browserDocument);
 }
 
-const cho = (ms) => new Promise((r) => setTimeout(r, ms));
+// Một phiên voice mới trên bộ nhận dạng hỏng với mã lỗi cho trước.
+function voiceWithError(errorCode, onError = () => {}) {
+  const { Recognition, counter } = brokenRecognizer(errorCode);
+  const NaotaVoice = loadNaotaVoice(Recognition);
+  return { voice: new NaotaVoice({ onError }), counter };
+}
 
-(async () => {
-  for (const maLoi of ['not-allowed', 'service-not-allowed', 'audio-capture']) {
-    const { SRGia, d } = nhanDangGia(maLoi);
-    const NaotaVoice = napVoice(SRGia);
-    const loi = [];
-    const v = new NaotaVoice({ onError: (e) => loi.push(e) });
+// 60ms đủ để vòng lặp, nếu còn, kịp chạy thêm vài lượt.
+const SETTLE_MS = 60;
 
-    v.startListening();
-    await cho(60); // du cho vai vong lap no ra neu con bug
+const PERMANENT_ERRORS = ['not-allowed', 'service-not-allowed', 'audio-capture'];
 
-    check(`'${maLoi}': chi thu DUNG MOT lan, khong lap vo tan`, d.soLanStart === 1);
-    check(`'${maLoi}': chi bao loi mot lan, khong dap hop thoai lien tuc`, loi.length === 1);
-    check(`'${maLoi}': ghi nho la mic hong han`, v.micHong() === maLoi);
+async function permanentErrorStopsRetrying(errorCode) {
+  const reported = [];
+  const { voice, counter } = voiceWithError(errorCode, (err) => reported.push(err));
 
-    // Duong TU DONG (vong giu mic cua che do ranh tay) khong duoc go cua nua.
-    v.startListening(true);
-    await cho(60);
-    check(`'${maLoi}': duong tu dong bi chan, khong thu lai`, d.soLanStart === 1);
-    check(`'${maLoi}': va khong bao loi them lan nao`, loi.length === 1);
-  }
+  voice.startListening();
+  await pause(SETTLE_MS);
+  check(`'${errorCode}': chỉ start một lần rồi thôi`, counter.starts === 1);
+  check(`'${errorCode}': báo lỗi đúng một lần`, reported.length === 1);
+  check(`'${errorCode}': nhớ là mic đã hỏng`, voice.micHong() === errorCode);
 
-  // Nguoi dung BAM NUT thi phai duoc thu lai: ho co the vua cap quyen trong cai dat trinh
-  // duyet xong. Mot cai nut bam khong len la thu khong ai chan doan noi.
-  {
-    const { SRGia, d } = nhanDangGia('not-allowed');
-    const NaotaVoice = napVoice(SRGia);
-    const v = new NaotaVoice({ onError: () => {} });
-    v.startListening();
-    await cho(60);
-    v.startListening(); // khong co co tuDong = nguoi dung bam
-    await cho(60);
-    check('nguoi dung bam nut thi VAN duoc thu lai', d.soLanStart === 2);
-  }
+  // Lời gọi tự động (giữ mic của chế độ rảnh tay) phải bị từ chối.
+  voice.startListening(true);
+  await pause(SETTLE_MS);
+  check(`'${errorCode}': lời gọi tự động không start lại`, counter.starts === 1);
+  check(`'${errorCode}': cũng không báo thêm lỗi`, reported.length === 1);
+}
 
-  // Loi thoang qua thi khong duoc coi la hong han - mat han kha nang tu hoi phuc.
-  {
-    const { SRGia, d } = nhanDangGia('network');
-    const NaotaVoice = napVoice(SRGia);
-    const v = new NaotaVoice({ onError: () => {} });
-    v.startListening();
-    await cho(60);
-    check('loi mang KHONG bi coi la hong han', !v.micHong());
-  }
+// Bấm nút là ý người dùng: có thể họ vừa cấp quyền trong cài đặt, nên phải cho thử lại.
+async function manualClickStillRetries() {
+  const { voice, counter } = voiceWithError('not-allowed');
+  voice.startListening();
+  await pause(SETTLE_MS);
+  voice.startListening();
+  await pause(SETTLE_MS);
+  check('người dùng tự bấm thì vẫn được thử lại', counter.starts === 2);
+}
 
-  // ---- app.js: hai chot chan vong 500ms ----
-  const APP = fs.readFileSync(path.join(ROOT, 'dashboard', 'app.js'), 'utf8');
+// Lỗi mạng chỉ thoáng qua; coi là hỏng hẳn thì mic không bao giờ tự hồi lại.
+async function networkErrorIsTransient() {
+  const { voice } = voiceWithError('network');
+  voice.startListening();
+  await pause(SETTLE_MS);
+  check('lỗi mạng không bị coi là mic hỏng', !voice.micHong());
+}
+
+function appJsGuards() {
+  const appSource = readDashboard('app.js');
   check(
-    'vong giu mic kiem micHong truoc khi mo lai',
-    /micHong\(\)\)\s*\)\s*\{[\s\S]{0,120}startListening\(true\)/.test(APP) ||
-      (APP.includes('!(voice.micHong && voice.micHong())') && APP.includes('startListening(true)')),
+    'vòng giữ mic hỏi micHong trước khi mở lại',
+    /micHong\(\)\)\s*\)\s*\{[\s\S]{0,120}startListening\(true\)/.test(appSource) ||
+      (appSource.includes('!(voice.micHong && voice.micHong())') &&
+        appSource.includes('startListening(true)')),
   );
-  check('mic hong thi TAT han che do ranh tay', APP.includes('stopHandsFree()'));
-  // Cau "hay cap quyen" la loi khuyen KHONG LAM DUOC khi trang khong o ngu canh bao mat:
-  // trinh duyet chan thang va khong he hoi quyen, nen khong co nut nao de bam.
-  check('ngu canh khong bao mat thi noi dung nguyen nhan', APP.includes('window.isSecureContext'));
-  check('may khong co mic cung duoc bao, khong im lang', APP.includes('audio-capture'));
+  check('mic hỏng thì tắt luôn chế độ rảnh tay', appSource.includes('stopHandsFree()'));
+  // Trang không ở ngữ cảnh an toàn thì trình duyệt chặn ngay, không hỏi quyền: khuyên
+  // "hãy cấp quyền" là vô ích, phải nói đúng lý do.
+  check('nói rõ khi trang không ở ngữ cảnh an toàn', appSource.includes('window.isSecureContext'));
+  check('máy không có mic cũng được báo', appSource.includes('audio-capture'));
+}
+
+async function main() {
+  for (const errorCode of PERMANENT_ERRORS) await permanentErrorStopsRetrying(errorCode);
+  await manualClickStillRetries();
+  await networkErrorIsTransient();
+  appJsGuards();
 
   console.log('');
-  if (fails.length) {
-    console.log(`FAIL - test_mic_loi_khong_lap: ${fails.length} loi: ${fails.join('; ')}`);
+  if (failed.length) {
+    console.log(`FAIL - test_mic_loi_khong_lap: ${failed.length} loi: ${failed.join('; ')}`);
     process.exit(1);
   }
   console.log('OK - test_mic_loi_khong_lap: tat ca pass');
-  // Thoat HAN: voice.js de lai dong ho do muc am chay nen, khong co dong nay thi node treo
-  // va `tests/run.py` doi mai mai.
+  // voice.js còn đồng hồ đo âm lượng chạy nền; không thoát hẳn thì node treo và tests/run.py chờ mãi.
   process.exit(0);
-})();
+}
+
+main();

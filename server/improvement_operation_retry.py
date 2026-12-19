@@ -1,43 +1,100 @@
-"""One host-observed infrastructure retry with the original input and deadline."""
+"""A second attempt for an operation whose first attempt hit an infrastructure failure.
 
-from __future__ import annotations
+The host watches the whole thing, and the retry keeps the input and the deadline of attempt one.
+Only two failures qualify: no capacity before the engine ever ran, or a native transient error
+(rate limit, 5xx, dropped connection) that the recorded engine trace actually shows.
+"""
 
 import json
 import time
 from contextlib import closing
 
-import improvement_store as IM
-from improvement_experiments import _generation
-from improvement_experiment_protocol import _digest
+import improvement_store as store_mod
+from improvement_experiment_protocol import _digest as _require_digest
+from improvement_experiments import _generation as _require_generation
+from improvement_observation_history import is_observation2, validate_history
 from improvement_operation_adapter import ClaudeOperationAdapter
 from improvement_operation_execution import OperationExecution
 from improvement_operation_protocol import operation_packet
 from improvement_trial_evidence import decode_trace
-from improvement_trial_records import _brain
-from improvement_observation_history import is_observation2, validate_history
+from improvement_trial_records import _brain as _brain_of
 
-_STATUS = {429, 500, 502, 503, 504}
-_NETWORK = {
-    'ConnectionError',
-    'ConnectionResetError',
-    'APITimeoutError',
-    'ConnectError',
-    'ReadTimeout',
-    'ConnectTimeout',
-}
+_RETRYABLE_HTTP = frozenset((429, 500, 502, 503, 504))
+_NETWORK_ERRORS = frozenset(
+    (
+        'ConnectionError',
+        'ConnectionResetError',
+        'APITimeoutError',
+        'ConnectError',
+        'ReadTimeout',
+        'ConnectTimeout',
+    )
+)
+_RECEIPT_FIELDS = ('operation_id', 'attempt', 'role', 'purpose', 'input_hash')
+_RETRY_EVENT = 'operation_infra_retry'
+_FIRST_ATTEMPT_TRACE = (
+    'SELECT * FROM improvement_operation_observations'
+    ' WHERE operation_id=? AND brain_id=? AND attempt=1 ORDER BY sequence'
+)
+_INSERT_SECOND_ATTEMPT = (
+    'INSERT INTO improvement_operation_attempts'
+    ' (operation_id,brain_id,attempt,status,call_id,created_at,updated_at)'
+    " VALUES(?,?,2,'reserved',?,?,?)"
+)
+_MARK_RESERVED = (
+    "UPDATE improvement_operations SET status='reserved',attempt=2,"
+    'generation=generation+1,updated_at=? WHERE id=? AND brain_id=?'
+)
+
+
+def _code_in(value, allowed):
+    return type(value) is int and value in allowed
 
 
 def native_transient(event):
-    if type(event) is not dict:
-        return False
-    if event.get('type') == 'error':
-        code = event.get('status_code')
-        name = event.get('error_type')
-        return (type(code) is int and code in _STATUS) or (type(name) is str and name in _NETWORK)
-    if event.get('type') == 'terminal' and event.get('is_error') is True:
-        code = event.get('api_error_status')
-        return type(code) is int and code in _STATUS
+    """True when an engine event reports a failure worth one infrastructure retry."""
+    kind = event.get('type') if type(event) is dict else None
+    if kind == 'error':
+        error_name = event.get('error_type')
+        named = type(error_name) is str and error_name in _NETWORK_ERRORS
+        return _code_in(event.get('status_code'), _RETRYABLE_HTTP) or named
+    failed_terminal = kind == 'terminal' and event.get('is_error') is True
+    return failed_terminal and _code_in(event.get('api_error_status'), _RETRYABLE_HTTP)
+
+
+def _receipt_of(attempt):
+    raw = attempt['workspace_json']
+    return json.loads(raw) if raw else None
+
+
+def _first_attempt_qualifies(row, attempt, call, trace):
+    reason = attempt['failure_reason']
+    if reason == 'capacity_unavailable':
+        # The engine never started: the call was refunded and no engine event was recorded.
+        return (
+            row['status'] == 'not_run'
+            and call['engine_at'] is None
+            and call['status'] == 'refunded'
+            and attempt['engine_at'] is None
+            and all(item['kind'] != 'engine_event' for item in trace)
+        )
+    if reason == 'native_transient_error':
+        # The engine ran and was cut off; call and attempt agree on when it started.
+        return (
+            row['status'] == 'interrupted'
+            and call['engine_at'] is not None
+            and call['status'] == 'interrupted'
+            and attempt['engine_at'] == call['engine_at']
+        )
     return False
+
+
+def _unavailable():
+    return store_mod.ConflictError('operation_retry_unavailable')
+
+
+def _proof_changed():
+    return store_mod.ConflictError('operation_retry_proof_changed')
 
 
 class OperationRetry:
@@ -46,201 +103,189 @@ class OperationRetry:
             raise TypeError('concrete_operation_retry_required')
         self.execution = execution
 
-    def _eligible(self, connection, principal, identifier, generation):
-        row = self.execution._row(connection, principal, identifier)
-        attempt = self.execution._attempt(connection, row)
-        if (
-            row['generation'] != generation
-            or row['attempt'] != 1
-            or row['status'] not in ('not_run', 'interrupted')
-        ):
-            raise IM.ConflictError('operation_retry_unavailable')
-        call = self.execution.bound_call(connection, row, attempt)
-        trace = [
-            dict(item)
-            for item in connection.execute(
-                'SELECT * FROM improvement_operation_observations WHERE operation_id=? '
-                'AND brain_id=? AND attempt=1 ORDER BY sequence',
-                (identifier, row['brain_id']),
-            )
-        ]
-        reason = attempt['failure_reason']
-        if reason == 'capacity_unavailable':
-            valid = (
-                row['status'] == 'not_run'
-                and call['engine_at'] is None
-                and call['status'] == 'refunded'
-                and attempt['engine_at'] is None
-                and not any(item['kind'] == 'engine_event' for item in trace)
-            )
-        elif reason == 'native_transient_error':
-            valid = (
-                row['status'] == 'interrupted'
-                and call['engine_at'] is not None
-                and call['status'] == 'interrupted'
-                and attempt['engine_at'] == call['engine_at']
-            )
-        else:
-            valid = False
-        if not valid or self.execution._public(connection, row)['deadline_at'] <= time.time():
-            raise IM.ConflictError('operation_retry_unavailable')
+    def _snapshot(self, connection, principal, identifier, generation):
+        """Re-read attempt one and confirm it may still be retried; return row, attempt, trace."""
+        runner = self.execution
+        row = runner._row(connection, principal, identifier)
+        attempt = runner._attempt(connection, row)
+        still_first = row['generation'] == generation and row['attempt'] == 1
+        if not still_first or row['status'] not in ('not_run', 'interrupted'):
+            raise _unavailable()
+        call = runner.bound_call(connection, row, attempt)
+        cursor = connection.execute(_FIRST_ATTEMPT_TRACE, (identifier, row['brain_id']))
+        trace = [dict(record) for record in cursor]
+        if not _first_attempt_qualifies(row, attempt, call, trace):
+            raise _unavailable()
+        if runner._public(connection, row)['deadline_at'] <= time.time():
+            raise _unavailable()
         return dict(row), dict(attempt), trace
 
     def _native_proof(self, row, attempt, trace):
+        """Payload hashes of the transient engine events that justify the retry."""
         if attempt['failure_reason'] == 'capacity_unavailable':
             return []
-        receipt = json.loads(attempt['workspace_json']) if attempt['workspace_json'] else None
-        decode = lambda item: decode_trace(self.execution.blobs, row['brain_id'], item)
-        native_checked = False
-        proof = []
-        for item in trace:
-            if item['late'] or item['kind'] != 'engine_event':
-                continue
-            decoded = decode(item)
-            if is_observation2(decoded):
-                if not native_checked:
-                    validate_history(trace, decode, kind='operation', receipt=receipt)
-                    native_checked = True
-                packet = decoded['body']
-            else:
-                packet, _ = operation_packet(decoded)
-            if receipt is None or any(
-                packet[key] != receipt[key]
-                for key in ('operation_id', 'attempt', 'role', 'purpose', 'input_hash')
-            ):
-                raise IM.ConflictError('operation_retry_proof_changed')
+        receipt = _receipt_of(attempt)
+        brain = row['brain_id']
+        blobs = self.execution.blobs
+
+        def decode(item):
+            return decode_trace(blobs, brain, item)
+
+        engine_events = (
+            record for record in trace if not record['late'] and record['kind'] == 'engine_event'
+        )
+        history_checked = False
+        hashes = []
+        for record in engine_events:
+            decoded = decode(record)
+            modern = is_observation2(decoded)
+            # The newer observation format carries a chained history; verify it once.
+            if modern and not history_checked:
+                validate_history(trace, decode, kind='operation', receipt=receipt)
+                history_checked = True
+            packet = decoded['body'] if modern else operation_packet(decoded)[0]
+            if receipt is None:
+                raise _proof_changed()
+            if any(packet[field] != receipt[field] for field in _RECEIPT_FIELDS):
+                raise _proof_changed()
             if native_transient(packet['event']):
-                proof.append(item['payload_hash'])
-        if not proof:
-            raise IM.ConflictError('operation_retry_unavailable')
-        return proof
+                hashes.append(record['payload_hash'])
+        if not hashes:
+            raise _unavailable()
+        return hashes
+
+    def _authority_holds(self, connection, principal, identifier, prepared):
+        runner = self.execution
+        latest = runner._row(connection, principal, identifier)
+        if runner._current(connection, principal, latest) != prepared:
+            raise store_mod.ConflictError('operation_authority_changed')
+        return latest
 
     def reserve(self, principal, identifier, *, expected_generation, event_key):
-        e, brain = self.execution, _brain(principal)
-        _generation(expected_generation)
-        e.records.get(principal, identifier)
+        runner = self.execution
+        brain = _brain_of(principal)
+        _require_generation(expected_generation)
+        runner.records.get(principal, identifier)
         payload = {'operation_id': identifier, 'expected_generation': expected_generation}
-        with closing(e.store._conn()) as connection:
-            replay = e.assets._replay(
-                connection, brain, event_key, 'operation_infra_retry', payload
-            )
-            if replay is not None:
-                return replay
-            snapshot = self._eligible(connection, principal, identifier, expected_generation)
-        handles = e.workspace.acquire_execution(brain, identifier, 1)
+        with closing(runner.store._conn()) as connection:
+            earlier = runner.assets._replay(connection, brain, event_key, _RETRY_EVENT, payload)
+            if earlier is not None:
+                return earlier
+            snapshot = self._snapshot(connection, principal, identifier, expected_generation)
+        handles = runner.workspace.acquire_execution(brain, identifier, 1)
         if handles is None:
-            raise IM.ConflictError('operation_retry_busy')
+            raise store_mod.ConflictError('operation_retry_busy')
         try:
-            row, attempt, trace = snapshot
-            proof = self._native_proof(row, attempt, trace)
-            prepared = e.guard(principal, identifier)
-            receipt = json.loads(attempt['workspace_json']) if attempt['workspace_json'] else None
-            e.workspace.cleanup_owned(identifier, 1, receipt, handles)
-
-            def native_current(connection, joined):
-                for _ in range(2):
-                    eligible = self._eligible(
-                        connection, principal, identifier, expected_generation
-                    )
-                    if eligible != snapshot or self._native_proof(*eligible) != proof:
-                        raise IM.ConflictError('operation_retry_proof_changed')
-                    current = e._row(connection, principal, identifier)
-                    if e._current(connection, principal, current) != prepared:
-                        raise IM.ConflictError('operation_authority_changed')
-                    e.host._snapshot_observe(principal, prepared[1])
-                # Encrypted proof and source reads above can cross the original
-                # deadline. Finish with the cheap SQL/time fence before allow.
-                if (
-                    self._eligible(connection, principal, identifier, expected_generation)
-                    != snapshot
-                ):
-                    raise IM.ConflictError('operation_retry_proof_changed')
-                return 'allow'
-
-            adapter = ClaudeOperationAdapter(prepared[1]['engine_config'])
-            adapter.bind_native_authority(
-                e.assets,
+            return self._reserve_held(
                 principal,
-                scope_hash=IM._hash(
-                    {
-                        'version': 1,
-                        'kind': 'operation_infra_retry',
-                        'brain_id': brain,
-                        'event_key_hash': IM._hash(event_key),
-                        'request_hash': IM._hash(payload),
-                        'authority_hash': IM._hash(snapshot),
-                    }
-                ),
-                current=native_current,
+                identifier,
+                expected_generation,
+                event_key,
+                brain,
+                payload,
+                snapshot,
+                handles,
             )
-            available = adapter.verify()
-            if type(available) is not dict or available.get('supported') is not True:
-                raise ValueError('operation_native_unavailable')
-            _digest(available.get('capability_hash'))
-            e.host._snapshot_observe(principal, prepared[1])
-            with e.store._Tx(e.store) as connection:
-                replay = e.assets._replay(
-                    connection, brain, event_key, 'operation_infra_retry', payload
-                )
-                if replay is not None:
-                    return replay
-                if (
-                    self._eligible(connection, principal, identifier, expected_generation)
-                    != snapshot
-                ):
-                    raise IM.ConflictError('operation_retry_proof_changed')
-                current = e._row(connection, principal, identifier)
-                if e._current(connection, principal, current) != prepared:
-                    raise IM.ConflictError('operation_authority_changed')
-                stamp = time.time()
-                execution_id = 'improvement_operation:' + identifier
-                call = e.ledger.reserve(
-                    purpose=current['purpose'],
-                    reason_ref=execution_id + ':attempt:2',
-                    brain_id=brain,
-                    context_ref='improvement:' + current['experiment_id'],
-                    mirror_ref=execution_id,
-                    obligation=True,
-                    attempt=2,
-                    now=stamp,
-                    c=connection,
-                )
-                if call is None:
-                    raise IM.ConflictError('operation_call_capacity_unavailable')
-                connection.execute(
-                    'INSERT INTO improvement_operation_attempts '
-                    "(operation_id,brain_id,attempt,status,call_id,created_at,updated_at) VALUES(?,?,2,'reserved',?,?,?)",
-                    (identifier, brain, call, stamp, stamp),
-                )
-                connection.execute(
-                    "UPDATE improvement_operations SET status='reserved',attempt=2,generation=generation+1,updated_at=? "
-                    'WHERE id=? AND brain_id=?',
-                    (stamp, identifier, brain),
-                )
-                e.host._snapshot_observe(principal, prepared[1])
-                current = e._row(connection, principal, identifier)
-                e._current(connection, principal, current)
-                if e._public(connection, current)['deadline_at'] <= time.time():
-                    raise IM.ConflictError('operation_retry_deadline_expired')
-                result = e._public(connection, current)
-                e.assets._event(
-                    connection,
-                    principal,
-                    'operation-retry-proof:' + identifier,
-                    'operation_retry_basis',
-                    {
-                        'operation_id': identifier,
-                        'previous_call_id': attempt['call_id'],
-                        'next_call_id': call,
-                        'reason': attempt['failure_reason'],
-                        'evidence_hashes': proof,
-                        'deadline_at': result['deadline_at'],
-                    },
-                    {'operation_id': identifier, 'attempt': 2},
-                )
-                e.assets._event(
-                    connection, principal, event_key, 'operation_infra_retry', payload, result
-                )
-                return result
         finally:
-            e.workspace.release_execution(handles)
+            runner.workspace.release_execution(handles)
+
+    def _reserve_held(
+        self, principal, identifier, generation, event_key, brain, payload, snapshot, handles
+    ):
+        runner = self.execution
+        attempt = snapshot[1]
+        proof = self._native_proof(*snapshot)
+        prepared = runner.guard(principal, identifier)
+        runner.workspace.cleanup_owned(identifier, 1, _receipt_of(attempt), handles)
+
+        def unchanged(connection):
+            return self._snapshot(connection, principal, identifier, generation) == snapshot
+
+        def recheck_before_allow(connection, joined):
+            for _round in range(2):
+                fresh = self._snapshot(connection, principal, identifier, generation)
+                if fresh != snapshot or self._native_proof(*fresh) != proof:
+                    raise _proof_changed()
+                self._authority_holds(connection, principal, identifier, prepared)
+                runner.host._snapshot_observe(principal, prepared[1])
+            # Decrypting the proof and observing sources can take long enough to pass the
+            # original deadline, so close with the cheap database and clock check.
+            if not unchanged(connection):
+                raise _proof_changed()
+            return 'allow'
+
+        scope = {
+            'version': 1,
+            'kind': _RETRY_EVENT,
+            'brain_id': brain,
+            'event_key_hash': store_mod._hash(event_key),
+            'request_hash': store_mod._hash(payload),
+            'authority_hash': store_mod._hash(snapshot),
+        }
+        adapter = ClaudeOperationAdapter(prepared[1]['engine_config'])
+        adapter.bind_native_authority(
+            runner.assets,
+            principal,
+            scope_hash=store_mod._hash(scope),
+            current=recheck_before_allow,
+        )
+        capability = adapter.verify()
+        if type(capability) is not dict or capability.get('supported') is not True:
+            raise ValueError('operation_native_unavailable')
+        _require_digest(capability.get('capability_hash'))
+        runner.host._snapshot_observe(principal, prepared[1])
+        with runner.store._Tx(runner.store) as connection:
+            earlier = runner.assets._replay(connection, brain, event_key, _RETRY_EVENT, payload)
+            if earlier is not None:
+                return earlier
+            if not unchanged(connection):
+                raise _proof_changed()
+            latest = self._authority_holds(connection, principal, identifier, prepared)
+            call = self._open_second_attempt(connection, identifier, brain, latest)
+            runner.host._snapshot_observe(principal, prepared[1])
+            latest = runner._row(connection, principal, identifier)
+            runner._current(connection, principal, latest)
+            if runner._public(connection, latest)['deadline_at'] <= time.time():
+                raise store_mod.ConflictError('operation_retry_deadline_expired')
+            outcome = runner._public(connection, latest)
+            basis = {
+                'operation_id': identifier,
+                'previous_call_id': attempt['call_id'],
+                'next_call_id': call,
+                'reason': attempt['failure_reason'],
+                'evidence_hashes': proof,
+                'deadline_at': outcome['deadline_at'],
+            }
+            runner.assets._event(
+                connection,
+                principal,
+                'operation-retry-proof:' + identifier,
+                'operation_retry_basis',
+                basis,
+                {'operation_id': identifier, 'attempt': 2},
+            )
+            runner.assets._event(connection, principal, event_key, _RETRY_EVENT, payload, outcome)
+            return outcome
+
+    def _open_second_attempt(self, connection, identifier, brain, operation):
+        """Reserve a ledger call for attempt two and move the operation onto it."""
+        opened_at = time.time()
+        execution_ref = 'improvement_operation:' + identifier
+        call_id = self.execution.ledger.reserve(
+            purpose=operation['purpose'],
+            reason_ref=execution_ref + ':attempt:2',
+            brain_id=brain,
+            context_ref='improvement:' + operation['experiment_id'],
+            mirror_ref=execution_ref,
+            obligation=True,
+            attempt=2,
+            now=opened_at,
+            c=connection,
+        )
+        if call_id is None:
+            raise store_mod.ConflictError('operation_call_capacity_unavailable')
+        connection.execute(
+            _INSERT_SECOND_ATTEMPT, (identifier, brain, call_id, opened_at, opened_at)
+        )
+        connection.execute(_MARK_RESERVED, (opened_at, identifier, brain))
+        return call_id

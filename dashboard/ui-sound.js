@@ -1,104 +1,199 @@
-// Naota UI sounds and their on/off switch ("nút tích nghe thật đã tai, nút phá băng cũng vậy",
-// then "để bật tắt âm thanh vào chỗ gần với chỗ sáng tối, không cần có volume chỉnh chỉ cần nút thôi").
-// Sounds are made on the spot with Web Audio, no sound file: a crisp click and a bright ding for a tick, a rising
-// sparkle for a priority, a whoosh into a warm chord when a habit lights, ice cracking then glass chimes when it thaws,
-// a short fanfare for a celebration. The switch (#soundToggle, next to #themeToggle) is one setting for this device;
-// off means silent everywhere. Quiet on a hidden tab; a browser without Web Audio simply stays silent.
-(function () {
-  "use strict";
-  var KEY = "naota.sound";
-  var AC_ = null, NOISE_ = null;
-  function audioCtx() {
-    if (AC_ === false) return null;
-    try {
-      if (!AC_) { var C = window.AudioContext || window.webkitAudioContext; if (!C) { AC_ = false; return null; } AC_ = new C(); }
-      if (AC_.state === "suspended" && AC_.resume) AC_.resume();
-      return AC_;
-    } catch (e) { AC_ = false; return null; }
-  }  function sfxTone(ac, out, f, t, dur, type, vol, f2) {
-    var o = ac.createOscillator(), g = ac.createGain();
-    o.type = type || "sine"; o.frequency.setValueAtTime(f, t);
-    if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur * 0.6);
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.006); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g); g.connect(out); o.start(t); o.stop(t + dur + 0.03);
-  }  function sfxNoise(ac, out, t, dur, vol, kind, f, f2, q) {
-    if (!NOISE_ || NOISE_.sampleRate !== ac.sampleRate) {
-      NOISE_ = ac.createBuffer(1, Math.floor(ac.sampleRate * 0.5), ac.sampleRate);
-      var d = NOISE_.getChannelData(0); for (var i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
-    }
-    var src = ac.createBufferSource(), fl = ac.createBiquadFilter(), g = ac.createGain();
-    src.buffer = NOISE_; fl.type = kind; fl.Q.value = q || 1; fl.frequency.setValueAtTime(f, t);
-    if (f2) fl.frequency.exponentialRampToValueAtTime(f2, t + dur);
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + Math.min(0.01, dur / 4)); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    src.connect(fl); fl.connect(g); g.connect(out); src.start(t); src.stop(t + dur + 0.02);
-  }  // Pure scheduling on any context (a live one, or an OfflineAudioContext in a test).
-  function sfxPlay(ac, dest, kind, t) {
-    var out = ac.createGain(); out.gain.value = 0.55; out.connect(dest);
-    var i, ARP;
-    if (kind === "tick" || kind === "star") {
-      sfxNoise(ac, out, t, 0.03, 0.3, "bandpass", 3200, 1800, 1.4);          // the click
-      sfxTone(ac, out, 520, t, 0.07, "sine", 0.32, 1250);                     // the pop
-      sfxTone(ac, out, 1568, t + 0.035, 0.42, "triangle", 0.2);               // the ding (G6 + D7)
-      sfxTone(ac, out, 2349, t + 0.035, 0.3, "sine", 0.07);
-      if (kind === "star") {
-        ARP = [1047, 1319, 1568, 2093, 2637];
-        for (i = 0; i < ARP.length; i++) sfxTone(ac, out, ARP[i], t + 0.09 + i * 0.05, 0.34, "triangle", 0.12);
-        sfxTone(ac, out, 4186, t + 0.36, 0.5, "sine", 0.05);
-      }
-    } else if (kind === "lit") {
-      sfxNoise(ac, out, t, 0.3, 0.3, "bandpass", 260, 2600, 0.9);            // the whoosh of the flame
-      sfxTone(ac, out, 196, t, 0.3, "sine", 0.24, 392);
-      sfxTone(ac, out, 784, t + 0.17, 0.55, "triangle", 0.2);                // a warm chord
-      sfxTone(ac, out, 988, t + 0.19, 0.55, "triangle", 0.15);
-      sfxTone(ac, out, 1175, t + 0.21, 0.6, "sine", 0.13);
-    } else if (kind === "thaw") {
-      sfxNoise(ac, out, t, 0.035, 0.36, "highpass", 2600, 0, 0.7);            // the ice cracks
-      sfxNoise(ac, out, t + 0.05, 0.03, 0.32, "highpass", 3400, 0, 0.7);
-      sfxNoise(ac, out, t + 0.11, 0.05, 0.38, "highpass", 2200, 0, 0.7);
-      sfxTone(ac, out, 170, t, 0.16, "sine", 0.22, 80);
-      ARP = [2637, 3136, 3520, 4186, 5274];                                    // then glass chimes as it melts
-      for (i = 0; i < ARP.length; i++) sfxTone(ac, out, ARP[i], t + 0.17 + i * 0.055, 0.45, "sine", 0.09);
-      sfxPlay(ac, dest, "lit", t + 0.42);                                       // and the fire comes back
-    } else if (kind === "cel") {
-      ARP = [523, 659, 784, 1047];
-      for (i = 0; i < ARP.length; i++) sfxTone(ac, out, ARP[i], t + i * 0.09, i === 3 ? 0.9 : 0.32, "triangle", 0.21);
-      sfxTone(ac, out, 1319, t + 0.27, 0.9, "sine", 0.08);
-      sfxTone(ac, out, 1568, t + 0.27, 0.9, "sine", 0.06);
-    }
-  }
-  function on() { try { return localStorage.getItem(KEY) !== "off"; } catch (e) { return true; } }
-  function play(kind) {
-    if (!on() || document.hidden) return;
-    var ac = audioCtx(); if (!ac) return;
-    try { sfxPlay(ac, ac.destination, kind, ac.currentTime + 0.01); } catch (e) { /* no sound is fine */ }
-  }
-  // The button says what is true NOW (like the light/dark one): a speaker with waves when on, crossed out when off.
-  function sync() {
-    var b = document.getElementById("soundToggle");
-    if (!b) return;
-    var o = on(), key = o ? "top.sound_on" : "top.sound_off", txt = window.t ? window.t(key) : key;
-    if (txt === key) txt = o ? "Sound effects are on - click to turn them off" : "Sound effects are off - click to turn them on";
-    b.setAttribute("aria-pressed", o ? "true" : "false");
-    b.title = txt;
-    b.setAttribute("aria-label", txt);
-  }
-  function set(v) {
-    try { localStorage.setItem(KEY, v ? "on" : "off"); } catch (e) { /* private mode: this page only */ }
-    sync();
-  }
-  function toggle() {
-    var v = !on();
-    set(v);
-    if (v) play("tick");   // turning it on answers with the tick itself
-  }
-  function init() {
-    var b = document.getElementById("soundToggle");
-    if (b) b.addEventListener("click", toggle);
-    sync();
-    window.addEventListener("naota:i18n", sync);
-    window.addEventListener("storage", function (e) { if (e.key === KEY) sync(); });   // other tabs follow
-  }
-  window.NaotaSound = { on: on, set: set, play: play, _sfxPlay: sfxPlay };
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
-  else init();
+// Naota's interface sounds and their on/off switch (window.NaotaSound). The owner asked for them in two steps:
+// "nút tích nghe thật đã tai, nút phá băng cũng vậy", then "để bật tắt âm thanh vào chỗ gần với chỗ sáng tối, không
+// cần có volume chỉnh chỉ cần nút thôi".
+// Everything is synthesized with Web Audio, no sound files: a crisp click and a bright ding for a tick, a rising
+// sparkle for a priority, a whoosh into a warm chord when a habit lights up, cracking ice then glass chimes when it
+// thaws, a short fanfare for a celebration. The switch (#soundToggle, beside #themeToggle) is a single setting for
+// this device and off means silence everywhere. A hidden tab stays quiet; without Web Audio nothing plays.
+(() => {
+	'use strict';
+
+	const STORAGE_KEY = 'naota.sound';
+	const MASTER_GAIN = 0.55;
+	const SILENT = 0.0001;
+
+	let context = null; // null: not created yet, false: this browser has no Web Audio
+	let noiseBuffer = null;
+
+	function liveContext() {
+		if (context === false) return null;
+		try {
+			if (!context) {
+				const Ctor = window.AudioContext || window.webkitAudioContext;
+				context = Ctor ? new Ctor() : false;
+				if (!context) return null;
+			}
+			if (context.state === 'suspended' && context.resume) context.resume();
+			return context;
+		} catch (err) {
+			context = false;
+			return null;
+		}
+	}
+
+	function envelope(gain, at, peak, attack, dur) {
+		gain.gain.setValueAtTime(SILENT, at);
+		gain.gain.exponentialRampToValueAtTime(peak, at + attack);
+		gain.gain.exponentialRampToValueAtTime(SILENT, at + dur);
+	}
+
+	// One oscillator note; `glideTo` slides the pitch during the first 60% of the note.
+	function tone(ac, out, freq, at, dur, wave, peak, glideTo) {
+		const osc = ac.createOscillator();
+		const gain = ac.createGain();
+		osc.type = wave || 'sine';
+		osc.frequency.setValueAtTime(freq, at);
+		if (glideTo) osc.frequency.exponentialRampToValueAtTime(glideTo, at + dur * 0.6);
+		envelope(gain, at, peak, 0.006, dur);
+		osc.connect(gain);
+		gain.connect(out);
+		osc.start(at);
+		osc.stop(at + dur + 0.03);
+	}
+
+	function whiteNoise(ac) {
+		if (noiseBuffer && noiseBuffer.sampleRate === ac.sampleRate) return noiseBuffer;
+		noiseBuffer = ac.createBuffer(1, Math.floor(ac.sampleRate * 0.5), ac.sampleRate);
+		const samples = noiseBuffer.getChannelData(0);
+		for (let n = 0; n < samples.length; n++) samples[n] = Math.random() * 2 - 1;
+		return noiseBuffer;
+	}
+
+	// A burst of filtered noise; `sweepTo` moves the filter frequency over the whole burst.
+	function noise(ac, out, at, dur, peak, filterType, freq, sweepTo, q) {
+		const source = ac.createBufferSource();
+		const filter = ac.createBiquadFilter();
+		const gain = ac.createGain();
+		source.buffer = whiteNoise(ac);
+		filter.type = filterType;
+		filter.Q.value = q || 1;
+		filter.frequency.setValueAtTime(freq, at);
+		if (sweepTo) filter.frequency.exponentialRampToValueAtTime(sweepTo, at + dur);
+		envelope(gain, at, peak, Math.min(0.01, dur / 4), dur);
+		source.connect(filter);
+		filter.connect(gain);
+		gain.connect(out);
+		source.start(at);
+		source.stop(at + dur + 0.02);
+	}
+
+	function arpeggio(ac, out, notes, start, step, dur, wave, peak) {
+		notes.forEach((freq, n) => tone(ac, out, freq, start + n * step, dur, wave, peak));
+	}
+
+	// Each recipe schedules its notes on `out`; `dest` is there for recipes that chain another sound.
+	const SOUNDS = {
+		tick(ac, out, dest, at) {
+			noise(ac, out, at, 0.03, 0.3, 'bandpass', 3200, 1800, 1.4); // the click
+			tone(ac, out, 520, at, 0.07, 'sine', 0.32, 1250); // the pop
+			tone(ac, out, 1568, at + 0.035, 0.42, 'triangle', 0.2); // the ding, G6 with D7
+			tone(ac, out, 2349, at + 0.035, 0.3, 'sine', 0.07);
+		},
+		star(ac, out, dest, at) {
+			SOUNDS.tick(ac, out, dest, at);
+			arpeggio(ac, out, [1047, 1319, 1568, 2093, 2637], at + 0.09, 0.05, 0.34, 'triangle', 0.12);
+			tone(ac, out, 4186, at + 0.36, 0.5, 'sine', 0.05);
+		},
+		lit(ac, out, dest, at) {
+			noise(ac, out, at, 0.3, 0.3, 'bandpass', 260, 2600, 0.9); // the flame's whoosh
+			tone(ac, out, 196, at, 0.3, 'sine', 0.24, 392);
+			tone(ac, out, 784, at + 0.17, 0.55, 'triangle', 0.2); // a warm chord
+			tone(ac, out, 988, at + 0.19, 0.55, 'triangle', 0.15);
+			tone(ac, out, 1175, at + 0.21, 0.6, 'sine', 0.13);
+		},
+		thaw(ac, out, dest, at) {
+			[
+				[0, 0.035, 0.36, 2600],
+				[0.05, 0.03, 0.32, 3400],
+				[0.11, 0.05, 0.38, 2200],
+			].forEach(([delay, dur, peak, freq]) => {
+				noise(ac, out, at + delay, dur, peak, 'highpass', freq, 0, 0.7); // the ice cracking
+			});
+			tone(ac, out, 170, at, 0.16, 'sine', 0.22, 80);
+			// glass chimes while it melts, and then the fire is back
+			arpeggio(ac, out, [2637, 3136, 3520, 4186, 5274], at + 0.17, 0.055, 0.45, 'sine', 0.09);
+			schedule(ac, dest, 'lit', at + 0.42);
+		},
+		cel(ac, out, dest, at) {
+			[523, 659, 784, 1047].forEach((freq, n) => {
+				tone(ac, out, freq, at + n * 0.09, n === 3 ? 0.9 : 0.32, 'triangle', 0.21);
+			});
+			tone(ac, out, 1319, at + 0.27, 0.9, 'sine', 0.08);
+			tone(ac, out, 1568, at + 0.27, 0.9, 'sine', 0.06);
+		},
+	};
+
+	// Pure scheduling on any context (a live one, or an OfflineAudioContext in a test).
+	function schedule(ac, dest, kind, at) {
+		const out = ac.createGain();
+		out.gain.value = MASTER_GAIN;
+		out.connect(dest);
+		if (Object.prototype.hasOwnProperty.call(SOUNDS, kind)) SOUNDS[kind](ac, out, dest, at);
+	}
+
+	function isEnabled() {
+		try {
+			return localStorage.getItem(STORAGE_KEY) !== 'off';
+		} catch (err) {
+			return true;
+		}
+	}
+
+	function play(kind) {
+		if (!isEnabled() || document.hidden) return;
+		const ac = liveContext();
+		if (!ac) return;
+		try {
+			schedule(ac, ac.destination, kind, ac.currentTime + 0.01);
+		} catch (err) {
+			/* no sound is fine */
+		}
+	}
+
+	// The button shows the state right NOW, like the light/dark one: a speaker with waves when on, crossed out when off.
+	function refreshButton() {
+		const button = document.getElementById('soundToggle');
+		if (!button) return;
+		const enabled = isEnabled();
+		const key = enabled ? 'top.sound_on' : 'top.sound_off';
+		let label = window.t ? window.t(key) : key;
+		if (label === key) {
+			label = enabled
+				? 'Sound effects are on - click to turn them off'
+				: 'Sound effects are off - click to turn them on';
+		}
+		button.setAttribute('aria-pressed', String(enabled));
+		button.title = label;
+		button.setAttribute('aria-label', label);
+	}
+
+	function set(value) {
+		try {
+			localStorage.setItem(STORAGE_KEY, value ? 'on' : 'off');
+		} catch (err) {
+			// Private mode: the choice lasts for this page only.
+		}
+		refreshButton();
+	}
+
+	function toggle() {
+		const next = !isEnabled();
+		set(next);
+		if (next) play('tick'); // switching on answers with the tick itself
+	}
+
+	function init() {
+		const button = document.getElementById('soundToggle');
+		if (button) button.addEventListener('click', toggle);
+		refreshButton();
+		window.addEventListener('naota:i18n', refreshButton);
+		// Other tabs follow a change made here.
+		window.addEventListener('storage', (event) => {
+			if (event.key === STORAGE_KEY) refreshButton();
+		});
+	}
+
+	window.NaotaSound = { on: isEnabled, set, play, _sfxPlay: schedule };
+	if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+	else init();
 })();

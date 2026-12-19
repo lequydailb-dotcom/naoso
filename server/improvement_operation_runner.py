@@ -1,4 +1,9 @@
-"""One actual role attempt, owned through worker, result and plaintext cleanup."""
+"""Runs one real role attempt of an improvement operation, from claim to cleanup.
+
+The runner owns the attempt end to end: it claims the lease, drives the worker and the heartbeat,
+records evidence and usage, writes the result, and always releases the execution slot and wipes
+the plaintext workspace, whatever happens on the way (failure, timeout or cancellation).
+"""
 
 from __future__ import annotations
 
@@ -18,16 +23,40 @@ from improvement_operation_schema import TERMINAL
 from improvement_operation_workspace import OperationWorkspaceCleanupError
 from improvement_telemetry import NativeUsageRecorder
 from improvement_trial_runner import (
+    _NativeRunnerEvidence,
     _RunFailure,
     _drain,
+    _runner_body,
     _settled_call,
     _synchronous,
-    _runner_body,
-    _NativeRunnerEvidence,
 )
 
 HEARTBEAT_SECONDS = 20
 LEASE_SECONDS = 60
+
+
+def _failure_reason(error: BaseException, phase: str) -> str:
+    """The abort reason for whatever ended the attempt early."""
+    if isinstance(error, asyncio.CancelledError):
+        return 'cancelled'
+    if isinstance(error, TimeoutError):
+        return 'timeout'
+    if isinstance(error, _RunFailure):
+        return error.reason
+    return phase
+
+
+def _is_engine_event(packet: dict) -> bool:
+    return packet['type'] == 'engine_event'
+
+
+def _usable_verification(verified) -> bool:
+    return (
+        type(verified) is dict
+        and verified.get('supported') is True
+        and verified.get('account_ready') is not False
+        and verified.get('domain') != 'qualification'
+    )
 
 
 class OperationRunner:
@@ -38,15 +67,17 @@ class OperationRunner:
         adapter_factory=ClaudeOperationAdapter,
         recorder_factory=NativeUsageRecorder,
     ):
-        if type(execution) is not OperationExecution or not all(
-            _synchronous(value) for value in (adapter_factory, recorder_factory)
-        ):
+        factories = (adapter_factory, recorder_factory)
+        if type(execution) is not OperationExecution or not all(map(_synchronous, factories)):
             raise TypeError('concrete_operation_runner_dependencies_required')
         self.execution = execution
-        self.adapter_factory, self.recorder_factory = adapter_factory, recorder_factory
-        self.evidence, self.results = OperationEvidence(execution), OperationResults(execution)
+        self.adapter_factory = adapter_factory
+        self.recorder_factory = recorder_factory
+        self.evidence = OperationEvidence(execution)
+        self.results = OperationResults(execution)
 
     async def _response(self, principal, identifier):
+        """The operation row plus its stored result once it is terminal (None when unreadable)."""
         row = await asyncio.to_thread(self.execution.get, principal, identifier)
         result = None
         if row['status'] in TERMINAL and row['attempt']:
@@ -58,351 +89,136 @@ class OperationRunner:
                 pass
         return {**row, 'result': result}
 
+    async def _claim(self, principal, identifier, initial):
+        """The claimed row, or None when authority moved before the claim landed."""
+        execution = self.execution
+        generation = initial['generation']
+        pending = asyncio.create_task(
+            asyncio.to_thread(
+                execution.claim,
+                principal,
+                identifier,
+                expected_generation=generation,
+                lease_seconds=LEASE_SECONDS,
+            )
+        )
+        values, cancelled = await _drain(asyncio.gather(pending, return_exceptions=True))
+        outcome = values[0]
+        if cancelled is not None:
+            # Hand the operation back before honouring the cancellation.
+            if isinstance(outcome, dict):
+                await _settled_call(
+                    execution.abort,
+                    principal,
+                    identifier,
+                    expected_generation=outcome['generation'],
+                    lease_token=outcome['lease_token'],
+                    reason='cancelled',
+                )
+            else:
+                await _settled_call(
+                    execution.reject_unclaimed,
+                    principal,
+                    identifier,
+                    expected_generation=generation,
+                    reason='cancelled',
+                )
+            raise cancelled
+        if not isinstance(outcome, BaseException):
+            return outcome
+        if not isinstance(outcome, (PermissionError, IM.ConflictError)):
+            raise outcome
+        try:
+            await _settled_call(
+                execution.reject_unclaimed,
+                principal,
+                identifier,
+                expected_generation=generation,
+                reason='authority_changed',
+            )
+        except IM.ConflictError:
+            pass  # someone else's lease never becomes this runner's to clean up
+        return None
+
     async def run(self, principal, identifier, *, on_claimed=None):
         if on_claimed is not None and not _synchronous(on_claimed):
             raise ValueError('synchronous_operation_claim_observer_required')
         initial = await asyncio.to_thread(self.execution.get, principal, identifier)
         if initial['status'] != 'reserved':
             return await self._response(principal, identifier)
-        claim = asyncio.create_task(
-            asyncio.to_thread(
-                self.execution.claim,
-                principal,
-                identifier,
-                expected_generation=initial['generation'],
-                lease_seconds=LEASE_SECONDS,
-            )
-        )
-        values, cancelled = await _drain(asyncio.gather(claim, return_exceptions=True))
-        claimed = values[0]
-        if cancelled is not None:
-            if isinstance(claimed, dict):
-                await _settled_call(
-                    self.execution.abort,
-                    principal,
-                    identifier,
-                    expected_generation=claimed['generation'],
-                    lease_token=claimed['lease_token'],
-                    reason='cancelled',
-                )
-            else:
-                await _settled_call(
-                    self.execution.reject_unclaimed,
-                    principal,
-                    identifier,
-                    expected_generation=initial['generation'],
-                    reason='cancelled',
-                )
-            raise cancelled
-        if isinstance(claimed, BaseException):
-            if not isinstance(claimed, (PermissionError, IM.ConflictError)):
-                raise claimed
-            try:
-                await _settled_call(
-                    self.execution.reject_unclaimed,
-                    principal,
-                    identifier,
-                    expected_generation=initial['generation'],
-                    reason='authority_changed',
-                )
-            except IM.ConflictError:
-                pass  # A foreign lease does not become this runner's cleanup authority.
+        claimed = await self._claim(principal, identifier, initial)
+        if claimed is None:
             return await self._response(principal, identifier)
-        lifetime, receipt = [None], [None]
+        attempt = _ClaimedAttempt(self, principal, identifier, claimed)
         try:
-            return await self._run_claimed(
-                principal, identifier, claimed, on_claimed, lifetime, receipt
-            )
+            return await attempt.run(on_claimed)
         finally:
+            await attempt.release_workspace()
 
-            async def cleanup():
-                if lifetime[0] is None:
-                    return
-                try:
-                    await _settled_call(
-                        self.execution.workspace.cleanup_owned,
-                        identifier,
-                        claimed['attempt'],
-                        receipt[0],
-                        lifetime[0],
-                    )
-                except Exception:
-                    raise OperationWorkspaceCleanupError() from None
-                finally:
-                    await _settled_call(self.execution.workspace.release_execution, lifetime[0])
 
-            values, cancelled = await _drain(
-                asyncio.gather(asyncio.create_task(cleanup()), return_exceptions=True)
-            )
-            if isinstance(values[0], BaseException):
-                raise values[0]
-            if cancelled is not None:
-                raise cancelled
+class _ClaimedAttempt:
+    """Everything one claimed attempt shares between its worker, heartbeat and cleanup."""
 
-    async def _run_claimed(self, principal, identifier, claimed, on_claimed, lifetime, receipt):
-        execution = self.execution
-        current, token, recorder, evaluation = claimed, claimed['lease_token'], None, None
-        phase = 'runner_failed'
-        native_evidence = None
-        lock = asyncio.Lock()
+    def __init__(self, runner: OperationRunner, principal, identifier, claimed):
+        self.runner = runner
+        self.execution = runner.execution
+        self.principal = principal
+        self.identifier = identifier
+        self.claimed = claimed
+        self.token = claimed['lease_token']
+        self.current = claimed  # the latest row this attempt has seen
+        self.lock = asyncio.Lock()
+        self.phase = 'runner_failed'  # the abort reason if an unexpected error happens now
+        self.recorder = None
+        self.evaluation = None
+        self.native_evidence = None
+        self.pin = None  # the engine configuration the operation is pinned to
+        self.lifetime = None  # the execution slot, once acquired
+        self.receipt = None  # the prepared workspace, once prepared
+
+    def _lease(self) -> dict:
+        return {'expected_generation': self.current['generation'], 'lease_token': self.token}
+
+    async def _abort(self, reason: str, generation) -> None:
+        await _settled_call(
+            self.execution.abort,
+            self.principal,
+            self.identifier,
+            expected_generation=generation,
+            lease_token=self.token,
+            reason=reason,
+        )
+
+    # -------------------------------------------------------- the whole attempt
+
+    async def run(self, on_claimed):
         if on_claimed is not None:
             try:
-                on_claimed(claimed)
+                on_claimed(self.claimed)
             except BaseException:
-                await _settled_call(
-                    execution.abort,
-                    principal,
-                    identifier,
-                    expected_generation=current['generation'],
-                    lease_token=token,
-                    reason='runner_failed',
-                )
+                await self._abort('runner_failed', self.current['generation'])
                 raise
+        worker = asyncio.create_task(self._process())
+        pulse = asyncio.create_task(self._heartbeat())
+        error = await self._supervise(worker, pulse)
+        if error is not None:
+            reason = _failure_reason(error, self.phase)
+            _, cancelled = await _drain(asyncio.create_task(self._close(reason)))
+            if cancelled is not None:
+                error = cancelled
+            if isinstance(error, asyncio.CancelledError):
+                raise error
+        return await self.runner._response(self.principal, self.identifier)
 
-        async def authority():
-            try:
-                return await asyncio.to_thread(execution.guard, principal, identifier)
-            except Exception as error:
-                raise _RunFailure('authority_changed') from error
-
-        async def before_start():
-            nonlocal current, recorder
-            async with lock:
-                await authority()
-                if recorder is not None:
-                    raise _RunFailure('worker_failed')
-                current = await _settled_call(
-                    execution.start_engine,
-                    principal,
-                    identifier,
-                    expected_generation=current['generation'],
-                    lease_token=token,
-                )
-                metadata = {
-                    'experiment_id': current['experiment_id'],
-                    'operation_id': identifier,
-                    'attempt': current['attempt'],
-                    'execution_id': 'improvement_operation:' + identifier,
-                    'role': current['role'],
-                    'purpose': current['purpose'],
-                    'learning_origin': 'compose',
-                }
-                try:
-                    recorder = await _settled_call(
-                        self.recorder_factory,
-                        execution.ledger,
-                        current['attempts'][-1]['call_id'],
-                        metadata,
-                        brain_id=current['brain_id'],
-                        provider=pin['provider'],
-                        model=pin['model'],
-                    )
-                    if not all(
-                        _synchronous(getattr(recorder, name, None))
-                        for name in ('observe', 'finish')
-                    ):
-                        raise ValueError('operation_usage_recorder_unavailable')
-                except Exception as error:
-                    raise _RunFailure('telemetry_failed') from error
-
-        async def observe(packet):
-            body = _runner_body(packet)
-            if body['type'] == 'engine_event':
-                if recorder is None:
-                    raise _RunFailure('worker_failed')
-                await _settled_call(recorder.observe, body['event'], sequence=packet['sequence'])
-
-        async def heartbeat():
-            while True:
-                await asyncio.sleep(HEARTBEAT_SECONDS)
-                async with lock:
-                    latest = await asyncio.to_thread(execution.get, principal, identifier)
-                    if latest['status'] in TERMINAL:
-                        return latest
-                    await authority()
-                    await _settled_call(
-                        execution.heartbeat,
-                        principal,
-                        identifier,
-                        expected_generation=current['generation'],
-                        lease_token=token,
-                        lease_seconds=LEASE_SECONDS,
-                    )
-
-        pin = None
-
-        def native_current(connection, joined):
-            row, attempt = execution._leased(
-                connection, principal, identifier, current['generation'], token, time.time()
-            )
-            if row['attempt'] != claimed['attempt'] or row['request_hash'] != IM._hash(
-                claimed['request']
-            ):
-                raise IM.ConflictError('operation_native_owner_changed')
-            prepared = execution._current(connection, principal, row)
-            execution.host._snapshot_observe(principal, prepared[1])
-            if receipt[0] is not None:
-                if (
-                    not attempt['workspace_json']
-                    or json.loads(attempt['workspace_json']) != receipt[0]
-                ):
-                    raise IM.ConflictError('operation_native_workspace_changed')
-                execution.workspace.validate(receipt[0])
-            if execution._current(connection, principal, row) != prepared:
-                raise IM.ConflictError('operation_native_authority_changed')
-            execution.host._snapshot_observe(principal, prepared[1])
-            execution._leased(
-                connection, principal, identifier, current['generation'], token, time.time()
-            )
-            return 'allow'
-
-        async def process():
-            nonlocal current, phase, evaluation, pin, native_evidence
-
-            def acquire():
-                lifetime[0] = execution.workspace.acquire_execution(
-                    current['brain_id'], identifier, current['attempt']
-                )
-                if lifetime[0] is None:
-                    raise _RunFailure('capacity_unavailable')
-
-            await _settled_call(acquire)
-            prepared = await authority()
-            pin = prepared[1]['engine_config']
-            phase = 'unsupported_configuration'
-            adapter = self.adapter_factory(
-                pin, workspace=execution.workspace, before_engine_start=before_start
-            )
-            if type(adapter) is ClaudeOperationAdapter:
-                scope = IM._hash(
-                    {
-                        'version': 1,
-                        'kind': 'operation',
-                        'brain_id': current['brain_id'],
-                        'subject_id': identifier,
-                        'attempt': claimed['attempt'],
-                        'request_hash': IM._hash(claimed['request']),
-                        'engine_config_hash': IM._hash(pin),
-                    }
-                )
-                adapter.bind_native_authority(
-                    execution.assets, principal, scope_hash=scope, current=native_current, lock=lock
-                )
-                verified = await adapter.verify_async()
-            else:
-                verified = await _settled_call(adapter.verify)
-            if (
-                type(verified) is not dict
-                or verified.get('supported') is not True
-                or verified.get('account_ready') is False
-                or verified.get('domain') == 'qualification'
-            ):
-                raise _RunFailure('unsupported_configuration')
-            _digest(verified.get('capability_hash'))
-            phase = 'runner_failed'
-            manifest = await _settled_call(
-                execution.materialize,
-                principal,
-                identifier,
-                expected_generation=current['generation'],
-                lease_token=token,
-            )
-            receipt[0] = await _settled_call(
-                execution.workspace.prepare, identifier, current['attempt'], manifest
-            )
-            async with lock:
-                current = await _settled_call(
-                    execution.prepared,
-                    principal,
-                    identifier,
-                    expected_generation=current['generation'],
-                    lease_token=token,
-                    receipt=receipt[0],
-                )
-            native_request = {
-                'version': 1,
-                **{key: current[key] for key in ('operation_id', 'attempt', 'role', 'purpose')},
-                'deadline_at': current['deadline_at'],
-                'engine_config_hash': manifest['engine_config_hash'],
-                'capability_hash': verified['capability_hash'],
-            }
-            phase, terminal, transient = 'worker_failed', None, False
-            if manifest['version'] == 2:
-                native_evidence = _NativeRunnerEvidence(
-                    append=self.evidence.append,
-                    get=execution.get,
-                    principal=principal,
-                    identifier=identifier,
-                    attempt=claimed['attempt'],
-                    token=token,
-                    lock=lock,
-                    authority=authority,
-                    observe=observe,
-                    transient_check=native_transient,
-                )
-            options = (
-                {}
-                if native_evidence is None
-                else {'on_closing_observations': native_evidence.closing}
-            )
-            async with aclosing(adapter.execute(native_request, receipt[0], **options)) as packets:
-                async for packet in packets:
-                    if native_evidence is not None:
-                        await native_evidence.accept(packet)
-                        continue
-                    async with lock:
-                        try:
-                            await _settled_call(
-                                self.evidence.append,
-                                principal,
-                                identifier,
-                                packet,
-                                expected_generation=current['generation'],
-                                lease_token=token,
-                            )
-                        except BaseException:
-                            await observe(packet)
-                            raise
-                        await observe(packet)
-                        if packet['type'] == 'engine_event' and native_transient(packet['event']):
-                            transient = True
-                        if (
-                            packet['type'] == 'engine_event'
-                            and packet['event'].get('type') == 'terminal'
-                        ):
-                            terminal = packet['event']
-            if native_evidence is not None:
-                if native_evidence.failed:
-                    raise _RunFailure('evidence_failed')
-                terminal, transient = native_evidence.terminal, native_evidence.transient
-            if transient:
-                raise _RunFailure('native_transient_error')
-            if recorder is None or terminal is None:
-                raise _RunFailure('worker_failed')
-            phase = 'telemetry_failed'
-            await _settled_call(
-                recorder.finish, 'completed' if terminal.get('is_error') is False else 'failed'
-            )
-            phase = 'evidence_failed'
-            await authority()
-            evaluation = asyncio.create_task(
-                asyncio.to_thread(
-                    self.results.finish,
-                    principal,
-                    identifier,
-                    expected_generation=current['generation'],
-                    lease_token=token,
-                    capability_hash=verified['capability_hash'],
-                )
-            )
-            current = await asyncio.shield(evaluation)
-
-        worker, pulse = asyncio.create_task(process()), asyncio.create_task(heartbeat())
+    async def _supervise(self, worker, pulse):
+        """Wait for the worker under the deadline; the error that ended it early, or None."""
         error = None
         try:
-            async with asyncio.timeout(max(0.0, current['deadline_at'] - time.time())):
+            remaining = max(0.0, self.current['deadline_at'] - time.time())
+            async with asyncio.timeout(remaining):
                 done, _ = await asyncio.wait((worker, pulse), return_when=asyncio.FIRST_COMPLETED)
                 if pulse in done and not worker.done():
+                    # The heartbeat saw the operation go terminal elsewhere.
                     await pulse
                     raise _RunFailure('cancelled')
                 await worker
@@ -414,46 +230,289 @@ class OperationRunner:
             _, cancelled = await _drain(asyncio.gather(worker, pulse, return_exceptions=True))
             if cancelled is not None:
                 error = cancelled
-        if error is not None:
-            reason = (
-                'cancelled'
-                if isinstance(error, asyncio.CancelledError)
-                else 'timeout'
-                if isinstance(error, TimeoutError)
-                else error.reason
-                if isinstance(error, _RunFailure)
-                else phase
-            )
+        return error
 
-            async def close_attempt():
+    async def _close(self, reason: str) -> None:
+        try:
+            async with self.lock:
+                latest = await asyncio.to_thread(
+                    self.execution.get, self.principal, self.identifier
+                )
                 try:
-                    async with lock:
-                        latest = await asyncio.to_thread(execution.get, principal, identifier)
-                        try:
-                            await _settled_call(
-                                execution.abort,
-                                principal,
-                                identifier,
-                                expected_generation=latest['generation'],
-                                lease_token=token,
-                                reason=reason,
-                            )
-                        except IM.ConflictError:
-                            pass
-                        if native_evidence is not None:
-                            await native_evidence.flush_late_locked()
-                        if recorder is not None:
-                            try:
-                                await _settled_call(recorder.finish, 'unknown')
-                            except Exception:
-                                pass  # Marked SQL call keeps failed/missing usage observable.
-                finally:
-                    if evaluation is not None:
-                        await asyncio.gather(evaluation, return_exceptions=True)
+                    await self._abort(reason, latest['generation'])
+                except IM.ConflictError:
+                    pass
+                if self.native_evidence is not None:
+                    await self.native_evidence.flush_late_locked()
+                if self.recorder is not None:
+                    try:
+                        await _settled_call(self.recorder.finish, 'unknown')
+                    except Exception:
+                        pass  # the marked SQL call keeps failed or missing usage visible
+        finally:
+            if self.evaluation is not None:
+                await asyncio.gather(self.evaluation, return_exceptions=True)
 
-            _, cancelled = await _drain(asyncio.create_task(close_attempt()))
-            if cancelled is not None:
-                error = cancelled
-            if isinstance(error, asyncio.CancelledError):
-                raise error
-        return await self._response(principal, identifier)
+    async def _cleanup_owned(self) -> None:
+        if self.lifetime is None:
+            return
+        workspace = self.execution.workspace
+        try:
+            await _settled_call(
+                workspace.cleanup_owned,
+                self.identifier,
+                self.claimed['attempt'],
+                self.receipt,
+                self.lifetime,
+            )
+        except Exception:
+            raise OperationWorkspaceCleanupError() from None
+        finally:
+            await _settled_call(workspace.release_execution, self.lifetime)
+
+    async def release_workspace(self) -> None:
+        """Wipe the workspace and free the slot, even through repeated cancellation."""
+        cleanup = asyncio.create_task(self._cleanup_owned())
+        values, cancelled = await _drain(asyncio.gather(cleanup, return_exceptions=True))
+        if isinstance(values[0], BaseException):
+            raise values[0]
+        if cancelled is not None:
+            raise cancelled
+
+    # -------------------------------------------------------- shared steps
+
+    async def _authority(self):
+        try:
+            return await asyncio.to_thread(self.execution.guard, self.principal, self.identifier)
+        except Exception as error:
+            raise _RunFailure('authority_changed') from error
+
+    async def _before_start(self):
+        """Called by the adapter right before the engine starts: mark it and open usage telemetry."""
+        async with self.lock:
+            await self._authority()
+            if self.recorder is not None:
+                raise _RunFailure('worker_failed')
+            self.current = await _settled_call(
+                self.execution.start_engine, self.principal, self.identifier, **self._lease()
+            )
+            current = self.current
+            metadata = {
+                'experiment_id': current['experiment_id'],
+                'operation_id': self.identifier,
+                'attempt': current['attempt'],
+                'execution_id': 'improvement_operation:' + self.identifier,
+                'role': current['role'],
+                'purpose': current['purpose'],
+                'learning_origin': 'compose',
+            }
+            try:
+                self.recorder = await _settled_call(
+                    self.runner.recorder_factory,
+                    self.execution.ledger,
+                    current['attempts'][-1]['call_id'],
+                    metadata,
+                    brain_id=current['brain_id'],
+                    provider=self.pin['provider'],
+                    model=self.pin['model'],
+                )
+                hooks = (getattr(self.recorder, name, None) for name in ('observe', 'finish'))
+                if not all(_synchronous(hook) for hook in hooks):
+                    raise ValueError('operation_usage_recorder_unavailable')
+            except Exception as error:
+                raise _RunFailure('telemetry_failed') from error
+
+    async def _observe(self, packet):
+        body = _runner_body(packet)
+        if body['type'] != 'engine_event':
+            return
+        if self.recorder is None:
+            raise _RunFailure('worker_failed')
+        await _settled_call(self.recorder.observe, body['event'], sequence=packet['sequence'])
+
+    async def _heartbeat(self):
+        while True:
+            await asyncio.sleep(HEARTBEAT_SECONDS)
+            async with self.lock:
+                latest = await asyncio.to_thread(
+                    self.execution.get, self.principal, self.identifier
+                )
+                if latest['status'] in TERMINAL:
+                    return latest
+                await self._authority()
+                await _settled_call(
+                    self.execution.heartbeat,
+                    self.principal,
+                    self.identifier,
+                    **self._lease(),
+                    lease_seconds=LEASE_SECONDS,
+                )
+
+    def _native_current(self, connection, joined):
+        """Native authority check, run inside the adapter's transaction: 'allow' or ConflictError."""
+        execution = self.execution
+        generation = self.current['generation']
+        row, attempt = execution._leased(
+            connection, self.principal, self.identifier, generation, self.token, time.time()
+        )
+        if row['attempt'] != self.claimed['attempt'] or row['request_hash'] != IM._hash(
+            self.claimed['request']
+        ):
+            raise IM.ConflictError('operation_native_owner_changed')
+        prepared = execution._current(connection, self.principal, row)
+        execution.host._snapshot_observe(self.principal, prepared[1])
+        if self.receipt is not None:
+            stored = attempt['workspace_json']
+            if not stored or json.loads(stored) != self.receipt:
+                raise IM.ConflictError('operation_native_workspace_changed')
+            execution.workspace.validate(self.receipt)
+        if execution._current(connection, self.principal, row) != prepared:
+            raise IM.ConflictError('operation_native_authority_changed')
+        execution.host._snapshot_observe(self.principal, prepared[1])
+        execution._leased(
+            connection, self.principal, self.identifier, generation, self.token, time.time()
+        )
+        return 'allow'
+
+    # -------------------------------------------------------- the worker
+
+    def _acquire(self):
+        self.lifetime = self.execution.workspace.acquire_execution(
+            self.current['brain_id'], self.identifier, self.current['attempt']
+        )
+        if self.lifetime is None:
+            raise _RunFailure('capacity_unavailable')
+
+    async def _verified_adapter(self):
+        """The engine adapter and its verification, refusing configurations that cannot run here."""
+        self.phase = 'unsupported_configuration'
+        adapter = self.runner.adapter_factory(
+            self.pin, workspace=self.execution.workspace, before_engine_start=self._before_start
+        )
+        if type(adapter) is ClaudeOperationAdapter:
+            scope = IM._hash(
+                {
+                    'version': 1,
+                    'kind': 'operation',
+                    'brain_id': self.current['brain_id'],
+                    'subject_id': self.identifier,
+                    'attempt': self.claimed['attempt'],
+                    'request_hash': IM._hash(self.claimed['request']),
+                    'engine_config_hash': IM._hash(self.pin),
+                }
+            )
+            adapter.bind_native_authority(
+                self.execution.assets,
+                self.principal,
+                scope_hash=scope,
+                current=self._native_current,
+                lock=self.lock,
+            )
+            verified = await adapter.verify_async()
+        else:
+            verified = await _settled_call(adapter.verify)
+        if not _usable_verification(verified):
+            raise _RunFailure('unsupported_configuration')
+        _digest(verified.get('capability_hash'))
+        self.phase = 'runner_failed'
+        return adapter, verified
+
+    async def _prepare_workspace(self):
+        execution = self.execution
+        manifest = await _settled_call(
+            execution.materialize, self.principal, self.identifier, **self._lease()
+        )
+        self.receipt = await _settled_call(
+            execution.workspace.prepare, self.identifier, self.current['attempt'], manifest
+        )
+        async with self.lock:
+            self.current = await _settled_call(
+                execution.prepared,
+                self.principal,
+                self.identifier,
+                **self._lease(),
+                receipt=self.receipt,
+            )
+        return manifest
+
+    async def _stream(self, adapter, request) -> tuple:
+        """Feed every packet of the engine run into evidence; (terminal event, transient error seen)."""
+        terminal, transient = None, False
+        evidence = self.native_evidence
+        options = {} if evidence is None else {'on_closing_observations': evidence.closing}
+        async with aclosing(adapter.execute(request, self.receipt, **options)) as packets:
+            async for packet in packets:
+                if evidence is not None:
+                    await evidence.accept(packet)
+                    continue
+                async with self.lock:
+                    try:
+                        await _settled_call(
+                            self.runner.evidence.append,
+                            self.principal,
+                            self.identifier,
+                            packet,
+                            **self._lease(),
+                        )
+                    except BaseException:
+                        await self._observe(packet)
+                        raise
+                    await self._observe(packet)
+                    if _is_engine_event(packet) and native_transient(packet['event']):
+                        transient = True
+                    if _is_engine_event(packet) and packet['event'].get('type') == 'terminal':
+                        terminal = packet['event']
+        if evidence is not None:
+            if evidence.failed:
+                raise _RunFailure('evidence_failed')
+            terminal, transient = evidence.terminal, evidence.transient
+        return terminal, transient
+
+    async def _process(self):
+        await _settled_call(self._acquire)
+        prepared = await self._authority()
+        self.pin = prepared[1]['engine_config']
+        adapter, verified = await self._verified_adapter()
+        manifest = await self._prepare_workspace()
+        current = self.current
+        request = {
+            'version': 1,
+            **{key: current[key] for key in ('operation_id', 'attempt', 'role', 'purpose')},
+            'deadline_at': current['deadline_at'],
+            'engine_config_hash': manifest['engine_config_hash'],
+            'capability_hash': verified['capability_hash'],
+        }
+        self.phase = 'worker_failed'
+        if manifest['version'] == 2:
+            self.native_evidence = _NativeRunnerEvidence(
+                append=self.runner.evidence.append,
+                get=self.execution.get,
+                principal=self.principal,
+                identifier=self.identifier,
+                attempt=self.claimed['attempt'],
+                token=self.token,
+                lock=self.lock,
+                authority=self._authority,
+                observe=self._observe,
+                transient_check=native_transient,
+            )
+        terminal, transient = await self._stream(adapter, request)
+        if transient:
+            raise _RunFailure('native_transient_error')
+        if self.recorder is None or terminal is None:
+            raise _RunFailure('worker_failed')
+        self.phase = 'telemetry_failed'
+        outcome = 'completed' if terminal.get('is_error') is False else 'failed'
+        await _settled_call(self.recorder.finish, outcome)
+        self.phase = 'evidence_failed'
+        await self._authority()
+        self.evaluation = asyncio.create_task(
+            asyncio.to_thread(
+                self.runner.results.finish,
+                self.principal,
+                self.identifier,
+                **self._lease(),
+                capability_hash=verified['capability_hash'],
+            )
+        )
+        self.current = await asyncio.shield(self.evaluation)

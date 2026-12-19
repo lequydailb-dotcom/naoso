@@ -1,41 +1,44 @@
-"""One place for the durability level of Naota's SQLite stores (performance, 2026-11-10).
+"""The single place that sets how durable Naota's SQLite stores are (performance, 2026-11-10).
 
-A WAL database at SQLite's default `synchronous=FULL` calls fsync on every commit. One chat turn commits about 26 times
-across the stores (measured with strace: telemetry rows, the two chat messages, the registry), part of it on the event
-loop. On the fast disk of a dev machine that is a millisecond; on a small VPS or a spinning disk an fsync costs 2 to
-20 ms, so a turn paid 50 to 500 ms for it.
+In WAL mode at SQLite's default `synchronous=FULL`, every commit waits for an fsync. A chat
+turn commits roughly 26 times across the stores (measured with strace: telemetry rows, the two
+chat messages, the registry), partly on the event loop. That is about a millisecond on a fast
+dev disk, but 2 to 20 ms per fsync on a small VPS or a spinning disk, so 50 to 500 ms a turn.
 
-`synchronous=NORMAL` in WAL mode syncs at checkpoints instead. A crash of Naota loses nothing. A power cut or kernel
-crash can lose the last few commits, and never corrupts the database (SQLite's own guarantee for WAL + NORMAL). That is
-the trade `task_store` has made since the Kanban store was written. It is only safe in WAL mode, so it is applied only
-when the database really is in WAL mode: a filesystem that refuses WAL keeps FULL.
+With WAL, `synchronous=NORMAL` syncs at checkpoints instead. Naota crashing loses nothing; a
+power cut or kernel crash may drop the last few commits but never corrupts the database
+(SQLite's guarantee for WAL plus NORMAL). `task_store` has made this trade since the Kanban store
+was written. The setting is only safe in WAL mode, so it is applied only when the database truly
+is in WAL; a filesystem that refuses WAL stays on FULL.
 
-Stores where one lost commit is a lost promise (the webhook inbox: an accepted delivery must survive) do not call this.
-"""
-
-from __future__ import annotations
+Stores where one lost commit breaks a promise (the webhook inbox, whose accepted deliveries must
+survive) do not use this module."""
 
 import sqlite3
 
 
-def wal_normal(db: sqlite3.Connection) -> bool:
-    """Put `db` in WAL mode and, if that took, at synchronous=NORMAL. True when both hold."""
+def _pragma(conn: sqlite3.Connection, statement: str) -> tuple[bool, object]:
+    """Run one PRAGMA; return whether it ran and the first row it produced."""
     try:
-        row = db.execute('PRAGMA journal_mode=WAL').fetchone()
+        return True, conn.execute(statement).fetchone()
     except sqlite3.OperationalError:
-        return False
-    if not row or str(row[0]).lower() != 'wal':
-        return False
-    return normal_if_wal(db)
+        return False, None
 
 
-def normal_if_wal(db: sqlite3.Connection) -> bool:
-    """synchronous=NORMAL for a connection whose database is already in WAL mode. No-op in any other journal mode."""
-    try:
-        row = db.execute('PRAGMA journal_mode').fetchone()
-        if not row or str(row[0]).lower() != 'wal':
-            return False
-        db.execute('PRAGMA synchronous=NORMAL')
-        return True
-    except sqlite3.OperationalError:
+def _reports_wal(answer) -> bool:
+    return bool(answer) and str(answer[0]).lower() == 'wal'
+
+
+def wal_normal(conn: sqlite3.Connection) -> bool:
+    """Switch `conn` to WAL and, when that works, to synchronous=NORMAL; True when both apply."""
+    _, mode = _pragma(conn, 'PRAGMA journal_mode=WAL')
+    return _reports_wal(mode) and normal_if_wal(conn)
+
+
+def normal_if_wal(conn: sqlite3.Connection) -> bool:
+    """Use synchronous=NORMAL when the database already runs in WAL; leave any other mode alone."""
+    _, mode = _pragma(conn, 'PRAGMA journal_mode')
+    if not _reports_wal(mode):
         return False
+    applied, _ = _pragma(conn, 'PRAGMA synchronous=NORMAL')
+    return applied

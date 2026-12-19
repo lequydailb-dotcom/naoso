@@ -200,7 +200,7 @@ check('a lingering process closes at its cap', closed and seconds < 2, seconds)
 claude_warm_src = read_server('claude_warm.py')
 check(
     'a turn that ends with tasks running lingers instead of closing',
-    'if turn.linger and handle.alive():' in claude_warm_src
+    'elif turn.linger and handle.alive():' in claude_warm_src
     and '_linger(handle, completion)' in claude_warm_src,
 )
 

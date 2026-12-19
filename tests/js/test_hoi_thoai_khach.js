@@ -1,306 +1,331 @@
-// Trang Hoi thoai (hop thu khach, Chatbot V2): canary cau truc cua dashboard/conversations.js.
+// Customer conversations page (bot inbox, Chatbot V2): structural canaries for
+// dashboard/conversations.js.
 //
 //     node tests/js/test_hoi_thoai_khach.js
 //
-// Vi sao co file nay
-// ------------------
-// Trang nay la mot module uy quyen giong chatbots.js: console.js chi goi
-// window.NaotaConversations.render(el). Mat ten global, hoac quen dung nhip tu lam moi khi
-// roi trang, thi trang trang trong hoac de lai mot vong goi mang chay mai - hai loi im lang,
-// khong test nao khac thay. Chua co DOM gia cho ca trang, nen test nay soi ma nguon.
+// Why it exists: the page is a delegated module like chatbots.js, and console.js only calls
+// window.NaotaConversations.render(el). Losing that global, or forgetting to stop the refresh
+// timer when the page goes away, leaves a blank page or a network loop running forever. Both fail
+// silently and no other test notices. There is no fake DOM for the whole page yet, so these
+// checks read the source.
 const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..', '..');
-const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'conversations.js'), 'utf8');
-const KN = fs.readFileSync(path.join(ROOT, 'dashboard', 'inbox-channels.js'), 'utf8');
-const CSS = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.css'), 'utf8');
-const SCSS = fs.readFileSync(path.join(ROOT, 'dashboard', 'style.css'), 'utf8');
-const CB = fs.readFileSync(path.join(ROOT, 'dashboard', 'chatbots.js'), 'utf8');
-// Phia may chu: hai dau kia (ten brain cua bot, va viec go tai khoan khoi bot) phai co that o
-// day chu khong chi la mot chuoi trong giao dien.
-const SRV = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'channels.py'), 'utf8');
-const ACC = fs.readFileSync(path.join(ROOT, 'server', 'channel_accounts.py'), 'utf8');
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const readRepo = (...parts) => fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
+const SRC = readRepo('dashboard', 'conversations.js');
+const CHANNELS_UI = readRepo('dashboard', 'inbox-channels.js');
+const CONSOLE_CSS = readRepo('dashboard', 'console.css');
+const STYLE_CSS = readRepo('dashboard', 'style.css');
+const CHATBOTS = readRepo('dashboard', 'chatbots.js');
+// Server side: the bot's brain name and removing an account from its bot must really exist
+// there, not just as a string in the interface.
+const CHANNEL_ROUTES = readRepo('server', 'routes', 'channels.py');
+const ACCOUNTS_PY = readRepo('server', 'channel_accounts.py');
+const VI = JSON.parse(readRepo('dashboard', 'i18n', 'vi.json'));
+
+const failedNames = [];
+function check(name, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${name}`);
+  if (!passed) failedNames.push(name);
 }
 
-// Kiem Y NGHIA (co du cua cho module ngoai goi), khong khoa cung hinh dang object: moi lan
-// them mot cua la test do oan.
-check(
-  'xuat global NaotaConversations voi render, mo, chonTab va themTaiKhoan',
-  /window\.NaotaConversations\s*=\s*\{/.test(SRC) &&
-    /\brender:\s*render\b/.test(SRC) &&
-    /\bmo:\s*openFrom\b/.test(SRC) &&
-    /\bchonTab:\s*selectTab\b/.test(SRC) &&
-    /\bthemTaiKhoan:\s*openAddAccount\b/.test(SRC),
-);
+const allIn = (text, needles) => needles.every((needle) => text.includes(needle));
 
-// ------------------------------------------------------------------ MOT form dan token duy nhat
-// form tao bot khong con form dan token rieng. Truoc do hai form song song lam cach
-// lay token cua tung kenh bi nhan doi, va them mot kenh moi la phai sua ca hai noi - dung loai
-// loi hong lang le ma sinh ra sau ba thang moi thay.
-check(
-  'chi conversations.js biet cach dan token, chatbots.js khong con form token',
-  SRC.includes('id="htToken"') &&
-    !CB.includes('id="cbToken"') &&
-    !CB.includes('/chatbots/verify-token'),
-);
-// Masked text (data-secret), not type=password, so the browser never fills the Naota password in here.
-check(
-  'o token duoc che (data-secret) va KHONG do token cu vao lai',
-  /id="htToken" ' \+\s*SECRET \+/.test(SRC) &&
-    /var SECRET = 'type="text" data-secret /.test(SRC) &&
-    !/id="htToken"[^>]*value="/.test(SRC),
-);
-check(
-  'co nut kiem token truoc khi luu, hoi dung nen tang theo kenh dang chon',
-  SRC.includes('/channels/verify-token') &&
-    /body: fd\(\{ channel: picked, token: token \}\)/.test(SRC),
-);
-check(
-  'doi kenh thi BO token da kiem (no la danh tinh o nen tang KIA)',
-  /function applyChannel\(channelId\) \{\s*\n\s*picked = channelId;\s*username = '';\s*extra = \{\};/.test(
-    SRC,
-  ),
-);
-check(
-  'doi kenh la doi theo ca form (nhan token, cho lay token)',
-  SRC.includes('htTokenLabel') && SRC.includes('htTokenNote') && SRC.includes('channel.lay_token'),
-);
-check(
-  'moi kenh noi ro uu va nhuoc ngay tren nut, cau chu lay tu server',
-  /esc\(channel\.tom_tat \|\| ''\)/.test(SRC) && !/KENH_TOM\s*=/.test(SRC),
-);
-check(
-  'chon kenh bang the bam co logo, khong phai <select> tron',
-  /class="cb-kenh"/.test(SRC) && /class="cb-kenh-o/.test(SRC) && SRC.includes('cb-kenh-logo'),
-);
-// Luoi hai cot bop cau tom tat cua moi kenh thanh nam sau dong chu hep tren dien thoai, va no
-// khong mo rong duoc: kenh thu tu, thu nam la man hinh dai them chung ay lan.
-check(
-  'danh sach kenh xep DOC mot hang mot kenh, khong phai luoi hai cot',
-  /\.cb-kenh \{[^}]*flex-direction: column/.test(SCSS) &&
-    !/\.cb-kenh \{[^}]*grid-template-columns: 1fr 1fr/.test(SCSS),
-);
-check(
-  'form tao bot mo duoc dung form nay, va nhan lai tai khoan vua noi',
-  CB.includes('NaotaConversations.themTaiKhoan') &&
-    CB.includes('onXong') &&
-    /options\.onXong\(created\)/.test(SRC),
-);
-check(
-  'nhip tu lam moi tu dung khi node roi khoi DOM',
-  SRC.includes('document.body.contains(_host)') && SRC.includes('clearInterval(_timer)'),
-);
-check(
-  'nhip im khi tab an hoac dang mo hop thoai Kenh',
-  SRC.includes('document.hidden') && SRC.includes("querySelector('.ht-modal')"),
-);
-check(
-  'lan nap ngam KHONG xoa danh sach dang hien (giu man hinh cu khi mang hong mot nhip)',
-  /if \(!quiet\)\s*listEl\.innerHTML/.test(SRC) && SRC.includes('before === _listSig'),
-);
-check('doc mot hoi thoai thi danh dau da doc', SRC.includes("'/read', { method: 'POST' }"));
-check(
-  'tiep quan / tra lai AI goi dung duong mode',
-  /'\/mode', \{\s*method: 'POST',\s*body: fd\(\{ mode: nextMode \}\)/.test(SRC),
-);
-// cong tac ghi di qua API tai khoan kenh CHUNG (khong con duong rieng cho Zalo).
-check(
-  'bat/tat ghi theo tung tai khoan kenh qua API chung /channels/accounts',
-  SRC.includes('/channels/accounts/') &&
-    SRC.includes("'/watch'") &&
-    !SRC.includes('/conversations/zalo/'),
-);
-check(
-  'khong doan gi theo id kenh: logo va nhan lay tu danh sach server (khong con nhanh zalo_personal)',
-  !SRC.includes('"zalo_personal"') &&
-    !SRC.includes("'zalo_personal'") &&
-    SRC.includes('channel.logo'),
-);
-check(
-  'tra loi khach tu Hop thu qua /reply, chi khi kenh co nang luc',
-  /'\/reply', \{\s*method: 'POST',\s*body: fd\(replyTarget \? \{ text: text, reply_to: replyTarget\.mid \} : \{ text: text \}\)/.test(
-    SRC,
-  ) && SRC.includes("canDo(conv.channel, 'tra_loi_tu_naota')"),
-);
-check(
-  'bon tab Hoi thoai | Bot | Kenh | Thong ke (Chatbot v5), tab Bot uy quyen cho chatbots.js',
-  /TABS = \['inbox', 'bot', 'kenh', 'thongke'\]/.test(SRC) &&
-    SRC.includes('window.NaotaChatbots.render'),
-);
-check(
-  'dien thoai: mo hoi thoai la them lop thread-on, co nut quay lai',
-  SRC.includes("classList.add('thread-on')") &&
-    SRC.includes('.ht-back') &&
-    /\.ht-wrap\.thread-on \.ht-list \{ display: none; \}/.test(CSS) &&
-    /\.ht-back \{ display: inline-flex; \}/.test(CSS),
-);
-check(
-  'chu chinh len 16px tren man nhỏ (chuan doc)',
-  /@media \(max-width: 900px\) \{[\s\S]*\.ht-bubble[^}]*font-size: 16px/.test(CSS),
-);
-check(
-  'cau bot ve qua mdToHtml (co loc), tin khach chi escape',
-  SRC.includes('window.mdToHtml(msg.text') && SRC.includes('bodyHtml = esc(msg.text'),
-);
-check(
-  'the bot o trang Chatbot co nut mo hop thu loc theo bot',
-  CB.includes('conversations().mo({ bot_id: bot.id })') &&
-    CB.includes('const conversations = () => window.NaotaConversations'),
-);
-// ------------------------------------------------------------------ the tai khoan kenh
-// Lỗi đã gặp khi nhin tab Kenh: "dang bi loi tran ky tu, va dang khong co phan
-// xoa kenh nua". Ca hai deu la loi hong lang le.
-//
-// 1. Cau loi cua MCP la mot cuc JSON khong co lay mot dau cach. De lam text tran trong mot
-//    flex container thi no thanh mot flex item VO DANH - CSS khong voi toi duoc de cho phep
-//    ngat dong - nen chu tran ra de sang the ben canh.
-check(
-  'cau loi duoc boc trong <span> chu khong de lam text tran',
-  /class="ht-acc-loi" title="' \+\s*esc\(account\.loi\)/.test(SRC) &&
-    /'<span>' \+\s*esc\(String\(account\.loi\)\.slice\(0, 200\)\) \+\s*'<\/span>/.test(SRC),
-);
-check(
-  'CSS cho phep ngat dong giua chu trong cau loi',
-  /\.ht-acc-loi span \{[^}]*min-width: 0/.test(CSS) &&
-    /\.ht-acc-loi span \{[^}]*overflow-wrap: anywhere/.test(CSS),
-);
-check(
-  'the tai khoan cung chan tran (ten bot hay id nen tang dai)',
-  /\.ht-acc \{[^}]*overflow-wrap: anywhere/.test(CSS),
-);
+function checkModuleEntry() {
+  // Check the MEANING (every door outside callers need) rather than the exact object shape;
+  // pinning the shape would turn red each time a new door is added.
+  check(
+    'exports global NaotaConversations with render, mo, chonTab and themTaiKhoan',
+    /window\.NaotaConversations\s*=\s*\{/.test(SRC) &&
+      /\brender:\s*render\b/.test(SRC) &&
+      /\bmo:\s*openFrom\b/.test(SRC) &&
+      /\bchonTab:\s*selectTab\b/.test(SRC) &&
+      /\bthemTaiKhoan:\s*openAddAccount\b/.test(SRC),
+  );
+}
 
-// 2. Server tu choi xoa tai khoan dang co bot truc; ban truoc dich cau tu choi do thanh "an
-//    nut di", nen nguoi dung nhin the nao cung khong thay cho xoa va khong co gi noi vi sao.
-check(
-  'CANARY: nut Xoa KHONG con bi an theo xoa_duoc',
-  !/(a|account)\.xoa_duoc\s*\? '<button[^']*ht-acc-xoa/.test(SRC) && SRC.includes('ht-acc-xoa'),
-);
-check(
-  'moi the kenh bot deu co nut Xoa',
-  /account\.kind === 'bot'\s*\n?\s*\? '<button type="button" class="s-btn-ghost ht-acc-xoa">/.test(
-    SRC,
-  ),
-);
-// tai khoan bot THUOC MOT BRAIN (truong `brain` trong kho tai khoan), va tab nay loc
-// theo brain dang mo. Truoc do tai khoan la toan cuc nen tab tron het moi brain, nhin khong
-// biet cai nao cua minh Bon thu phai giu:
-check(
-  'kho tai khoan co truong brain rieng, khong suy tu bot',
-  SRV.includes("'brain': account.get('brain') or ''") &&
-    ACC.includes("def list_accounts(channel: str = '', brain: str = '')"),
-);
-check(
-  'tai khoan CHUA gan brain hien o MOI brain (khong co token nao tang hinh)',
-  // an empty brain (`mine`) still skips the filter, any spelling of the open brain matches.
-  /mine = _clean_brain\(entry\.get\('brain'\)\)\s*\n\s*return not \(wanted_brain and _foreign_brain\(mine, wanted_brain\)\)/.test(ACC) &&
-    /return bool\(owner\) and owner != wanted and /.test(ACC),
-);
-check(
-  'tab goi API kem brain dang mo',
-  /api\(\s*'\/channels\/accounts\?brain=' \+ encodeURIComponent\(brain\(\)\)/.test(SRC),
-);
-check(
-  'co cong tac xem MOI brain, de tim lai tai khoan gan nham cho',
-  /_allBrains \? '&tat_ca=1' : ''/.test(SRC) &&
-    KN.includes("tr('ht.tk_xem_moi_brain')") &&
-    /class="kn-allbr-cb"/.test(KN),
-);
-check(
-  'hang loc noi ro dang xem brain nao (danh sach ngan di phai co ly do)',
-  KN.includes("tr('ht.tk_loc_brain', { brain: ctx.brainName() })") &&
-    /brainName: function \(\) \{\s*return brainLabel\(brain\(\)\);\s*\}/.test(SRC) &&
-    VI['ht.tk_loc_brain'].includes('{brain}'),
-);
-// Khoa brain that la "brain" hoac mot duong dan tuyet doi. Dan nguyen no len giao dien thi ra
-// "brain brain" hoac mot dong path dai ngoang - da thay tan mat luc chup man hinh.
-check(
-  'nhan brain hien TEN doc duoc, khong phai khoa tho',
-  /function brainLabel\(key\)/.test(SRC) &&
-    /option\.dataset && \(option\.dataset\.brainLabel \|\| option\.dataset\.brainName\)/.test(
+// There is ONE token form. The bot-creation form used to have its own, so each channel's way of
+// getting a token was written twice and a new channel meant editing both: the kind of quiet
+// breakage nobody sees for three months.
+function checkSingleTokenForm() {
+  check(
+    'only conversations.js knows how to take a token; chatbots.js has no token form left',
+    SRC.includes('id="htToken"') &&
+      !CHATBOTS.includes('id="cbToken"') &&
+      !CHATBOTS.includes('/chatbots/verify-token'),
+  );
+  // Masked plain text (data-secret) rather than type=password, so the browser never autofills
+  // the Naota password into it.
+  check(
+    'the token box is masked (data-secret) and never refilled with the old token',
+    /id="htToken" ' \+\s*SECRET \+/.test(SRC) &&
+      /var SECRET = 'type="text" data-secret /.test(SRC) &&
+      !/id="htToken"[^>]*value="/.test(SRC),
+  );
+  check(
+    'a check-token button before saving asks the platform of the chosen channel',
+    SRC.includes('/channels/verify-token') &&
+      /body: fd\(\{ channel: picked, token: token \}\)/.test(SRC),
+  );
+  check(
+    'switching channel DROPS the checked token (it is an identity on the OTHER platform)',
+    /function applyChannel\(channelId\) \{\s*\n\s*picked = channelId;\s*username = '';\s*extra = \{\};/.test(
       SRC,
-    ) && // tên đã đổi trước
-    /replace\(\/\\s\*·\\s\*\\d\+\\\+\?\$\//.test(SRC),
-);
-// Nhan brain tren the chi hien khi CO CHUYEN de noi. Loc theo brain roi ma the nao cung dan
-// ten brain dang mo thi chi la tieng on.
-check(
-  'the noi brain khi: xem moi brain / chua gan chu / bot truc o brain khac',
-  SRC.includes("window.t('ht.tk_chua_brain')") &&
-    SRC.includes("window.t('ht.tk_bot_brain_khac', { brain: brainLabel(botBrain) })") &&
-    /_allBrains \|\| accBrain !== openBrain/.test(SRC) &&
-    SRV.includes("'bot_brain': owner.get('brain') or ''"),
-);
-check(
-  'CANARY: khong con dan brain vo dieu kien vao sau ten bot',
-  !SRC.includes('window.t("ht.o_brain", { brain: a.bot_brain })') &&
-    !SRC.includes("window.t('ht.o_brain', { brain: account.bot_brain })"),
-);
-check(
-  'doi duoc brain cua tai khoan (loi thoat khi them nham cho)',
-  SRC.includes("window.t('ht.lb_brain_tk')") &&
-    /payload\.brain = brainSel\.value/.test(SRC) &&
-    ACC.includes("'brain'") &&
-    /'meta', 'brain'\)/.test(ACC),
-);
-check(
-  'bam Xoa thi go khoi bot roi xoa NGAY, trong mot lan hoi',
-  /window\.t\(account\.bot_mot_tk \? 'ht\.xoa_go_bot_cuoi' : 'ht\.xoa_go_bot'/.test(SRC) &&
-    /go_khoi_bot: account\.bot_id \? '1' : ''/.test(SRC),
-);
-check(
-  'cau hoi noi du ten bot va brain cua no',
-  ['ht.xoa_go_bot', 'ht.xoa_go_bot_cuoi'].every(
-    (k) => VI[k].includes('{bot}') && VI[k].includes('{brain}') && VI[k].includes('{ten}'),
-  ),
-);
-// Go tai khoan CUOI CUNG la bot het token va khong bat len duoc nua. Phai hoi khac di, va
-// phai noi ra khi server da tat con bot do.
-check(
-  'tai khoan cuoi cung cua bot thi hoi bang mot cau RIENG',
-  VI['ht.xoa_go_bot_cuoi'] !== VI['ht.xoa_go_bot'] && /DUY NH[ẤA]T/.test(VI['ht.xoa_go_bot_cuoi']),
-);
-check(
-  'server tat bot thi giao dien noi ra',
-  /if \(resp && resp\.bot_tat\) alert\(window\.t\('ht\.da_tat_bot'/.test(SRC) &&
-    SRV.includes("switched_off = bot.get('name') or ''") &&
-    SRV.includes("return {'ok': True, 'bot_tat': switched_off}"),
-);
-// CANARY: duong cut cu. Tab Chatbot chi nap bot cua brain dang mo, nen nhay sang do de sua
-// mot con bot o brain khac luon ket thuc bang "doi brain roi thu lai" ma khong noi brain nao.
-// Soi DAY DISPATCH va DAY NGHE chu khong soi ten su kien tran: chu thich giai thich vi sao
-// bo duong nay co nhac lai chinh cai ten do, va soi ten tran thi canary do vi cau giai thich.
-check(
-  'CANARY: khong con nhay sang tab Chatbot de go tai khoan',
-  !/dispatchEvent\(\s*new CustomEvent\(["']naota:chatbot-edit["']/.test(SRC) &&
-    !/addEventListener\("naota:chatbot-edit"/.test(CB),
-);
-check('CANARY: cau bao tac cua duong do cung duoc don khoi tu dien', !('cb.khong_thay_bot' in VI));
-// Zalo ca nhan la mot KET NOI ben trang Ket noi, khong xoa o day duoc. The van phai chi duong
-// chu khong duoc cam.
-check(
-  'the kenh khong xoa duoc o day thi chi duong sang trang Ket noi',
-  SRC.includes('ht-acc-ket-noi') &&
-    SRC.includes("window.t('ht.mo_ket_noi')") &&
-    /connectBtn\.onclick = function \(\) \{\s*try \{\s*window\.NaotaNav\.go\('mcp'\)/.test(SRC),
-);
+    ),
+  );
+  check(
+    'switching channel updates the whole form (token label, where to get a token)',
+    allIn(SRC, ['htTokenLabel', 'htTokenNote', 'channel.lay_token']),
+  );
+  check(
+    'each channel states its pros and cons on its button, the sentence comes from the server',
+    /esc\(channel\.tom_tat \|\| ''\)/.test(SRC) && !/KENH_TOM\s*=/.test(SRC),
+  );
+  check(
+    'channels are picked with logo cards, not a bare <select>',
+    /class="cb-kenh"/.test(SRC) && /class="cb-kenh-o/.test(SRC) && SRC.includes('cb-kenh-logo'),
+  );
+  // Two columns squeeze each channel summary into five or six narrow lines on a phone, and it
+  // does not scale: a fourth and fifth channel make the screen that much longer again.
+  check(
+    'channels are listed in ONE column, one per row, not a two column grid',
+    /\.cb-kenh \{[^}]*flex-direction: column/.test(STYLE_CSS) &&
+      !/\.cb-kenh \{[^}]*grid-template-columns: 1fr 1fr/.test(STYLE_CSS),
+  );
+  check(
+    'the bot form opens this very form and gets back the account just linked',
+    CHATBOTS.includes('NaotaConversations.themTaiKhoan') &&
+      CHATBOTS.includes('onXong') &&
+      /options\.onXong\(created\)/.test(SRC),
+  );
+}
 
-// 3. Nut cuoi hang kenh bi bop lai cho vua cho con thua, chu gay lam hai dong ("Mo / Ket noi").
-check(
-  'nut o hang kenh giu nguyen be ngang cua no',
-  /\.ht-src > button \{[^}]*flex: none/.test(CSS) &&
-    /\.ht-src > button \{[^}]*white-space: nowrap/.test(CSS),
-);
+function checkInboxBehaviour() {
+  check(
+    'the refresh timer stops itself once the node leaves the DOM',
+    allIn(SRC, ['document.body.contains(_host)', 'clearInterval(_timer)']),
+  );
+  check(
+    'the timer stays quiet while the tab is hidden or the Channel dialog is open',
+    allIn(SRC, ['document.hidden', "querySelector('.ht-modal')"]),
+  );
+  check(
+    'a background reload does NOT clear the shown list (the old screen survives a network blip)',
+    /if \(!quiet\)\s*listEl\.innerHTML/.test(SRC) && SRC.includes('before === _listSig'),
+  );
+  check('reading a conversation marks it read', SRC.includes("'/read', { method: 'POST' }"));
+  check(
+    'take over / hand back to AI calls the mode route',
+    /'\/mode', \{\s*method: 'POST',\s*body: fd\(\{ mode: nextMode \}\)/.test(SRC),
+  );
+  // The recording switch goes through the SHARED channel account API (no Zalo-only route left).
+  check(
+    'recording is toggled per channel account through the shared /channels/accounts API',
+    allIn(SRC, ['/channels/accounts/', "'/watch'"]) && !SRC.includes('/conversations/zalo/'),
+  );
+  check(
+    'nothing is guessed from the channel id: logo and label come from the server list (no zalo_personal branch)',
+    !SRC.includes('"zalo_personal"') &&
+      !SRC.includes("'zalo_personal'") &&
+      SRC.includes('channel.logo'),
+  );
+  check(
+    'replying to a customer from the inbox goes through /reply, only when the channel can',
+    /'\/reply', \{\s*method: 'POST',\s*body: fd\(replyTarget \? \{ text: text, reply_to: replyTarget\.mid \} : \{ text: text \}\)/.test(
+      SRC,
+    ) && SRC.includes("canDo(conv.channel, 'tra_loi_tu_naota')"),
+  );
+  check(
+    'four tabs Conversations | Bot | Channel | Stats (Chatbot v5), the Bot tab delegates to chatbots.js',
+    /TABS = \['inbox', 'bot', 'kenh', 'thongke'\]/.test(SRC) &&
+      SRC.includes('window.NaotaChatbots.render'),
+  );
+  check(
+    'phone: opening a conversation adds thread-on and shows a back button',
+    allIn(SRC, ["classList.add('thread-on')", '.ht-back']) &&
+      /\.ht-wrap\.thread-on \.ht-list \{ display: none; \}/.test(CONSOLE_CSS) &&
+      /\.ht-back \{ display: inline-flex; \}/.test(CONSOLE_CSS),
+  );
+  check(
+    'body text goes up to 16px on small screens (reading standard)',
+    /@media \(max-width: 900px\) \{[\s\S]*\.ht-bubble[^}]*font-size: 16px/.test(CONSOLE_CSS),
+  );
+  check(
+    'bot lines go through mdToHtml (sanitised), customer lines are only escaped',
+    allIn(SRC, ['window.mdToHtml(msg.text', 'bodyHtml = esc(msg.text']),
+  );
+  check(
+    'a bot card on the Chatbot page opens the inbox filtered to that bot',
+    CHATBOTS.includes('conversations().mo({ bot_id: bot.id })') &&
+      CHATBOTS.includes('const conversations = () => window.NaotaConversations'),
+  );
+}
 
-check('khong dung ky tu em dash', !SRC.includes('\u2014') && !CB.includes('\u2014'));
+// Channel account cards. Looking at the Channel tab showed "text overflowing, and no way to delete
+// a channel any more". Both were silent breakage.
+function checkAccountCards() {
+  // 1. An MCP error is one JSON blob without a single space. Left as loose text inside a flex
+  //    container it becomes an ANONYMOUS flex item that CSS cannot reach to allow wrapping, so it
+  //    spills over the next card.
+  check(
+    'the error text is wrapped in a <span> instead of loose text',
+    /class="ht-acc-loi" title="' \+\s*esc\(account\.loi\)/.test(SRC) &&
+      /'<span>' \+\s*esc\(String\(account\.loi\)\.slice\(0, 200\)\) \+\s*'<\/span>/.test(SRC),
+  );
+  check(
+    'CSS lets the error text break between characters',
+    /\.ht-acc-loi span \{[^}]*min-width: 0/.test(CONSOLE_CSS) &&
+      /\.ht-acc-loi span \{[^}]*overflow-wrap: anywhere/.test(CONSOLE_CSS),
+  );
+  check(
+    'the account card also stops overflow (long bot names or platform ids)',
+    /\.ht-acc \{[^}]*overflow-wrap: anywhere/.test(CONSOLE_CSS),
+  );
 
-if (fails.length) {
-  console.log('\nDO ' + fails.length + ' muc: ' + fails.join(', '));
+  // 2. The server refuses to delete an account that has a bot attached; the old interface turned
+  //    that refusal into "hide the button", so the user never found a delete and was never told why.
+  check(
+    'CANARY: the Delete button is NO longer hidden by xoa_duoc',
+    !/(a|account)\.xoa_duoc\s*\? '<button[^']*ht-acc-xoa/.test(SRC) && SRC.includes('ht-acc-xoa'),
+  );
+  check(
+    'every bot channel card has a Delete button',
+    /account\.kind === 'bot'\s*\n?\s*\? '<button type="button" class="s-btn-ghost ht-acc-xoa">/.test(
+      SRC,
+    ),
+  );
+}
+
+// A bot account BELONGS TO ONE BRAIN (the `brain` field of the account store) and this tab filters
+// by the open brain. Accounts used to be global, so the tab mixed every brain and nobody could tell
+// which were theirs. The following must hold:
+function checkAccountBrains() {
+  check(
+    'the account store has its own brain field, not inferred from the bot',
+    CHANNEL_ROUTES.includes("'brain': account.get('brain') or ''") &&
+      ACCOUNTS_PY.includes("def list_accounts(channel: str = '', brain: str = '')"),
+  );
+  // An empty brain (`mine`) still skips the filter; any spelling of the open brain matches.
+  check(
+    'an account with NO brain shows in EVERY brain (no token goes invisible)',
+    /mine = _clean_brain\(entry\.get\('brain'\)\)\s*\n\s*return not \(wanted_brain and _foreign_brain\(mine, wanted_brain\)\)/.test(
+      ACCOUNTS_PY,
+    ) && /return bool\(owner\) and owner != wanted and /.test(ACCOUNTS_PY),
+  );
+  check(
+    'the tab calls the API with the open brain',
+    /api\(\s*'\/channels\/accounts\?brain=' \+ encodeURIComponent\(brain\(\)\)/.test(SRC),
+  );
+  check(
+    'a switch shows EVERY brain, to find an account linked in the wrong place',
+    /_allBrains \? '&tat_ca=1' : ''/.test(SRC) &&
+      CHANNELS_UI.includes("tr('ht.tk_xem_moi_brain')") &&
+      /class="kn-allbr-cb"/.test(CHANNELS_UI),
+  );
+  check(
+    'the filter row says which brain is shown (a shorter list needs a reason)',
+    CHANNELS_UI.includes("tr('ht.tk_loc_brain', { brain: ctx.brainName() })") &&
+      /brainName: function \(\) \{\s*return brainLabel\(brain\(\)\);\s*\}/.test(SRC) &&
+      VI['ht.tk_loc_brain'].includes('{brain}'),
+  );
+  // A real brain key is "brain" or an absolute path. Printed as is, it reads "brain brain" or a
+  // long winding path, which was seen in a screenshot.
+  check(
+    'the brain label shows a READABLE name, not the raw key',
+    /function brainLabel\(key\)/.test(SRC) &&
+      /option\.dataset && \(option\.dataset\.brainLabel \|\| option\.dataset\.brainName\)/.test(
+        SRC,
+      ) &&
+      /replace\(\/\\s\*·\\s\*\\d\+\\\+\?\$\//.test(SRC),
+  );
+  // The brain label appears on a card only when there is something to say. With a brain filter
+  // already on, repeating the open brain's name on every card is just noise.
+  check(
+    'a card names a brain when: viewing every brain / no owner yet / bot lives in another brain',
+    SRC.includes("window.t('ht.tk_chua_brain')") &&
+      SRC.includes("window.t('ht.tk_bot_brain_khac', { brain: brainLabel(botBrain) })") &&
+      /_allBrains \|\| accBrain !== openBrain/.test(SRC) &&
+      CHANNEL_ROUTES.includes("'bot_brain': owner.get('brain') or ''"),
+  );
+  check(
+    'CANARY: no unconditional brain name after the bot name any more',
+    !SRC.includes('window.t("ht.o_brain", { brain: a.bot_brain })') &&
+      !SRC.includes("window.t('ht.o_brain', { brain: account.bot_brain })"),
+  );
+  check(
+    "an account's brain can be changed (the way out after linking it in the wrong place)",
+    SRC.includes("window.t('ht.lb_brain_tk')") &&
+      /payload\.brain = brainSel\.value/.test(SRC) &&
+      ACCOUNTS_PY.includes("'brain'") &&
+      /'meta', 'brain'\)/.test(ACCOUNTS_PY),
+  );
+}
+
+function checkDeleteFlow() {
+  check(
+    'Delete removes the account from its bot and deletes it AT ONCE, with a single question',
+    /window\.t\(account\.bot_mot_tk \? 'ht\.xoa_go_bot_cuoi' : 'ht\.xoa_go_bot'/.test(SRC) &&
+      /go_khoi_bot: account\.bot_id \? '1' : ''/.test(SRC),
+  );
+  check(
+    'the question names the bot, its brain and the account',
+    ['ht.xoa_go_bot', 'ht.xoa_go_bot_cuoi'].every((key) =>
+      allIn(VI[key], ['{bot}', '{brain}', '{ten}']),
+    ),
+  );
+  // Removing the LAST account leaves the bot with no token, unable to start again. That needs a
+  // different question, and the interface must say so when the server switched the bot off.
+  check(
+    "a bot's last account gets its OWN question",
+    VI['ht.xoa_go_bot_cuoi'] !== VI['ht.xoa_go_bot'] &&
+      /DUY NH[ẤA]T/.test(VI['ht.xoa_go_bot_cuoi']),
+  );
+  check(
+    'when the server switches the bot off the interface says so',
+    /if \(resp && resp\.bot_tat\) alert\(window\.t\('ht\.da_tat_bot'/.test(SRC) &&
+      CHANNEL_ROUTES.includes("switched_off = bot.get('name') or ''") &&
+      CHANNEL_ROUTES.includes("return {'ok': True, 'bot_tat': switched_off}"),
+  );
+  // CANARY for the old shortcut. The Chatbot tab only loads the open brain's bots, so jumping
+  // there to edit a bot in another brain always ended in "switch brain and retry" without naming
+  // the brain. The DISPATCH and LISTEN calls are checked rather than the bare event name: the
+  // comment explaining the removal mentions that name, which would trip a bare-name canary.
+  check(
+    'CANARY: no more jumping to the Chatbot tab to remove an account',
+    !/dispatchEvent\(\s*new CustomEvent\(["']naota:chatbot-edit["']/.test(SRC) &&
+      !/addEventListener\("naota:chatbot-edit"/.test(CHATBOTS),
+  );
+  check(
+    "CANARY: that path's error sentence is gone from the dictionary too",
+    !('cb.khong_thay_bot' in VI),
+  );
+  // Personal Zalo is a CONNECTION on the Connections page and cannot be deleted here. The card
+  // must still point the way rather than stay mute.
+  check(
+    'a channel card that cannot be deleted here points to the Connections page',
+    allIn(SRC, ['ht-acc-ket-noi', "window.t('ht.mo_ket_noi')"]) &&
+      /connectBtn\.onclick = function \(\) \{\s*try \{\s*window\.NaotaNav\.go\('mcp'\)/.test(SRC),
+  );
+  // 3. The button at the end of a channel row was squeezed into the leftover room and broke onto
+  //    two lines ("Open / Connect").
+  check(
+    'the channel row button keeps its own width',
+    /\.ht-src > button \{[^}]*flex: none/.test(CONSOLE_CSS) &&
+      /\.ht-src > button \{[^}]*white-space: nowrap/.test(CONSOLE_CSS),
+  );
+}
+
+checkModuleEntry();
+checkSingleTokenForm();
+checkInboxBehaviour();
+checkAccountCards();
+checkAccountBrains();
+checkDeleteFlow();
+check('no em dash character used', !SRC.includes('\u2014') && !CHATBOTS.includes('\u2014'));
+
+if (failedNames.length) {
+  console.log(`\nDO ${failedNames.length} muc: ${failedNames.join(', ')}`);
   process.exit(1);
 }
 console.log('\nOK - test_hoi_thoai_khach: tat ca pass');

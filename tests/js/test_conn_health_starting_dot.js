@@ -28,11 +28,11 @@ check(
 check('the amber dot class exists in console.css', /\.cdot\.hunk\s*\{[^}]*warn/.test(css));
 check(
   'the + menu does not count a starting connection as needing a reconnect',
-  /ok === false && h\[k\]\.kind !== "starting"/.test(plusSrc),
+  /ok === false && h\[k\]\.kind !== 'starting'/.test(plusSrc),
 );
 check(
   'the + menu shows a starting connection with the neutral (amber) dot, not the red one',
-  /h\.kind === "starting" \? "unknown"/.test(plusSrc),
+  /state\.kind === 'starting'\) dot = 'unknown'/.test(plusSrc),
 );
 
 if (fails.length) {

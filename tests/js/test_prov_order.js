@@ -1,157 +1,146 @@
-// Thu tu card provider o trang Models: DA KET NOI len dau, chua ket noi xuong duoi.
-// Trich dung bieu thuc sort tu console.js de test khong troi khi code doi (neu ai sua
-// console.js ma quen file nay, doan grep ben duoi do ngay).
+// Trang Models: thẻ nhà cung cấp đã kết nối đứng trên, thẻ chưa kết nối xuống dưới.
+// Phần dò mã bên dưới đối chiếu đúng biểu thức sắp xếp trong console.js, nên ai sửa console.js
+// mà quên file này thì test báo ngay, không âm thầm lệch đi.
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const CONSOLE_JS = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
+const repoRoot = path.resolve(__dirname, '..', '..');
+const consoleSource = fs.readFileSync(path.join(repoRoot, 'dashboard', 'console.js'), 'utf8');
 
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failures = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failures.push(label);
+}
+const has = (snippet) => consoleSource.includes(snippet);
+const matches = (pattern) => pattern.test(consoleSource);
+
+// Phần 1: console.js phải dựng đúng cơ chế.
+check(
+  'renderModels gọi /claude/status để biết Claude đăng nhập thật hay chưa',
+  matches(
+    /claudeState = await \(await fetch\('\/claude\/status', \{ signal: abort\.signal \}\)\)\.json\(\)/,
+  ) && has('const claudeOn = !!(claudeState && claudeState.connected);'),
+);
+// Lời gọi này chặn lần vẽ đầu. Trước đây không có giới hạn thời gian: `claude` treo thì fetch
+// cũng treo mãi (không reject nên catch không cứu), trang đứng ở "Đang tải...". Phía
+// freshSettings đã có AbortController từ lâu, chỗ này cũng phải có.
+check(
+  'có hạn chờ, claude treo cũng không đứng màn hình',
+  matches(/const (\w+) = new AbortController\(\)[\s\S]{0,200}\1\.abort\(\)[\s\S]{0,400}\/claude\/status/),
+);
+// Cùng kind "cli" có hai bộ não (Claude Code, Gemini CLI). /claude/status chỉ nói về Claude,
+// nên dùng nó cho cả hai thì thẻ Gemini có thể báo sai trạng thái. Phân biệt theo id, không theo kind.
+check(
+  'provOn: chỉ anthropic-cli theo claudeOn, các thẻ khác theo configured',
+  matches(/const provOn = \((\w+)\) => \(\1\.id === 'anthropic-cli' \? claudeOn : !!\1\.configured\)/),
+);
+check(
+  'sắp xếp có phân định hoà theo vị trí gốc (ổn định ở mọi engine)',
+  matches(
+    /\.sort\(\((\w+), (\w+)\) => \(?provOn\(\2\.p\) - provOn\(\1\.p\)\)? \|\| \(?\1\.i - \2\.i\)?\)/,
+  ),
+);
+// Thẻ đã đăng nhập đi theo thứ tự dùng mà server trả về; thẻ còn lại giữ danh sách đã sắp.
+check(
+  'thẻ chưa kết nối dùng danh sách đã sắp xếp',
+  has('const disabledList = vendorList.filter((entry) => ordering.indexOf(entry.id) < 0);') &&
+    has('disabledList.map((entry) => provCard(entry, null))'),
+);
+check(
+  'thẻ đã đăng nhập theo đúng thứ tự server gửi',
+  has('const ordering = (R.order || []).filter(') &&
+    has('const connList = ordering.map(pById);') &&
+    has('connList.map((entry, ix) =>'),
+);
+check(
+  'hộp đổi model việc nền chỉ liệt kê nhà đã đăng nhập',
+  matches(
+    /openModelPicker\(\s*c\.connList,\s*\{ provider: c\.bgCfg\.provider, model: c\.bgCfg\.model \}/,
+  ),
+);
+// Chỉ soi chỗ GỌI hàm; dòng khai báo `function openModelPicker(providers, ...)` vẫn được phép.
+check(
+  'không còn chỗ nào vẽ thẳng mảng providers chưa sắp',
+  !has('providers.map(provCard)') && !matches(/=>\s*openModelPicker\(providers,/),
+);
+
+// Phần 2: chạy thử cùng biểu thức sắp xếp đó trên dữ liệu mẫu.
+function sortedIds(providers, claudeOn) {
+  const isConnected = (provider) =>
+    provider.id === 'anthropic-cli' ? claudeOn : !!provider.configured;
+  return providers
+    .map((provider, index) => ({ p: provider, i: index }))
+    .sort((a, b) => isConnected(b.p) - isConnected(a.p) || a.i - b.i)
+    .map((entry) => entry.p.id);
 }
 
-// ---- console.js phai co dung co che nay ----
-check(
-  'renderModels hoi /claude/status de biet Claude co dang nhap that khong',
-  /claudeState = await \(await fetch\('\/claude\/status', \{ signal: abort\.signal \}\)\)\.json\(\)/.test(
-    CONSOLE_JS,
-  ) && CONSOLE_JS.includes('const claudeOn = !!(claudeState && claudeState.connected);'),
-);
-// Luot goi nay CHAN net ve dau tien va truoc day khong co timeout, nen mot `claude`
-// treo la trang Models ket o "Dang tai..." vinh vien (fetch treo thi catch khong cuu duoc vi
-// no khong reject). freshSettings ngay tren da co AbortController tu lau; cho nay phai co.
-check(
-  'va co TRAN CHO, khong de ket man hinh khi claude treo',
-  /const (\w+) = new AbortController\(\)[\s\S]{0,200}\1\.abort\(\)[\s\S]{0,400}\/claude\/status/.test(
-    CONSOLE_JS,
-  ),
-);
-// Luat doi: kind "cli" nay co HAI bo nao (Claude Code, Gemini CLI). /claude/status
-// chi noi ve Claude, nen lay no cho ca hai la the Gemini bao "chua ket noi" du da dang nhap
-// Google - hoac nguoc lai. So theo ID chu khong theo kind.
-check(
-  'provOn: rieng anthropic-cli lay theo claudeOn, con lai lay theo configured',
-  /const provOn = \((\w+)\) => \(\1\.id === 'anthropic-cli' \? claudeOn : !!\1\.configured\)/.test(
-    CONSOLE_JS,
-  ),
-);
-check(
-  'sort co tiebreak theo chi so goc (on dinh, khong phu thuoc engine)',
-  /\.sort\(\((\w+), (\w+)\) => \(?provOn\(\2\.p\) - provOn\(\1\.p\)\)? \|\| \(?\1\.i - \2\.i\)?\)/.test(
-    CONSOLE_JS,
-  ),
-);
-// signed-in cards follow the server's usage order; the cards still to connect keep this sorted list.
-check(
-  'the chua ket noi dung ban da sap xep',
-  CONSOLE_JS.includes(
-    'const disabledList = vendorList.filter((entry) => ordering.indexOf(entry.id) < 0);',
-  ) && CONSOLE_JS.includes('disabledList.map((entry) => provCard(entry, null))'),
-);
-check(
-  'the da dang nhap theo thu tu dung cua server',
-  CONSOLE_JS.includes('const ordering = (R.order || []).filter(') &&
-    CONSOLE_JS.includes('const connList = ordering.map(pById);') &&
-    CONSOLE_JS.includes('connList.map((entry, ix) =>'),
-);
-check(
-  'hop Doi model viec nen chi liet ke nha da dang nhap',
-  /openModelPicker\(\s*c\.connList,\s*\{ provider: c\.bgCfg\.provider, model: c\.bgCfg\.model \}/.test(
-    CONSOLE_JS,
-  ),
-);
-// Chi soi cho GOI, khong soi dong dinh nghia `function openModelPicker(providers, ...)`.
-check(
-  'KHONG con cho nao render thang mang providers chua sap',
-  !CONSOLE_JS.includes('providers.map(provCard)') &&
-    !/=>\s*openModelPicker\(providers,/.test(CONSOLE_JS),
-);
-
-// ---- Hanh vi sort (ban sao dung nguyen bieu thuc tren) ----
-function order(list, claudeOn) {
-  const provOn = (p) => (p.id === 'anthropic-cli' ? claudeOn : !!p.configured);
-  return list
-    .map((p, i) => ({ p, i }))
-    .sort((a, b) => provOn(b.p) - provOn(a.p) || a.i - b.i)
-    .map((x) => x.p.id);
-}
-const DEFS = [
-  { id: 'anthropic-cli', kind: 'cli', configured: true }, // server LUON tra true (khong co key_field)
-  { id: 'openai-oauth', kind: 'oauth', configured: false },
-  // Cung kind "cli" nhung KHONG phai Claude: server da tinh `configured` that (doc file dang
-  // nhap Google), nen no khong duoc dinh theo claudeOn.
-  { id: 'gemini-cli', kind: 'cli', configured: true },
-  { id: 'openrouter', kind: 'api', configured: false },
-  { id: 'anthropic-api', kind: 'api', configured: false },
-  { id: 'openai', kind: 'api', configured: false },
-  { id: 'gemini', kind: 'api', configured: true },
-  { id: 'groq', kind: 'api', configured: true },
+// [id, kind, configured]. Với anthropic-cli server luôn trả configured=true (không có key_field).
+// gemini-cli cùng kind "cli" nhưng configured là thật (server đọc file đăng nhập Google), nên
+// không được đi theo claudeOn.
+const sampleRows = [
+  ['anthropic-cli', 'cli', true],
+  ['openai-oauth', 'oauth', false],
+  ['gemini-cli', 'cli', true],
+  ['openrouter', 'api', false],
+  ['anthropic-api', 'api', false],
+  ['openai', 'api', false],
+  ['gemini', 'api', true],
+  ['groq', 'api', true],
 ];
+const providers = sampleRows.map(([id, kind, configured]) => ({ id, kind, configured }));
+const originalIds = providers.map((provider) => provider.id);
+const withAllConfigured = (configured) =>
+  providers.map((provider) => ({ ...provider, configured }));
+const sameOrder = (actual, expected) => JSON.stringify(actual) === JSON.stringify(expected);
 
 check(
-  'da ket noi len dau, giu thu tu goc trong tung nhom',
-  JSON.stringify(order(DEFS, true)) ===
-    JSON.stringify([
-      'anthropic-cli',
-      'gemini-cli',
-      'gemini',
-      'groq',
-      'openai-oauth',
-      'openrouter',
-      'anthropic-api',
-      'openai',
-    ]),
+  'nhóm đã kết nối lên đầu, trong mỗi nhóm giữ thứ tự gốc',
+  sameOrder(sortedIds(providers, true), [
+    'anthropic-cli',
+    'gemini-cli',
+    'gemini',
+    'groq',
+    'openai-oauth',
+    'openrouter',
+    'anthropic-api',
+    'openai',
+  ]),
 );
 
-// Day la ly do phai hoi /claude/status: tin theo configured thi Claude chua dang nhap van
-// nam chem che tren cung.
+// Lý do phải hỏi /claude/status: chỉ tin configured thì Claude chưa đăng nhập vẫn đứng đầu.
 check(
-  'Claude CHUA dang nhap thi tut xuong nhom duoi',
-  JSON.stringify(order(DEFS, false)) ===
-    JSON.stringify([
-      'gemini-cli',
-      'gemini',
-      'groq',
-      'anthropic-cli',
-      'openai-oauth',
-      'openrouter',
-      'anthropic-api',
-      'openai',
-    ]),
+  'Claude chưa đăng nhập thì xuống nhóm dưới',
+  sameOrder(sortedIds(providers, false), [
+    'gemini-cli',
+    'gemini',
+    'groq',
+    'anthropic-cli',
+    'openai-oauth',
+    'openrouter',
+    'anthropic-api',
+    'openai',
+  ]),
 );
 
-// CANARY cua chinh bug vua sua: Gemini CLI da dang nhap thi phai o nhom TREN, ke ca khi Claude
-// chua dang nhap. Lay claudeOn cho ca kind "cli" la no bi day xuong duoi oan.
+// Chốt chặn đúng lỗi vừa sửa: Gemini CLI đã đăng nhập phải ở nhóm trên dù Claude chưa đăng nhập.
+// Dùng claudeOn cho cả kind "cli" là nó bị kéo xuống oan.
 check(
-  'CANARY: Gemini CLI da dang nhap van len dau du Claude chua dang nhap',
-  order(DEFS, false)[0] === 'gemini-cli',
-);
-
-check(
-  'chua ket noi cai nao thi giu nguyen thu tu goc',
-  JSON.stringify(
-    order(
-      DEFS.map((p) => ({ ...p, configured: false })),
-      false,
-    ),
-  ) === JSON.stringify(DEFS.map((p) => p.id)),
+  'CANARY: Gemini CLI đã đăng nhập vẫn đứng đầu khi Claude chưa đăng nhập',
+  sortedIds(providers, false)[0] === 'gemini-cli',
 );
 
 check(
-  'ket noi HET thi cung giu nguyen thu tu goc',
-  JSON.stringify(
-    order(
-      DEFS.map((p) => ({ ...p, configured: true })),
-      true,
-    ),
-  ) === JSON.stringify(DEFS.map((p) => p.id)),
+  'không có thẻ nào kết nối thì giữ nguyên thứ tự gốc',
+  sameOrder(sortedIds(withAllConfigured(false), false), originalIds),
+);
+check(
+  'tất cả đều kết nối thì cũng giữ nguyên thứ tự gốc',
+  sameOrder(sortedIds(withAllConfigured(true), true), originalIds),
 );
 
-if (fails.length) {
-  console.log('\nFAIL - test_prov_order: ' + fails.length + ' loi');
+if (failures.length) {
+  console.log('\nFAIL - test_prov_order: ' + failures.length + ' loi');
   process.exit(1);
 }
 console.log('\nOK - test_prov_order: tat ca pass');

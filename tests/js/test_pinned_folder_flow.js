@@ -1,23 +1,33 @@
-/* Pinned folder flow, run against the REAL composer-folder.js with a small fake DOM.
-   Covers what source canaries could not: held pin, claim, brain switch, in-brain tooltip,
-   failed claim, extra folders and the panel rows.
+/* The pinned-folder flow, driven through the REAL composer-folder.js on top of a small fake DOM.
+   Source canaries cannot see these paths: a pin held before the chat exists, the claim on the
+   first send, switching brains, the tooltip for a folder inside the brain, a claim the server
+   refuses, extra folders, and the rows of the panel.
 
        node tests/js/test_pinned_folder_flow.js
 */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const SRC = fs.readFileSync(path.join(__dirname, '../../dashboard/composer-folder.js'), 'utf8');
-let fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (!cond && extra ? '  ' + extra : ''));
-  if (!cond) fails.push(name);
+
+const MODULE_SOURCE = fs.readFileSync(
+  path.join(__dirname, '../../dashboard/composer-folder.js'),
+  'utf8',
+);
+
+const failures = [];
+function check(label, passed, detail) {
+  const note = !passed && detail ? '  ' + detail : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failures.push(label);
 }
 
-function makeEnv() {
-  const elems = {};
-  function el(id) {
-    const e = {
+// A node that knows its parent and children, enough for insertBefore / remove / sibling lookups.
+// Every node with an id is indexed in `byId` while it is attached.
+function makeNodeFactory(byId) {
+  const siblingsOf = (node) => (node.parentElement ? node.parentElement.children : []);
+  function createNode(id) {
+    const classSet = new Set();
+    const node = {
       id: id || '',
       children: [],
       attrs: {},
@@ -25,58 +35,65 @@ function makeEnv() {
       title: '',
       parentElement: null,
       classList: {
-        set: new Set(),
-        toggle(c, on) {
-          on ? this.set.add(c) : this.set.delete(c);
+        set: classSet,
+        toggle(name, on) {
+          if (on) classSet.add(name);
+          else classSet.delete(name);
         },
-        contains(c) {
-          return this.set.has(c);
-        },
+        contains: (name) => classSet.has(name),
       },
-      setAttribute(k, v) {
-        this.attrs[k] = v;
+      setAttribute(key, value) {
+        this.attrs[key] = value;
       },
-      getAttribute(k) {
-        return this.attrs[k];
+      getAttribute(key) {
+        return this.attrs[key];
       },
       addEventListener() {},
       remove() {
-        if (this.parentElement) {
-          const a = this.parentElement.children;
-          a.splice(a.indexOf(this), 1);
+        const parent = this.parentElement;
+        if (parent) {
+          parent.children.splice(parent.children.indexOf(this), 1);
           this.parentElement = null;
         }
-        delete elems[this.id];
+        delete byId[this.id];
       },
-      insertBefore(node, ref) {
-        if (node.parentElement) node.remove();
-        const a = this.children,
-          i = ref ? a.indexOf(ref) : -1;
-        if (i >= 0) a.splice(i, 0, node);
-        else a.push(node);
-        node.parentElement = this;
-        elems[node.id] = node;
+      insertBefore(child, before) {
+        if (child.parentElement) child.remove();
+        const at = before ? this.children.indexOf(before) : -1;
+        if (at >= 0) this.children.splice(at, 0, child);
+        else this.children.push(child);
+        child.parentElement = this;
+        byId[child.id] = child;
       },
       get previousElementSibling() {
-        const a = this.parentElement ? this.parentElement.children : [];
-        return a[a.indexOf(this) - 1] || null;
+        const list = siblingsOf(this);
+        return list[list.indexOf(this) - 1] || null;
       },
       get nextSibling() {
-        const a = this.parentElement ? this.parentElement.children : [];
-        return a[a.indexOf(this) + 1] || null;
+        const list = siblingsOf(this);
+        return list[list.indexOf(this) + 1] || null;
       },
       get firstChild() {
         return this.children[0] || null;
       },
     };
-    if (id) elems[id] = e;
-    return e;
+    if (id) byId[id] = node;
+    return node;
   }
-  // The chip lives in the row under the composer card (#cpCtx), before any GitHub repo chip.
-  const host = el('cpCtx');
-  host.hidden = true;
-  host.insertBefore(el('ghChip'), null);
-  const env = {
+  return createNode;
+}
+
+// Builds a page with the module loaded. `replies` maps a URL fragment to the JSON the fake
+// server answers with; anything else gets an empty folder.
+function loadModule() {
+  const byId = {};
+  const createNode = makeNodeFactory(byId);
+  // The chip goes into the row under the composer card (#cpCtx), ahead of any GitHub repo chip.
+  const tray = createNode('cpCtx');
+  tray.hidden = true;
+  tray.insertBefore(createNode('ghChip'), null);
+
+  const page = {
     brain: 'D:/brains/A',
     sid: '',
     calls: [],
@@ -84,199 +101,222 @@ function makeEnv() {
     notes: [],
     events: [],
     registered: null,
+    host: tray,
+    chip: () => byId.pinChip || null,
   };
-  const win = {
-    t: (k, v) => k + (v ? JSON.stringify(v) : ''),
-    NaotaSessions: { brain: () => env.brain, current: () => env.sid },
+  const stubWindow = {
+    t: (key, values) => key + (values ? JSON.stringify(values) : ''),
+    NaotaSessions: { brain: () => page.brain, current: () => page.sid },
     NaotaComposerMenu: {
-      register(it) {
-        env.registered = it;
+      register(item) {
+        page.registered = item;
       },
       openItem() {},
       icon: { folder: '<svg></svg>' },
     },
     NaotaAttach: {
-      note(s) {
-        env.notes.push(s);
+      note(text) {
+        page.notes.push(text);
       },
     },
     matchMedia: () => ({ matches: false }),
     addEventListener() {},
-    dispatchEvent(e) {
-      env.events.push(e);
+    dispatchEvent(event) {
+      page.events.push(event);
     },
   };
-  const ctx = {
-    window: win,
+  function fakeFetch(url, options) {
+    page.calls.push({ url, body: options && options.body && options.body.data });
+    const fragment = Object.keys(page.replies).find((key) => url.indexOf(key) !== -1);
+    const payload = fragment ? page.replies[fragment] : { ok: true, folder: null };
+    return Promise.resolve({ json: () => Promise.resolve(payload) });
+  }
+  const sandbox = vm.createContext({
+    window: stubWindow,
     document: {
       readyState: 'complete',
-      getElementById: (id) => elems[id] || null,
-      createElement: () => el(''),
+      getElementById: (id) => byId[id] || null,
+      createElement: () => createNode(''),
     },
-    CustomEvent: function (type, o) {
+    CustomEvent: function (type, init) {
       this.type = type;
-      this.detail = o && o.detail;
+      this.detail = init && init.detail;
     },
     FormData: function () {
       this.data = {};
-      this.append = (k, v) => {
-        this.data[k] = v;
+      this.append = (key, value) => {
+        this.data[key] = value;
       };
     },
-    fetch: (url, opt) => {
-      env.calls.push({ url, body: opt && opt.body && opt.body.data });
-      const key = Object.keys(env.replies).find((k) => url.indexOf(k) !== -1);
-      const body = key ? env.replies[key] : { ok: true, folder: null };
-      return Promise.resolve({ json: () => Promise.resolve(body) });
-    },
+    fetch: fakeFetch,
     setTimeout,
     clearTimeout,
     console,
-  };
-  vm.createContext(ctx);
-  vm.runInContext(SRC, ctx);
-  env.api = win.NaotaPinnedFolder;
-  env.chip = () => elems.pinChip || null;
-  env.host = host;
-  return env;
+  });
+  vm.runInContext(MODULE_SOURCE, sandbox);
+  page.api = stubWindow.NaotaPinnedFolder;
+  return page;
 }
-const tick = () => new Promise((r) => setTimeout(r, 0));
 
-(async () => {
-  // 1. Pin on an empty chat: held, chip shows, nothing sent yet.
-  let e = makeEnv();
-  await e.api.pin('projects/shop');
+async function heldPinIsClaimedOnFirstSend() {
+  // Pinning on an empty chat only holds the folder: the chip appears, nothing is sent.
+  const page = loadModule();
+  await page.api.pin('projects/shop');
+  const chip = page.chip();
   check(
     'pin on an empty chat is held: chip shows, no request sent',
-    e.chip() && /shop/.test(e.chip().innerHTML) && e.calls.length === 0,
+    chip && /shop/.test(chip.innerHTML) && page.calls.length === 0,
   );
-  // The folder sits first in #cpCtx (a tray on top of the composer card), before the GitHub repos;
-  // with both pinned the tray is marked .is-two.
+  // The tray (#cpCtx, sitting on top of the composer card) lists the folder before the GitHub
+  // repos, and with both present it carries .is-two.
+  const [firstChip, secondChip] = page.host.children;
   check(
     'the folder chip lands first in the tray, before the repo chip',
-    e.host.children[0] === e.chip() &&
-      e.host.children[1] &&
-      e.host.children[1].id === 'ghChip' &&
-      e.host.hidden === false,
+    firstChip === chip && secondChip && secondChip.id === 'ghChip' && page.host.hidden === false,
   );
-  check('folder and repos together mark the row .is-two', e.host.classList.contains('is-two'));
+  check('folder and repos together mark the row .is-two', page.host.classList.contains('is-two'));
   check(
     'claimPending without a session id returns null and keeps the pin',
-    e.api.claimPending(null) === null && e.calls.length === 0,
+    page.api.claimPending(null) === null && page.calls.length === 0,
   );
-  e.replies['/pin'] = {
+
+  page.replies['/pin'] = {
     ok: true,
     folder: { id: '1', name: 'shop', path: 'D:/brains/A/projects/shop', exists: true },
     in_brain: true,
     extra_folders: [],
   };
-  const w = e.api.claimPending('s1');
+  const claim = page.api.claimPending('s1');
   check(
     'claimPending with the new session id returns a promise the first send can wait for',
-    w && typeof w.then === 'function',
+    claim && typeof claim.then === 'function',
   );
-  await w;
+  await claim;
+  const [firstCall] = page.calls;
   check(
     'the claim posts the held path to that session',
-    e.calls.length === 1 &&
-      /\/coding\/session\/s1\/pin/.test(e.calls[0].url) &&
-      e.calls[0].body.path === 'projects/shop',
+    page.calls.length === 1 &&
+      /\/coding\/session\/s1\/pin/.test(firstCall.url) &&
+      firstCall.body.path === 'projects/shop',
   );
   check(
     'nothing held any more: the next claim returns null (no delay)',
-    e.api.claimPending('s2') === null,
+    page.api.claimPending('s2') === null,
   );
+}
 
-  // 2. A held pin does not follow a brain switch.
-  e = makeEnv();
-  await e.api.pin('projects/shop');
-  e.brain = 'D:/brains/B';
+async function heldPinStaysInItsBrain() {
+  const page = loadModule();
+  await page.api.pin('projects/shop');
+  page.brain = 'D:/brains/B';
   check(
     'after a brain switch the held pin is dropped instead of binding in the other brain',
-    e.api.claimPending('s1') === null && e.calls.length === 0,
+    page.api.claimPending('s1') === null && page.calls.length === 0,
   );
-  await e.api.refresh();
-  check('and the chip is cleared on the next refresh', !e.chip());
+  await page.api.refresh();
+  check('and the chip is cleared on the next refresh', !page.chip());
+  const tray = page.host;
   check(
     'with the folder gone the repo chip stands alone: no .is-two, the row still shows',
-    !e.host.classList.contains('is-two') && e.host.hidden === false && e.host.children.length === 1,
+    !tray.classList.contains('is-two') && tray.hidden === false && tray.children.length === 1,
   );
+}
 
-  // 3. In-brain tooltip for an absolute folder inside the brain.
-  e = makeEnv();
-  await e.api.pin('D:/brains/A/projects/site');
+async function tooltipKnowsInsideFromOutside() {
+  const page = loadModule();
+  await page.api.pin('D:/brains/A/projects/site');
+  const insideTitle = page.chip() && page.chip().title;
   check(
     "an absolute folder inside the brain is not labelled 'outside the brain'",
-    e.chip() && e.chip().title.indexOf('cp.pin_outside') === -1,
-    e.chip() && e.chip().title,
+    page.chip() && insideTitle.indexOf('cp.pin_outside') === -1,
+    insideTitle,
   );
-  await e.api.pin('E:/elsewhere/repo');
+  await page.api.pin('E:/elsewhere/repo');
   check(
     'a folder outside the brain says only CLI brains can work there',
-    e.chip().title.indexOf('cp.pin_outside') !== -1,
+    page.chip().title.indexOf('cp.pin_outside') !== -1,
   );
+}
 
-  // 4. Failed claim: chip cleared, reason shown in the composer.
-  e = makeEnv();
-  await e.api.pin('projects/gone');
-  e.replies['/pin'] = { ok: false, error: 'Folder does not exist' };
-  await e.api.claimPending('s1');
+async function refusedClaimExplainsWhy() {
+  const page = loadModule();
+  await page.api.pin('projects/gone');
+  page.replies['/pin'] = { ok: false, error: 'Folder does not exist' };
+  await page.api.claimPending('s1');
   check(
     "a failed claim clears the chip and shows the server's reason",
-    !e.chip() && e.notes.indexOf('Folder does not exist') !== -1,
-    JSON.stringify(e.notes),
+    !page.chip() && page.notes.indexOf('Folder does not exist') !== -1,
+    JSON.stringify(page.notes),
   );
+}
 
-  // 5. Extra folders bound earlier show as +N with their names in the tooltip.
-  e = makeEnv();
-  e.sid = 's9';
-  e.replies['/coding/session/s9'] = {
+// Returns the page so the panel step can reuse the folder bound here.
+async function extraFoldersShowAsCount() {
+  const page = loadModule();
+  page.sid = 's9';
+  page.replies['/coding/session/s9'] = {
     folder: { id: '1', name: 'app', path: 'D:/x/app', exists: true },
     in_brain: false,
     extra_folders: ['lib', 'docs'],
   };
-  await e.api.refresh();
+  await page.api.refresh();
+  const chip = page.chip();
   check(
     'extra folders show as +N on the chip',
-    e.chip() && /\+2/.test(e.chip().innerHTML),
-    e.chip() && e.chip().innerHTML,
+    chip && /\+2/.test(chip.innerHTML),
+    chip && chip.innerHTML,
   );
+  const title = page.chip().title;
   check(
     'the tooltip names the extra folders',
-    e.chip().title.indexOf('lib') !== -1 && e.chip().title.indexOf('docs') !== -1,
-    e.chip().title,
+    title.indexOf('lib') !== -1 && title.indexOf('docs') !== -1,
+    title,
   );
+  return page;
+}
 
-  // 6. Panel: the current folder is its own row, separate from Unpin; search asks for folders only.
-  const box = {
+// The current folder gets a row of its own, apart from Unpin, and the search only asks for folders.
+function panelRows(page) {
+  const searchInput = { value: '', focus() {}, addEventListener() {} };
+  const panelBox = {
     innerHTML: '',
     addEventListener() {},
-    querySelector: (s) =>
-      s === '.cp-search'
-        ? { value: '', focus() {}, addEventListener() {} }
-        : { innerHTML: '', textContent: '' },
+    querySelector: (selector) =>
+      selector === '.cp-search' ? searchInput : { innerHTML: '', textContent: '' },
   };
-  e.registered.panel(box, { close() {} });
+  page.registered.panel(panelBox, { close() {} });
+  const markup = panelBox.innerHTML;
   check(
     'panel shows the current folder as its own row',
-    /class="cp-mi cp-pin-current"[^>]*>[\s\S]*app/.test(box.innerHTML),
-    box.innerHTML.slice(0, 300),
+    /class="cp-mi cp-pin-current"[^>]*>[\s\S]*app/.test(markup),
+    markup.slice(0, 300),
   );
   check(
     'panel keeps Unpin as a separate button',
-    /<button type="button" class="cp-mi" data-unpin="1">/.test(box.innerHTML),
+    /<button type="button" class="cp-mi" data-unpin="1">/.test(markup),
   );
   check(
     'folder search asks the server for folders only',
-    SRC.indexOf('only_dirs=true') !== -1 && SRC.indexOf('include_dirs=true') === -1,
+    MODULE_SOURCE.indexOf('only_dirs=true') !== -1 &&
+      MODULE_SOURCE.indexOf('include_dirs=true') === -1,
   );
+}
 
-  if (fails.length) {
-    console.log('\nFAIL - test_pinned_folder_flow: ' + fails.length);
+async function main() {
+  await heldPinIsClaimedOnFirstSend();
+  await heldPinStaysInItsBrain();
+  await tooltipKnowsInsideFromOutside();
+  await refusedClaimExplainsWhy();
+  panelRows(await extraFoldersShowAsCount());
+
+  if (failures.length) {
+    console.log('\nFAIL - test_pinned_folder_flow: ' + failures.length);
     process.exit(1);
   }
   console.log('\nOK - test_pinned_folder_flow: all pass');
-})().catch((err) => {
+}
+
+main().catch((err) => {
   console.error(err);
   process.exit(1);
 });

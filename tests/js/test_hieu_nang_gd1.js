@@ -156,11 +156,11 @@ check(
 const lmk = read('dashboard/loi-may-khach.js');
 check(
   'it posts to /client-errors with keepalive',
-  /fetch\("\/client-errors", \{[\s\S]{0,200}keepalive: true/.test(lmk),
+  /fetch\(['"]\/client-errors['"]/.test(lmk) && /keepalive: true/.test(lmk),
 );
 check(
   'a failed image or script load is not reported as a code error',
-  /e\.target && e\.target !== window/.test(lmk),
+  /(\w+)\.target && \1\.target !== window/.test(lmk),
 );
 check(
   'the black box loads before the code it watches, the coalescer before any request',

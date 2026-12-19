@@ -235,7 +235,7 @@ check(
 # ═════ the catalog in the dashboard is the same list ═════
 src = (ROOT / 'dashboard' / 'pet-menu.js').read_text(encoding='utf-8')
 ids = re.findall(
-    r'\{ id: "([a-z]+)", label: ',
+    r"(?:action|page)\('([a-z]+)', '",
     src[src.index('var CATALOG = [') : src.index('];', src.index('var CATALOG = ['))],
 )
 check(
@@ -245,7 +245,7 @@ check(
 )
 check(
     'and the same default six',
-    re.search(r'var DEFAULT_ITEMS = \["chat", "agent", "workflow", "mic", "pet", "teams"\];', src)
+    re.search(r"var DEFAULT_ITEMS = \['chat', 'agent', 'workflow', 'mic', 'pet', 'teams'\];", src)
     is not None,
 )
 for page in pet_menu.KNOWN_ACTIONS:

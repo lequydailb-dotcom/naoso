@@ -1,63 +1,66 @@
-"""A line a model writes right before a tool call never reaches a customer.
+"""Keep a model's "about to check" line out of a customer's reply.
 
-A model often opens a turn with a word about the work it is about to do ("Để em kiểm tra lịch còn trống ạ."), calls a
-tool, then answers. Claude Code, Grok Build and Antigravity stream every text block of the turn, and a customer bot
-joined them all, so the customer got the lead-in glued to the real answer. Codex had the same fault and its own fix
-(`claude_cli.codex_answer_text`); this is that rule for the engines that do not send Codex's messages:
-a short stretch of text followed by a tool call in the same turn is a lead-in. Longer text before a tool call is kept,
-it may be content, and when the lead-ins are all the turn wrote, all of it is kept: an answer with a lead-in beats an
-empty reply.
+Models like to open a turn by announcing the work ("Để em kiểm tra lịch còn trống ạ."), run a
+tool, and only then answer. Claude Code, Grok Build and Antigravity stream every text block of
+the turn and the customer bot concatenated them, so customers received the announcement stuck
+to the real answer. Codex had the same problem and its own fix (`claude_cli.codex_answer_text`);
+this module applies that rule to the engines that do not emit Codex messages.
 
-Only customer bots use this. The owner's own chat keeps the whole text, as it streamed.
-"""
+Rule: a short block of text that a tool call follows within the same turn is a lead-in and is
+dropped. Longer text before a tool call may be real content and stays. If lead-ins are all the
+turn produced, everything is kept, because an answer with a lead-in beats an empty reply.
 
-from __future__ import annotations
+Only customer bots apply this; the owner's chat shows the whole text exactly as streamed."""
 
-# The same bound as `claude_cli.CODEX_LEAD_IN_MAX` (tests/python/test_bot_tool_lead_in.py keeps the two equal).
+# Must equal `claude_cli.CODEX_LEAD_IN_MAX`; tests/python/test_bot_tool_lead_in.py checks it.
 LEAD_IN_MAX = 280
 
 
 class TurnText:
-    """One turn's text in the order it came, cut at every tool call."""
+    """Collects a turn's streamed text in blocks, starting a new block after each tool call."""
 
     def __init__(self):
-        self._parts: list = []  # [{"text": str, "before_step": bool}]
-        self._new = True  # the next piece opens a new part
+        self._blocks: list[str] = []
+        # Blocks with an index below this were followed by a tool call.
+        self._before_tool = 0
+        self._open = False
 
-    def add(self, piece: str) -> None:
-        if not piece:
-            return
-        if self._new:
-            self._parts.append({'text': '', 'before_step': False})
-            self._new = False
-        self._parts[-1]['text'] += piece
+    def add(self, chunk: str) -> None:
+        """Append streamed text to the current block, opening one if a tool call just ran."""
+        if chunk and self._open:
+            self._blocks[-1] += chunk
+        elif chunk:
+            self._blocks.append(chunk)
+            self._open = True
 
-    def step(self) -> None:
-        """A tool call: every part so far came before a step."""
-        for p in self._parts:
-            p['before_step'] = True
-        self._new = True
+    def step(self):
+        """Note a tool call: everything collected so far now precedes a step."""
+        self._before_tool = len(self._blocks)
+        self._open = False
 
     def whole(self) -> str:
-        return ''.join(p['text'] for p in self._parts)
+        return ''.join(self._blocks)
+
+    def _is_lead_in(self, index: int) -> bool:
+        return index < self._before_tool and len(self._blocks[index].strip()) <= LEAD_IN_MAX
 
     def answer(self, final: str | None = None) -> str:
-        """The turn's answer for a customer, lead-ins left out.
+        """Text to send a customer, with lead-ins removed.
 
-        `final`: the engine's own end-of-turn answer, when it has one. Grok Build and Antigravity build it from the
-        same pieces (plus a warning they may append), so it gets the same cut. A `final` that is not that text, such
-        as Claude Code's result, which holds only its last message, is returned as it is."""
-        keep = [
-            p
-            for p in self._parts
-            if not (p['before_step'] and len(p['text'].strip()) <= LEAD_IN_MAX)
-        ]
-        clean = ''.join(p['text'] for p in keep).strip()
-        if len(keep) == len(self._parts) or not clean:
-            return self.whole() if final is None else final
-        if final is None:
-            return clean
-        shown = self.whole().strip()
-        if final.startswith(shown):
-            return clean + final[len(shown) :]
+        `final` is the engine's own end-of-turn answer when it reports one. Grok Build and
+        Antigravity assemble it from the same pieces (maybe plus an appended warning), so the
+        same cut is applied to it. Any other `final`, such as Claude Code's result that holds
+        only its last message, is returned untouched."""
+        kept = [block for index, block in enumerate(self._blocks) if not self._is_lead_in(index)]
+        trimmed = ''.join(kept).strip()
+        nothing_cut = len(kept) == len(self._blocks)
+        if nothing_cut or not trimmed:
+            return final if final is not None else self.whole()
+        return trimmed if final is None else self._graft(trimmed, final)
+
+    def _graft(self, trimmed: str, final: str) -> str:
+        """Carry anything the engine appended after the streamed text (a warning) onto `trimmed`."""
+        streamed = self.whole().strip()
+        if final.startswith(streamed):
+            return trimmed + final[len(streamed) :]
         return final

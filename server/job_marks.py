@@ -1,11 +1,12 @@
-"""Owner marks on finished jobs: "done, reviewed" moves a job to the archive, deleting from the archive hides it.
+"""Dấu của chủ trên các việc đã xong: "xong, đã xem" đưa việc vào lưu trữ, xoá trong lưu trữ thì ẩn nó.
 
-Rule: finished work must stay visible in the Jobs lists until the owner presses Done; Done only moves it to an
-Archive inside the same list (nothing is deleted, the history stays for review); only from the Archive can the owner delete
-one job or clear them all. The jobs themselves live in their own stores (team queue, Kanban, Auto goals) and are never
-touched here: this store only remembers what the owner did with each finished job, by the job id the Jobs lists already
-use ("team:<task>", "kanban:<task>", "auto:<goal>"), per brain.
-"""
+Luật: việc đã xong phải còn hiện trong danh sách Việc tới khi chủ bấm Xong; Xong chỉ chuyển nó sang
+phần Lưu trữ trong cùng danh sách (không xoá gì, lịch sử còn để xem lại); chỉ từ Lưu trữ chủ mới xoá
+được một việc hay dọn sạch. Bản thân các việc nằm ở kho riêng của chúng (hàng đợi team, Kanban, mục
+tiêu Auto) và không bao giờ bị đụng tới ở đây: kho này chỉ nhớ chủ đã làm gì với từng việc đã xong,
+theo đúng id mà danh sách Việc đang dùng ("team:<task>", "kanban:<task>", "auto:<goal>"), theo từng
+bộ não."""
+
 from __future__ import annotations
 
 import sqlite3
@@ -15,65 +16,77 @@ from contextlib import closing
 from pathlib import Path
 from typing import Dict, Iterable, Optional
 
-STATES = ("archived", "deleted")
+STATES = ('archived', 'deleted')
 MAX_IDS = 500
 
-_lock = threading.Lock()
-_path: Optional[Path] = None
+_TABLE_SQL = (
+    'CREATE TABLE IF NOT EXISTS job_marks(brain TEXT NOT NULL, job_id TEXT NOT NULL, '
+    'state TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(brain, job_id))'
+)
+_UPSERT_SQL = (
+    'INSERT INTO job_marks(brain, job_id, state, at) VALUES(?,?,?,?) '
+    'ON CONFLICT(brain, job_id) DO UPDATE SET state=excluded.state, at=excluded.at'
+)
+_UNMARK_SQL = 'DELETE FROM job_marks WHERE brain=? AND job_id=?'
+
+_guard = threading.Lock()
+_db_file: Optional[Path] = None
 
 
 def configure(path) -> None:
-    global _path
-    _path = Path(path)
+    global _db_file
+    _db_file = Path(path)
 
 
-def _conn() -> sqlite3.Connection:
-    if _path is None:
-        raise RuntimeError("job_marks not configured")
-    c = sqlite3.connect(str(_path), timeout=10)
-    c.row_factory = sqlite3.Row
-    c.execute("CREATE TABLE IF NOT EXISTS job_marks(brain TEXT NOT NULL, job_id TEXT NOT NULL, state TEXT NOT NULL, "
-              "at REAL NOT NULL, PRIMARY KEY(brain, job_id))")
-    return c
+def _open() -> sqlite3.Connection:
+    if _db_file is None:
+        raise RuntimeError('job_marks not configured')
+    connection = sqlite3.connect(str(_db_file), timeout=10)
+    connection.row_factory = sqlite3.Row
+    connection.execute(_TABLE_SQL)
+    return connection
 
 
 def marks(brain: str) -> Dict[str, dict]:
-    """{job_id: {"state", "at"}} for one brain."""
-    with _lock, closing(_conn()) as c:
-        return {r["job_id"]: {"state": r["state"], "at": r["at"]}
-                for r in c.execute("SELECT job_id, state, at FROM job_marks WHERE brain=?", (str(brain),))}
+    """{job_id: {"state", "at"}} của một bộ não."""
+    query = 'SELECT job_id, state, at FROM job_marks WHERE brain=?'
+    with _guard, closing(_open()) as connection:
+        rows = connection.execute(query, (str(brain),)).fetchall()
+    return {row['job_id']: {'state': row['state'], 'at': row['at']} for row in rows}
 
 
 def set_state(brain: str, ids: Iterable[str], state: str) -> int:
-    """Mark jobs `archived` or `deleted`; an empty state takes the mark off (back to the list). Returns rows changed."""
-    ids = [str(i) for i in list(ids or [])[:MAX_IDS] if str(i or "").strip()]
-    if not ids:
+    """Đánh dấu việc `archived` hay `deleted`; state rỗng thì gỡ dấu (việc về lại danh sách).
+
+    Trả số dòng đã đổi."""
+    chosen = [str(job) for job in list(ids or [])[:MAX_IDS] if str(job or '').strip()]
+    if not chosen:
         return 0
     if state and state not in STATES:
-        raise ValueError("state")
-    now = time.time()
-    with _lock, closing(_conn()) as c:
-        with c:
-            if not state:
-                return c.executemany("DELETE FROM job_marks WHERE brain=? AND job_id=?",
-                                     [(str(brain), i) for i in ids]).rowcount
-            return c.executemany("INSERT INTO job_marks(brain, job_id, state, at) VALUES(?,?,?,?) "
-                                 "ON CONFLICT(brain, job_id) DO UPDATE SET state=excluded.state, at=excluded.at",
-                                 [(str(brain), i, state, now) for i in ids]).rowcount
+        raise ValueError('state')
+    owner = str(brain)
+    if state:
+        moment = time.time()
+        sql, params = _UPSERT_SQL, [(owner, job, state, moment) for job in chosen]
+    else:
+        sql, params = _UNMARK_SQL, [(owner, job) for job in chosen]
+    with _guard, closing(_open()) as connection:
+        with connection:
+            return connection.executemany(sql, params).rowcount
 
 
-def split(jobs: list, mk: Dict[str, dict], done_bucket: str = "done", archive_max: int = 50):
-    """(kept, archived): deleted jobs dropped, archived FINISHED jobs moved out (newest archive first). A job that is
-    not finished any more (retried, reopened) ignores an old archive mark and comes back to the list."""
+def split(jobs: list, mk: Dict[str, dict], done_bucket: str = 'done', archive_max: int = 50):
+    """(kept, archived): việc đã xoá bị bỏ, việc ĐÃ XONG có dấu lưu trữ được tách ra (lưu trữ mới nhất trước).
+
+    Việc không còn ở trạng thái xong (chạy lại, mở lại) thì bỏ qua dấu lưu trữ cũ và trở về danh sách."""
     kept, archived = [], []
-    for j in jobs:
-        m = mk.get(j.get("id")) or {}
-        st = m.get("state")
-        if st == "deleted" and j.get("bucket") == done_bucket:
-            continue
-        if st == "archived" and j.get("bucket") == done_bucket:
-            archived.append(dict(j, archived_at=m.get("at")))
-            continue
-        kept.append(j)
-    archived.sort(key=lambda j: -(j.get("archived_at") or 0))
+    for job in jobs:
+        mark = mk.get(job.get('id')) or {}
+        finished = job.get('bucket') == done_bucket
+        state = mark.get('state') if finished else None
+        if state == 'archived':
+            archived.append(dict(job, archived_at=mark.get('at')))
+        elif state != 'deleted':
+            kept.append(job)
+    archived.sort(key=lambda job: -(job.get('archived_at') or 0))
     return kept, archived[:archive_max]

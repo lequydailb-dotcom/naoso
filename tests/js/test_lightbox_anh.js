@@ -1,189 +1,220 @@
-/* Bấm ảnh trong chat phải MỞ XEM PHÓNG TO, không phải tải file về.
+/* Clicking an image in chat must OPEN A ZOOMED VIEW, not download the file.
 
        node tests/js/test_lightbox_anh.js
 
-   Ghi nhận: "trên web chat khi yêu cầu tạo hình sau khi có hình bấm vào tự động
-   download file chứ ko có mở zoom lên kiểu như trên chatgpt... Thêm chức năng view (default),
-   và download".
+   The report: after asking the web chat for an image, clicking the result downloaded it instead of
+   opening a zoomed view the way ChatGPT does; asked for a view action (the default) plus a download.
 
-   Bệnh: imgHtml bọc ảnh vault trong <a download href=...&dl=1>, nên bấm một cái là file rơi
-   xuống máy; muốn xem cho rõ thì phải mở file vừa tải. Trớ trêu là CSS .chat-img đã để
-   cursor:zoom-in từ lâu - con trỏ hứa phóng to mà hành vi lại là tải về.
+   Cause: imgHtml wrapped vault images in <a download href=...&dl=1>, so one click dropped the file on
+   disk and the user had to open it to see it properly. Ironically .chat-img had carried
+   cursor:zoom-in for a long time: the cursor promised zoom while the click downloaded.
 
-   Hành vi đã đo trong app THẬT bằng Chromium (16 phép thử: bấm mở lightbox và KHÔNG tải file,
-   nút Tải về tải đúng tên, bấm ảnh đổi qua lại vừa-màn/cỡ-thật, Esc và bấm nền đen đóng, bấm
-   thanh công cụ không đóng nhầm, Ctrl+bấm vẫn mở tab mới). CI chỉ có node nên test này khoá
-   phần hợp đồng: HTML sinh ra và các mảnh logic/CSS mà trình duyệt cần. */
+   The behaviour was measured in the REAL app under Chromium (16 cases: click opens the lightbox and does
+   NOT download, the Download button saves under the right name, clicking the image toggles fit/actual
+   size, Esc and the dark backdrop close it, clicks on the toolbar do not close it by mistake, Ctrl+click
+   still opens a new tab). CI only has node, so this test pins the contract: the generated HTML plus the
+   logic and CSS pieces the browser depends on. */
 const fs = require('fs');
 const path = require('path');
 
 global.currentBrainPath = () => 'brains/B';
 const { mdToHtml } = require('../../dashboard/chat-render.js');
-const SRC = fs.readFileSync(path.join(__dirname, '../../dashboard/chat-render.js'), 'utf8');
-const CSS = fs.readFileSync(path.join(__dirname, '../../dashboard/style.css'), 'utf8');
-// chu tieng Viet cua giao dien da doi vao tu dien i18n, nen kiem mot chuoi
-// literal trong .js khong con dung. Cach kiem gio phai du HAI VE: file giao dien goi DUNG
-// khoa, va khoa do trong vi.json mang DUNG cau can co.
-const VI = JSON.parse(
-  fs.readFileSync(path.join(__dirname, '../../dashboard/i18n/vi.json'), 'utf8'),
-);
 
-let fails = [];
-function check(name, cond, them) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (them && !cond ? '  [' + them + ']' : ''));
-  if (!cond) fails.push(name);
+const readDashboard = (name) =>
+  fs.readFileSync(path.join(__dirname, '../../dashboard', name), 'utf8');
+const renderJs = readDashboard('chat-render.js');
+const styleCss = readDashboard('style.css');
+// UI text moved into the i18n dictionary, so grepping the .js for a literal no longer works. Each such
+// check now needs both halves: the UI file asks for the RIGHT key, and vi.json gives that key the
+// RIGHT sentence.
+const viDictionary = JSON.parse(readDashboard('i18n/vi.json'));
+
+const failed = [];
+function check(label, passed, detail) {
+  const note = detail && !passed ? '  [' + detail + ']' : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
 }
 
-// ---- 1. Ảnh trong vault: link XEM, không phải link TẢI ----
-const h = mdToHtml('![ảnh sản phẩm](attachments/a.png)');
-check('ảnh vault bọc trong a.nt-img-link', /<a class="nt-img-link"/.test(h), h.slice(0, 90));
-check(
-  'CANARY: KHÔNG còn thuộc tính download trên link ảnh',
-  !/<a[^>]*\sdownload[^>]*>\s*<img/.test(h),
-  h,
-);
-check('CANARY: KHÔNG còn dl=1 trên link ảnh', !/dl=1/.test(h), h);
-check('CANARY: không còn dùng class tải file cho ảnh', !/nt-fdownload[^>]*>\s*<img/.test(h), h);
-check('giữ đường dẫn vault để lấy tên file', /data-vault-path="attachments\/a\.png"/.test(h), h);
-check(
-  'href trỏ thẳng ảnh (Ctrl+bấm mở tab mới được)',
-  /href="\/files\/raw\?brain=[^"]*path=attachments%2Fa\.png"/.test(h),
-  h,
-);
-check('có title gợi ý hành vi', /title="Bấm để xem phóng to"/.test(h), h);
+// Body of the first CSS rule whose selector is exactly `selector`, or '' if there is none.
+function cssRule(selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const found = styleCss.match(new RegExp(escaped + '\\s*\\{[^}]*\\}'));
+  return found ? found[0] : '';
+}
 
-// ---- 2. Ảnh wikilink và ảnh ngoài cũng vào lightbox ----
-// Yêu cầu: "phần ảnh thì cũng nên như vậy cho phù hợp" -> mọi ảnh trong chat cùng một hành vi.
-check('ảnh ![[...]] cũng vào lightbox', /nt-img-link/.test(mdToHtml('![[attachments/b.png]]')));
-const ngoai = mdToHtml('![x](https://e.com/a.png)');
-check('ảnh URL ngoài cũng vào lightbox', /nt-img-link/.test(ngoai), ngoai);
-check('ảnh ngoài không bịa data-vault-path', !/data-vault-path/.test(ngoai), ngoai);
-
-// ---- 3. File KHÔNG phải ảnh vẫn giữ nguyên hành vi tải về ----
-const pdf = mdToHtml('[Báo cáo.pdf](exports/bc.pdf)');
-check('CANARY: link file thường VẪN là tải về', /nt-fdownload/.test(pdf) && /dl=1/.test(pdf), pdf);
-check('link file thường không bị biến thành link ảnh', !/nt-img-link/.test(pdf), pdf);
-
-// ---- 4. Lightbox có đủ ba việc: xem, tải, đóng ----
-check('có hàm mở lightbox', /const openOverlay = \(/.test(SRC));
-check('có hàm đóng lightbox', /const closeOverlay = \(/.test(SRC));
+// ---------- 1. vault image: a VIEW link, not a DOWNLOAD link ----------
+const vaultImage = mdToHtml('![ảnh sản phẩm](attachments/a.png)');
 check(
-  'có nút Tải về',
-  /data-lb="\$\{action\}"/.test(SRC) &&
-    /lightboxButton\('tai', 'crender\.lb_dl_title', 'download'\)/.test(SRC) &&
-    SRC.includes('common.download') &&
-    VI['common.download'].includes('Tải về'),
+  'vault image wrapped in a.nt-img-link',
+  /<a class="nt-img-link"/.test(vaultImage),
+  vaultImage.slice(0, 90),
 );
-check('có nút mở tab mới', /lightboxButton\('tab', /.test(SRC));
-check('có nút đóng', /lightboxButton\('dong', /.test(SRC));
 check(
-  'Esc đóng lightbox',
+  'CANARY: the image link has NO download attribute',
+  !/<a[^>]*\sdownload[^>]*>\s*<img/.test(vaultImage),
+  vaultImage,
+);
+check('CANARY: the image link has NO dl=1', !/dl=1/.test(vaultImage), vaultImage);
+check(
+  'CANARY: the file-download class is not used for images',
+  !/nt-fdownload[^>]*>\s*<img/.test(vaultImage),
+  vaultImage,
+);
+check(
+  'vault path kept so the file name can be shown',
+  /data-vault-path="attachments\/a\.png"/.test(vaultImage),
+  vaultImage,
+);
+check(
+  'href points straight at the image (Ctrl+click opens a tab)',
+  /href="\/files\/raw\?brain=[^"]*path=attachments%2Fa\.png"/.test(vaultImage),
+  vaultImage,
+);
+check('title hints at the behaviour', /title="Bấm để xem phóng to"/.test(vaultImage), vaultImage);
+
+// ---------- 2. wikilink and external images use the lightbox too ----------
+// The ask was that every image in chat should behave the same way.
+check(
+  '![[...]] image opens in the lightbox',
+  /nt-img-link/.test(mdToHtml('![[attachments/b.png]]')),
+);
+const externalImage = mdToHtml('![x](https://e.com/a.png)');
+check('external URL image opens in the lightbox', /nt-img-link/.test(externalImage), externalImage);
+check(
+  'external image gets no made-up data-vault-path',
+  !/data-vault-path/.test(externalImage),
+  externalImage,
+);
+
+// ---------- 3. files that are NOT images still download ----------
+const pdfLink = mdToHtml('[Báo cáo.pdf](exports/bc.pdf)');
+check(
+  'CANARY: a plain file link STILL downloads',
+  /nt-fdownload/.test(pdfLink) && /dl=1/.test(pdfLink),
+  pdfLink,
+);
+check('a plain file link is not turned into an image link', !/nt-img-link/.test(pdfLink), pdfLink);
+
+// ---------- 4. the lightbox does all three jobs: view, download, close ----------
+check('lightbox open function exists', /const openOverlay = \(/.test(renderJs));
+check('lightbox close function exists', /const closeOverlay = \(/.test(renderJs));
+check(
+  'Download button present',
+  /data-lb="\$\{action\}"/.test(renderJs) &&
+    /lightboxButton\('tai', 'crender\.lb_dl_title', 'download'\)/.test(renderJs) &&
+    renderJs.includes('common.download') &&
+    viDictionary['common.download'].includes('Tải về'),
+);
+check('open-in-new-tab button present', /lightboxButton\('tab', /.test(renderJs));
+check('close button present', /lightboxButton\('dong', /.test(renderJs));
+check(
+  'Esc closes the lightbox',
   /overlay && event\.key === 'Escape'\) \{\s*event\.preventDefault\(\);\s*closeOverlay\(\);/.test(
-    SRC,
+    renderJs,
   ),
 );
-// Nút Tải về phải đi đường dl=1 của server: đường đó ép tải kèm ĐÚNG tên file (cả tên tiếng
-// Việt). Chỉ đặt thuộc tính download trên link cross-origin là trình duyệt bỏ qua tên.
-check('nút Tải về dùng đường dl=1 của server', /shownUrl \+ '&dl=1'/.test(SRC));
+// Download must use the server's dl=1 route, which forces a download under the RIGHT file name
+// (Vietnamese names included). A bare download attribute on a cross-origin link loses the name.
+check('Download button goes through the server dl=1 route', /shownUrl \+ '&dl=1'/.test(renderJs));
 
-// ---- 5. Hai chỗ dễ làm hỏng ----
-// Tên file do người dùng đặt -> phải đi textContent, nối vào innerHTML là mở đường HTML lạ.
+// ---------- 5. two easy ways to break it ----------
+// The file name comes from the user, so it must go through textContent; splicing it into innerHTML
+// would let foreign HTML in.
 check(
-  'CANARY: tên file đặt bằng textContent, không nối vào innerHTML',
-  /querySelector\('\.nt-lb-ten'\)\.textContent = /.test(SRC) && !/nt-lb-ten">\$\{/.test(SRC),
+  'CANARY: the file name is set via textContent, not spliced into innerHTML',
+  /querySelector\('\.nt-lb-ten'\)\.textContent = /.test(renderJs) &&
+    !/nt-lb-ten">\$\{/.test(renderJs),
 );
-// Ctrl/Cmd/giữa chuột phải để trình duyệt tự xử -> mở ảnh gốc ra tab mới như mọi link khác.
+// Ctrl/Cmd/middle click belongs to the browser: open the original in a new tab like any link.
 check(
-  'CANARY: Ctrl/Cmd/Shift/giữa chuột KHÔNG bị nuốt',
+  'CANARY: Ctrl/Cmd/Shift/middle click is NOT swallowed',
   /event\.ctrlKey \|\| event\.metaKey \|\| event\.shiftKey \|\| event\.altKey \|\| event\.button > 0/.test(
-    SRC,
-  ) && /if \(!link \|\| !isPlainClick\(event\)\) return;/.test(SRC),
+    renderJs,
+  ) && /if \(!link \|\| !isPlainClick\(event\)\) return;/.test(renderJs),
 );
-// Đang soạn note thì bấm ảnh là để sửa, không phải để xem.
+// While composing a note, clicking an image means editing it, not viewing it.
 check(
-  'không bung lightbox khi đang soạn trong editor',
-  /contenteditable="true"\], \.jvfe-modal, \.note-editor/.test(SRC),
+  'no lightbox while editing in the editor',
+  /contenteditable="true"\], \.jvfe-modal, \.note-editor/.test(renderJs),
 );
-// Module còn phải require được dưới node -> mọi thứ chạm `window` phải nằm trong khối có DOM.
+// The module must still load under node, so anything touching `window` sits inside the DOM guard.
 check(
-  'CANARY: gán window.NaotaLightbox nằm TRONG khối kiểm tra DOM',
-  SRC.indexOf('window.NaotaLightbox') > SRC.indexOf("if (typeof document !== 'undefined')"),
+  'CANARY: window.NaotaLightbox is assigned INSIDE the DOM guard',
+  renderJs.indexOf('window.NaotaLightbox') >
+    renderJs.indexOf("if (typeof document !== 'undefined')"),
 );
 
-// ---- 6. CSS ----
-function than(sel) {
-  const re = new RegExp(sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\{[^}]*\\}');
-  const m = CSS.match(re);
-  return m ? m[0] : '';
-}
+// ---------- 6. CSS ----------
+const overlay = cssRule('.nt-lb');
+const actualSizeImage = cssRule('.nt-lb.that .nt-lb-img');
+check('full-screen overlay', /position:\s*fixed/.test(overlay) && /inset:\s*0/.test(overlay));
+check('overlay sits above everything', /z-index:\s*[45]\d{3}/.test(overlay), overlay);
 check(
-  'lớp phủ toàn màn hình',
-  /position:\s*fixed/.test(than('.nt-lb')) && /inset:\s*0/.test(than('.nt-lb')),
+  'image fits the screen by default',
+  /max-width:\s*100%/.test(cssRule('.nt-lb-img')) &&
+    /max-height:\s*100%/.test(cssRule('.nt-lb-img')),
 );
-check('lớp phủ nằm trên mọi thứ', /z-index:\s*[45]\d{3}/.test(than('.nt-lb')), than('.nt-lb'));
+check('actual-size mode exists', /max-width:\s*none/.test(actualSizeImage));
 check(
-  'ảnh mặc định vừa màn',
-  /max-width:\s*100%/.test(than('.nt-lb-img')) && /max-height:\s*100%/.test(than('.nt-lb-img')),
+  'actual size: a small image stays centred instead of hugging the left',
+  /margin:\s*auto/.test(actualSizeImage),
+  actualSizeImage,
 );
-check('có chế độ xem cỡ thật', /max-width:\s*none/.test(than('.nt-lb.that .nt-lb-img')));
+check('page scroll is locked while viewing', /overflow:\s*hidden/.test(cssRule('body.nt-lb-open')));
+check('image frame scrolls in actual-size mode', /overflow:\s*auto/.test(cssRule('.nt-lb-khung')));
 check(
-  'cỡ thật: ảnh nhỏ hơn khung vẫn nằm giữa, không dạt sang trái',
-  /margin:\s*auto/.test(than('.nt-lb.that .nt-lb-img')),
-  than('.nt-lb.that .nt-lb-img'),
+  'zoom-in cursor on chat images is now truthful',
+  /cursor:\s*zoom-in/.test(cssRule('.chat-img')),
 );
-check('khoá cuộn nền khi đang xem', /overflow:\s*hidden/.test(than('body.nt-lb-open')));
-check('khung ảnh cuộn được khi xem cỡ thật', /overflow:\s*auto/.test(than('.nt-lb-khung')));
-check('con trỏ zoom-in trên ảnh chat vẫn đúng nghĩa', /cursor:\s*zoom-in/.test(than('.chat-img')));
 
-// ---- 6. Trên điện thoại phải THOÁT RA ĐƯỢC (lỗi đã gặp chụp) ----
-// Bệnh: lớp phủ nằm sát inset:0 nên trên máy có tai thỏ, đồng hồ và vạch pin của hệ điều hành
-// đè lên đúng chỗ nút X; mà vuốt cạnh trái để Back thì lớp phủ không nghe, nên không còn đường
-// nào ra. Hai vế phải cùng có mặt thì mới hết bẫy.
+// ---------- 7. on a phone there must be a WAY OUT (a bug seen in a screenshot) ----------
+// The overlay hugged inset:0, so on notched phones the system clock and battery bar covered the X
+// button, and an edge swipe back was ignored by the overlay, leaving no exit at all. Both halves must
+// be present for the trap to be gone.
 check(
-  'lớp phủ chừa vùng an toàn phía trên (nút X không chui dưới thanh trạng thái)',
-  /padding:\s*env\(safe-area-inset-top/.test(than('.nt-lb')),
-  than('.nt-lb'),
+  'overlay leaves the top safe area (the X is not under the status bar)',
+  /padding:\s*env\(safe-area-inset-top/.test(overlay),
+  overlay,
 );
 check(
-  'chừa cả bốn cạnh (máy xoay ngang thì tai thỏ sang bên hông)',
-  /safe-area-inset-right/.test(than('.nt-lb')) &&
-    /safe-area-inset-bottom/.test(than('.nt-lb')) &&
-    /safe-area-inset-left/.test(than('.nt-lb')),
-  than('.nt-lb'),
+  'all four edges are padded (in landscape the notch moves to the side)',
+  /safe-area-inset-right/.test(overlay) &&
+    /safe-area-inset-bottom/.test(overlay) &&
+    /safe-area-inset-left/.test(overlay),
+  overlay,
 );
 check(
-  'CANARY: trang vẫn khai viewport-fit=cover, thiếu là env() trả 0 và vùng an toàn thành vô nghĩa',
-  /viewport-fit=cover/.test(
-    fs.readFileSync(path.join(__dirname, '../../dashboard/index.html'), 'utf8'),
-  ),
+  'CANARY: the page still declares viewport-fit=cover; without it env() is 0 and the safe area is moot',
+  /viewport-fit=cover/.test(readDashboard('index.html')),
 );
 check(
-  'mở ảnh chèn một bước lịch sử để nút Back có chỗ lui về',
-  /history\.pushState\(\{\s*jvlb/.test(SRC),
+  'opening an image pushes a history step so Back has somewhere to go',
+  /history\.pushState\(\{\s*jvlb/.test(renderJs),
   'không thấy pushState trong moLightbox',
 );
-check('nghe popstate để cử vuốt cạnh / nút Back đóng được ảnh', /popstate/.test(SRC));
+check('popstate is handled so an edge swipe / Back closes the image', /popstate/.test(renderJs));
 check(
-  'popstate KHÔNG gọi back() lần nữa (bước vừa gỡ chính là bước mình chèn)',
-  /pushedHistory = false;[^]{0,200}closeOverlay\(\)/.test(SRC),
+  'popstate does NOT call back() again (the step just removed is our own)',
+  /pushedHistory = false;[^]{0,200}closeOverlay\(\)/.test(renderJs),
   'thiếu cờ chặn back() kép',
 );
 check(
-  'đóng bằng X/Esc/nền đen cũng nhả bước lịch sử (khỏi phải bấm Back một cái vô nghĩa)',
-  /if \(!pushedHistory\) return;\s*pushedHistory = false;[^]{0,60}history\.back\(\)/.test(SRC),
-  'dongLightbox không nhả bước lịch sử',
+  'closing with X / Esc / backdrop also releases the history step (no pointless extra Back)',
+  /if \(!pushedHistory\) return;\s*pushedHistory = false;[^]{0,60}history\.back\(\)/.test(renderJs),
+  'closeOverlay không nhả bước lịch sử',
 );
-// Mở ảnh thứ hai khi đang xem ảnh thứ nhất: phải GIỮ bước lịch sử cũ, không back-rồi-push.
-// Nếu không, popstate chậm chân sinh ra sau đó sẽ đóng đúng cái ảnh vừa mở.
+// Opening a second image while one is shown must KEEP the existing history step rather than going
+// back and pushing again; otherwise a late popstate would close the image that was just opened.
 check(
-  'thay ảnh này bằng ảnh khác thì không đụng vào lịch sử',
-  /const removeOverlay = \(/.test(SRC) &&
-    /const openOverlay = \([^)]*\) => \{\s*\n\s*removeOverlay\(\);/.test(SRC),
-  'moLightbox phải gọi _goLopPhu, không gọi dongLightbox',
+  'swapping one image for another leaves history alone',
+  /const removeOverlay = \(/.test(renderJs) &&
+    /const openOverlay = \([^)]*\) => \{\s*\n\s*removeOverlay\(\);/.test(renderJs),
+  'openOverlay phải gọi removeOverlay, không gọi closeOverlay',
 );
 
-if (fails.length) {
-  console.log('\nFAIL - test_lightbox_anh: ' + fails.length + ' lỗi: ' + fails.join(', '));
+if (failed.length) {
+  console.log('\nFAIL - test_lightbox_anh: ' + failed.length + ' lỗi: ' + failed.join(', '));
   process.exit(1);
 }
 console.log('\nOK - test_lightbox_anh: tất cả pass');

@@ -1,137 +1,142 @@
-/* Test hang nut duoi tin nhan (chat-acts.js). Chay tay / CI:
-       node dashboard/test_chat_acts.js
-   KHONG can trinh duyet: chi test ham thuan + mot vai node DOM gia.
-   Ghi chu: KHONG dung ky tu em dash o bat ky dau. */
-const A = require('../../dashboard/chat-acts.js');
+/* Hàng nút nhỏ dưới mỗi tin nhắn trong chat (dashboard/chat-acts.js).
+   Run: node tests/js/test_chat_acts.js
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-}
-function has(h, s) {
-  return h.indexOf(s) !== -1;
+   Không cần trình duyệt: chỉ gọi các hàm thuần của module và vài nút DOM giả dựng tay.
+   Không dùng dấu gạch dài ở bất cứ đâu trong file này. */
+const Acts = require('../../dashboard/chat-acts.js');
+
+let failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-// Mốc giờ dựng theo giờ máy để không lệ thuộc múi giờ chạy test.
-const TS = new Date(2026, 6, 27, 6, 38, 0).getTime(); // 06:38 ngày 27/07/2026
-const THU = ['Chủ nhật', 'Thứ hai', 'Thứ ba', 'Thứ tư', 'Thứ năm', 'Thứ sáu', 'Thứ bảy'];
+const contains = (html, piece) => html.indexOf(piece) !== -1;
+const countOf = (html, pattern) => (html.match(pattern) || []).length;
+const actAttr = (name) => 'data-act="' + name + '"';
+const buttonCount = (html) => countOf(html, /class="msg-act"/g);
 
-// ---- 1. Định dạng giờ ----
-check('giờ: HH:mm có số 0 đứng đầu', A.fmtTime(TS) === '06:38');
-check('giờ đầy đủ: có ngày tháng năm', has(A.fmtTimeFull(TS), '27/07/2026'));
-check('giờ đầy đủ: có thứ đúng', has(A.fmtTimeFull(TS), THU[new Date(TS).getDay()]));
-check('giờ đầy đủ: kèm cả giờ phút', has(A.fmtTimeFull(TS), '06:38'));
+// Dựng mốc giờ theo giờ địa phương của máy, để test không phụ thuộc múi giờ nơi chạy.
+const sentAt = new Date(2026, 6, 27, 6, 38, 0).getTime(); // 27/07/2026 lúc 06:38
+const weekdayNames = ['Chủ nhật', 'Thứ hai', 'Thứ ba', 'Thứ tư', 'Thứ năm', 'Thứ sáu', 'Thứ bảy'];
 
-// ---- 2. Tin cũ chưa có mốc giờ thì ẨN, tuyệt đối không lấy giờ hiện tại ----
+// Mục 1: cách in giờ.
+const fullStamp = Acts.fmtTimeFull(sentAt);
+check('short time is HH:mm with a leading zero', Acts.fmtTime(sentAt) === '06:38');
+check('full time carries day/month/year', contains(fullStamp, '27/07/2026'));
 check(
-  'không có ts: giờ rỗng',
-  A.fmtTime(0) === '' && A.fmtTime(null) === '' && A.fmtTime(undefined) === '',
+  'full time names the right weekday',
+  contains(fullStamp, weekdayNames[new Date(sentAt).getDay()]),
 );
-check('không có ts: giờ đầy đủ rỗng', A.fmtTimeFull(0) === '');
-check('ts hỏng: giờ rỗng', A.fmtTime('khong-phai-so') === '');
-check('không có ts: hàng nút không có ô giờ', !has(A.actsHtml('user', 0), 'msg-time'));
-check('không có ts: vẫn còn các nút', has(A.actsHtml('user', 0), 'data-act="rewind"'));
+check('full time also has hour and minute', contains(fullStamp, '06:38'));
 
-// ---- 3. Tin của người dùng: giờ + tua lại + trích dẫn + copy ----
-// "Gửi lại" và "Sửa lại" gộp thành một nút Tua lại
-let h = A.actsHtml('user', TS);
-check('tin user: có ô giờ', has(h, '<span class="msg-time"') && has(h, '>06:38</span>'));
-check('tin user: giờ đầy đủ nằm ở title', has(h, '27/07/2026 06:38'));
-check('tin user: có nút tua lại', has(h, 'data-act="rewind"'));
-check('tin user: KHÔNG còn nút gửi lại riêng', !has(h, 'data-act="retry"'));
-check('tin user: KHÔNG còn nút sửa lại riêng', !has(h, 'data-act="edit"'));
-check('tin user: có nút copy', has(h, 'data-act="copy"'));
-check('tin user: có nút trích dẫn', has(h, 'data-act="quote"'));
-check('tin user: nút không submit form', (h.match(/type="button"/g) || []).length === 3);
-
-// ---- 4. Tin Naota: CHỈ giờ + copy ----
-// Nút "Trả lời lại câu hỏi phía trên" bỏ (yêu cầu): nó nằm ngay cạnh nút
-// sao chép - thao tác hay dùng nhất dưới một câu trả lời - nên bấm trượt một ly là Naota chạy
-// lại cả lượt, tốn tiền và mất câu trả lời đang đọc.
-h = A.actsHtml('naota', TS);
-check('tin naota: có giờ', has(h, 'msg-time'));
+// Mục 2: tin cũ không có mốc giờ thì để trống, không bao giờ thay bằng giờ hiện tại.
 check(
-  'tin naota: KHÔNG còn nút chạy lại',
-  !has(h, 'data-act="retry"') && !has(h, 'data-act="rewind"'),
+  'missing ts: short time is empty',
+  Acts.fmtTime(0) === '' && Acts.fmtTime(null) === '' && Acts.fmtTime(undefined) === '',
 );
-check('tin naota: KHÔNG có nút sửa', !has(h, 'data-act="edit"'));
-check('tin naota: có copy', has(h, 'data-act="copy"'));
-// thêm nút Trích dẫn (ghi nhận: hỏi tiếp một câu trả lời cũ mà khỏi gõ lại). Bấm
-// trượt vô hại: nó chỉ đặt đoạn trích lên ô nhập, không chạy gì, nên được đứng cạnh nút sao chép.
-check('tin naota: có nút trích dẫn', has(h, 'data-act="quote"'));
-// (ghi nhận: thêm nút ghim vào mục lục và nút loa đọc thành tiếng. Cả hai bấm trượt vô hại
-// (ghim bấm lại là bỏ, loa bấm lại là dừng), không chạy lại lượt nào.
-check('tin naota: có nút ghim vào mục lục', has(h, 'data-act="pin"'));
-check('tin naota: có nút đọc thành tiếng', has(h, 'data-act="speak"'));
-check(
-  'tin naota: đúng 4 nút (trích dẫn, copy, ghim, loa)',
-  (h.match(/class="msg-act"/g) || []).length === 4,
-);
-check(
-  'tin người dùng: không có ghim hay loa',
-  !has(A.actsHtml('user', TS), 'data-act="pin"') &&
-    !has(A.actsHtml('user', TS), 'data-act="speak"'),
-);
-// Đường hỏi lại KHÔNG mất: nó nằm trên chính bong bóng câu hỏi của người dùng.
-check('tua lại vẫn còn ở tin người dùng', has(A.actsHtml('user', TS), 'data-act="rewind"'));
+check('missing ts: full time is empty', Acts.fmtTimeFull(0) === '');
+check('broken ts: short time is empty', Acts.fmtTime('khong-phai-so') === '');
+const undatedRow = Acts.actsHtml('user', 0);
+check('missing ts: row has no time cell', !contains(undatedRow, 'msg-time'));
+check('missing ts: buttons are still there', contains(undatedRow, actAttr('rewind')));
 
-// ---- 5. Chuỗi tiếng Việt hiển thị cho người dùng phải CÓ DẤU ----
-h = A.actsHtml('user', TS);
-check('nhãn có dấu: Tua lại', has(h, 'Tua lại từ câu này'));
-check('nhãn có dấu: Sao chép', has(h, 'Sao chép nội dung'));
+// Mục 3: tin người dùng gồm giờ, Tua lại, Trích dẫn, Sao chép. Tua lại thay cho cặp
+// "Gửi lại" + "Sửa lại" trước đây.
+let row = Acts.actsHtml('user', sentAt);
+check(
+  'user row: time cell present',
+  contains(row, '<span class="msg-time"') && contains(row, '>06:38</span>'),
+);
+check('user row: full time sits in the title', contains(row, '27/07/2026 06:38'));
+check('user row: rewind button present', contains(row, actAttr('rewind')));
+check('user row: no separate resend button', !contains(row, actAttr('retry')));
+check('user row: no separate edit button', !contains(row, actAttr('edit')));
+check('user row: copy button present', contains(row, actAttr('copy')));
+check('user row: quote button present', contains(row, actAttr('quote')));
+check('user row: buttons never submit a form', countOf(row, /type="button"/g) === 3);
 
-// ---- 6. Tìm ngược lên tin người dùng gần nhất (nút trả lời lại ở tin Naota) ----
-function node(cls, text) {
+// Mục 4: tin Naota. Nút "trả lời lại câu phía trên" đã bỏ theo yêu cầu: nó đứng sát nút sao chép,
+// thứ được bấm nhiều nhất, nên lỡ tay một chút là chạy lại cả lượt, tốn tiền và mất câu đang đọc.
+// Các nút còn lại bấm nhầm đều vô hại: Trích dẫn chỉ đưa đoạn trích lên ô nhập, Ghim bấm lại là
+// bỏ ghim, Loa bấm lại là dừng đọc.
+row = Acts.actsHtml('naota', sentAt);
+check('naota row: time present', contains(row, 'msg-time'));
+check(
+  'naota row: no rerun button of any kind',
+  !contains(row, actAttr('retry')) && !contains(row, actAttr('rewind')),
+);
+check('naota row: no edit button', !contains(row, actAttr('edit')));
+check('naota row: copy present', contains(row, actAttr('copy')));
+check('naota row: quote present', contains(row, actAttr('quote')));
+check('naota row: pin-to-outline present', contains(row, actAttr('pin')));
+check('naota row: read-aloud present', contains(row, actAttr('speak')));
+check('naota row: exactly 4 buttons (quote, copy, pin, speak)', buttonCount(row) === 4);
+
+const userRow = Acts.actsHtml('user', sentAt);
+check(
+  'user row: neither pin nor speak',
+  !contains(userRow, actAttr('pin')) && !contains(userRow, actAttr('speak')),
+);
+// Muốn hỏi lại thì vẫn còn đường: nút Tua lại nằm trên bong bóng câu hỏi của người dùng.
+check('rewind still lives on the user message', contains(userRow, actAttr('rewind')));
+
+// Mục 5: nhãn tiếng Việt người dùng đọc phải có dấu.
+row = Acts.actsHtml('user', sentAt);
+check('accented label: Tua lại', contains(row, 'Tua lại từ câu này'));
+check('accented label: Sao chép', contains(row, 'Sao chép nội dung'));
+
+// Mục 6: nhận diện tin người dùng trên chuỗi nút DOM giả.
+function fakeMessage(classNames, text) {
+  const classes = classNames.split(' ');
   return {
-    classList: {
-      contains: function (c) {
-        return cls.split(' ').indexOf(c) !== -1;
-      },
-    },
-    dataset: { text: text },
+    classList: { contains: (name) => classes.indexOf(name) !== -1 },
+    dataset: { text },
     previousElementSibling: null,
   };
 }
-function chain(list) {
-  for (let i = 1; i < list.length; i++) list[i].previousElementSibling = list[i - 1];
-  return list;
+function linkSiblings(messages) {
+  messages.forEach((msg, i) => {
+    if (i > 0) msg.previousElementSibling = messages[i - 1];
+  });
+  return messages;
 }
-const u1 = node('msg msg-user', 'câu hỏi một');
-const j1 = node('msg msg-naota', '');
-const u2 = node('msg msg-user', 'câu hỏi hai');
-const j2 = node('msg msg-naota', '');
-chain([u1, j1, u2, j2]);
+const [firstQuestion, firstAnswer] = linkSiblings([
+  fakeMessage('msg msg-user', 'câu hỏi một'),
+  fakeMessage('msg msg-naota', ''),
+  fakeMessage('msg msg-user', 'câu hỏi hai'),
+  fakeMessage('msg msg-naota', ''),
+]);
 
-// prevUserText đã BỎ cùng nút "trả lời lại": nó sinh ra chỉ để ngược lên tìm câu hỏi cho nút
-// đó. Không còn nút thì không còn ai gọi, và giữ lại một hàm không ai gọi là để lại rác.
-check('prevUserText đã gỡ khỏi API', A.prevUserText === undefined);
-check('nhận diện tin user', A.isUserMsg(u1) === true && A.isUserMsg(j1) === false);
-check('nhận diện: node rỗng không nổ', A.isUserMsg(null) === false);
-
-// ---- 7. Tin chỉ có ảnh (không có chữ): bỏ hẳn nút gửi lại + sửa lại ----
-h = A.actsHtml('user', TS, false);
-check('chỉ có ảnh: bỏ nút tua lại', !has(h, 'data-act="rewind"'));
-check('chỉ có ảnh: vẫn còn nút copy', has(h, 'data-act="copy"'));
-check('chỉ có ảnh: vẫn còn giờ', has(h, 'msg-time'));
-check('chỉ có ảnh: KHÔNG có nút trích dẫn (không có chữ để trích)', !has(h, 'data-act="quote"'));
-check('chỉ có ảnh: chỉ còn đúng 1 nút', (h.match(/class="msg-act"/g) || []).length === 1);
-
-h = A.actsHtml('naota', TS, false);
-check('naota không có câu hỏi chữ: bỏ nút tua lại', !has(h, 'data-act="rewind"'));
-check('naota không có câu hỏi chữ: vẫn còn copy', has(h, 'data-act="copy"'));
-
-// Bỏ trống tham số thì giữ nguyên hành vi cũ (các chỗ gọi cũ không đổi)
-h = A.actsHtml('user', TS);
-// thêm nút Trích dẫn nên tin người dùng có chữ là 4 nút (gửi lại, sửa, trích dẫn, copy).
-check('không truyền canResend: vẫn đủ 3 nút', (h.match(/class="msg-act"/g) || []).length === 3);
+// prevUserText chỉ phục vụ nút "trả lời lại" để lần ngược tìm câu hỏi. Nút đi rồi thì hàm cũng
+// phải đi, không để lại hàm không ai gọi.
+check('prevUserText no longer exported', Acts.prevUserText === undefined);
 check(
-  'canResend=true: vẫn đủ 3 nút',
-  (A.actsHtml('user', TS, true).match(/class="msg-act"/g) || []).length === 3,
+  'user message recognised',
+  Acts.isUserMsg(firstQuestion) === true && Acts.isUserMsg(firstAnswer) === false,
 );
+check('null node does not throw', Acts.isUserMsg(null) === false);
 
-// ---- 8. Escape: nhãn/giờ nhét vào HTML không được mở thẻ ----
-check('hàng nút không chứa thẻ lạ', !has(A.actsHtml('user', TS), '<script'));
+// Mục 7: tin chỉ có ảnh, không có chữ, thì không có gì để tua lại hay trích.
+row = Acts.actsHtml('user', sentAt, false);
+check('image only: no rewind', !contains(row, actAttr('rewind')));
+check('image only: copy kept', contains(row, actAttr('copy')));
+check('image only: time kept', contains(row, 'msg-time'));
+check('image only: no quote (no text to quote)', !contains(row, actAttr('quote')));
+check('image only: a single button left', buttonCount(row) === 1);
 
-console.log(fails.length ? '\n' + fails.length + ' test HỎNG' : '\nTất cả test đều đạt');
-process.exit(fails.length ? 1 : 0);
+row = Acts.actsHtml('naota', sentAt, false);
+check('naota without a text question: no rewind', !contains(row, actAttr('rewind')));
+check('naota without a text question: copy kept', contains(row, actAttr('copy')));
+
+// Không truyền tham số thứ ba thì như cũ, để các chỗ gọi cũ không phải sửa. Tin người dùng có
+// chữ có 3 nút: Tua lại, Trích dẫn, Sao chép.
+row = Acts.actsHtml('user', sentAt);
+check('canResend omitted: still 3 buttons', buttonCount(row) === 3);
+check('canResend=true: still 3 buttons', buttonCount(Acts.actsHtml('user', sentAt, true)) === 3);
+
+// Mục 8: nhãn và giờ chèn vào HTML không được mở ra thẻ lạ.
+check('row holds no stray tag', !contains(Acts.actsHtml('user', sentAt), '<script'));
+
+console.log(failed.length ? '\n' + failed.length + ' test HỎNG' : '\nTất cả test đều đạt');
+process.exit(failed.length ? 1 : 0);

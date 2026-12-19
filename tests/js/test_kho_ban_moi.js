@@ -1,30 +1,37 @@
-// Kho cai dat: phat hien va hien thi BAN MOI cua goi da cai.
+// Store: spotting and showing a NEW VERSION of an installed pack.
 //
 //     node tests/js/test_kho_ban_moi.js
 //
-// Vi sao file nay ton tai
-// -----------------------
-// Nut "Co ban moi vX" da co va no CHAY DUNG. Nhung phep so phien ban chi nam trong
-// mot ham ve nut, nen no la thu duy nhat trong ca giao dien biet chuyen do: khong dem duoc,
-// khong loc duoc, va khong thay duoc tu tab khac. Luoi loc theo `_kho.loai` va tab mac dinh la
-// "Ket noi", nen mot goi Ky nang co ban moi thi khong co gi noi ra - phai tinh co bam dung tab
-// moi thay. Lỗi đã gặp lai dung nguyen van: "khong thay Naota co tinh nang cap nhat goi".
+// Why this file exists
+// --------------------
+// The "New version vX" button already existed and worked. But the version comparison lived inside the
+// function that draws that one button, so nothing else in the UI knew about it: it could not be counted,
+// filtered on, or seen from another tab. The grid filters on `_kho.loai` and opens on the "Connections"
+// tab, so a Skill pack with an update said nothing at all unless someone happened to click the right
+// tab. The user's report matched that exactly: they could not find any pack update feature in Naota.
 //
-// Test nay GOI THAT `coBanMoi`, `nutThe`, `theKho` chu khong quet chuoi, cung ly do da viet ro
-// trong test_kho_cai_dat.js: mot canary doc chu van xanh y nguyen khi phep so bi dao nguoc, va
-// do la dung cai loi can bat nhat o day.
+// The test CALLS `coBanMoi`, `nutThe` and `theKho` instead of grepping, for the reason spelled out in
+// test_kho_cai_dat.js: a text canary stays green even when the comparison is flipped, which is precisely
+// the bug that most needs catching here.
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const repoRoot = path.resolve(__dirname, '..', '..');
+const readDashboard = (...parts) =>
+  fs.readFileSync(path.join(repoRoot, 'dashboard', ...parts), 'utf8');
+
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-const win = { ic: () => '<svg></svg>', Alpine: { store: () => ({ go() {} }) } };
-const doc = {
+// ---------- load packs.js against a do-nothing DOM ----------
+const packsJs = readDashboard('packs.js');
+const fakeAlpine = { store: () => ({ go() {} }) };
+const fakeWindow = { ic: () => '<svg></svg>', Alpine: fakeAlpine };
+const fakeDocument = {
+  body: { appendChild() {} },
   getElementById: () => null,
   querySelector: () => null,
   querySelectorAll: () => [],
@@ -34,150 +41,149 @@ const doc = {
     querySelectorAll: () => [],
     appendChild() {},
   }),
-  body: { appendChild() {} },
 };
-const _alpineCu = globalThis.Alpine;
-globalThis.Alpine = win.Alpine;
-new Function(
-  'window',
-  'document',
-  'fetch',
-  fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8'),
-)(win, doc, () => Promise.resolve({}));
-const P = win.NaotaPacks || {};
+const previousAlpine = globalThis.Alpine;
+globalThis.Alpine = fakeAlpine;
+const runPacks = new Function('window', 'document', 'fetch', packsJs);
+runPacks(fakeWindow, fakeDocument, () => Promise.resolve({}));
+const packs = fakeWindow.NaotaPacks || {};
 
 check(
-  'packs.js phoi ra coBanMoi / nutThe / theKho',
-  typeof P.coBanMoi === 'function' &&
-    typeof P.nutThe === 'function' &&
-    typeof P.theKho === 'function',
+  'packs.js exposes coBanMoi / nutThe / theKho',
+  ['coBanMoi', 'nutThe', 'theKho'].every((name) => typeof packs[name] === 'function'),
 );
 
-const goi = (o) =>
-  Object.assign(
-    {
-      id: 'naota.x',
-      kind: 'connector',
-      name: { vi: 'X' },
-      description: { vi: 'mo ta' },
-      tier: 'data',
-      verified: true,
-      nguon: 'kho',
-      author: { name: 'Naota' },
-    },
-    o,
-  );
+// A store entry with sensible defaults; each case overrides only what it is about.
+function storePack(overrides) {
+  const defaults = {
+    id: 'naota.x',
+    kind: 'connector',
+    tier: 'data',
+    verified: true,
+    nguon: 'kho',
+    name: { vi: 'X' },
+    description: { vi: 'mo ta' },
+    author: { name: 'Naota' },
+  };
+  return { ...defaults, ...overrides };
+}
+const installedAt = (installed, store) =>
+  storePack({ installed: true, installed_version: installed, version: store });
 
-// ---- 1. Phep so: dung 4 tinh huong, khong phai 1 ----
+// ---------- 1. the comparison: four situations, not one ----------
 check(
-  'da cai ban cu + kho co ban moi -> CO ban moi',
-  P.coBanMoi(goi({ installed: true, installed_version: '1.0.0', version: '1.0.1' })) === true,
+  'older version installed, store has a newer one -> update',
+  packs.coBanMoi(installedAt('1.0.0', '1.0.1')) === true,
 );
 check(
-  'da cai dung ban kho dang co -> KHONG bao ban moi',
-  P.coBanMoi(goi({ installed: true, installed_version: '1.0.1', version: '1.0.1' })) === false,
+  'installed version equals the store -> no update',
+  packs.coBanMoi(installedAt('1.0.1', '1.0.1')) === false,
 );
 check(
-  'chua cai -> KHONG bao ban moi (no la nut Cai dat, khong phai Cap nhat)',
-  P.coBanMoi(goi({ installed: false, installed_version: '', version: '1.0.1' })) === false,
+  'not installed -> no update (that is the Install button, not Update)',
+  packs.coBanMoi(storePack({ installed: false, installed_version: '', version: '1.0.1' })) ===
+    false,
 );
-// Goi tha tay vao thu muc khong co hang trong so nen khong co so hieu. Bao "co ban moi" cho no
-// la day nguoi dung di cai de len mot thu ho tu dat vao.
+// A pack dropped into the folder by hand has no registry row, so no version. Flagging an "update" for it
+// would push the user to install over something they put there themselves.
 check(
-  'da cai nhung khong biet dang chay ban nao -> KHONG doan bua',
-  P.coBanMoi(goi({ installed: true, installed_version: '', version: '1.0.1' })) === false,
+  'installed but running version unknown -> no guessing',
+  packs.coBanMoi(installedAt('', '1.0.1')) === false,
 );
 
-// Connector di kem app: `download.url` rong nen khong tai ve tu dau ca.
+// A connector bundled with the app has an empty `download.url`, so there is nothing to fetch.
 check(
-  'connector di kem app KHONG bao gio bao ban moi',
-  P.coBanMoi(
-    goi({ nguon: 'app', installed: true, installed_version: '1.0.0', version: '9.9.9' }),
+  'a connector bundled with the app never reports an update',
+  packs.coBanMoi(
+    storePack({ nguon: 'app', installed: true, installed_version: '1.0.0', version: '9.9.9' }),
   ) === false,
 );
 
-// ---- 2. Bi HA CAP cung phai keo lai duoc ----
-// Kho la nguon su that ve ban dang phat hanh. Neu so kieu "lon hon" thi mot ban moi hong da
-// bi rut ve se khoa nguoi dung o dung cai ban hong do.
+// ---------- 2. a DOWNGRADE must be pullable too ----------
+// The store is the truth about the released version. A "greater than" comparison would leave users
+// stuck on a broken release after it was withdrawn.
 check(
-  'kho rut ve ban cu hon -> VAN keo lai duoc',
-  P.coBanMoi(goi({ installed: true, installed_version: '2.0.0', version: '1.9.9' })) === true,
+  'store rolled back to an older version -> still pullable',
+  packs.coBanMoi(installedAt('2.0.0', '1.9.9')) === true,
 );
 
-// ---- 3. Nut phai doi theo ----
-const nutMoi = P.nutThe(goi({ installed: true, installed_version: '1.0.0', version: '1.0.1' }));
+// ---------- 3. the button follows ----------
+const updateButton = packs.nutThe(installedAt('1.0.0', '1.0.1'));
 check(
-  'nut hien so hieu MOI de biet se keo ve cai gi',
-  nutMoi.nhan.indexOf('1.0.1') >= 0 && nutMoi.act === 'cai',
+  'the button shows the NEW version so it is clear what will be pulled',
+  updateButton.nhan.indexOf('1.0.1') >= 0 && updateButton.act === 'cai',
 );
-const nutDu = P.nutThe(goi({ installed: true, installed_version: '1.0.1', version: '1.0.1' }));
-check('dang o ban moi nhat -> nut ve lai la Go cai dat', nutDu.act === 'go');
-
-// ---- 4. The phai noi DU HAI SO ----
-// Loi that cu: dong meta lay `g.version` (so cua KHO), nen the cua goi dang chay
-// 1.0.0 hien "v1.0.1" ngay tren dong "Da cai tren may" - noi voi nguoi dung rang ho dang chay
-// 1.0.1, dung luc ho chay 1.0.0.
-const theMoi = P.theKho(goi({ installed: true, installed_version: '1.0.0', version: '1.0.1' }));
-check('the noi ro dang chay ban nao', theMoi.indexOf('Đang chạy v1.0.0') >= 0);
-check('the noi ro kho co ban nao', theMoi.indexOf('kho có v1.0.1') >= 0);
 check(
-  'the KHONG con hien tron mot so hieu cua kho nhu the do la ban dang chay',
-  theMoi.indexOf('· v1.0.1 ·') < 0,
+  'already on the latest -> the button goes back to Uninstall',
+  packs.nutThe(installedAt('1.0.1', '1.0.1')).act === 'go',
 );
 
-const theDu = P.theKho(goi({ installed: true, installed_version: '1.0.1', version: '1.0.1' }));
+// ---------- 4. the card must state BOTH numbers ----------
+// The old bug: the meta line read `g.version` (the STORE number), so a card for a pack running 1.0.0
+// showed "v1.0.1" right on the "Installed on this machine" line, telling the user they ran 1.0.1 when
+// they ran 1.0.0.
+const outdatedCard = packs.theKho(installedAt('1.0.0', '1.0.1'));
+check('the card says which version is running', outdatedCard.indexOf('Đang chạy v1.0.0') >= 0);
+check('the card says which version the store has', outdatedCard.indexOf('kho có v1.0.1') >= 0);
 check(
-  'da cai va dang moi nhat -> the noi dung the',
-  theDu.indexOf('Đã cài v1.0.1') >= 0 && theDu.indexOf('mới nhất') >= 0,
+  'the card no longer shows the bare store number as if it were the running one',
+  outdatedCard.indexOf('· v1.0.1 ·') < 0,
 );
 
-const theChua = P.theKho(goi({ installed: false, version: '1.0.1' }));
+const currentCard = packs.theKho(installedAt('1.0.1', '1.0.1'));
 check(
-  'goi chua cai van hien so hieu cua kho o dong meta',
-  theChua.indexOf('v1.0.1') >= 0 && theChua.indexOf('Đã cài') < 0,
+  'installed and up to date -> the card says so',
+  currentCard.indexOf('Đã cài v1.0.1') >= 0 && currentCard.indexOf('mới nhất') >= 0,
 );
 
-// ---- 5. Kham pha xuyen tab: doi mat that su cua tinh nang nay ----
-const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8');
+const notInstalledCard = packs.theKho(storePack({ installed: false, version: '1.0.1' }));
 check(
-  'dem ban moi tren MOI loai, khong chi tab dang mo',
-  /const updates = packs\.filter\(coBanMoi\)/.test(SRC),
-);
-check('co bang bao ban moi dat NGOAI tabs', /kho-bao-moi/.test(SRC));
-check(
-  'chip tren bang nhay sang dung tab va loc san',
-  /data-kho-moi/.test(SRC) && /store\.group = GROUP_UPDATES/.test(SRC),
-);
-check('tab mang huy hieu so ban moi cua rieng no', /kho-dem moi/.test(SRC));
-check(
-  "cot nhom co hang loc 'Co ban moi'",
-  /rows\.push\(\[GROUP_UPDATES, updates,/.test(SRC) && /rows\.map\(groupButton\)/.test(SRC),
-);
-check(
-  'danh muc qua cu thi tu lay lai mot lan o nen',
-  /STALE_AFTER_S/.test(SRC) && /packs\/store\?refresh=1/.test(SRC),
-);
-// Chu "Danh muc luc ..." da vao tu dien i18n, nen soi chuoi tieng Viet literal trong
-// .js la het thay. Bao dam khong doi, chi doi cho chung cu, nen kiem DU HAI VE: packs.js goi
-// dung khoa, va khoa do trong vi.json mang dung cau. Chi kiem khoa thi doi noi dung khoa thanh
-// cau nguoc nghia van xanh; chi kiem tu dien thi go han dong chu khoi giao dien van xanh.
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
-check(
-  'va noi ra danh muc lay luc nao',
-  /store\.catalog_at/.test(SRC) && (VI['store.catalog_at'] || '').includes('Danh mục lúc'),
+  'a pack not yet installed still shows the store version in its meta line',
+  notInstalledCard.indexOf('v1.0.1') >= 0 && notInstalledCard.indexOf('Đã cài') < 0,
 );
 
-// CSS phai co that, neu khong thi bang bao va huy hieu deu la chu tran khong ai thay.
-const CSS = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.css'), 'utf8');
-for (const lop of ['.kho-bao-moi', '.kho-chip', '.kho-daicai.moi', '.kho-dem.moi']) {
-  check('console.css co kieu cho ' + lop, CSS.indexOf(lop) >= 0);
+// ---------- 5. discovery across tabs: the actual eyes of this feature ----------
+check(
+  'updates are counted over EVERY kind, not just the open tab',
+  /const updates = packs\.filter\(coBanMoi\)/.test(packsJs),
+);
+check('an update banner sits OUTSIDE the tabs', /kho-bao-moi/.test(packsJs));
+check(
+  'a banner chip jumps to the right tab with the filter preset',
+  /data-kho-moi/.test(packsJs) && /store\.group = GROUP_UPDATES/.test(packsJs),
+);
+check('each tab carries its own update count badge', /kho-dem moi/.test(packsJs));
+check(
+  "the group column has a 'New version' filter row",
+  /rows\.push\(\[GROUP_UPDATES, updates,/.test(packsJs) && /rows\.map\(groupButton\)/.test(packsJs),
+);
+check(
+  'a stale catalogue refreshes itself once in the background',
+  /STALE_AFTER_S/.test(packsJs) && /packs\/store\?refresh=1/.test(packsJs),
+);
+// The "Catalogue at ..." text moved into the i18n dictionary, so grepping packs.js for the Vietnamese
+// literal finds nothing now. The promise is unchanged, only where it lives moved, so both halves are
+// checked: packs.js asks for the right key, and vi.json gives that key the right sentence. Checking only
+// the key would pass if its text were flipped; checking only the dictionary would pass if the line were
+// dropped from the UI.
+const viDictionary = JSON.parse(readDashboard('i18n', 'vi.json'));
+check(
+  'and it says when the catalogue was fetched',
+  /store\.catalog_at/.test(packsJs) &&
+    (viDictionary['store.catalog_at'] || '').includes('Danh mục lúc'),
+);
+
+// The styles must really exist, or the banner and badges render as bare text nobody notices.
+const consoleCss = readDashboard('console.css');
+for (const selector of ['.kho-bao-moi', '.kho-chip', '.kho-daicai.moi', '.kho-dem.moi']) {
+  check('console.css styles ' + selector, consoleCss.indexOf(selector) >= 0);
 }
 
-globalThis.Alpine = _alpineCu;
+globalThis.Alpine = previousAlpine;
 
 console.log('');
-if (fails.length) {
-  console.log(`FAIL - test_kho_ban_moi: ${fails.length} loi: ${fails.join('; ')}`);
+if (failed.length) {
+  console.log(`FAIL - test_kho_ban_moi: ${failed.length} loi: ${failed.join('; ')}`);
   process.exit(1);
 }
 console.log('OK - test_kho_ban_moi: tat ca pass');

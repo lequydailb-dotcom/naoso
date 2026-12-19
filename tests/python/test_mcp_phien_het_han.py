@@ -1,42 +1,34 @@
-"""Máy chủ MCP xoá phiên: Naota phải TỰ BẮT TAY LẠI, không được im
-lặng trả hộp rỗng.
+"""When an MCP server drops the session, Naota must redo the handshake, never return an empty toolbox.
 
-    python tests/run.py mcp_phien_het_han      (KHÔNG mạng - giả lập httpx)
+    python tests/run.py mcp_phien_het_han      (no network, httpx is faked)
 
-Lỗi thật với Pancake POS "Quán Cơm Mẫu", đã tái diễn nhiều lần:
-trang Kết nối chấm XANH, quyền đủ, `naota_connections` báo "ổn",
-mà không bộ não nào tìm ra một tool POS nào. Người dùng đi tìm
-lỗi ở token, ở quyền, ở brain - trong khi cả ba đều đúng.
+The incident, seen again and again on Pancake POS "Quán Cơm Mẫu": the Connections page showed a
+GREEN dot, permissions were complete, `naota_connections` said everything was fine, yet no brain
+could find a single POS tool. People went hunting in the token, the permissions and the brain,
+and all three were correct.
 
-Gốc rễ nằm ở MỘT dòng thiếu trong `McpHttpSession._rpc`: nó
-KHÔNG đọc mã HTTP.
+The root cause was one missing check in `McpHttpSession._rpc`: the HTTP status was never read.
 
-Chuẩn Streamable HTTP cho phép máy chủ xoá phiên bất cứ lúc nào
-(hết hạn, deploy lại, bộ cân tải đổi máy) và quy định lúc đó máy
-chủ trả **404**, còn **client PHẢI tự bắt tay lại**. Naota không
-đọc mã, nên 404 kèm thân JSON-RPC bị `r.json()` nuốt thành một
-phản hồi bình thường:
+Streamable HTTP lets a server forget a session whenever it likes (expiry, redeploy, a load
+balancer switching machines). The server then answers **404** and the **client must handshake
+again**. Because Naota ignored the status, `r.json()` swallowed the 404 and its JSON-RPC error
+body as if it were a normal reply:
 
     tools/list -> {"error": {...}}  ->  ((res).get("result") or {}).get("tools", [])  ->  []
 
-Không có ngoại lệ nào được ném ra, và cả dây chuyền phía trên
-đều đọc "không có ngoại lệ" là "mọi thứ ổn":
+Nothing was raised, and every layer above treated "no exception" as "all good":
 
-  - `SessionPool._retry` chỉ dựng lại phiên khi CÓ ngoại lệ, nên
-    phiên chết nằm lại trong pool; mỗi lần dùng lại còn được gia
-    hạn `last` nên vòng quét phiên rảnh (15 phút) không bao giờ
-    dọn tới - càng thử lại càng lâu khỏi. Đúng cảnh "để 15-20
-    phút thì tự hết".
-  - `discover_resolved` thấy 0 tool thì `continue` và KHÔNG ghi
-    vào `bo_qua`, nên hub tưởng vòng dò đủ và đóng băng danh
-    sách thiếu nguồn suốt 60 giây.
-  - `connect_health` thấy không có ngoại lệ -> `ok=True,
-    tools=0` -> chấm xanh ghi thẳng "Hoạt động bình thường (0
-    công cụ)".
+  - `SessionPool._retry` only rebuilds a session on an exception, so the dead one stayed in the
+    pool, and each reuse refreshed its `last` stamp, so the 15 minute idle sweep never reached
+    it. Retrying made it last longer, which is why it "fixed itself after 15-20 minutes".
+  - `discover_resolved` skipped a 0-tool source with `continue` and never added it to
+    `bo_qua`, so the hub believed the scan was complete and froze the short list for 60 s.
+  - `connect_health` saw no exception, reported `ok=True, tools=0`, and the dot said
+    "Hoạt động bình thường (0 công cụ)".
 
-Trách nhiệm: máy chủ Pancake xoá phiên là ĐÚNG chuẩn, không phải
-lỗi của họ. Bên sai chuẩn là Naota. Nên bản vá nằm hết ở phía
-Naota, và test này ghim cả bốn mảnh của nó."""
+Pancake dropping sessions is exactly what the spec allows. The fault was on Naota's side, so the
+whole fix lives there too, and this test pins all four parts of it.
+"""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -50,279 +42,280 @@ import httpx  # noqa: E402
 import mcp_client  # noqa: E402
 import connect_health  # noqa: E402
 
-_fails = []
+POS_URL = 'https://mcp-pos.pancake.biz/mcp'
+failures = []
 
 
-def verify(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + str(them) + ']') if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        _fails.append(ten)
+def check(label, passed, detail=''):
+    suffix = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failures.append(label)
 
 
-def _res(status, body=None, text='', sid=None):
-    h = {'mcp-session-id': sid} if sid else {}
-    req = httpx.Request('POST', 'https://mcp-pos.pancake.biz/mcp')
-    if body is not None:
-        return httpx.Response(status, json=body, headers=h, request=req)
-    return httpx.Response(status, text=text, headers=h, request=req)
+def http_reply(status, body=None, text='', sid=None):
+    """Build an httpx.Response the way the POS server would send it."""
+    headers = {'mcp-session-id': sid} if sid else {}
+    request = httpx.Request('POST', POS_URL)
+    if body is None:
+        return httpx.Response(status, text=text, headers=headers, request=request)
+    return httpx.Response(status, json=body, headers=headers, request=request)
 
 
-# ------------------------------------ 1. Phân biệt "phiên chết" với "hỏng
-# thật" ------------------------------------ Ranh giới này phải chính xác cả
-# hai chiều. Bắt thiếu thì lỗi cũ tái diễn; bắt thừa thì key sai (401) bị đem
-# đi bắt tay lại vô hạn, và người dùng không bao giờ thấy câu "sai key".
-sess = mcp_client.McpHttpSession('https://mcp-pos.pancake.biz/mcp')
-verify(
-    'chưa cầm phiên nào thì 404 KHÔNG phải phiên chết (đó là URL sai)',
-    sess._la_phien_chet(_res(404, {'error': {'message': 'Session not found'}})) is False,
+def rpc_result(request_id, result):
+    return {'jsonrpc': '2.0', 'id': request_id, 'result': result}
+
+
+def route_post_to(handler):
+    """Send every httpx.AsyncClient.post in this process to `handler(url, **kwargs)`."""
+    httpx.AsyncClient.post = lambda self, url, **kwargs: handler(url, **kwargs)
+
+
+# Part 1: tell a dropped session apart from a real error.
+# Both directions matter. Miss one and the old bug is back; over-match and a wrong key (401)
+# gets an endless re-handshake while the user never learns the key is wrong.
+probe = mcp_client.McpHttpSession(POS_URL)
+session_gone = {'error': {'message': 'Session not found'}}
+check(
+    'a 404 before any session is held is NOT a dropped session (the URL is wrong)',
+    probe._la_phien_chet(http_reply(404, session_gone)) is False,
 )
 
-sess.session_id = 'sid-1'
-verify(
-    'đang cầm phiên mà gặp 404 -> phiên chết (đúng chuẩn Streamable HTTP)',
-    sess._la_phien_chet(_res(404, {'error': {'message': 'Session not found'}})) is True,
+probe.session_id = 'sid-1'
+check(
+    'a 404 while holding a session means it was dropped (Streamable HTTP rule)',
+    probe._la_phien_chet(http_reply(404, session_gone)) is True,
 )
-verify(
-    '400 kèm câu nhắc session -> cũng là phiên chết',
-    sess._la_phien_chet(_res(400, text='Bad Request: No valid session ID provided')) is True,
+# The TypeScript SDK, which most MCP servers are built on, sends 400 rather than 404.
+check(
+    'a 400 that mentions the session also counts as dropped',
+    probe._la_phien_chet(http_reply(400, text='Bad Request: No valid session ID provided')) is True,
 )
-verify(
-    'CANARY: 401 KHÔNG bao giờ là phiên chết (key sai phải nói là key sai)',
-    sess._la_phien_chet(_res(401, {'error': {'message': 'Unauthorized'}})) is False,
+check(
+    'CANARY: a 401 is never a dropped session (a bad key must be reported as a bad key)',
+    probe._la_phien_chet(http_reply(401, {'error': {'message': 'Unauthorized'}})) is False,
 )
-verify(
-    '400 vì tham số sai cũng không phải phiên chết',
-    sess._la_phien_chet(_res(400, {'error': {'message': 'Invalid params: missing action'}}))
-    is False,
+bad_params = {'error': {'message': 'Invalid params: missing action'}}
+check(
+    'a 400 about bad parameters is not a dropped session either',
+    probe._la_phien_chet(http_reply(400, bad_params)) is False,
 )
-verify('500 không phải phiên chết', sess._la_phien_chet(_res(500, text='upstream error')) is False)
+check(
+    'a 500 is not a dropped session',
+    probe._la_phien_chet(http_reply(500, text='upstream error')) is False,
+)
 
 
-# ------------------------------------ 2. Máy chủ xoá phiên GIỮA CHỪNG: tự bắt
-# tay lại, người dùng không thấy gì cả ------------------------------------
-class MayChu:
-    """Máy chủ MCP cư xử đúng chuẩn: phiên đã xoá -> 404; initialize không kèm
-    phiên -> cấp mới."""
+# Part 2: the server drops the session mid-use; Naota reconnects and the user notices nothing.
+class SpecServer:
+    """An MCP server that follows the spec: unknown session -> 404, initialize -> new session."""
+
+    TOOLS = [{'name': 'pos_order'}, {'name': 'pos_statistics'}, {'name': 'pos_shop'}]
 
     def __init__(self):
-        self.song = set()
-        self.dem = 0
-        self.rpc = []
-        self.goi_tool = 0
+        self.live_sessions = set()
+        self.sessions_issued = 0
+        self.methods_seen = []
+        self.tool_runs = 0
 
-    async def post(self, url, headers=None, json=None, **kw):
-        m = (json or {}).get('method')
+    def _new_session(self):
+        self.sessions_issued += 1
+        sid = f'sid-{self.sessions_issued}'
+        self.live_sessions.add(sid)
+        return sid
+
+    async def post(self, url, headers=None, json=None, **kwargs):
+        message = json or {}
+        method = message.get('method')
         sid = (headers or {}).get('Mcp-Session-Id')
-        self.rpc.append(m)
-        if sid and sid not in self.song:
-            return _res(
-                404,
-                {
-                    'jsonrpc': '2.0',
-                    'id': (json or {}).get('id'),
-                    'error': {'code': -32001, 'message': 'Session not found'},
-                },
+        self.methods_seen.append(method)
+        if sid and sid not in self.live_sessions:
+            gone = {'code': -32001, 'message': 'Session not found'}
+            return http_reply(404, {'jsonrpc': '2.0', 'id': message.get('id'), 'error': gone})
+        if method == 'initialize':
+            return http_reply(
+                200, rpc_result(1, {'protocolVersion': '2025-06-18'}), sid=self._new_session()
             )
-        if m == 'initialize':
-            self.dem += 1
-            moi = f'sid-{self.dem}'
-            self.song.add(moi)
-            return _res(
-                200,
-                {'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': '2025-06-18'}},
-                sid=moi,
-            )
-        if m == 'tools/list':
-            return _res(
-                200,
-                {
-                    'jsonrpc': '2.0',
-                    'id': 2,
-                    'result': {
-                        'tools': [
-                            {'name': 'pos_order'},
-                            {'name': 'pos_statistics'},
-                            {'name': 'pos_shop'},
-                        ]
-                    },
-                },
-            )
-        if m == 'tools/call':
-            self.goi_tool += 1
-            return _res(
-                200,
-                {
-                    'jsonrpc': '2.0',
-                    'id': 3,
-                    'result': {'content': [{'type': 'text', 'text': '{"doanh_thu":128500000}'}]},
-                },
-            )
-        return _res(202, text='')
+        if method == 'tools/list':
+            return http_reply(200, rpc_result(2, {'tools': self.TOOLS}))
+        if method == 'tools/call':
+            self.tool_runs += 1
+            revenue = [{'type': 'text', 'text': '{"doanh_thu":128500000}'}]
+            return http_reply(200, rpc_result(3, {'content': revenue}))
+        return http_reply(202, text='')
 
 
-may = MayChu()
-httpx.AsyncClient.post = lambda self, url, **kw: may.post(url, **kw)
+server = SpecServer()
+route_post_to(server.post)
 
-SPEC = {
+POS_SPEC = {
     'key': 'conn-lcx',
     'transport': 'http',
-    'url': 'https://mcp-pos.pancake.biz/mcp',
+    'url': POS_URL,
     'headers': {'Authorization': 'Bearer k'},
     'label': 'Pancake POS - Quán Cơm Mẫu',
 }
-CONN = dict(SPEC, id='conn-lcx', namespace='lang-chai-xua', perm='full', connector_id='pancake-pos')
-AO = {
+POS_CONN = dict(
+    POS_SPEC, id='conn-lcx', namespace='lang-chai-xua', perm='full', connector_id='pancake-pos'
+)
+VIRTUAL_CONN = {
     'id': 'conn-ao',
+    'label': 'Meta Ads (connector ảo)',
+    'namespace': 'meta',
     'transport': 'http',
     'url': '',
     'command': '',
-    'namespace': 'meta',
-    'label': 'Meta Ads (connector ảo)',
     'perm': 'full',
 }
 
 
-async def _kich_ban():
-    t = await mcp_client.pool.list_tools(SPEC)
-    verify('phiên khoẻ: dò ra đủ tool', len(t) == 3, len(t))
+async def session_dropped_mid_use():
+    tools = await mcp_client.pool.list_tools(POS_SPEC)
+    check('healthy session: all tools are listed', len(tools) == 3, len(tools))
 
-    may.song.clear()  # Pancake deploy lại / phiên hết hạn
-    may.rpc.clear()
-    # fresh=True: a plain list_tools answers from the live
-    # session's recent list (SessionPool.cached_tools) and never
-    # reaches the server. The health check and the Test button
-    # ask for real, which is the request that meets the deleted
-    # session here.
-    t = await mcp_client.pool.list_tools(SPEC, fresh=True)
-    verify('CANARY: máy chủ vừa xoá phiên -> VẪN đủ tool (tự bắt tay lại)', len(t) == 3, len(t))
-    verify(
-        'và đúng là đã gửi initialize mới chứ không phải may rủi', 'initialize' in may.rpc, may.rpc
+    # Pancake redeploys or the session expires.
+    server.live_sessions.clear()
+    server.methods_seen.clear()
+    # fresh=True matters: a plain list_tools is served from the live session's cached list
+    # (SessionPool.cached_tools) without touching the server. The health check and the Test
+    # button ask for real, and that is the request which hits the dropped session.
+    tools = await mcp_client.pool.list_tools(POS_SPEC, fresh=True)
+    check(
+        'CANARY: right after the server drops the session the tools are STILL all there',
+        len(tools) == 3,
+        len(tools),
+    )
+    check(
+        'and a new initialize was really sent, not a lucky hit',
+        'initialize' in server.methods_seen,
+        server.methods_seen,
     )
 
-    bo_qua = set()
-    ts, _r = await mcp_client.discover_resolved([CONN], bo_qua=bo_qua)
-    verify(
-        'vòng dò tool của hub cũng liền lại, nguồn không biến mất',
-        len(ts) == 3 and not bo_qua,
-        (len(ts), bo_qua),
+    skipped = set()
+    found, _resolved = await mcp_client.discover_resolved([POS_CONN], bo_qua=skipped)
+    check(
+        "the hub's tool scan recovers too, the source does not vanish",
+        len(found) == 3 and not skipped,
+        (len(found), skipped),
     )
 
-    rec = await connect_health.check_one(CONN)
-    verify('đèn sức khoẻ xanh và đếm đúng số tool', rec['ok'] and rec['tools'] == 3, rec)
+    health = await connect_health.check_one(POS_CONN)
+    check(
+        'health dot is green and counts the right number of tools',
+        health['ok'] and health['tools'] == 3,
+        health,
+    )
 
-    # Tool call thật (lên đơn, đọc doanh thu) rơi đúng lúc mất
-    # phiên: 404 nghĩa là máy chủ TỪ CHỐI trước khi chạy tool,
-    # nên gửi lại là an toàn - không có chuyện lên đơn hai lần.
-    may.song.clear()
-    may.goi_tool = 0
-    r = await mcp_client.pool.call_tool(SPEC, 'pos_statistics', {'action': 'list'})
-    verify('gọi tool giữa lúc mất phiên vẫn ra kết quả', '128500000' in str(r), str(r)[:80])
-    verify(
-        'CANARY: và tool chỉ CHẠY ĐÚNG MỘT LẦN (không lên đơn trùng)',
-        may.goi_tool == 1,
-        may.goi_tool,
+    # A real tool call (place an order, read revenue) lands just as the session goes. A 404
+    # means the server refused BEFORE running the tool, so sending again cannot double an order.
+    server.live_sessions.clear()
+    server.tool_runs = 0
+    reply = await mcp_client.pool.call_tool(POS_SPEC, 'pos_statistics', {'action': 'list'})
+    check(
+        'a tool call during the drop still returns its result',
+        '128500000' in str(reply),
+        str(reply)[:80],
+    )
+    check(
+        'CANARY: and the tool RAN EXACTLY ONCE (no duplicate order)',
+        server.tool_runs == 1,
+        server.tool_runs,
     )
 
 
-asyncio.run(_kich_ban())
+asyncio.run(session_dropped_mid_use())
 
 
-# ------------------------------------ 3. Lưới an toàn: máy chủ trả 200 nhưng
-# hộp công cụ RỖNG ------------------------------------ Không có lỗi nào để
-# bắt ở đây, nên hai chốt dưới là thứ duy nhất ngăn cảnh "xanh mà rỗng" quay
-# lại bằng một con đường khác.
-class MayRong(MayChu):
-    async def post(self, url, headers=None, json=None, **kw):
-        m = (json or {}).get('method')
-        if m == 'initialize':
-            return _res(200, {'jsonrpc': '2.0', 'id': 1, 'result': {}}, sid='sid-rong')
-        if m == 'tools/list':
-            return _res(200, {'jsonrpc': '2.0', 'id': 2, 'result': {'tools': []}})
-        return _res(202, text='')
+# Part 3: safety net for a server that answers 200 with an EMPTY toolbox.
+# There is no error to catch here, so these two guards are all that keeps "green but empty"
+# from coming back by another road.
+class EmptyServer(SpecServer):
+    async def post(self, url, headers=None, json=None, **kwargs):
+        method = (json or {}).get('method')
+        if method == 'tools/list':
+            return http_reply(200, rpc_result(2, {'tools': []}))
+        if method == 'initialize':
+            return http_reply(200, rpc_result(1, {}), sid='sid-rong')
+        return http_reply(202, text='')
 
 
-rong = MayRong()
-httpx.AsyncClient.post = lambda self, url, **kw: rong.post(url, **kw)
+empty_server = EmptyServer()
+route_post_to(empty_server.post)
 mcp_client.pool.invalidate('conn-lcx')
 
 
-async def _kich_ban_rong():
-    bo_qua = set()
-    ts, _r = await mcp_client.discover_resolved([CONN, AO], bo_qua=bo_qua)
-    verify(
-        'CANARY: nguồn dò ra 0 tool bị ghi là THIẾU (hub cache 10s thay vì đóng băng 60s)',
-        ts == [] and 'conn-lcx' in bo_qua,
-        bo_qua,
+async def server_with_no_tools():
+    skipped = set()
+    found, _resolved = await mcp_client.discover_resolved([POS_CONN, VIRTUAL_CONN], bo_qua=skipped)
+    check(
+        'CANARY: a source with 0 tools is recorded as MISSING (hub caches 10 s, not frozen 60 s)',
+        found == [] and 'conn-lcx' in skipped,
+        skipped,
     )
-    verify(
-        'nhưng connector ẢO thì không (nó vốn không có tool, báo thiếu là báo oan)',
-        'conn-ao' not in bo_qua,
-        bo_qua,
+    check(
+        'but a VIRTUAL connector is not (it never has tools, flagging it would be wrong)',
+        'conn-ao' not in skipped,
+        skipped,
     )
 
-    rec = await connect_health.check_one(CONN)
-    verify(
-        "CANARY: 0 tool KHÔNG được tô xanh 'Hoạt động bình thường (0 công cụ)'",
-        rec['ok'] is False and rec['kind'] == 'empty',
-        rec,
+    health = await connect_health.check_one(POS_CONN)
+    check(
+        "CANARY: 0 tools is NOT painted green as 'Hoạt động bình thường (0 công cụ)'",
+        health['ok'] is False and health['kind'] == 'empty',
+        health,
     )
-    rec = await connect_health.check_one(AO)
-    verify('connector ảo vẫn xanh như cũ', rec['ok'] is True, rec)
+    health = await connect_health.check_one(VIRTUAL_CONN)
+    check('the virtual connector stays green as before', health['ok'] is True, health)
 
 
-asyncio.run(_kich_ban_rong())
+asyncio.run(server_with_no_tools())
 
 
-# ------------------------------------ 4. Bệnh thật vẫn phải nói đúng bệnh
-# ------------------------------------
-async def _sai_key(url, headers=None, json=None, **kw):
-    return _res(401, {'error': {'message': 'Unauthorized: invalid api key'}})
+# Part 4: a genuine problem must still be named correctly.
+async def rejects_the_key(url, headers=None, json=None, **kwargs):
+    return http_reply(401, {'error': {'message': 'Unauthorized: invalid api key'}})
 
 
-httpx.AsyncClient.post = lambda self, url, **kw: _sai_key(url, **kw)
+route_post_to(rejects_the_key)
 mcp_client.pool.invalidate('conn-lcx')
 
 
-async def _kich_ban_key():
-    rec = await connect_health.check_one(CONN)
-    verify(
-        'key sai -> đỏ, và phân loại đúng nhóm auth (UI mọc nút Kết nối lại)',
-        rec['ok'] is False and rec['kind'] == 'auth',
-        rec,
+async def wrong_api_key():
+    health = await connect_health.check_one(POS_CONN)
+    check(
+        'wrong key -> red, classed as auth (the UI shows the Reconnect button)',
+        health['ok'] is False and health['kind'] == 'auth',
+        health,
     )
 
-    # initialize hỏng mà vẫn đánh dấu "đã bắt tay" thì phiên đó
-    # mang cờ sai suốt đời, mọi lượt sau gửi đi trong vô vọng mà
-    # không ai dựng lại nó.
-    s = mcp_client.McpHttpSession('https://mcp-pos.pancake.biz/mcp')
+    # If a broken initialize still set the "handshake done" flag, that session would carry the
+    # wrong flag forever and every later request would go out with nobody rebuilding it.
+    fresh_session = mcp_client.McpHttpSession(POS_URL)
     try:
-        await s.ensure_init()
+        await fresh_session.ensure_init()
     except Exception:
         pass
-    verify('CANARY: initialize hỏng thì KHÔNG được đánh dấu đã bắt tay', s._init_done is False)
+    check(
+        'CANARY: a broken initialize does NOT mark the handshake as done',
+        fresh_session._init_done is False,
+    )
 
 
-asyncio.run(_kich_ban_key())
+asyncio.run(wrong_api_key())
 
 
-# ------------------------------------ 5. CANARY nguồn: đừng ai gỡ việc đọc mã
-# HTTP đi nữa ------------------------------------
-_src = (SERVER / 'mcp_client.py').read_text(encoding='utf-8')
-_rpc = _src.split('    async def _rpc(self, method, params=None, notify=False', 1)[1].split(
-    '\n    async def ', 1
-)[0]
-verify('CANARY: _rpc của HTTP có đọc status_code', 'reply.status_code >= 400' in _rpc)
-verify(
-    'CANARY: và mã lỗi HTTP được NÉM RA chứ không nuốt thành kết quả rỗng',
-    'raise McpHttpError' in _rpc,
+# Part 5: source canary, so nobody removes the status check again.
+client_source = (SERVER / 'mcp_client.py').read_text(encoding='utf-8')
+rpc_head = '    async def _rpc(self, method, params=None, notify=False'
+rpc_body = client_source.split(rpc_head, 1)[1].split('\n    async def ', 1)[0]
+check('CANARY: the HTTP _rpc reads status_code', 'reply.status_code >= 400' in rpc_body)
+check(
+    'CANARY: and an HTTP error is RAISED rather than turned into an empty result',
+    'raise McpHttpError' in rpc_body,
 )
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + '; '.join(_fails[:4]))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + '; '.join(failures[:4]))
     raise SystemExit(1)
 print('Tất cả xanh.')

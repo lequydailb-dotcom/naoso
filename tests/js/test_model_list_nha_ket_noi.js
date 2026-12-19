@@ -1,102 +1,120 @@
-// Bảng chọn model (model-list.js), ba luật đã chốt:
-//  1. Nhà ĐÃ KẾT NỐI đứng đầu, nhà còn khoá xuống dưới.
-//  2. expanded rỗng = thu hết (bấm lại tên nhà đang mở là thu).
-//  3. Có chữ tìm thì tìm trên MỌI nhà đã kết nối; trùng tên nhà thì hiện cả nhà đó.
-// Chạy: node tests/js/test_model_list_nha_ket_noi.js
+// Model picker (model-list.js). Three agreed rules:
+//  1. Connected providers come first, locked ones sink to the bottom.
+//  2. An empty `expanded` collapses everything (clicking the open provider again closes it).
+//  3. A search term looks across EVERY connected provider; matching a provider's name shows
+//     that whole provider.
+// Run: node tests/js/test_model_list_nha_ket_noi.js
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const SRC = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'model-list.js'), 'utf8');
-const DS = {
-  'a-khoa': [],
-  'anthropic': ['opus-5', 'sonnet-5', 'haiku-4-5'],
-  'b-khoa': [],
-  'openrouter': ['openai/gpt-5', 'anthropic/sonnet-5', 'meta/llama-4'],
-};
-let soLanFetch = 0;
-const win = {
-  t: (k) => ({ 'mpick.more': 'con {n}' })[k] || k,
-  fetch: (url) => {
-    soLanFetch++;
-    const pid = decodeURIComponent(/provider=([^&]+)/.exec(url)[1]);
-    return Promise.resolve({ json: () => Promise.resolve({ models: DS[pid] || [] }) });
-  },
-};
-win.window = win;
-vm.createContext(win);
-vm.runInContext(SRC, win);
-const ML = win.NaotaModelList;
+const pickerSource = fs.readFileSync(
+  path.join(__dirname, '..', '..', 'dashboard', 'model-list.js'),
+  'utf8',
+);
 
-const PROVS = [
+// Models each provider "returns" from the fake server. Locked providers have none.
+const MODELS_BY_PROVIDER = {
+  'anthropic': ['opus-5', 'sonnet-5', 'haiku-4-5'],
+  'openrouter': ['openai/gpt-5', 'anthropic/sonnet-5', 'meta/llama-4'],
+  'a-khoa': [],
+  'b-khoa': [],
+};
+const PROVIDERS = [
   { id: 'a-khoa', label: 'A Khoa', configured: false },
   { id: 'anthropic', label: 'Anthropic', configured: true },
   { id: 'b-khoa', label: 'B Khoa', configured: false },
   { id: 'openrouter', label: 'OpenRouter', configured: true },
 ];
 
-let hong = 0;
-function check(ten, dk) {
-  console.log((dk ? 'PASS ' : 'FAIL ') + ten);
-  if (!dk) hong++;
+// model-list.js runs as a browser script, so the sandbox doubles as `window`.
+const sandbox = {
+  t: (key) => ({ 'mpick.more': 'con {n}' })[key] || key,
+  fetch: (url) => {
+    const providerId = decodeURIComponent(/provider=([^&]+)/.exec(url)[1]);
+    const models = MODELS_BY_PROVIDER[providerId] || [];
+    return Promise.resolve({ json: () => Promise.resolve({ models }) });
+  },
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(pickerSource, sandbox);
+const modelList = sandbox.NaotaModelList;
+
+let failureCount = 0;
+function check(label, passed) {
+  console.log((passed ? 'PASS ' : 'FAIL ') + label);
+  if (!passed) failureCount++;
 }
-const nha = (html) =>
+
+// Pull the visible provider headings and model ids out of the rendered markup.
+const providerHeadings = (html) =>
   [...html.matchAll(/class="mb-prov[^"]*" data-prov="([^"]*)"><span>([^<]*)/g)].map((m) => m[2]);
-const model = (html) => [...html.matchAll(/data-model="([^"]*)"/g)].map((m) => m[1]);
+const modelIds = (html) => [...html.matchAll(/data-model="([^"]*)"/g)].map((m) => m[1]);
+const sameList = (actual, expected) => JSON.stringify(actual) === JSON.stringify(expected);
+const renderWith = (extra) => modelList.render({ providers: PROVIDERS, ...extra });
 
 (async () => {
-  // 1. Thứ tự: đã kết nối trước, giữ thứ tự gốc trong mỗi nhóm.
-  let o = { providers: PROVS, expanded: 'anthropic' };
-  let h = await ML.render(o);
+  // Rule 1: connected first, each group keeping its original order.
+  let html = await renderWith({ expanded: 'anthropic' });
   check(
-    'nhà đã kết nối đứng đầu, nhà khoá xuống dưới',
-    JSON.stringify(nha(h)) === JSON.stringify(['Anthropic', 'OpenRouter', 'A Khoa', 'B Khoa']),
+    'connected providers on top, locked ones below',
+    sameList(providerHeadings(html), ['Anthropic', 'OpenRouter', 'A Khoa', 'B Khoa']),
   );
-  check('nhà đang mở hiện model của nó', JSON.stringify(model(h)) === JSON.stringify(DS.anthropic));
-
-  // 2. Thu gọn: expanded rỗng thì không nhà nào sổ ra.
-  h = await ML.render({ providers: PROVS, expanded: '' });
-  check('expanded rỗng thì không hiện model nào', model(h).length === 0 && nha(h).length === 4);
-
-  // 3. Tìm trên mọi nhà. Lần đầu openrouter chưa tải: hiện "đang tải" và trả Promise trong o.cho.
-  o = { providers: PROVS, expanded: 'anthropic', filter: 'sonnet' };
-  h = await ML.render(o);
   check(
-    'tìm kiếm không chặn chờ nhà chưa tải (o.cho có Promise)',
-    o.cho.length === 1 && h.includes('mpick.loading'),
-  );
-  await Promise.all(o.cho);
-  o = { providers: PROVS, expanded: 'anthropic', filter: 'sonnet' };
-  h = await ML.render(o);
-  check(
-    "tìm 'sonnet' ra kết quả ở CẢ hai nhà",
-    JSON.stringify(model(h)) === JSON.stringify(['sonnet-5', 'anthropic/sonnet-5']) &&
-      o.cho.length === 0,
-  );
-  check('nhà không có kết quả thì không hiện đầu nhà', !nha(h).includes('A Khoa'));
-
-  h = await ML.render({ providers: PROVS, expanded: '', filter: 'openrouter' });
-  check(
-    'chữ tìm trùng tên nhà thì hiện cả danh sách nhà đó',
-    JSON.stringify(model(h)) === JSON.stringify(DS.openrouter),
+    'the open provider lists its models',
+    sameList(modelIds(html), MODELS_BY_PROVIDER.anthropic),
   );
 
-  h = await ML.render({ providers: PROVS, expanded: '', filter: 'b khoa' });
+  // Rule 2: nothing expanded means no provider is open.
+  html = await renderWith({ expanded: '' });
   check(
-    'tìm trúng tên nhà còn khoá thì hiện nhà đó kèm lối mở khoá',
-    nha(h).includes('B Khoa') && h.includes('data-goto="models"'),
+    'empty expanded shows no models at all',
+    modelIds(html).length === 0 && providerHeadings(html).length === 4,
   );
 
-  h = await ML.render({ providers: PROVS, expanded: '', filter: 'zzz' });
-  check('không trúng gì thì báo không thấy', h.includes('mpick.no_match'));
+  // Rule 3: search across providers. On the first pass openrouter is not loaded yet, so the
+  // list shows "loading" and hands back the pending Promise in options.cho instead of blocking.
+  let options = { providers: PROVIDERS, expanded: 'anthropic', filter: 'sonnet' };
+  html = await modelList.render(options);
+  check(
+    'search does not block on an unloaded provider (options.cho holds a Promise)',
+    options.cho.length === 1 && html.includes('mpick.loading'),
+  );
+  await Promise.all(options.cho);
+  options = { providers: PROVIDERS, expanded: 'anthropic', filter: 'sonnet' };
+  html = await modelList.render(options);
+  check(
+    "searching 'sonnet' finds hits under BOTH providers",
+    sameList(modelIds(html), ['sonnet-5', 'anthropic/sonnet-5']) && options.cho.length === 0,
+  );
+  check('a provider with no hits shows no heading', !providerHeadings(html).includes('A Khoa'));
 
-  // Danh sách dài hơn trần: báo còn bao nhiêu thay vì cắt lặng lẽ.
-  h = await ML.render({ providers: PROVS, expanded: 'anthropic', limit: 2 });
-  check('quá trần thì báo số model còn lại', model(h).length === 2 && h.includes('con 1'));
+  html = await renderWith({ expanded: '', filter: 'openrouter' });
+  check(
+    "a term matching a provider's name shows that provider's whole list",
+    sameList(modelIds(html), MODELS_BY_PROVIDER.openrouter),
+  );
 
-  if (hong) {
-    console.log('\nTHAT BAI ' + hong);
+  html = await renderWith({ expanded: '', filter: 'b khoa' });
+  check(
+    'matching a locked provider shows it along with the way to unlock it',
+    providerHeadings(html).includes('B Khoa') && html.includes('data-goto="models"'),
+  );
+
+  html = await renderWith({ expanded: '', filter: 'zzz' });
+  check('no match at all says nothing was found', html.includes('mpick.no_match'));
+
+  // A list longer than the cap says how many remain instead of cutting off silently.
+  html = await renderWith({ expanded: 'anthropic', limit: 2 });
+  check(
+    'over the cap it reports how many models are left',
+    modelIds(html).length === 2 && html.includes('con 1'),
+  );
+
+  if (failureCount) {
+    console.log('\nFAILED ' + failureCount);
     process.exit(1);
   }
-  console.log('\nOK - test_model_list_nha_ket_noi: tat ca pass');
+  console.log('\nOK - test_model_list_nha_ket_noi: everything holds');
 })();

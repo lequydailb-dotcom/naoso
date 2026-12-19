@@ -375,12 +375,12 @@ check(
 )
 check(
     'the paste box posts the pasted address and keeps the long explanation behind (i)',
-    'post("/connect/oauth/paste", { url: url })' in box
-    and 'window.NaotaInfo.pair(esc(tw("cs.cn_paste_why"))' in box,
+    "postJson('/connect/oauth/paste', { url })" in box
+    and "window.NaotaInfo.pair(esc(label('cs.cn_paste_why'))" in box,
 )
 for lang in ('vi', 'en'):
     d = json.load(open(os.path.join(ROOT, 'dashboard', 'i18n', lang + '.json'), encoding='utf-8'))
-    keys = set(re.findall(r'tw\("(cs\.cn_paste_\w+)"\)', box))
+    keys = set(re.findall(r"label\('(cs\.cn_paste_\w+)'\)", box))
     check(
         f'every paste box string exists in {lang}.json',
         keys and all(d.get(k) for k in keys),

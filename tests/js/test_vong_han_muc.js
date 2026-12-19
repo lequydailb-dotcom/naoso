@@ -58,7 +58,7 @@ check(
 );
 check(
   'the popover asks for plan names, the ring after each turn does not',
-  src.indexOf('"?goi=1"') !== -1 && /refresh\(true, true\)/.test(src),
+  src.indexOf("'?goi=1'") !== -1 && /refresh\(true, true\)/.test(src),
 );
 ['anthropic-api', 'openai', 'openrouter', 'gemini', 'groq', 'deepseek', 'ollama'].forEach((p) =>
   check(p + ' has no ring (no plan meter Naota can read)', L.brainOf(p, {}) === ''),
@@ -110,8 +110,8 @@ check(
 );
 check(
   'a new model makes the ring fetch again',
-  /var changed = [^;]*\(m \|\| ""\) !== model/.test(src) &&
-    src.indexOf('(!data || changed)) refresh(true)') !== -1,
+  /const changed = [^;]*\(nextModel \|\| ''\) !== state\.model/.test(src) &&
+    src.indexOf('(!state.data || changed)) refresh(true)') !== -1,
 );
 check(
   'an alias matches every version of its family',
@@ -138,13 +138,13 @@ check(
 );
 check(
   "another model's refusal falls back to the meters",
-  src.indexOf('own ? d.meter_max : d.max') !== -1,
+  src.indexOf('metersOnly ? meters.meter_max : meters.max') !== -1,
 );
 check(
   'each finished turn re-reads the meters',
   app.indexOf('window.NaotaPlanLimit.refresh()') !== -1,
 );
-check('numbers come from GET /plan-limits', src.indexOf('fetch("/plan-limits"') !== -1);
+check('numbers come from GET /plan-limits', src.indexOf("fetch('/plan-limits'") !== -1);
 check(
   'CSS colours the ring green, amber, red',
   ['[data-muc="ok"]', '[data-muc="warn"]', '[data-muc="bad"]'].every(

@@ -1,164 +1,173 @@
-/* Tab / Shift+Tab indentation in the .md editor, and typing "- " / "1. " to make a real list.
+/* Tab / Shift+Tab indenting in the .md editor, and typing "- " / "1. " to start a real list.
 
        node tests/js/test_tab_list_indent.js
 
-   Requested: Tab indents a line; typing a bullet, task or number and
-   pressing Enter gives the next marker by itself (the Enter part is locked in
-   test_enter_list_continuation.js).
+   The ask: Tab indents a line, and after typing a bullet, task or number, Enter supplies the next
+   marker on its own (the Enter side is pinned in test_enter_list_continuation.js).
 
-   The DOM behavior was measured in real Edge (Chromium) through DevTools with real keys: 26 checks
-   covering Enter continuing task/bullet/number, leaving an empty task, Tab/Shift+Tab nesting
+   The DOM behaviour was measured in a real Edge (Chromium) through DevTools with real key presses:
+   26 cases covering Enter on tasks/bullets/numbers, leaving an empty task, Tab/Shift+Tab nesting
    sub-items, typing "- " / "3. " into a list, and the Edit -> markdown round trip through Turndown
-   + GFM. CI only has node, so this test locks the pure logic plus the spots that tend to drift in
-   the source.
+   + GFM. CI has only node, so this test pins the pure logic plus the source spots that tend to drift.
 
-   Places that break SILENTLY:
-     1. A sub-item must sit INSIDE its parent li. Chromium's execCommand("indent") puts the sub
-        <ul> next to the <li>, which Turndown does not read as indentation: after saving the
-        sub-item falls back a level.
-     2. Tab in raw source must indent 4 spaces, the pattern Turndown writes sub-items with. Off
-        pattern, switching between Edit and Source makes the nesting jump around.
-     3. Typing "- " in the render pane without turning it into a list makes Turndown save
-        "\- text", and Enter cannot continue anything (a bug seen in a daily log). */
+   Spots that break WITHOUT a visible error:
+     1. A sub-item has to live INSIDE its parent li. Chromium's execCommand("indent") places the sub
+        <ul> beside the <li>, which Turndown does not read as nesting, so after saving the sub-item
+        drops back a level.
+     2. Tab in the raw source must indent by 4 spaces, the width Turndown writes sub-items with. Any
+        other width makes the nesting jump when flipping between Edit and Source.
+     3. Typing "- " in the render pane without turning it into a list saves "\- text" through
+        Turndown, and Enter has nothing to continue (a bug noted in a daily log). */
 const fs = require('fs');
 const path = require('path');
-const EC = require('../../dashboard/editor-cmds.js');
-const SRC = fs.readFileSync(path.join(__dirname, '../../dashboard/editor-cmds.js'), 'utf8');
+const editorCmds = require('../../dashboard/editor-cmds.js');
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
+const editorSource = fs.readFileSync(
+  path.join(__dirname, '../../dashboard/editor-cmds.js'),
+  'utf8',
+);
+const { indentLines, continueList, typedListMarker } = editorCmds;
 
-// Apply the edit to the string; "[" "]" mark the selection, "|" is the caret with no selection.
-function apply(value, s, e, outdent) {
-  const ed = EC.indentLines(value, s, e, outdent);
-  if (!ed) return null;
-  const v = value.slice(0, ed.s) + ed.text + value.slice(ed.e);
-  if (ed.selS === ed.selE) return v.slice(0, ed.selS) + '|' + v.slice(ed.selS);
-  return v.slice(0, ed.selS) + '[' + v.slice(ed.selS, ed.selE) + ']' + v.slice(ed.selE);
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-// ============================================================
-// 1. Tab in raw source
-// ============================================================
+// Run indentLines and show the outcome as text: "[" and "]" wrap the selection, "|" marks a bare caret.
+function pressTab(text, start, end, outdent) {
+  const edit = indentLines(text, start, end, outdent);
+  if (!edit) return null;
+  const result = text.slice(0, edit.s) + edit.text + text.slice(edit.e);
+  const { selS, selE } = edit;
+  if (selS === selE) return result.slice(0, selS) + '|' + result.slice(selS);
+  return result.slice(0, selS) + '[' + result.slice(selS, selE) + ']' + result.slice(selE);
+}
+const tab = (text, start, end) => pressTab(text, start, end, false);
+const shiftTab = (text, start, end) => pressTab(text, start, end, true);
+
+// ---------- 1. Tab in the raw source ----------
 check(
-  'Tab on a bullet line -> the whole line indents 4 spaces, the caret follows',
-  apply('- a\n- b', 7, 7, false) === '- a\n    - b|',
+  'Tab on a bullet -> the whole line moves in 4 spaces and the caret follows',
+  tab('- a\n- b', 7, 7) === '- a\n    - b|',
 );
+check('Tab on a task -> the whole line moves in', tab('- [ ] viec', 10, 10) === '    - [ ] viec|');
 check(
-  'Tab on a task line -> the whole line indents',
-  apply('- [ ] viec', 10, 10, false) === '    - [ ] viec|',
+  'Tab on a numbered line -> the whole line moves in',
+  tab('1. a\n2. b', 9, 9) === '1. a\n    2. b|',
 );
+check('Shift+Tab -> 4 spaces out', shiftTab('    - b', 7, 7) === '- b|');
+check('Shift+Tab removes no more than 4 spaces', shiftTab('        - b', 11, 11) === '    - b|');
+check('Shift+Tab also removes a real tab character', shiftTab('\t- b', 4, 4) === '- b|');
+check('Shift+Tab on a line with no indent is a no-op', indentLines('- b', 3, 3, true) === null);
 check(
-  'Tab on a numbered line -> the whole line indents',
-  apply('1. a\n2. b', 9, 9, false) === '1. a\n    2. b|',
-);
-check('Shift+Tab -> outdent 4 spaces', apply('    - b', 7, 7, true) === '- b|');
-check('Shift+Tab outdents at most 4 spaces', apply('        - b', 11, 11, true) === '    - b|');
-check('Shift+Tab outdents a real tab character', apply('\t- b', 4, 4, true) === '- b|');
-check('Shift+Tab on an unindented line does nothing', EC.indentLines('- b', 3, 3, true) === null);
-check(
-  'CANARY: Shift+Tab does not pull the caret onto the line above',
-  apply('- a\n  - b', 6, 6, true) === '- a\n|- b',
+  'CANARY: Shift+Tab does not drag the caret up a line',
+  shiftTab('- a\n  - b', 6, 6) === '- a\n|- b',
 );
 
-check(
-  'Tab on a plain text line -> 4 spaces at the caret',
-  apply('abc', 1, 1, false) === 'a    |bc',
-);
-check('Tab on an empty line -> 4 spaces', apply('', 0, 0, false) === '    |');
+check('Tab inside plain text -> 4 spaces at the caret', tab('abc', 1, 1) === 'a    |bc');
+check('Tab on an empty line -> 4 spaces', tab('', 0, 0) === '    |');
 
 check(
-  'several lines selected -> all indent, the selection is kept',
-  apply('- a\n- b\nc', 0, 7, false) === '[    - a\n    - b]\nc',
+  'a multi-line selection -> every line moves in and the selection stays',
+  tab('- a\n- b\nc', 0, 7) === '[    - a\n    - b]\nc',
 );
 check(
-  'several lines selected -> Shift+Tab outdents all',
-  apply('    - a\n    - b', 0, 15, true) === '[- a\n- b]',
+  'a multi-line selection -> Shift+Tab moves every line out',
+  shiftTab('    - a\n    - b', 0, 15) === '[- a\n- b]',
 );
 check(
-  'CANARY: a selection ending at the next line start does NOT indent that line',
-  apply('- a\n- b\n- c', 0, 4, false) === '[    - a\n]- b\n- c',
+  'CANARY: a selection ending at the start of the next line leaves that line alone',
+  tab('- a\n- b\n- c', 0, 4) === '[    - a\n]- b\n- c',
 );
 check(
-  'meaningless positions return null',
-  EC.indentLines('abc', 5, 5, false) === null &&
-    EC.indentLines('abc', 2, 1, false) === null &&
-    EC.indentLines('abc', null, null, false) === null,
+  'nonsense positions give null',
+  indentLines('abc', 5, 5, false) === null &&
+    indentLines('abc', 2, 1, false) === null &&
+    indentLines('abc', null, null, false) === null,
 );
 
-// A freshly indented item must read back as a sub-item, so the next Enter continues at that level
-const after = '- a\n    - b';
-const ed = EC.continueList(after, after.length);
+// A line just indented must read back as a sub-item, so the next Enter stays at that level.
+const indented = '- a\n    - b';
+const enterEdit = continueList(indented, indented.length);
 check(
-  'Enter after Tab continues a sub-item at the same level',
-  ed && after.slice(0, ed.s) + ed.text === '- a\n    - b\n    - ',
+  'Enter after Tab carries the sub-item on at the same level',
+  enterEdit && indented.slice(0, enterEdit.s) + enterEdit.text === '- a\n    - b\n    - ',
 );
 
-// ============================================================
-// 2. Typing a marker at the start of a paragraph in the render pane
-// ============================================================
-const G = EC.typedListMarker;
-check("'- ' -> bullet", G('- ').kind === 'ul');
-check("'* ' and '+ ' -> bullet", G('* ').kind === 'ul' && G('+ ').kind === 'ul');
-check("'1. ' -> numbered list from 1", G('1. ').kind === 'ol' && G('1. ').start === 1);
-check("'3) ' -> numbered list from 3", G('3) ').start === 3);
+// ---------- 2. typing a marker at the start of a paragraph in the render pane ----------
+check("'- ' -> bullet", typedListMarker('- ').kind === 'ul');
 check(
-  "contenteditable's nbsp still matches",
-  G('-\u00a0').kind === 'ul' && G('2.\u00a0').start === 2,
+  "'* ' and '+ ' -> bullet",
+  typedListMarker('* ').kind === 'ul' && typedListMarker('+ ').kind === 'ul',
 );
-check('CANARY: text being typed is not changed', G('- viec') === null && G('ab- ') === null);
-check("CANARY: '-' without a space is not changed yet", G('-') === null && G('1.') === null);
-check('plain text is not a marker', G('') === null && G('x ') === null && G('1 ') === null);
+const numberedFromOne = typedListMarker('1. ');
+check(
+  "'1. ' -> numbered list from 1",
+  numberedFromOne.kind === 'ol' && numberedFromOne.start === 1,
+);
+check("'3) ' -> numbered list from 3", typedListMarker('3) ').start === 3);
+check(
+  'the nbsp contenteditable inserts still matches',
+  typedListMarker('-\u00a0').kind === 'ul' && typedListMarker('2.\u00a0').start === 2,
+);
+check(
+  'CANARY: text already being typed is left alone',
+  typedListMarker('- viec') === null && typedListMarker('ab- ') === null,
+);
+check(
+  "CANARY: '-' with no space yet is left alone",
+  typedListMarker('-') === null && typedListMarker('1.') === null,
+);
+check(
+  'plain text is not a marker',
+  ['', 'x ', '1 '].every((typed) => typedListMarker(typed) === null),
+);
 
-// ============================================================
-// 3. The DOM part (reading the source)
-// ============================================================
-const iT = SRC.indexOf('Enter continues list / task lines');
-const H = SRC.slice(iT);
-check('there is a Tab listener', /ev\.key !== 'Tab'/.test(H));
+// ---------- 3. the DOM part (read from the source) ----------
+const keyHandlers = editorSource.slice(editorSource.indexOf('Enter continues list / task lines'));
+check('a Tab handler exists', /ev\.key !== 'Tab'/.test(keyHandlers));
 check(
-  'CANARY: Ctrl+Tab / Alt+Tab still belong to the browser and the OS',
-  /if \(ev\.ctrlKey \|\| ev\.metaKey \|\| ev\.altKey \|\| yieldKey\(ev\)\) return;/.test(H),
+  'CANARY: Ctrl+Tab / Alt+Tab are left to the browser and the OS',
+  /if \(ev\.ctrlKey \|\| ev\.metaKey \|\| ev\.altKey \|\| yieldKey\(ev\)\) return;/.test(keyHandlers),
 );
 check(
-  'Tab yields to the Vietnamese IME and to an open menu',
-  /function yieldKey\(ev\)/.test(H) &&
-    /ev\.isComposing \|\| ev\.keyCode === 229/.test(H) &&
-    /popup \|\| document\.querySelector\('\.ts-pop'\)/.test(H),
+  'Tab gives way to the Vietnamese IME and to an open menu',
+  /function yieldKey\(ev\)/.test(keyHandlers) &&
+    /ev\.isComposing \|\| ev\.keyCode === 229/.test(keyHandlers) &&
+    /popup \|\| document\.querySelector\('\.ts-pop'\)/.test(keyHandlers),
 );
 check(
-  'CANARY: a sub-item goes INSIDE its parent li, execCommand indent is not used',
-  /nestedListIn\(prevItem, parentList\.tagName\)\.appendChild\(listItem\)/.test(H) &&
-    /owner\.appendChild\(nested\)/.test(H) &&
-    !/execCommand\(["']indent["']\)/.test(SRC) &&
-    !/execCommand\(["']outdent["']\)/.test(SRC),
+  'CANARY: a sub-item is placed INSIDE its parent li, execCommand indent is not used',
+  /nestedListIn\(prevItem, parentList\.tagName\)\.appendChild\(listItem\)/.test(keyHandlers) &&
+    /owner\.appendChild\(nested\)/.test(keyHandlers) &&
+    !/execCommand\(["']indent["']\)/.test(editorSource) &&
+    !/execCommand\(["']outdent["']\)/.test(editorSource),
 );
 check(
-  'Shift+Tab takes the items after it down as children, keeping the order',
-  /var adopted = nestedListIn\(listItem, parentList\.tagName\);\s*while \(listItem\.nextSibling\) adopted\.appendChild\(listItem\.nextSibling\)/.test(H),
+  'Shift+Tab adopts the following items as children, in order',
+  /var adopted = nestedListIn\(listItem, parentList\.tagName\);\s*while \(listItem\.nextSibling\) adopted\.appendChild\(listItem\.nextSibling\)/.test(
+    keyHandlers,
+  ),
 );
 check(
-  'hand-made DOM changes fire input to mark the note edited',
-  /function markEdited\(richPane\)/.test(H) && /markEdited\(editCtx\.wys\)/.test(H),
+  'hand-made DOM edits fire input so the note counts as edited',
+  /function markEdited\(richPane\)/.test(keyHandlers) &&
+    /markEdited\(editCtx\.wys\)/.test(keyHandlers),
 );
 check(
-  'typed markers only count in plain paragraphs, not in li/code/quotes',
-  /elem\.closest\('li,pre,code,blockquote'\)/.test(H),
+  'typed markers count only in plain paragraphs, not inside li/code/quotes',
+  /elem\.closest\('li,pre,code,blockquote'\)/.test(keyHandlers),
 );
 check(
-  'a numbered list typed from a number other than 1 keeps its start',
-  /setAttribute\('start'/.test(H),
+  'a numbered list typed from a number other than 1 keeps that start',
+  /setAttribute\('start'/.test(keyHandlers),
 );
-check('INDENT is 4 spaces', /var INDENT = ' {4}';/.test(SRC));
-// Render pane, Tab outside a list: nothing is inserted (non-breaking spaces would end up in the
-// saved markdown), but the key is still swallowed so focus stays in the editor.
-const tabHandler = H.slice(
-  H.indexOf("ev.key !== 'Tab'"),
-  H.indexOf('},\n\t\t\ttrue,\n\t\t);', H.indexOf("ev.key !== 'Tab'")),
-);
+check('INDENT is 4 spaces', /var INDENT = ' {4}';/.test(editorSource));
+// Render pane, Tab outside a list: nothing is inserted (non-breaking spaces would leak into the saved
+// markdown), yet the key is still swallowed so focus stays in the editor.
+const tabStart = keyHandlers.indexOf("ev.key !== 'Tab'");
+const tabHandler = keyHandlers.slice(tabStart, keyHandlers.indexOf('},\n\t\t\ttrue,\n\t\t);', tabStart));
 check(
   'CANARY: Tab outside a list inserts no non-breaking spaces',
   tabHandler.length > 0 &&
@@ -169,7 +178,7 @@ check(
   'Tab outside a list still keeps focus in the editor',
   /if \(ev\.shiftKey\) return;[\s\S]*ev\.preventDefault\(\);\s*$/.test(tabHandler),
 );
-check('does NOT use the em dash character', !SRC.includes('\u2014'));
+check('the em dash character is NOT used', !editorSource.includes('\u2014'));
 
-console.log(fails.length ? '\nFAIL: ' + fails.length : '\nAll green');
-process.exit(fails.length ? 1 : 0);
+console.log(failed.length ? '\nFAIL: ' + failed.length : '\nAll green');
+process.exit(failed.length ? 1 : 0);

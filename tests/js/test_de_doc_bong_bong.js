@@ -1,117 +1,134 @@
-/* Bong bóng Naota phải ĐỌC ĐƯỢC, không phải chỗ nhét chữ.
+/* A Naota chat bubble has to be easy to read, not a place to cram text.
 
        node tests/js/test_de_doc_bong_bong.js
 
-   Lỗi đã gặp với một câu trả lời dài: "muốn cải thiện lại cách hiển thị của
-   Naota cho dễ đọc, xuống cách dòng nhiều hơn chứ đọc khó quá".
+   Reported on a long answer: the user wanted Naota's replies laid out more readably, with
+   more line breaks, because they were hard to read.
 
-   Ba thứ cộng lại làm nên bức tường chữ đó, và sửa thiếu một thứ thì vẫn khó đọc:
-     1. giãn dòng chật cho một khối văn xuôi dài;
-     2. hai ĐOẠN cách nhau gần bằng hai DÒNG trong cùng đoạn, nên mắt không tách được đoạn;
-     3. không giới hạn ĐỘ DÀI DÒNG - trên màn rộng một dòng chạy quá 100 ký tự, đọc hết dòng
-        phải dò lại mới tìm ra đầu dòng kế tiếp. Đây là thứ người ta cảm thấy là "mỏi" chứ ít
-        khi gọi tên ra được, nên nó cũng là thứ dễ bị chỉnh về như cũ nhất.
+   Three things together built that wall of text, and fixing only some of them still leaves
+   it tiring:
+     1. tight line spacing for a long block of prose;
+     2. the gap between two PARAGRAPHS was about the same as between two LINES of one
+        paragraph, so the eye could not tell where a paragraph ends;
+     3. no cap on LINE LENGTH. On a wide screen a line ran past 100 characters, and at the end
+        of each one the eye had to hunt for the start of the next. People feel this as
+        fatigue without naming it, which makes it the easiest thing to undo by accident.
 
-   Test này khoá các con số đó theo QUAN HỆ chứ không theo giá trị tuyệt đối: đổi cỡ chữ hay
-   tinh chỉnh vài pixel vẫn xanh, chỉ đỏ khi tương quan hỏng (đoạn dính vào nhau, dòng dài
-   trở lại, hoặc giãn dòng tụt về mức chật). */
+   The checks pin these values by how they RELATE, not by exact numbers: a new font size or a
+   few pixels of tuning stays green. It only goes red when the relationship breaks
+   (paragraphs run together, long lines return, line spacing drops back to tight). */
 const fs = require('fs');
 const path = require('path');
 
-const CSS = fs.readFileSync(path.join(__dirname, '../../dashboard/style.css'), 'utf8');
+const styleCss = fs.readFileSync(path.join(__dirname, '../../dashboard/style.css'), 'utf8');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failedNames = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedNames.push(label);
 }
 
-// Lấy thân MỘT rule theo đúng selector (không dính rule ".x .y" hay ".x:hover")
-function than(sel) {
-  const re = new RegExp(
-    '(^|\\})\\s*' + sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\{([^}]*)\\}',
-    'm',
-  );
-  const m = CSS.match(re);
-  return m ? m[2] : '';
-}
-function so(sel, prop) {
-  const m = than(sel).match(new RegExp(prop + '\\s*:\\s*([\\d.]+)'));
-  return m ? parseFloat(m[1]) : NaN;
+const escapeForRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Body of the rule whose selector is exactly `selector`. Anchoring on a preceding `}` or line
+// start keeps ".x .y" and ".x:hover" rules from matching.
+function ruleBody(selector) {
+  const pattern = new RegExp('(^|\\})\\s*' + escapeForRegex(selector) + '\\s*\\{([^}]*)\\}', 'm');
+  const found = styleCss.match(pattern);
+  return found ? found[2] : '';
 }
 
-// ---- 1. Giãn dòng: văn xuôi tiếng Việt có dấu chồng nên cần rộng hơn mức mặc định ----
-const lh = so('.msg-naota .bubble', 'line-height');
-check('bong bóng Naota có đặt giãn dòng', !isNaN(lh));
-check('giãn dòng đủ thoáng cho văn xuôi dài (>= 1.7)', lh >= 1.7);
+// First numeric value of `property` inside that rule, or NaN when it is not set.
+function numericValue(selector, property) {
+  const found = ruleBody(selector).match(new RegExp(property + '\\s*:\\s*([\\d.]+)'));
+  return found ? parseFloat(found[1]) : NaN;
+}
 
-// ---- 2. Đoạn phải tách khỏi đoạn ----
-const co = so('.msg-naota .bubble', 'font-size');
-const mp = so('.msg-naota .bubble p', 'margin');
-check('có đặt khoảng cách giữa hai đoạn', !isNaN(mp));
-// Khoảng trắng giữa hai đoạn (margin, đã gộp) phải LỚN HƠN khoảng trắng giữa hai dòng trong
-// cùng đoạn (phần leading = (line-height - 1) * cỡ chữ). Không hơn thì cả khối dính làm một.
-const leading = (lh - 1) * co;
-check('khoảng cách ĐOẠN lớn hơn khoảng cách DÒNG trong đoạn (mắt tách được đoạn)', mp > leading);
+const BUBBLE = '.msg-naota .bubble';
+
+// 1. Line spacing. Vietnamese stacks diacritics, so prose needs more room than the default.
+const lineHeight = numericValue(BUBBLE, 'line-height');
+check('bong bóng Naota có khai báo line-height', !isNaN(lineHeight));
+check('line-height đủ thoáng cho văn dài (từ 1.7 trở lên)', lineHeight >= 1.7);
+
+// 2. Paragraphs must stand apart.
+const fontSize = numericValue(BUBBLE, 'font-size');
+const paragraphMargin = numericValue(BUBBLE + ' p', 'margin');
+check('có khai báo khoảng cách giữa các đoạn', !isNaN(paragraphMargin));
+// The (collapsed) margin between paragraphs has to exceed the white space between two lines
+// of one paragraph, i.e. the leading (line-height - 1) * font size. Otherwise it is one block.
+const lineLeading = (lineHeight - 1) * fontSize;
 check(
-  'đoạn đầu/cuối không đội thêm lề thừa trong bong bóng',
-  /margin-top:\s*0/.test(than('.msg-naota .bubble p:first-child')) &&
-    /margin-bottom:\s*0/.test(than('.msg-naota .bubble p:last-child')),
+  'khoảng cách giữa đoạn lớn hơn khoảng cách giữa dòng, mắt tách được đoạn',
+  paragraphMargin > lineLeading,
+);
+check(
+  'đoạn đầu và đoạn cuối không có lề thừa trong bong bóng',
+  /margin-top:\s*0/.test(ruleBody('.msg-naota .bubble p:first-child')) &&
+    /margin-bottom:\s*0/.test(ruleBody('.msg-naota .bubble p:last-child')),
 );
 
-// ---- 3. Trần độ dài dòng ----
-const bub = than('.msg-naota .bubble');
-const mw = bub.match(/max-width:\s*(\d+)ch/);
-check("bong bóng có trần độ dài dòng tính bằng 'ch' (đo theo CHỮ, không theo pixel)", !!mw);
-if (mw) {
-  const ch = parseInt(mw[1], 10);
-  // Answers should use the empty space on the right, so the cap went 72ch -> 100ch.
-  // 100ch is about 120 letters of Vietnamese prose, where reading starts to tire.
-  check('trần nằm trong khoảng đọc được (60-100 ch)', ch >= 60 && ch <= 100);
+// 3. Cap on line length.
+const lineCap = ruleBody(BUBBLE).match(/max-width:\s*(\d+)ch/);
+check("bong bóng giới hạn độ dài dòng bằng đơn vị 'ch' (theo chữ, không theo pixel)", !!lineCap);
+if (lineCap) {
+  const capInCh = parseInt(lineCap[1], 10);
+  // Replies should use the empty space on the right, so the cap was raised from 72ch to
+  // 100ch. 100ch is roughly 120 letters of Vietnamese prose, where reading starts to tire.
+  check('giới hạn nằm trong vùng dễ đọc (60 tới 100 ch)', capInCh >= 60 && capInCh <= 100);
 }
-// Trần đặt trên BONG BÓNG chứ không trên từng đoạn: chặn từng đoạn thì nền bong bóng vẫn rộng
-// nguyên, chừa một mảng trống bên phải trông như lỗi hiển thị.
+// The cap sits on the BUBBLE, not on each paragraph: capping paragraphs would leave the bubble
+// background at full width with an empty strip on the right that looks like a layout bug.
 check(
-  'khối mã vẫn cuộn ngang được nên trần không bóp mã',
-  /\.code-block[^{]*\{[^}]*overflow-x:\s*auto/.test(CSS) ||
-    /overflow-x:\s*auto[^}]*white-space:\s*pre/.test(CSS),
+  'khối mã vẫn cuộn ngang nên giới hạn không ép mã',
+  /\.code-block[^{]*\{[^}]*overflow-x:\s*auto/.test(styleCss) ||
+    /overflow-x:\s*auto[^}]*white-space:\s*pre/.test(styleCss),
 );
 
-// ---- 4. Danh sách và trích dẫn cũng phải thở ----
-const mli = so('.msg-naota .bubble li', 'margin');
-check('mục danh sách có giãn cách', !isNaN(mli) && mli >= 4);
-const mul = so('.msg-naota .bubble ul', 'margin');
-check('danh sách tách khỏi đoạn văn quanh nó', !isNaN(mul) && mul >= 8);
-// Danh sách LỒNG thì siết lại - nó thuộc về mục cha, giãn bằng đoạn văn là gãy mạch đọc.
-// Rule này khai theo NHÓM selector (ul ul, ul ol, ol ol, ol ul) nên phải bắt cả cụm.
-const nest = (CSS.match(/\.msg-naota \.bubble ul ul,[\s\S]*?\{([^}]*)\}/) || [])[1] || '';
-const mnest = parseFloat((nest.match(/margin:\s*([\d.]+)/) || [])[1]);
-check('danh sách lồng nhau siết hơn danh sách ngoài', !isNaN(mnest) && mnest < mul);
-const mbq = so('.msg-naota .bubble blockquote', 'margin');
-check('trích dẫn tách khỏi văn quanh nó', !isNaN(mbq) && mbq >= mp);
+// 4. Lists and quotes need room too.
+const listItemMargin = numericValue(BUBBLE + ' li', 'margin');
+check('các mục danh sách có khoảng cách', !isNaN(listItemMargin) && listItemMargin >= 4);
+const listMargin = numericValue(BUBBLE + ' ul', 'margin');
+check('danh sách tách khỏi đoạn văn xung quanh', !isNaN(listMargin) && listMargin >= 8);
+// A NESTED list belongs to its parent item, so it is tighter; spacing it like a paragraph
+// breaks the reading flow. The rule is declared for a selector group (ul ul, ul ol, ol ol,
+// ol ul), so the whole group has to be matched.
+const nestedListRule =
+  (styleCss.match(/\.msg-naota \.bubble ul ul,[\s\S]*?\{([^}]*)\}/) || [])[1] || '';
+const nestedListMargin = parseFloat((nestedListRule.match(/margin:\s*([\d.]+)/) || [])[1]);
+check(
+  'danh sách lồng sát hơn danh sách ngoài',
+  !isNaN(nestedListMargin) && nestedListMargin < listMargin,
+);
+const quoteMargin = numericValue(BUBBLE + ' blockquote', 'margin');
+check(
+  'trích dẫn tách khỏi phần văn quanh nó',
+  !isNaN(quoteMargin) && quoteMargin >= paragraphMargin,
+);
 
-// ---- 5. Tiêu đề: cách phần TRÊN nhiều hơn phần DƯỚI (tiêu đề thuộc về đoạn ngay sau nó) ----
-const h =
-  than(
+// 5. Headings: more space ABOVE than BELOW, since a heading belongs to the paragraph after it.
+const headingRule =
+  ruleBody(
     '.msg-naota .bubble h1, .msg-naota .bubble h2,\n.msg-naota .bubble h4, .msg-naota .bubble h5, .msg-naota .bubble h6',
   ) ||
-  (CSS.match(/\.msg-naota \.bubble h1,[\s\S]*?\{([^}]*)\}/) || [])[1] ||
+  (styleCss.match(/\.msg-naota \.bubble h1,[\s\S]*?\{([^}]*)\}/) || [])[1] ||
   '';
-const hm = h.match(/margin:\s*(\d+)px\s+0\s+(\d+)px/);
-check('tiêu đề có lề trên/dưới riêng', !!hm);
-if (hm) {
+const headingMargins = headingRule.match(/margin:\s*(\d+)px\s+0\s+(\d+)px/);
+check('tiêu đề có lề trên và lề dưới riêng', !!headingMargins);
+if (headingMargins) {
+  const [, marginAbove, marginBelow] = headingMargins;
   check(
-    'tiêu đề dính đoạn phía SAU nó hơn đoạn phía trước',
-    parseInt(hm[1], 10) > parseInt(hm[2], 10),
+    'tiêu đề gần đoạn phía sau hơn đoạn phía trước',
+    parseInt(marginAbove, 10) > parseInt(marginBelow, 10),
   );
 }
 check(
-  'tiêu đề đứng đầu bong bóng không đội lề trên',
-  /h1:first-child|h3:first-child/.test(CSS) && /margin-top:\s*0/.test(CSS),
+  'tiêu đề nằm đầu bong bóng thì không có lề trên',
+  /h1:first-child|h3:first-child/.test(styleCss) && /margin-top:\s*0/.test(styleCss),
 );
 
-if (fails.length) {
-  console.log('\nFAIL - test_de_doc_bong_bong: ' + fails.length + ' lỗi');
+if (failedNames.length) {
+  console.log('\nFAIL - test_de_doc_bong_bong: ' + failedNames.length + ' lỗi');
   process.exit(1);
 }
-console.log('\nOK - test_de_doc_bong_bong: tất cả pass');
+console.log('\nOK - test_de_doc_bong_bong: mọi mục đều qua');

@@ -1,178 +1,189 @@
-/* Ô chọn model của Agent (Studio) phải đầy đủ như trình chọn model chính.
+/* The Agent model field (Studio) must be as complete as the main model picker.
 
        node tests/js/test_studio_chon_model_agent.js
 
-   Yêu cầu: trước đó ô này gõ cứng đúng hai nhà (Claude + ChatGPT).
-   Sửa cho đúng gồm ba phần, thiếu phần nào cũng thành lỗi âm thầm:
+   The ask: this field used to hard-code exactly two providers (Claude + ChatGPT).
+   Getting it right takes three parts, and missing any one is a silent bug:
 
-     1. Lấy danh sách từ CÙNG nguồn với trình chọn model chính (/settings -> model.providers),
-        để kết nối thêm nhà ở trang Models là ô này có ngay - không phải nhớ sửa hai chỗ.
-     2. Lọc theo cờ `agent_ok` server trả về: server chỉ dựng nổi engine agent cho một số
-        nhà, bày thêm là hứa suông (agent sẽ lặng lẽ chạy Claude).
-     3. Giá trị phải mang theo TÊN NHÀ, không chỉ tên model: cùng một tên model có ở hai nhà
-        (gemini-2.5-pro ở Gemini CLI lẫn Gemini API), lưu mỗi tên là server phải đoán.
+     1. Take the list from the SAME source as the main picker (/settings -> model.providers), so a
+        provider connected on the Models page shows up here too, with no second place to edit.
+     2. Filter on the `agent_ok` flag the server sends: the server can build an agent engine for only
+        some providers, and offering more is an empty promise (the agent would quietly run Claude).
+     3. The value must carry the PROVIDER, not only the model name: the same model name exists at two
+        providers (gemini-2.5-pro under Gemini CLI and Gemini API), and storing the name alone forces
+        the server to guess.
 
-   Bổ sung: "phần lựa chọn về ui đang khác với chọn model nền
-   thực sự, như việc không có tìm kiếm, không khoá những model không chọn được".
-     4. Không còn <select> thuần: dùng CHUNG thân bảng chọn với thanh model dưới khung chat
-        (window.NaotaModelList trong model-list.js), nên có ô tìm và có nhà bị khoá.
-     5. Nhà CHƯA cắm key không bị lọc mất nữa - nó hiện ra kèm ổ khoá, model-list.js lo phần
-        vẽ. Lọc `configured` như bản cũ là giấu mất lựa chọn người dùng cần biết. */
+   A follow-up: the field's UI differed from the real model picker, with no search and no locking of
+   models that cannot be chosen.
+     4. No more bare <select>: it uses the SAME picker body as the model bar under the chat box
+        (window.NaotaModelList in model-list.js), so it has search and locked providers.
+     5. Providers WITHOUT a key are no longer filtered out; they show with a lock, drawn by
+        model-list.js. Filtering on `configured` like the old version hid choices the user needs to see. */
 const fs = require('fs');
 const path = require('path');
+const { napTruoc } = require('./_thu_tu_nap.js');
 
-const ROOT = path.join(__dirname, '..', '..');
-const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'studio.js'), 'utf8');
-const LIST = fs.readFileSync(path.join(ROOT, 'dashboard', 'model-list.js'), 'utf8');
-const HTML = fs.readFileSync(path.join(ROOT, 'dashboard', 'index.html'), 'utf8');
+const repoRoot = path.join(__dirname, '..', '..');
+const readDashboard = (name) => fs.readFileSync(path.join(repoRoot, 'dashboard', name), 'utf8');
+const studioJs = readDashboard('studio.js');
+const modelListJs = readDashboard('model-list.js');
+const indexHtml = readDashboard('index.html');
 
-let fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const failed = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
 }
 
-// Bóc đúng phần trình sửa trợ lý (chọn model, dựng form, editAgent) để không bắt nhầm chỗ khác.
-const i = SRC.indexOf('// ---------- Assistant model choice ----------');
-const j = SRC.indexOf('// ---------- Skill picker inside the assistant form', i);
-const FN = SRC.slice(i, j > i ? j : undefined);
-const EDIT = FN.slice(FN.indexOf('async function editAgent('));
-check('tìm thấy editAgent', i !== -1 && EDIT.length > 0 && FN.length > EDIT.length);
-// Bỏ dòng chú thích: canary phải soi MÃ CHẠY, không phải câu giải thích vì sao bỏ nó đi.
-const CHAY = FN.split('\n')
-  .filter((l) => !l.trim().startsWith('//'))
+// Cut out exactly the assistant editor (model choice, form building, editAgent), so nothing elsewhere
+// in the file is matched by accident.
+const editStart = studioJs.indexOf('// ---------- Assistant model choice ----------');
+const editEnd = studioJs.indexOf('// ---------- Skill picker inside the assistant form', editStart);
+const editAgent = studioJs.slice(editStart, editEnd > editStart ? editEnd : undefined);
+const editAgentFn = editAgent.slice(editAgent.indexOf('async function editAgent('));
+check(
+  'editAgent found',
+  editStart !== -1 && editAgentFn.length > 0 && editAgent.length > editAgentFn.length,
+);
+// Drop comment lines: canaries must look at RUNNING code, not at a note explaining why it was removed.
+const editAgentCode = editAgent
+  .split('\n')
+  .filter((line) => !line.trim().startsWith('//'))
   .join('\n');
 
-// Hai lượt mạng nền của form (danh sách skill + /settings) nằm trong duLieuForm(): nó giữ
-// kết quả một lát vì trang Cộng sự dựng lại form này mỗi lần bấm sang một trợ lý khác.
-const k = SRC.indexOf('async function loadFormSources(');
-const FORM = SRC.slice(k, SRC.indexOf('\n\tfunction forgetFormCache', k));
-
-// ---- 1. Nguồn danh sách ----
-check(
-  'editAgent lấy dữ liệu form qua loadFormSources()',
-  k !== -1 && /Promise\.all\(\[loadFormSources\(\)/.test(EDIT),
-);
-check(
-  'đọc /settings (cùng nguồn với trình chọn model chính)',
-  FORM.indexOf("requestJson('/settings')") !== -1,
-);
-check(
-  'đọc /skills của đúng brain đang chọn',
-  /requestJson\(`\/skills\?brain=\$\{encodeURIComponent\(brain\)\}`\)/.test(FORM) &&
-    /const brain = currentBrain\(\);/.test(FORM),
-);
-check(
-  'bộ nhớ tạm khoá theo brain và có hạn dùng',
-  /formCache\.brain === brain/.test(FORM) && /FORM_TTL/.test(FORM),
-);
-check('duyệt model.providers', /\(settings\.model \|\| \{\}\)\.providers/.test(FN));
-check(
-  'CANARY: không còn gõ cứng riêng hai nhà Claude + ChatGPT',
-  CHAY.indexOf('provider=anthropic-cli') === -1,
+// The form's two background requests (skill list + /settings) live in loadFormSources(), which caches
+// the result briefly because the Partners page rebuilds this form every time another assistant is
+// clicked.
+const formDataStart = studioJs.indexOf('async function loadFormSources(');
+const formData = studioJs.slice(
+  formDataStart,
+  studioJs.indexOf('\n\tfunction forgetFormCache', formDataStart),
 );
 
-// ---- 2. Lọc agent_ok, nhưng KHÔNG lọc configured ----
+// ---------- 1. where the list comes from ----------
 check(
-  'lọc theo agent_ok để không bày lựa chọn hứa suông',
-  /filter\(\(p\) => p\.agent_ok\)/.test(CHAY),
+  'editAgent gets its form data through loadFormSources()',
+  formDataStart !== -1 && /Promise\.all\(\[loadFormSources\(\)/.test(editAgentFn),
+);
+check('reads /settings (the main picker source)', formData.indexOf("requestJson('/settings')") !== -1);
+check(
+  'reads /skills of the selected brain',
+  /requestJson\(`\/skills\?brain=\$\{encodeURIComponent\(brain\)\}`\)/.test(formData) &&
+    /const brain = currentBrain\(\);/.test(formData),
 );
 check(
-  'CANARY: không lọc `configured` nữa (nhà chưa cắm key phải hiện ra có ổ khoá)',
-  CHAY.indexOf('p.agent_ok && p.configured') === -1,
+  'the cache is keyed on the brain and expires',
+  /formCache\.brain === brain/.test(formData) && /FORM_TTL/.test(formData),
 );
+check('walks model.providers', /\(settings\.model \|\| \{\}\)\.providers/.test(editAgent));
 check(
-  'vẫn biết đã kết nối nhà nào để chọn câu dẫn phù hợp',
-  /anyConnected: providers\.some\(\(p\) => p\.configured\)/.test(CHAY),
+  'CANARY: the two hard-coded providers Claude + ChatGPT are gone',
+  editAgentCode.indexOf('provider=anthropic-cli') === -1,
 );
 
-// ---- 3. Giá trị mang theo tên nhà ----
-check('có hằng ngăn cách provider::model', SRC.indexOf("const MODEL_SEP = '::'") !== -1);
+// ---------- 2. filter on agent_ok, but NOT on configured ----------
 check(
-  'mỗi dòng model ghép kèm nhà',
-  /return this\.model \? this\.provider \+ MODEL_SEP \+ this\.model : '';/.test(FN),
+  'filters on agent_ok so no empty promises are offered',
+  /filter\(\(p\) => p\.agent_ok\)/.test(editAgentCode),
 );
 check(
-  'lưu thì tách ra thành model + model_provider',
+  'CANARY: no longer filters on `configured` (keyless providers must show with a lock)',
+  editAgentCode.indexOf('p.agent_ok && p.configured') === -1,
+);
+check(
+  'still knows which providers are connected, to pick the right lead line',
+  /anyConnected: providers\.some\(\(p\) => p\.configured\)/.test(editAgentCode),
+);
+
+// ---------- 3. the value carries the provider ----------
+check(
+  'a provider::model separator constant exists',
+  studioJs.indexOf("const MODEL_SEP = '::'") !== -1,
+);
+check(
+  'each model row is joined with its provider',
+  /return this\.model \? this\.provider \+ MODEL_SEP \+ this\.model : '';/.test(editAgent),
+);
+check(
+  'saving splits it into model + model_provider',
   /const \{ provider, model \} = splitModelValue\(box\.querySelector\('#agModel'\)\.value\);/.test(
-    FN,
-  ) && /model,\s*model_provider: provider,/.test(FN),
+    editAgent,
+  ) && /model,\s*model_provider: provider,/.test(editAgent),
 );
 check(
-  'tách bằng chỉ số ký tự đầu tiên (tên model có thể chứa dấu / hay :)',
-  FN.indexOf('value.indexOf(MODEL_SEP)') !== -1,
-);
-
-// ---- 4. Dùng CHUNG thân bảng với thanh model dưới khung chat ----
-check(
-  'gọi window.NaotaModelList.render, không tự dựng bản thứ hai',
-  /window\.NaotaModelList\.render\(/.test(CHAY),
-);
-check(
-  'CANARY: không còn <select> cho model của agent',
-  CHAY.indexOf('<select id="agModel">') === -1,
-);
-check(
-  'vẫn còn một ô mang id agModel để chỗ lưu đọc ra (nay là input ẩn)',
-  /id="agModel"/.test(FN) && FN.indexOf("box.querySelector('#agModel').value") !== -1,
-);
-check(
-  'model-list.js được nạp TRƯỚC studio.js trong index.html',
-  // Studio.js is a lazy file, listed in the naota-lazy block near the top of index.html, so a raw
-  // position no longer says which runs first. The shared helper knows eager files run before lazy ones.
-  require('./_thu_tu_nap.js').napTruoc('model-list.js', ['studio.js'], HTML),
-);
-check(
-  'model-list.js cũng được nạp trước model-picker.js (thanh chat dùng chung)',
-  HTML.indexOf('/static/model-list.js') < HTML.indexOf('/static/model-picker.js'),
+  'split at the first separator index (model names may contain / or :)',
+  editAgent.indexOf('value.indexOf(MODEL_SEP)') !== -1,
 );
 
-// ---- 5. Không làm hỏng agent cũ / model đã lưu ----
+// ---------- 4. the SAME picker body as the chat model bar ----------
 check(
-  'agent CŨ chỉ lưu tên model vẫn dò được đúng nhà (không nhảy về Mặc định)',
-  /const providerOfModel = \(model\) =>/.test(CHAY) &&
-    /agent\.model_provider\) \|\| providerOfModel\(model\)/.test(CHAY),
+  'calls window.NaotaModelList.render instead of building a second copy',
+  /window\.NaotaModelList\.render\(/.test(editAgentCode),
 );
 check(
-  "model đã lưu mà nhà đã ngắt vẫn nói rõ 'đang lưu' (khoá i18n studio.saved_suffix)",
-  CHAY.indexOf("t('studio.saved_suffix')") !== -1,
+  'CANARY: no <select> left for the agent model',
+  editAgentCode.indexOf('<select id="agModel">') === -1,
 );
 check(
-  'vẫn còn lựa chọn Mặc định (khoá i18n studio.model_default)',
-  CHAY.indexOf("t('studio.model_default')") !== -1,
+  'an element with id agModel remains for the save code to read (now a hidden input)',
+  /id="agModel"/.test(editAgent) && editAgent.indexOf("box.querySelector('#agModel').value") !== -1,
+);
+// studio.js is lazy-loaded (listed in the naota-lazy block near the top of index.html), so its raw
+// position no longer tells which runs first. The shared helper knows eager files run before lazy ones.
+check(
+  'model-list.js loads BEFORE studio.js in index.html',
+  napTruoc('model-list.js', ['studio.js'], indexHtml),
+);
+check(
+  'model-list.js also loads before model-picker.js (the chat bar shares it)',
+  indexHtml.indexOf('/static/model-list.js') < indexHtml.indexOf('/static/model-picker.js'),
 );
 
-// ---- 6. Một nhà lỗi không được kéo cả ô chọn chết; Codex vẫn ép lấy live ----
-// lỗi mạng khi làm mới NGẦM thì giữ danh sách cũ; chỉ khi chưa từng có gì mới ghi
-// mảng rỗng. Vẫn là "nuốt lỗi, không ném".
+// ---------- 5. old agents and saved models keep working ----------
 check(
-  'model-list.js nuốt lỗi mạng của một nhà, trả mảng rỗng',
-  // 2026-11-13: the catch now RETURNS the entry (the list in hand, else an empty one) and one place stores it;
-  // tests/js/test_model_list_empty_reason.js runs both cases for real.
+  'an OLD agent that saved only a model name still finds its provider (no jump to Default)',
+  /const providerOfModel = \(model\) =>/.test(editAgentCode) &&
+    /agent\.model_provider\) \|\| providerOfModel\(model\)/.test(editAgentCode),
+);
+check(
+  "a saved model whose provider was disconnected still says 'saved' (i18n key studio.saved_suffix)",
+  editAgentCode.indexOf("t('studio.saved_suffix')") !== -1,
+);
+check(
+  'the Default choice is still there (i18n key studio.model_default)',
+  editAgentCode.indexOf("t('studio.model_default')") !== -1,
+);
+
+// ---------- 6. one failing provider does not kill the field; Codex still forces live ----------
+// A network error during a BACKGROUND refresh keeps the old list; only with nothing yet is an empty
+// array stored. Either way the error is swallowed, never thrown.
+// Since 2026-11-13 the catch RETURNS the entry (the list in hand, otherwise an empty one) and a single
+// place stores it; tests/js/test_model_list_empty_reason.js runs both cases for real.
+check(
+  "model-list.js swallows one provider's network error and returns an empty array",
   /\.catch\(\(\) => \{[\s\S]{0,400}c && c\.models\.length \? \{ models: c\.models, ts: Date\.now\(\), why: "" \} : \{ models: \[\], ts: Date\.now\(\), why: "" \}/.test(
-    LIST,
+    modelListJs,
   ),
 );
 check(
-  'Codex vẫn ép lấy danh sách live (catalog của nó vốn rỗng)',
-  LIST.indexOf('pid === "openai-oauth" ? "&refresh=1"') !== -1,
+  'Codex still forces the live list (its catalogue is empty by design)',
+  modelListJs.indexOf('pid === "openai-oauth" ? "&refresh=1"') !== -1,
 );
 check(
-  'CANARY: studio KHÔNG còn tự gọi /provider/models (đã uỷ cho model-list.js, nạp lười)',
-  CHAY.indexOf('/provider/models') === -1,
+  'CANARY: studio no longer calls /provider/models itself (delegated to model-list.js, lazy)',
+  editAgentCode.indexOf('/provider/models') === -1,
 );
 
-// ---- 7. Chưa kết nối nhà nào thì nói thẳng, không để ô trống khó hiểu ----
+// ---------- 7. nothing connected: say so instead of a puzzling empty field ----------
 check(
-  'có câu dẫn khi chưa kết nối nhà nào (khoá i18n studio.model_none)',
-  CHAY.indexOf("t('studio.model_none')") !== -1,
+  'a lead line when no provider is connected (i18n key studio.model_none)',
+  editAgentCode.indexOf("t('studio.model_none')") !== -1,
 );
 
 console.log();
-if (fails.length) {
-  console.log('THAT BAI ' + fails.length + ': ' + fails.join(', '));
+if (failed.length) {
+  console.log('THAT BAI ' + failed.length + ': ' + failed.join(', '));
   process.exit(1);
 }
 console.log('OK - test_studio_chon_model_agent: tat ca pass');

@@ -1,108 +1,140 @@
-/* iPhone/iPad: bấm link PDF trong chat thì xem NGAY TRONG APP, có nút Đóng và Tải về.
+/* iPhone / iPad: tapping a PDF link in chat opens it INSIDE the app, with Close and
+   Download buttons.
 
        node tests/js/test_ipad_pdf_trong_app.js
 
-   Video chủ repo 05/11/2026 (iPad, app cài ra màn hình chính): bấm link "Tải slide PDF" trong
-   chat thì PDF đè lên cả Naota, không nút quay lại, không nút tải, phải tắt app. Link đó là
-   <a download href="/files/raw?...&dl=1">; bộ chặn iOS cũ mở nó bằng window.open(..., "_blank"),
-   và trên iPad kiểu app này iOS KHÔNG mở lớp Safari có nút Xong mà thay luôn cả app. Link có
-   target="_blank" (URL đầy đủ) thì bộ chặn bỏ qua, kết quả y hệt.
+   Reported in the repo owner's video of 05/11/2026 (iPad, app added to the home screen):
+   tapping the "Tải slide PDF" link put the PDF over the whole of Naota with no way back
+   and no download button, so the app had to be killed. That link is
+   <a download href="/files/raw?...&dl=1">. The old iOS interceptor opened it with
+   window.open(..., "_blank"), and in this home-screen mode iOS does NOT show the Safari
+   sheet with a Done button; it replaces the app instead. Links carrying target="_blank"
+   (full URLs) skipped the interceptor and ended the same way.
 
-   Đã chạy thật bằng Chromium giả lập iPad (mô tả PR): bấm cả hai kiểu link đều mở khung xem,
-   địa chỉ trang không đổi, nút Back đóng khung, nút Tải về đưa đúng file PDF vào bảng chia sẻ.
+   Verified for real in Chromium emulating an iPad (see the PR description): both link
+   kinds open the viewer, the page address stays put, the Back button closes the viewer,
+   and Download hands the right PDF to the share sheet.
 
-   KHÔNG dùng ký tự em dash. */
+   No em dash characters in this file. */
 const fs = require('fs');
 const path = require('path');
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+
+const repoRoot = path.resolve(__dirname, '..', '..');
+const dashboardPath = (...parts) => path.join(repoRoot, 'dashboard', ...parts);
+const readText = (filePath) => fs.readFileSync(filePath, 'utf8');
+const readJson = (filePath) => JSON.parse(readText(filePath));
+
+const failedChecks = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedChecks.push(label);
 }
 
+// chat-render.js looks at window.location while it loads.
 global.window = { location: { href: 'https://naota.example/', origin: 'https://naota.example' } };
-const CR = require(path.join(ROOT, 'dashboard', 'chat-render.js'));
-const src = fs.readFileSync(path.join(ROOT, 'dashboard', 'chat-render.js'), 'utf8');
-const fe = fs.readFileSync(path.join(ROOT, 'dashboard', 'file-editor.js'), 'utf8');
+const chatRender = require(dashboardPath('chat-render.js'));
+const chatRenderSource = readText(dashboardPath('chat-render.js'));
+const fileEditorSource = readText(dashboardPath('file-editor.js'));
 
-// ---- 1. Bộ chặn iOS: PDF vào khung xem trong app, TRƯỚC nhánh target="_blank" và window.open ----
-const chan = src.slice(
-  src.indexOf('const appleDownload = (event) => {'),
-  src.indexOf('const taskBoxClicked'),
+// Pull a one-tab-indented inner function out of file-editor.js ('' when absent).
+const innerFunction = (pattern) => (fileEditorSource.match(pattern) || [''])[0];
+
+// Part 1: the iOS interceptor sends PDFs to the in-app viewer, and does so BEFORE the
+// target="_blank" bail-out and before any window.open call.
+const interceptor = chatRenderSource.slice(
+  chatRenderSource.indexOf('const appleDownload = (event) => {'),
+  chatRenderSource.indexOf('const taskBoxClicked'),
 );
-const iPdf = chan.indexOf('pdfViewer(viewUrl, fileName)');
-check('PDF mở bằng khung xem trong app', iPdf > 0 && /NaotaFileEditor\.openPdf/.test(chan));
+const pdfBranchAt = interceptor.indexOf('pdfViewer(viewUrl, fileName)');
 check(
-  'nhánh PDF chạy TRƯỚC khi bỏ qua link target=_blank',
-  iPdf > 0 && iPdf < chan.indexOf("if (link.target === '_blank') return;"),
+  'PDF goes to the in-app viewer',
+  pdfBranchAt > 0 && /NaotaFileEditor\.openPdf/.test(interceptor),
 );
-check('nhánh PDF chạy TRƯỚC window.open', iPdf < chan.lastIndexOf('window.open('));
 check(
-  'nhánh PDF chặn điều hướng của trình duyệt',
+  'PDF branch runs BEFORE target=_blank links are skipped',
+  pdfBranchAt > 0 && pdfBranchAt < interceptor.indexOf("if (link.target === '_blank') return;"),
+);
+check('PDF branch runs BEFORE window.open', pdfBranchAt < interceptor.lastIndexOf('window.open('));
+check(
+  'PDF branch blocks the browser navigation',
   /event\.preventDefault\(\);\s*event\.stopPropagation\(\);\s*pdfViewer\(viewUrl, fileName\);/.test(
-    chan,
+    interceptor,
   ),
 );
 check(
-  'xem bản không dl=1 (khung xem hiện PDF, không ép tải)',
-  chan.indexOf('var viewUrl = url.replace(/([?&])dl=1') < iPdf,
+  'viewer gets the URL without dl=1 (show the PDF, do not force a download)',
+  interceptor.indexOf('var viewUrl = url.replace(/([?&])dl=1') < pdfBranchAt,
 );
 
-// ---- 2. Khung xem PDF ----
-const rp = (fe.match(/function renderPdf\([\s\S]*?\n\t\}/) || [''])[0];
+// Part 2: the PDF viewer itself.
+const renderPdfBody = innerFunction(/function renderPdf\([\s\S]*?\n\t\}/);
 check(
-  'iOS: nút Tải về là bảng chia sẻ, không có link mở tab',
-  /laIOS\(\)\s*\?\s*\[taiVeIOS\(pdfUrl, fileName\)\]/.test(rp),
+  'iOS: Download opens the share sheet, not a new-tab link',
+  /laIOS\(\)\s*\?\s*\[taiVeIOS\(pdfUrl, fileName\)\]/.test(renderPdfBody),
 );
 check(
-  'máy khác giữ nút mở tab và tải về như cũ',
-  /:\s*\[openLinkUrl\(pdfUrl\), dlLinkUrl\(pdfUrl, fileName\)\]/.test(rp),
+  'other devices keep the open-in-tab and download links',
+  /:\s*\[openLinkUrl\(pdfUrl\), dlLinkUrl\(pdfUrl, fileName\)\]/.test(renderPdfBody),
 );
 check(
-  'khung xem có nút Đóng',
-  /tools\.push\(closeBtn\(\)\)/.test(rp) && /addActions\.apply\(null, tools\)/.test(rp),
-);
-const tv = (fe.match(/function taiVeIOS\([\s\S]*?\n\t\}/) || [''])[0];
-check(
-  'tải sẵn PDF thành File khi khung vừa mở',
-  /fetch\(pdfUrl, \{ credentials: ['"]same-origin['"] \}\)/.test(tv) &&
-    /new File\(\[blob\], fileName/.test(tv),
-);
-check(
-  'bấm Tải về: mở bảng chia sẻ ngay nếu file đã sẵn',
-  /if \(readyFile && navigator\.share\) \{\s*chiaSe\(readyFile\);\s*return;\s*\}/.test(tv),
-);
-check(
-  'tự đóng bảng chia sẻ thì thôi, không mở gì thêm',
-  /reason === ['"]AbortError['"]\) return;/.test(tv),
-);
-check(
-  'iOS chặn vì quá cú bấm: báo bấm lại',
-  /NotAllowedError/.test(tv) && /fedit\.dl_tap_again/.test(tv),
-);
-const op = (fe.match(/function openPdf\([\s\S]*?\n\t\}/) || [''])[0];
-check(
-  'openPdf dùng chung modal (nút Back của máy đóng được)',
-  /moModal\(title\)/.test(op) && /history\.pushState\(\{ jvfe: 1 \}/.test(fe),
-);
-check(
-  'openPdf được xuất ra cho chat-render.js',
-  /NaotaFileEditor = \{ open: open, close: close, openPdf: openPdf \}/.test(fe),
+  'viewer has a Close button',
+  /tools\.push\(closeBtn\(\)\)/.test(renderPdfBody) &&
+    /addActions\.apply\(null, tools\)/.test(renderPdfBody),
 );
 
-const vi = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/vi.json'), 'utf8'));
-const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/en.json'), 'utf8'));
-check('câu bấm lại có đủ hai thứ tiếng', !!vi['fedit.dl_tap_again'] && !!en['fedit.dl_tap_again']);
+const iosDownloadBody = innerFunction(/function taiVeIOS\([\s\S]*?\n\t\}/);
+const iosDownloadRules = [
+  [
+    'PDF is prefetched into a File as soon as the viewer opens',
+    [/fetch\(pdfUrl, \{ credentials: ['"]same-origin['"] \}\)/, /new File\(\[blob\], fileName/],
+  ],
+  [
+    'tapping Download opens the share sheet at once when the file is ready',
+    [/if \(readyFile && navigator\.share\) \{\s*chiaSe\(readyFile\);\s*return;\s*\}/],
+  ],
+  [
+    'dismissing the share sheet ends there, nothing else opens',
+    [/reason === ['"]AbortError['"]\) return;/],
+  ],
+  [
+    'iOS blocking a stale tap asks the user to tap again',
+    [/NotAllowedError/, /fedit\.dl_tap_again/],
+  ],
+];
+for (const [label, patterns] of iosDownloadRules) {
+  check(
+    label,
+    patterns.every((pattern) => pattern.test(iosDownloadBody)),
+  );
+}
 
-// ---- 3. Chữ đậm trong link ----
-const h = CR.mdToHtml('Đây anh ạ: [**Tải slide PDF**](/files/raw?brain=b&path=exports/a.pdf).');
+const openPdfBody = innerFunction(/function openPdf\([\s\S]*?\n\t\}/);
 check(
-  'link [**chữ**](...) hiện chữ đậm, không lộ dấu sao',
-  /<strong>Tải slide PDF<\/strong><\/a>/.test(h) && h.indexOf('**') < 0,
+  'openPdf reuses the shared modal (the device Back button closes it)',
+  /moModal\(title\)/.test(openPdfBody) && /history\.pushState\(\{ jvfe: 1 \}/.test(fileEditorSource),
 );
-const h2 = CR.mdToHtml('[a*b](https://x.com)');
-check('một dấu sao lẻ trong link giữ nguyên', />a\*b<\/a>/.test(h2));
+check(
+  'openPdf is exported for chat-render.js',
+  /NaotaFileEditor = \{ open: open, close: close, openPdf: openPdf \}/.test(fileEditorSource),
+);
 
-console.log(fails.length ? '\nFAIL: ' + fails.join(', ') : '\nTat ca OK');
-process.exit(fails.length ? 1 : 0);
+const viStrings = readJson(dashboardPath('i18n/vi.json'));
+const enStrings = readJson(dashboardPath('i18n/en.json'));
+check(
+  'the tap-again message exists in both languages',
+  !!viStrings['fedit.dl_tap_again'] && !!enStrings['fedit.dl_tap_again'],
+);
+
+// Part 3: bold text inside a link label.
+const boldLinkHtml = chatRender.mdToHtml(
+  'Đây anh ạ: [**Tải slide PDF**](/files/raw?brain=b&path=exports/a.pdf).',
+);
+check(
+  'link [**text**](...) renders bold with no stray asterisks',
+  /<strong>Tải slide PDF<\/strong><\/a>/.test(boldLinkHtml) && boldLinkHtml.indexOf('**') < 0,
+);
+const loneStarHtml = chatRender.mdToHtml('[a*b](https://x.com)');
+check('a single asterisk inside a link is kept as is', />a\*b<\/a>/.test(loneStarHtml));
+
+console.log(failedChecks.length ? '\nFAIL: ' + failedChecks.join(', ') : '\nAll OK');
+process.exit(failedChecks.length ? 1 : 0);

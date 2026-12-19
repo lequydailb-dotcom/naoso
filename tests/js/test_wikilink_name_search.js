@@ -1,73 +1,78 @@
-// A wikilink to a short note name ([[log]] -> wiki/log.md) missed even though the file exists. wkResolve
-// searched /files/search without a mode, so the server ran mode=all: files that only MENTION "log" in their text
-// filled the 200 results before the walk reached wiki/log.md. A link only needs file NAMES, so it asks mode=name.
-//
-// The test cuts wkResolve and its helpers out of chat-render.js and RUNS them with a fake fetch.
-//
-//     node tests/js/test_wikilink_name_search.js
+/*
+ * A wikilink to a short note name ([[log]] -> wiki/log.md) used to miss although the file was
+ * there. wkResolve called /files/search with no mode, so the server searched everything: files
+ * that merely MENTION "log" filled all 200 results before the walk reached wiki/log.md. A link
+ * only needs file NAMES, so it now asks for mode=name.
+ *
+ * wkResolve and its helpers are cut out of chat-render.js and RUN against a fake fetch.
+ *
+ *   node tests/js/test_wikilink_name_search.js
+ */
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const src = fs.readFileSync(
+
+const chatRender = fs.readFileSync(
   path.join(__dirname, '..', '..', 'dashboard', 'chat-render.js'),
   'utf8',
 );
 
-let fails = 0;
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails++;
+let failureCount = 0;
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failureCount++;
 }
 
-const start = src.indexOf('\tvar homeCache = null;');
-const end = src.indexOf('\tconst flashMiss = (');
-check('wkResolve and its helpers are found in chat-render.js', start > 0 && end > start);
+const resolverStart = chatRender.indexOf('\tvar homeCache = null;');
+const resolverEnd = chatRender.indexOf('\tconst flashMiss = (');
+check(
+  'wkResolve and its helpers were found in chat-render.js',
+  resolverStart > 0 && resolverEnd > resolverStart,
+);
 
-const urls = [];
+const jsonReply = (body) => Promise.resolve({ ok: true, json: () => Promise.resolve(body) });
+const noteEntry = (file) => ({ path: file, name: path.posix.basename(file), ext: '.md' });
+
+// A large brain: 200 files mention "log" in their text and the real note comes later in the walk,
+// so only a names-only search reaches it within the 200-result cap.
+const requestedUrls = [];
 function fakeFetch(url) {
-  urls.push(url);
-  if (url.indexOf('/files/list') === 0)
-    return Promise.resolve({ ok: true, json: () => Promise.resolve({ home: '' }) });
-  const u = new URL(url, 'http://x');
-  // A big brain: 200 files mention "log" in their text, the real note comes later in the walk.
+  requestedUrls.push(url);
+  if (url.startsWith('/files/list')) return jsonReply({ home: '' });
+  const query = new URL(url, 'http://x').searchParams;
   const items = [];
-  if (u.searchParams.get('mode') !== 'name') {
-    for (let i = 0; i < 200; i++)
-      items.push({ path: 'notes/n' + i + '.md', name: 'n' + i + '.md', ext: '.md' });
+  if (query.get('mode') !== 'name') {
+    for (let n = 0; n < 200; n++) items.push(noteEntry(`notes/n${n}.md`));
   }
-  if (items.length < 200) items.push({ path: 'wiki/log.md', name: 'log.md', ext: '.md' });
-  return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: items }) });
+  if (items.length < 200) items.push(noteEntry('wiki/log.md'));
+  return jsonReply({ items });
 }
 
-const make = new Function(
+const buildResolver = new Function(
   'fetch',
   'activeBrain',
-  src.slice(start, end) + '\nreturn findWikiTarget;',
+  chatRender.slice(resolverStart, resolverEnd) + '\nreturn findWikiTarget;',
 );
-const wkResolve = make(fakeFetch, function () {
-  return 'brain';
-});
+const wkResolve = buildResolver(fakeFetch, () => 'brain');
 
 wkResolve('log')
-  .then(function (hit) {
-    const search = urls.filter(function (u) {
-      return u.indexOf('/files/search') === 0;
-    });
+  .then((hit) => {
+    const searches = requestedUrls.filter((url) => url.startsWith('/files/search'));
     check(
       'the link asks the server for names only (mode=name)',
-      search.length === 1 && /[?&]mode=name(&|$)/.test(search[0]),
+      searches.length === 1 && /[?&]mode=name(&|$)/.test(searches[0]),
     );
     check(
       '[[log]] opens wiki/log.md in a brain full of files that mention log',
-      !!hit && hit.rel === 'wiki/log.md',
+      Boolean(hit) && hit.rel === 'wiki/log.md',
     );
-    if (fails) {
-      console.log(fails + ' FAIL');
+    if (failureCount) {
+      console.log(`${failureCount} FAIL`);
       process.exit(1);
     }
     console.log('all ok');
   })
-  .catch(function (e) {
-    console.log('FAIL ' + e);
+  .catch((err) => {
+    console.log(`FAIL ${err}`);
     process.exit(1);
   });

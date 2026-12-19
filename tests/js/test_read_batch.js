@@ -1,94 +1,104 @@
-/* Batched reads in the dashboard (performance stage 2). fetch-gop.js learns which reads each moment of the
-   app makes (its start, a console page, a chat switch) and the next time sends them together to POST /batch; the
-   modules' own reads then find their answers waiting. Server side: server/read_batch.py, tests/python/test_read_batch.py.
-
-   Pinned here:
-   - the first visit of a moment records its reads; the next one sends exactly those in one batch, and the modules'
-     reads are served from it without a request of their own;
-   - a chat switch is learned as a template: the next chat's own id is put in;
-   - a failed batch, a read the batch left out, a read with its own headers all go to the server as before;
-   - a write while a batch is in flight never strands a read already waiting on it (the cause of the report below);
-   - a batch that never answers costs at most ANSWER_WAIT_MS, then the read goes to the server and the tab stops
-     batching (the Partners chat box stayed locked after the update, Ctrl+Shift+R or not);
-   - a write drops the answers on their way; the batch itself never drops the page copies;
-   - app.js starts a "chat" moment on each switch, console.js a page moment on each page draw, fetch-gop.js the "boot"
-     moment as it loads.
-
-    node tests/js/test_read_batch.js
-*/
+/*
+ * Dashboard read batching (performance stage 2).
+ *
+ * fetch-gop.js notes which reads each moment of the app performs (start-up, a console page, a chat
+ * switch). On the next visit of that moment it sends them all at once to POST /batch, and the
+ * modules then find their answers already waiting. The server half is server/read_batch.py with
+ * tests/python/test_read_batch.py.
+ *
+ * What this file holds in place:
+ * - a first visit records its reads, the next visit sends exactly those in one batch, and the
+ *   modules are served from it without requests of their own;
+ * - a chat switch is stored as a template, so the next chat's own id is filled in;
+ * - a failed batch, a read the batch skipped and a read with custom headers all reach the server
+ *   as before;
+ * - a write during an in-flight batch never strands a read already waiting on it (the root cause
+ *   of the report below);
+ * - a batch that never answers costs at most ANSWER_WAIT_MS, after which the read goes to the
+ *   server and the tab stops batching (the Partners chat box stayed locked after the update, with
+ *   or without Ctrl+Shift+R);
+ * - a write throws away answers still on their way, but the batch post never drops page copies;
+ * - app.js opens a "chat" moment on each switch, console.js a page moment on each page draw, and
+ *   fetch-gop.js the "boot" moment while loading.
+ *
+ *   node tests/js/test_read_batch.js
+ */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
 const ROOT = path.join(__dirname, '..', '..');
-const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
-const fails = [];
-const check = (name, cond, extra) => {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') +
-      name +
-      (!cond && extra !== undefined ? '  ' + JSON.stringify(extra) : ''),
-  );
-  if (!cond) fails.push(name);
-};
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-const O = 'https://j.example';
+const readRepo = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
-function load(opts) {
-  opts = opts || {};
-  const net = [];
-  const store = {};
+const failedNames = [];
+function check(name, passed, detail) {
+  const extra = !passed && detail !== undefined ? '  ' + JSON.stringify(detail) : '';
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${name}${extra}`);
+  if (!passed) failedNames.push(name);
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const ORIGIN = 'https://j.example';
+// Long enough for fetch-gop to close a moment and store what it learned.
+const LEARN_MS = 2700;
+
+const jsonResponse = (body) =>
+  new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+
+const delayed = (ms, makeValue) =>
+  new Promise((resolve) => setTimeout(() => resolve(makeValue()), ms));
+
+// Turn the requested paths into the server-sent event stream /batch answers with.
+function batchStream(paths) {
+  let body = '';
+  for (const p of paths) {
+    const event = { p, s: 200, t: 'application/json', b: JSON.stringify({ from: 'batch', p }) };
+    body += `data: ${JSON.stringify(event)}\n\n`;
+  }
+  return body;
+}
+
+// Load fetch-gop.js into a sandbox whose fetch logs every request and fakes the server.
+// options.batchFails: /batch answers 500. options.batchHangs: /batch never answers.
+// options.leaveOut: paths the batch silently skips.
+function loadFetchGop(options = {}) {
+  const requests = [];
+  const storage = {};
   const win = new EventTarget();
-  const json = (b, s) =>
-    new Response(JSON.stringify(b), {
-      status: s || 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+
+  function fakeFetch(url, init) {
+    const method = (init && init.method) || 'GET';
+    requests.push(`${method} ${url}`);
+    if (url !== '/batch') return delayed(5, () => jsonResponse({ from: 'server', p: url }));
+    if (options.batchFails) return Promise.resolve(new Response('no', { status: 500 }));
+    // Stands for a read stuck on the server or a proxy sitting on the stream.
+    if (options.batchHangs) return new Promise(() => {});
+    const skipped = options.leaveOut || [];
+    const served = JSON.parse(init.body).paths.filter((p) => !skipped.includes(p));
+    return delayed(
+      5,
+      () =>
+        new Response(batchStream(served), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+    );
+  }
+
   Object.assign(win, {
-    location: { origin: O },
+    location: { origin: ORIGIN },
     localStorage: {
-      getItem: (k) => (k in store ? store[k] : null),
-      setItem: (k, v) => {
-        store[k] = String(v);
+      getItem: (key) => (key in storage ? storage[key] : null),
+      setItem: (key, value) => {
+        storage[key] = String(value);
       },
     },
-    fetch: (url, init) => {
-      const m = (init && init.method) || 'GET';
-      net.push(m + ' ' + url);
-      if (url === '/batch') {
-        if (opts.batchFails) return Promise.resolve(new Response('no', { status: 500 }));
-        if (opts.batchHangs) return new Promise(() => {}); // a read stuck on the server, or a proxy holding the stream
-        const paths = JSON.parse(init.body).paths.filter((p) => !(opts.leaveOut || []).includes(p));
-        const body = paths
-          .map(
-            (p) =>
-              'data: ' +
-              JSON.stringify({
-                p,
-                s: 200,
-                t: 'application/json',
-                b: JSON.stringify({ from: 'batch', p }),
-              }) +
-              '\n\n',
-          )
-          .join('');
-        return new Promise((r) =>
-          setTimeout(
-            () =>
-              r(
-                new Response(body, {
-                  status: 200,
-                  headers: { 'Content-Type': 'text/event-stream' },
-                }),
-              ),
-            5,
-          ),
-        );
-      }
-      return new Promise((r) => setTimeout(() => r(json({ from: 'server', p: url })), 5));
-    },
+    fetch: fakeFetch,
   });
-  const ctx = vm.createContext({
+  const context = vm.createContext({
     window: win,
     location: win.location,
     localStorage: win.localStorage,
@@ -102,218 +112,234 @@ function load(opts) {
     TextDecoder,
     document: {},
   });
-  vm.runInContext(read('dashboard/fetch-gop.js'), ctx);
-  return { win, F: win.NaotaFetchGop, net, store };
+  vm.runInContext(readRepo('dashboard/fetch-gop.js'), context);
+  return { win, gop: win.NaotaFetchGop, requests, storage };
 }
-const get = async (win, u, init) => (await win.fetch(u, init)).json();
 
-async function learnAndSend() {
-  const { win, F, net, store } = load();
+const getJson = async (win, url, init) => (await win.fetch(url, init)).json();
+
+// First visit of a moment: perform its reads, then wait for fetch-gop to remember them.
+async function teachMoment(app, moment, paths, extra) {
+  app.gop.visit(moment, extra);
+  for (const url of paths) await getJson(app.win, url);
+  await sleep(LEARN_MS);
+}
+
+const storedPaths = (app, moment) => JSON.parse(app.storage[`naota.batch.${moment}`] || '[]');
+
+async function checkLearnThenBatch() {
+  const app = loadFetchGop();
   check(
     "the app's start is a moment of its own",
-    net.length === 0 && Object.keys(store).length === 0,
+    app.requests.length === 0 && Object.keys(app.storage).length === 0,
   );
-  F.visit('page:tasks');
-  await get(win, '/kanban?brain=b');
-  await get(win, '/reminders?brain=b');
-  await get(win, '/version');
-  await wait(2700);
-  const man = JSON.parse(store['naota.batch.page:tasks'] || '[]');
+  await teachMoment(app, 'page:tasks', ['/kanban?brain=b', '/reminders?brain=b', '/version']);
+  const learned = storedPaths(app, 'page:tasks');
   check(
-    'a moment records the reads it made (only those a batch may carry)',
-    man.length === 2 && man.includes('/kanban?brain=b') && man.includes('/reminders?brain=b'),
-    man,
+    'a moment remembers the reads it made (only the ones a batch may carry)',
+    learned.length === 2 &&
+      learned.includes('/kanban?brain=b') &&
+      learned.includes('/reminders?brain=b'),
+    learned,
   );
-  net.length = 0;
-  F.visit('page:tasks');
+
+  app.requests.length = 0;
+  app.gop.visit('page:tasks');
   check(
-    'the next time, they leave together in one batch',
-    net.length === 1 && net[0] === 'POST /batch',
+    'on the next visit they leave together in one batch',
+    app.requests.length === 1 && app.requests[0] === 'POST /batch',
   );
-  const a = await get(win, '/kanban?brain=b'),
-    b = await get(win, '/reminders?brain=b');
+  const kanban = await getJson(app.win, '/kanban?brain=b');
+  const reminders = await getJson(app.win, '/reminders?brain=b');
   check(
-    "the modules' reads are answered from the batch, no request of their own",
-    a.from === 'batch' && b.from === 'batch' && net.length === 1,
-    net,
+    "the modules' reads are served from the batch, with no request of their own",
+    kanban.from === 'batch' && reminders.from === 'batch' && app.requests.length === 1,
+    app.requests,
   );
-  const h = await get(win, '/kanban?brain=b', { headers: { 'X-Own': '1' } });
-  check('a read with its own headers still goes to the server', h.from === 'server');
+  const ownHeaders = await getJson(app.win, '/kanban?brain=b', { headers: { 'X-Own': '1' } });
+  check('a read with custom headers still goes to the server', ownHeaders.from === 'server');
 }
 
-async function chatTemplate() {
-  const { win, F, net, store } = load();
-  F.visit('chat', { sid: 'aaaaaa111111' });
-  await get(win, '/sessions/aaaaaa111111/meta');
-  await get(win, '/background?brain=b&chat_id=web%3Aaaaaaa111111');
-  await wait(2700);
-  const man = JSON.parse(store['naota.batch.chat'] || '[]');
-  check(
-    'a chat switch is learned with the chat id left open',
-    man.includes('/sessions/{sid}/meta') && man.includes('/background?brain=b&chat_id=web%3A{sid}'),
-    man,
+async function checkChatTemplate() {
+  const app = loadFetchGop();
+  await teachMoment(
+    app,
+    'chat',
+    ['/sessions/aaaaaa111111/meta', '/background?brain=b&chat_id=web%3Aaaaaaa111111'],
+    { sid: 'aaaaaa111111' },
   );
-  net.length = 0;
-  F.visit('chat', { sid: 'bbbbbb222222' });
-  await wait(10);
-  const m = await get(win, '/sessions/bbbbbb222222/meta');
+  const template = storedPaths(app, 'chat');
+  check(
+    'a chat switch is learned with the chat id left as a slot',
+    template.includes('/sessions/{sid}/meta') &&
+      template.includes('/background?brain=b&chat_id=web%3A{sid}'),
+    template,
+  );
+  app.requests.length = 0;
+  app.gop.visit('chat', { sid: 'bbbbbb222222' });
+  await sleep(10);
+  const meta = await getJson(app.win, '/sessions/bbbbbb222222/meta');
   check(
     'the next switch batches the reads of the NEW chat',
-    m.from === 'batch' && m.p === '/sessions/bbbbbb222222/meta' && net.length === 1,
+    meta.from === 'batch' && meta.p === '/sessions/bbbbbb222222/meta' && app.requests.length === 1,
   );
 }
 
-async function fallbacks() {
-  let t = load({ batchFails: true });
-  t.F.visit('page:x');
-  await get(t.win, '/skills?brain=b');
-  await get(t.win, '/plugins?brain=b');
-  await wait(2700);
-  t.net.length = 0;
-  t.F.visit('page:x');
-  const s = await get(t.win, '/plugins?brain=b');
-  check('a failed batch: the read goes to the server', s.from === 'server' && t.net.length === 2);
-
-  t = load({ leaveOut: ['/teams?brain=b'] });
-  t.F.visit('page:y');
-  await get(t.win, '/teams?brain=b');
-  await get(t.win, '/kanban?brain=b');
-  await wait(2700);
-  t.net.length = 0;
-  t.F.visit('page:y');
-  const left = await get(t.win, '/teams?brain=b');
-  check('a read the batch left out goes to the server', left.from === 'server');
-
-  t = load();
-  t.F.visit('page:z');
-  await get(t.win, '/kanban?brain=b');
-  await get(t.win, '/reminders?brain=b');
-  await wait(2700);
-  t.F.visit('page:z');
-  await t.win.fetch('/kanban/move', { method: 'POST', body: 'x' });
-  const after = await get(t.win, '/kanban?brain=b');
+async function checkFallbacks() {
+  const failing = loadFetchGop({ batchFails: true });
+  await teachMoment(failing, 'page:x', ['/skills?brain=b', '/plugins?brain=b']);
+  failing.requests.length = 0;
+  failing.gop.visit('page:x');
+  const plugins = await getJson(failing.win, '/plugins?brain=b');
   check(
-    'a write drops the answers on their way: the read after it asks the server',
-    after.from === 'server',
+    'a failed batch: the read goes to the server',
+    plugins.from === 'server' && failing.requests.length === 2,
+  );
+
+  const partial = loadFetchGop({ leaveOut: ['/teams?brain=b'] });
+  await teachMoment(partial, 'page:y', ['/teams?brain=b', '/kanban?brain=b']);
+  partial.requests.length = 0;
+  partial.gop.visit('page:y');
+  const teams = await getJson(partial.win, '/teams?brain=b');
+  check('a read the batch skipped goes to the server', teams.from === 'server');
+
+  const writer = loadFetchGop();
+  await teachMoment(writer, 'page:z', ['/kanban?brain=b', '/reminders?brain=b']);
+  writer.gop.visit('page:z');
+  await writer.win.fetch('/kanban/move', { method: 'POST', body: 'x' });
+  const afterWrite = await getJson(writer.win, '/kanban?brain=b');
+  check(
+    'a write throws away answers on their way: the next read asks the server',
+    afterWrite.from === 'server',
   );
 }
 
-// The real cause of that report: a partner click reads the chat's messages from the batch and, at the same
-// moment, posts /seen. That write replaced `pending`, the batch's answers were looked up there and found no one, and the
-// read already waiting never got its answer: the chat box stayed locked.
-async function writeDuringBatch() {
-  const t = load();
-  t.F.visit('chat', { sid: 'ffffff666666' });
-  await get(t.win, '/sessions/ffffff666666?limit=30&tools=0');
-  await get(t.win, '/sessions/ffffff666666/meta');
-  await wait(2700);
-  t.F.visit('chat', { sid: 'gggggg777777' });
-  const t0 = Date.now();
-  const waiting = get(t.win, '/sessions/gggggg777777?limit=30&tools=0'); // starts waiting on the batch
-  await t.win.fetch('/seen', { method: 'POST', body: '{}' }); // a write lands while the batch is in flight
-  const s = await waiting;
-  const took = Date.now() - t0;
-  check(
-    'a write while the batch is in flight: the read already waiting still gets its batched answer at once',
-    s.from === 'batch' && s.p === '/sessions/gggggg777777?limit=30&tools=0' && took < 1000,
-    { from: s.from, took },
+// The actual cause of the report: clicking a partner reads that chat's messages from the batch
+// and posts /seen at the same instant. The write used to replace `pending`, so the batch answers
+// were looked up in a fresh table, matched nobody, and the read already waiting never resolved,
+// which left the chat box locked.
+async function checkWriteDuringBatch() {
+  const app = loadFetchGop();
+  await teachMoment(
+    app,
+    'chat',
+    ['/sessions/ffffff666666?limit=30&tools=0', '/sessions/ffffff666666/meta'],
+    { sid: 'ffffff666666' },
   );
-  check('and batching stays on', t.F.batchOff() === false);
-  const after = await get(t.win, '/sessions/gggggg777777/meta');
-  check('a read that starts after the write still asks the server', after.from === 'server');
+  app.gop.visit('chat', { sid: 'gggggg777777' });
+  const startedAt = Date.now();
+  // This read starts waiting on the batch, then a write lands while the batch is still in flight.
+  const waiting = getJson(app.win, '/sessions/gggggg777777?limit=30&tools=0');
+  await app.win.fetch('/seen', { method: 'POST', body: '{}' });
+  const messages = await waiting;
+  const elapsed = Date.now() - startedAt;
+  check(
+    'a write during an in-flight batch: the read already waiting still gets its batched answer at once',
+    messages.from === 'batch' &&
+      messages.p === '/sessions/gggggg777777?limit=30&tools=0' &&
+      elapsed < 1000,
+    { from: messages.from, took: elapsed },
+  );
+  check('and batching stays on', app.gop.batchOff() === false);
+  const lateMeta = await getJson(app.win, '/sessions/gggggg777777/meta');
+  check('a read started after the write still asks the server', lateMeta.from === 'server');
 }
 
-async function hangingBatch() {
-  const t = load({ batchHangs: true });
-  t.F.visit('chat', { sid: 'cccccc333333' });
-  await get(t.win, '/sessions/cccccc333333?limit=30&tools=0');
-  await get(t.win, '/sessions/cccccc333333/meta');
-  await wait(2700);
-  t.F.visit('chat', { sid: 'dddddd444444' });
-  check(
-    'the next switch sends a batch (which will never answer)',
-    t.net.includes('POST /batch'),
-    t.net,
+async function checkHangingBatch() {
+  const app = loadFetchGop({ batchHangs: true });
+  await teachMoment(
+    app,
+    'chat',
+    ['/sessions/cccccc333333?limit=30&tools=0', '/sessions/cccccc333333/meta'],
+    { sid: 'cccccc333333' },
   );
-  const t0 = Date.now();
-  const s = await get(t.win, '/sessions/dddddd444444?limit=30&tools=0');
-  const took = Date.now() - t0;
+  app.gop.visit('chat', { sid: 'dddddd444444' });
   check(
-    'a batch that never answers: the read goes to the server after ANSWER_WAIT_MS, not never',
-    s.from === 'server' && took >= t.F.ANSWER_WAIT_MS - 50 && took < t.F.ANSWER_WAIT_MS + 1500,
-    took,
+    'the next switch sends a batch (one that will never answer)',
+    app.requests.includes('POST /batch'),
+    app.requests,
   );
-  check('the wait is a few seconds at most', t.F.ANSWER_WAIT_MS > 0 && t.F.ANSWER_WAIT_MS <= 5000);
-  check('after that the tab stops batching', t.F.batchOff() === true);
-  t.net.length = 0;
-  t.F.visit('chat', { sid: 'eeeeee555555' });
-  const t1 = Date.now();
-  const n = await get(t.win, '/sessions/eeeeee555555/meta');
+  const limit = app.gop.ANSWER_WAIT_MS;
+  const startedAt = Date.now();
+  const messages = await getJson(app.win, '/sessions/dddddd444444?limit=30&tools=0');
+  const elapsed = Date.now() - startedAt;
   check(
-    'the next switch sends no batch and reads straight from the server',
-    !t.net.includes('POST /batch') && n.from === 'server' && Date.now() - t1 < 500,
-    t.net,
+    'a batch that never answers: the read reaches the server after ANSWER_WAIT_MS, not never',
+    messages.from === 'server' && elapsed >= limit - 50 && elapsed < limit + 1500,
+    elapsed,
+  );
+  check('the wait is a few seconds at most', limit > 0 && limit <= 5000);
+  check('from then on the tab stops batching', app.gop.batchOff() === true);
+
+  app.requests.length = 0;
+  app.gop.visit('chat', { sid: 'eeeeee555555' });
+  const nextStart = Date.now();
+  const nextMeta = await getJson(app.win, '/sessions/eeeeee555555/meta');
+  check(
+    'the following switch sends no batch and reads straight from the server',
+    !app.requests.includes('POST /batch') &&
+      nextMeta.from === 'server' &&
+      Date.now() - nextStart < 500,
+    app.requests,
   );
 
-  const f = load({ batchFails: true });
-  f.F.visit('page:q');
-  await get(f.win, '/skills?brain=b');
-  await get(f.win, '/plugins?brain=b');
-  await wait(2700);
-  f.F.visit('page:q');
-  await get(f.win, '/plugins?brain=b');
-  check('a failed batch also stops batching for the tab', f.F.batchOff() === true);
+  const failing = loadFetchGop({ batchFails: true });
+  await teachMoment(failing, 'page:q', ['/skills?brain=b', '/plugins?brain=b']);
+  failing.gop.visit('page:q');
+  await getJson(failing.win, '/plugins?brain=b');
+  check('a failed batch also turns batching off for the tab', failing.gop.batchOff() === true);
 }
 
-function wiring() {
-  const g = read('dashboard/fetch-gop.js');
+function checkWiring() {
+  const gopSource = readRepo('dashboard/fetch-gop.js');
   check(
     'the batch post itself never drops the page copies',
-    /NO_CHANGE_POSTS =\s*[^\n]*\|batch\)/.test(g) && /realFetch\('\/batch'/.test(g),
+    /NO_CHANGE_POSTS =\s*[^\n]*\|batch\)/.test(gopSource) && /realFetch\('\/batch'/.test(gopSource),
   );
   check(
-    'fetch-gop starts the boot moment as it loads',
-    /api\.visit\('boot'\);\s*\n\}\)\(\);\s*$/.test(g),
+    'fetch-gop opens the boot moment while it loads',
+    /api\.visit\('boot'\);\s*\n\}\)\(\);\s*$/.test(gopSource),
   );
-  check('every page draw is a moment', /api\.visit\('page:' \+ page\);/.test(g));
+  check('every page draw is a moment', /api\.visit\('page:' \+ page\);/.test(gopSource));
   check(
     'every chat switch is a moment',
-    /window\.NaotaFetchGop\.visit\('chat', \{ sid: sessId \}\)/.test(read('dashboard/app.js')),
+    /window\.NaotaFetchGop\.visit\('chat', \{ sid: sessId \}\)/.test(readRepo('dashboard/app.js')),
   );
-  for (const f of ['dashboard/fetch-gop.js', 'tests/js/test_read_batch.js']) {
-    const s = read(f);
+  const longDashes = [String.fromCharCode(0x2014), String.fromCharCode(0x2013)];
+  for (const rel of ['dashboard/fetch-gop.js', 'tests/js/test_read_batch.js']) {
+    const text = readRepo(rel);
     check(
-      f + ' has no long dash',
-      s.indexOf(String.fromCharCode(0x2014)) < 0 && s.indexOf(String.fromCharCode(0x2013)) < 0,
+      `${rel} has no long dash`,
+      longDashes.every((dash) => text.indexOf(dash) < 0),
     );
   }
 }
 
-// A read stranded for good leaves no timer behind, so node would just exit with code 0 halfway: count that as a fail.
-let finished = false;
+// A read stranded for good leaves no timer pending, so node would quietly exit 0 halfway through.
+// Treat that early exit as a failure.
+let reachedEnd = false;
 process.on('exit', () => {
-  if (!finished) {
-    console.log('FAIL - test_read_batch ended before all checks ran (a read never got its answer)');
-    process.exitCode = 1;
-  }
+  if (reachedEnd) return;
+  console.log('FAIL - test_read_batch ended before all checks ran (a read never got its answer)');
+  process.exitCode = 1;
 });
-learnAndSend()
-  .then(chatTemplate)
-  .then(fallbacks)
-  .then(writeDuringBatch)
-  .then(hangingBatch)
-  .then(wiring)
-  .then(
-    () => {
-      if (fails.length) {
-        console.log('\nFAIL - test_read_batch: ' + fails.length);
-        process.exit(1);
-      }
-      finished = true;
-      console.log('\nOK - test_read_batch: all pass');
-    },
-    (e) => {
-      console.log('FAIL crashed: ' + ((e && e.stack) || e));
-      process.exit(1);
-    },
-  );
+
+(async () => {
+  try {
+    await checkLearnThenBatch();
+    await checkChatTemplate();
+    await checkFallbacks();
+    await checkWriteDuringBatch();
+    await checkHangingBatch();
+    checkWiring();
+  } catch (err) {
+    console.log('FAIL crashed: ' + ((err && err.stack) || err));
+    process.exit(1);
+  }
+  if (failedNames.length) {
+    console.log('\nFAIL - test_read_batch: ' + failedNames.length);
+    process.exit(1);
+  }
+  reachedEnd = true;
+  console.log('\nOK - test_read_batch: all pass');
+})();

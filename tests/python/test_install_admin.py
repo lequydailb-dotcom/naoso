@@ -1,20 +1,20 @@
-"""install.sh phải đặt SẴN tài khoản quản trị lúc cài.
+"""install.sh must create the admin account during installation.
 
-    python tests/run.py install_admin      (KHÔNG mạng; cần bash + python3)
+    python tests/run.py install_admin      (no network; needs bash and python3)
 
-Bối cảnh: chạy Naota ra công khai mà chưa có admin thì ai mở
-link trước sẽ tạo được admin. Trước đây khoảng trống đó được che
-bằng MÃ THIẾT LẬP in trong log server; mã này đã bỏ (lần đầu chỉ
-cần tên + mật khẩu, bảo vệ tiếp theo là 2FA). Nên đường tạo
-admin SẴN từ `.env` lúc boot càng là đường CHÍNH: người đang
-chạy `install.sh` vốn đã ngồi trên máy chủ, hỏi họ một câu là
-server boot lên đã có admin, không còn khoảnh khắc nào để người
-lạ chen vào.
+Why it matters: a Naota exposed to the internet with no admin yet lets whoever opens
+the link first become the admin. A SETUP CODE printed in the server log used to
+cover that gap; it is gone now (first sign-in only needs a name and a password, and
+2FA protects the account after that). So creating the admin from `.env` at boot is
+now the MAIN path: the person running `install.sh` is already on the server, one
+question is enough, and the server comes up with an admin in place, leaving no
+window for a stranger.
 
-File này canh đúng hai thứ dễ hỏng khi sửa shell: khối tự sinh
-có chạy không, và `.env` ghi ra có đọc lại được nguyên vẹn không
-(mật khẩu người ta gõ có thể chứa dấu nháy, gạch đứng, ký tự
-thoát - mọi thứ làm vỡ một lệnh sed viết theo lối thường gặp)."""
+This file guards the two things a shell edit breaks most easily: whether the
+self-generating block actually runs, and whether the `.env` it writes reads back
+intact (a typed password may hold quotes, pipes, backslashes and other characters
+that break the usual way of writing a sed command).
+"""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import re
@@ -22,149 +22,166 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
-_fails = []
+failed_checks = []
 
 
-def check(label, predicate):
-    print(('ok   ' if predicate else 'FAIL ') + label)
-    if not predicate:
-        _fails.append(label)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_checks.append(label)
 
 
-SRC = (ROOT / 'install.sh').read_text(encoding='utf-8')
+@contextmanager
+def scratch_dir(prefix):
+    folder = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
-# == 1. Cú pháp + hợp đồng của khối ==
+
+INSTALL_SH = ROOT / 'install.sh'
+SCRIPT = INSTALL_SH.read_text(encoding='utf-8')
+
+# ---- 1. Syntax, and the promises the block makes ----
 check(
     'install.sh còn chạy được (bash -n)',
-    subprocess.run(['bash', '-n', str(ROOT / 'install.sh')]).returncode == 0,
+    subprocess.run(['bash', '-n', str(INSTALL_SH)]).returncode == 0,
 )
-check('có khối đặt sẵn tài khoản quản trị', 'NAOTA_ADMIN_PASSWORD' in SRC)
+check('có khối đặt sẵn tài khoản quản trị', 'NAOTA_ADMIN_PASSWORD' in SCRIPT)
 check(
     'KHÔNG dùng sed để ghi mật khẩu vào .env (mật khẩu chứa | & \\ " \' là vỡ)',
-    not re.search(r'sed .*NAOTA_ADMIN_PASSWORD', SRC),
+    not re.search(r'sed .*NAOTA_ADMIN_PASSWORD', SCRIPT),
 )
 check(
     'chạy không có bàn phím vẫn tự sinh, không bỏ trống',
-    'ADMIN_PW="$(_gen_pw)"; ADMIN_PW_SINH="$ADMIN_PW"' in SRC,
+    'ADMIN_PW="$(_gen_pw)"; ADMIN_PW_SINH="$ADMIN_PW"' in SCRIPT,
 )
 check(
     'mật khẩu tự sinh chỉ in ra MỘT lần, ở cuối màn hình cài',
-    SRC.count('$ADMIN_PW_SINH') == 1 and 'ADMIN_PW_SINH:-' in SRC,
+    SCRIPT.count('$ADMIN_PW_SINH') == 1 and 'ADMIN_PW_SINH:-' in SCRIPT,
 )
-check('tối thiểu 8 ký tự, khớp với rào của server', '-lt 8' in SRC)
-check('đã có sẵn trong .env thì GIỮ NGUYÊN, không ghi đè', '_env_has NAOTA_ADMIN_PASSWORD' in SRC)
-check('.env bị siết quyền sau khi ghi mật khẩu vào', 'chmod 600 .env' in SRC)
+check('tối thiểu 8 ký tự, khớp với rào của server', '-lt 8' in SCRIPT)
+check(
+    'đã có sẵn trong .env thì GIỮ NGUYÊN, không ghi đè', '_env_has NAOTA_ADMIN_PASSWORD' in SCRIPT
+)
+check('.env bị siết quyền sau khi ghi mật khẩu vào', 'chmod 600 .env' in SCRIPT)
 
-# MÃ THIẾT LẬP đã bỏ (bảo vệ tài khoản giao cho 2FA). Vì thế
-# đường tạo admin SẴN lúc boot từ .env càng quan trọng: nó đóng
-# khoảng trống "server public vừa dựng, chưa có admin" mà trước
-# đây mã thiết lập che. Khoá: server vẫn tự tạo admin từ env.
-_cfg = (SERVER / 'config.py').read_text(encoding='utf-8')
+# With the setup code gone (account protection now rests on 2FA), creating the
+# admin from .env at boot is what closes the "fresh public server, no admin yet"
+# gap. Pin that the server still does it.
+config_source = (SERVER / 'config.py').read_text(encoding='utf-8')
 check(
     'CANARY: server vẫn tự tạo admin từ NAOTA_ADMIN_PASSWORD lúc khởi động',
-    'def provision_admin_from_env' in _cfg,
+    'def provision_admin_from_env' in config_source,
 )
 
+# ---- 2. Run that block for real in a temp folder ----
+SHELL_HELPERS = 'log(){ echo "-> $*"; }\nok(){ echo "OK $*"; }\nwarn(){ echo "!! $*"; }\n'
 
-# == 2. Chạy THẬT khối đó trong thư mục tạm ==
-def _chay_khoi(env_ban_dau: str, lan: int = 1):
-    """Trích khối 7b ra chạy độc lập (không tty → nhánh tự sinh). Trả (.env sau
-    khi chạy, stdout)."""
-    scratch = Path(tempfile.mkdtemp(prefix='naota-install-'))
-    try:
-        (scratch / '.env').write_text(env_ban_dau, encoding='utf-8')
-        khoi = SRC[SRC.index('# --- 7b.') : SRC.index('# --- 8.')]
-        (scratch / 'blok.sh').write_text(
-            'log(){ echo "-> $*"; }\nok(){ echo "OK $*"; }\nwarn(){ echo "!! $*"; }\n'
-            'set -euo pipefail\n' + khoi,
-            encoding='utf-8',
+
+def run_admin_block(initial_env, times=1):
+    """Run section 7b alone with no tty (so it takes the generate branch).
+
+    Returns the .env content afterwards and everything the runs printed."""
+    block = SCRIPT[SCRIPT.index('# --- 7b.') : SCRIPT.index('# --- 8.')]
+    with scratch_dir('naota-install-') as folder:
+        (folder / '.env').write_text(initial_env, encoding='utf-8')
+        (folder / 'blok.sh').write_text(
+            SHELL_HELPERS + 'set -euo pipefail\n' + block, encoding='utf-8'
         )
-        output = ''
-        for _ in range(lan):
-            r = subprocess.run(
+        printed = []
+        for _ in range(times):
+            result = subprocess.run(
                 ['bash', 'blok.sh'],
-                cwd=scratch,
+                cwd=folder,
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
             )
-            output += r.stdout + r.stderr
-        return (scratch / '.env').read_text(encoding='utf-8'), output
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+            printed.append(result.stdout + result.stderr)
+        return (folder / '.env').read_text(encoding='utf-8'), ''.join(printed)
 
 
-def _doc(env_text: str, key: str):
+def env_value(env_text, key):
+    """Read one key the way the server does, through python-dotenv."""
     from dotenv import dotenv_values
 
-    scratch = Path(tempfile.mkdtemp(prefix='naota-dotenv-'))
-    try:
-        p = scratch / '.env'
-        p.write_text(env_text, encoding='utf-8')
-        return dotenv_values(str(p)).get(key)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+    with scratch_dir('naota-dotenv-') as folder:
+        env_file = folder / '.env'
+        env_file.write_text(env_text, encoding='utf-8')
+        return dotenv_values(str(env_file)).get(key)
 
 
-_mau = (ROOT / 'env.example').read_text(encoding='utf-8')
-_env1, _out1 = _chay_khoi(_mau)
-_pw1 = _doc(_env1, 'NAOTA_ADMIN_PASSWORD')
-check('chạy không tty -> có sinh mật khẩu', bool(_pw1))
-check('mật khẩu sinh ra đủ dài', len(_pw1 or '') >= 16)
+example_env = (ROOT / 'env.example').read_text(encoding='utf-8')
+first_env, _first_output = run_admin_block(example_env)
+generated = env_value(first_env, 'NAOTA_ADMIN_PASSWORD')
+check('chạy không tty -> có sinh mật khẩu', bool(generated))
+check('mật khẩu sinh ra đủ dài', len(generated or '') >= 16)
 check(
     'mật khẩu sinh ra chỉ gồm chữ và số (an toàn cho .env của Docker Compose)',
-    bool(_pw1) and _pw1.isalnum(),
+    bool(generated) and generated.isalnum(),
 )
-check('tên đăng nhập mặc định là admin', _doc(_env1, 'NAOTA_ADMIN_USER') == 'admin')
-# Một `.env` ĐÃ CÓ dòng comment cho hai biến này (file của người
-# dùng cũ, hoặc chép từ tài liệu) không được làm script tưởng là
-# đã đặt rồi bỏ qua; mà ghi đè vào chính dòng comment cũng sai,
-# vì .env có biến nhưng vẫn nằm sau dấu #, server không thấy gì
-# và người dùng lại phải về đọc log. Thử bằng một .env dựng
-# riêng chứ không dựa vào nội dung env.example: từ file mẫu
-# không còn dòng chú thích nào (xem
-# test_env_example_may_doc_duoc), nên bám vào nó là phép thử
-# xanh vì lý do sai.
-_co_thich = '# NAOTA_ADMIN_USER=admin\n# NAOTA_ADMIN_PASSWORD=doi-mat-khau-manh-o-day\n'
-_env_ct, _ = _chay_khoi(_co_thich)
-_pw_ct = _doc(_env_ct, 'NAOTA_ADMIN_PASSWORD')
+check('tên đăng nhập mặc định là admin', env_value(first_env, 'NAOTA_ADMIN_USER') == 'admin')
+
+# An existing `.env` that already has these two variables commented out (an old
+# user file, or one copied from docs) must not make the script think they are set.
+# Writing the value onto that commented line is wrong too: it would still sit after
+# a #, the server would see nothing, and the user would be back reading logs. The
+# input is built here rather than taken from env.example, because the example no
+# longer has comment lines (see test_env_example_may_doc_duoc) and relying on it
+# would pass for the wrong reason.
+PLACEHOLDER = 'doi-mat-khau-manh-o-day'
+commented_env = f'# NAOTA_ADMIN_USER=admin\n# NAOTA_ADMIN_PASSWORD={PLACEHOLDER}\n'
+env_after_comments, _ = run_admin_block(commented_env)
+password_after_comments = env_value(env_after_comments, 'NAOTA_ADMIN_PASSWORD')
 check(
     '.env có dòng comment sẵn -> vẫn sinh mật khẩu THẬT (không tưởng là đã đặt)',
-    bool(_pw_ct) and _pw_ct != 'doi-mat-khau-manh-o-day',
+    bool(password_after_comments) and password_after_comments != PLACEHOLDER,
 )
 check(
     'và KHÔNG ghi đè lên chính dòng comment đó',
-    '# NAOTA_ADMIN_PASSWORD=doi-mat-khau-manh-o-day' in _env_ct,
+    f'# NAOTA_ADMIN_PASSWORD={PLACEHOLDER}' in env_after_comments,
 )
 
-_env2, _out2 = _chay_khoi(_env1)
-check('chạy lần hai KHÔNG đổi mật khẩu đang dùng', _doc(_env2, 'NAOTA_ADMIN_PASSWORD') == _pw1)
-check('và nói rõ là giữ nguyên', 'keeping it' in _out2)
+# Re-running the installer is common and must leave the current password alone.
+second_env, second_output = run_admin_block(first_env)
+check(
+    'chạy lần hai KHÔNG đổi mật khẩu đang dùng',
+    env_value(second_env, 'NAOTA_ADMIN_PASSWORD') == generated,
+)
+check('và nói rõ là giữ nguyên', 'keeping it' in second_output)
 
-_env3, _ = _chay_khoi('')
-check('file .env rỗng vẫn đặt được tài khoản', bool(_doc(_env3, 'NAOTA_ADMIN_PASSWORD')))
+# An empty .env (the user deleted its content) still has to work.
+empty_start_env, _ = run_admin_block('')
+check(
+    'file .env rỗng vẫn đặt được tài khoản',
+    bool(env_value(empty_start_env, 'NAOTA_ADMIN_PASSWORD')),
+)
 
-
-# == 3. Ghi .env an toàn với mật khẩu hiểm ==
-_HIEM = 'a"b\\c|d&e$f\'g #h i'
-_tmp = Path(tempfile.mkdtemp(prefix='naota-hiem-'))
-try:
-    (_tmp / '.env').write_text('X=1\n', encoding='utf-8')
-    _fn = SRC[SRC.index('_env_set() {') : SRC.index('_env_has()')]
-    (_tmp / 'f.sh').write_text(
-        'set -euo pipefail\n' + _fn + '\n_env_set NAOTA_ADMIN_PASSWORD "$1"\n', encoding='utf-8'
+# ---- 3. Writing a hostile password into .env ----
+# Exactly the characters that kill a sed command: double quote, backslash, pipe, & and #.
+HOSTILE_PASSWORD = 'a"b\\c|d&e$f\'g #h i'
+env_set_function = SCRIPT[SCRIPT.index('_env_set() {') : SCRIPT.index('_env_has()')]
+with scratch_dir('naota-hiem-') as folder:
+    (folder / '.env').write_text('X=1\n', encoding='utf-8')
+    (folder / 'f.sh').write_text(
+        'set -euo pipefail\n' + env_set_function + '\n_env_set NAOTA_ADMIN_PASSWORD "$1"\n',
+        encoding='utf-8',
     )
-    subprocess.run(['bash', 'f.sh', _HIEM], cwd=_tmp, check=True, capture_output=True)
-    _sau = (_tmp / '.env').read_text(encoding='utf-8')
-    check('mật khẩu hiểm ghi rồi đọc lại NGUYÊN VẸN', _doc(_sau, 'NAOTA_ADMIN_PASSWORD') == _HIEM)
-    check('và không nuốt mất dòng cũ trong .env', 'X=1' in _sau)
-finally:
-    shutil.rmtree(_tmp, ignore_errors=True)
+    subprocess.run(['bash', 'f.sh', HOSTILE_PASSWORD], cwd=folder, check=True, capture_output=True)
+    written_env = (folder / '.env').read_text(encoding='utf-8')
+    check(
+        'mật khẩu hiểm ghi rồi đọc lại NGUYÊN VẸN',
+        env_value(written_env, 'NAOTA_ADMIN_PASSWORD') == HOSTILE_PASSWORD,
+    )
+    check('và không nuốt mất dòng cũ trong .env', 'X=1' in written_env)
 
 print()
-if _fails:
-    print(f'{len(_fails)} test HỎNG: ' + ', '.join(_fails))
+if failed_checks:
+    print(f'{len(failed_checks)} test HỎNG: ' + ', '.join(failed_checks))
     sys.exit(1)
 print('Tất cả test install_admin đã qua.')

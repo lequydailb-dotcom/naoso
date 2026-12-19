@@ -1,72 +1,90 @@
-// webhook_ui_narrow_check.mjs - the webhook page at phone width (390 px), in a real browser (spec §12/§15 UI).
+// webhook_ui_narrow_check.mjs: trang Webhook ở bề ngang điện thoại (390 px), chạy trong trình duyệt
+// thật (spec §12/§15 UI).
 //
 //   node tools/webhook_ui_narrow_check.mjs http://127.0.0.1:7791 /tmp/shots
 //
-// Start a LOCAL Naota first with a temporary state folder and outgoing calls refused, then create one hook and send it a
-// few events (docs/webhook-platform/staging-pilot-pack.md, "UI check"). The script opens the Webhooks page and the first
-// hook's popup, takes the four parts (Configuration, Events with one event opened, Health, the test-send
-// preview) as PNG files, and fails when the page scrolls sideways or throws. It never presses Send, Stop receiving,
-// Delete or View raw.
+// Trước đó chạy một Naota TRÊN MÁY với thư mục trạng thái tạm và chặn mọi lời gọi ra ngoài, tạo một
+// hook rồi gửi cho nó vài sự kiện (docs/webhook-platform/staging-pilot-pack.md, mục "UI check").
+// Script mở trang Webhooks và cửa sổ của hook đầu tiên, chụp bốn phần (Cấu hình, Sự kiện với một sự
+// kiện đang mở, Sức khoẻ, bản xem trước lần gửi thử) thành file PNG, và báo hỏng khi trang cuộn
+// ngang hay ném lỗi. Nó không bao giờ bấm Gửi, Ngừng nhận, Xoá hay Xem bản thô.
 import { createRequire } from 'module';
+
 const require = createRequire(import.meta.url);
-let pw;
-try {
-  pw = require('playwright');
-} catch (e) {
-  pw = require('/opt/node-tools/node_modules/playwright');
+const VIEW_WIDTH = 390;
+const MIN_FONT_PX = 16;
+
+function loadPlaywright() {
+  try {
+    return require('playwright');
+  } catch (_notLocal) {
+    return require('/opt/node-tools/node_modules/playwright');
+  }
 }
 
-const base = process.argv[2] || 'http://127.0.0.1:7791';
-const out = process.argv[3] || '.';
-const exe = process.env.CHROMIUM_PATH || undefined;
-const b = await pw.chromium.launch(exe ? { executablePath: exe } : {});
-const p = await b.newPage({ viewport: { width: 390, height: 900 } });
-const errs = [];
-p.on('pageerror', (e) => errs.push(e.message));
-await p.goto(base + '/', { waitUntil: 'networkidle' });
-await p.waitForFunction(() => window.NaotaNav && window.NaotaNav.go, null, { timeout: 20000 });
-await p.evaluate(() => {
-  const w = document.getElementById('setupWizard');
-  if (w) w.remove();
+const [, , baseArg, outArg] = process.argv;
+const base = baseArg || 'http://127.0.0.1:7791';
+const shotsDir = outArg || '.';
+const shot = (name) => ({ path: `${shotsDir}/${name}.png` });
+
+const playwright = loadPlaywright();
+const chromiumPath = process.env.CHROMIUM_PATH || undefined;
+const browser = await playwright.chromium.launch(
+  chromiumPath ? { executablePath: chromiumPath } : {},
+);
+const page = await browser.newPage({ viewport: { width: VIEW_WIDTH, height: 900 } });
+const pageErrors = [];
+page.on('pageerror', (error) => pageErrors.push(error.message));
+
+await page.goto(`${base}/`, { waitUntil: 'networkidle' });
+await page.waitForFunction(() => window.NaotaNav && window.NaotaNav.go, null, { timeout: 20000 });
+await page.evaluate(() => {
+  document.getElementById('setupWizard')?.remove();
   window.NaotaNav.go('webhooks');
 });
-await p.waitForSelector('.wh-row', { timeout: 15000 });
-await p.screenshot({ path: out + '/0-list.png' });
-await p.locator('.wh-row').first().click();
-const card = p.locator('.wh-dlg');
-await card.locator('.whTab[data-tab="cfg"]').click();
-await card.screenshot({ path: out + '/1-config.png' });
-await card.locator('.whTab[data-tab="ev"]').click();
-if (await card.locator('.whEvInfo').count()) {
-  await card.locator('.whEvInfo').first().click();
-  await p.waitForTimeout(800);
+await page.waitForSelector('.wh-row', { timeout: 15000 });
+await page.screenshot(shot('0-list'));
+await page.locator('.wh-row').first().click();
+
+const dialog = page.locator('.wh-dlg');
+const openTab = (tab) => dialog.locator(`.whTab[data-tab="${tab}"]`).click();
+const settle = () => page.waitForTimeout(800);
+
+await openTab('cfg');
+await dialog.screenshot(shot('1-config'));
+await openTab('ev');
+const eventInfo = dialog.locator('.whEvInfo');
+if (await eventInfo.count()) {
+  await eventInfo.first().click();
+  await settle();
 }
-await card.screenshot({ path: out + '/2-events.png' });
-await card.locator('.whTab[data-tab="health"]').click();
-await p.waitForTimeout(800);
-await card.screenshot({ path: out + '/3-health.png' });
-await card.locator('.whTab[data-tab="cfg"]').click();
-await card.locator('.whTest').click();
-await card.locator('.whTestPreview').click();
-await p.waitForTimeout(800);
-await card.screenshot({ path: out + '/4-test-preview.png' });
-const wide = await p.evaluate(() => document.documentElement.scrollWidth);
-const small = await p.evaluate(() =>
-  [...document.querySelectorAll('#whSection *, #whModal *')]
-    .filter(
-      (el) =>
-        el.offsetParent &&
-        el.childNodes.length &&
-        [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim()) &&
-        parseFloat(getComputedStyle(el).fontSize) < 16,
-    )
+await dialog.screenshot(shot('2-events'));
+await openTab('health');
+await settle();
+await dialog.screenshot(shot('3-health'));
+await openTab('cfg');
+await dialog.locator('.whTest').click();
+await dialog.locator('.whTestPreview').click();
+await settle();
+await dialog.screenshot(shot('4-test-preview'));
+
+const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+// Phần tử đang hiện, có chữ trực tiếp bên trong, mà cỡ chữ dưới ngưỡng đọc được trên điện thoại.
+const tinyText = await page.evaluate((minPx) => {
+  const hasOwnText = (el) =>
+    [...el.childNodes].some((node) => node.nodeType === 3 && node.textContent.trim());
+  return [...document.querySelectorAll('#whSection *, #whModal *')]
+    .filter((el) => el.offsetParent && el.childNodes.length && hasOwnText(el))
+    .filter((el) => parseFloat(getComputedStyle(el).fontSize) < minPx)
     .map((el) => el.className || el.tagName)
-    .slice(0, 5),
-);
-await b.close();
+    .slice(0, 5);
+}, MIN_FONT_PX);
+await browser.close();
+
 console.log(
-  `scrollWidth ${wide} (viewport 390), page errors ${errs.length}, text under 16px ${small.length}`,
+  `scrollWidth ${scrollWidth} (viewport ${VIEW_WIDTH}), page errors ${pageErrors.length}, text under 16px ${tinyText.length}`,
 );
-if (errs.length) console.log('errors:', errs.join(' | '));
-if (small.length) console.log('under 16px:', small.join(', '));
-process.exit(wide > 390 || errs.length || small.length ? 1 : 0);
+if (pageErrors.length) console.log('errors:', pageErrors.join(' | '));
+if (tinyText.length) console.log('under 16px:', tinyText.join(', '));
+const failed = scrollWidth > VIEW_WIDTH || pageErrors.length > 0 || tinyText.length > 0;
+process.exit(failed ? 1 : 0);

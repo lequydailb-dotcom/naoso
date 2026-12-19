@@ -1,366 +1,416 @@
-/* Pasting or dropping a file in Chatbot > Conversations.
+/* Chatbot > Conversations: a file pasted or dropped into a customer reply must stay in that reply.
 
-   Reported: a picture pasted (Ctrl+V) or dragged into the reply box of a customer chat did not join that reply. It went
-   into the main chat, which listens for paste on the whole document and for drop on the whole window, although the main
-   chat was hidden behind the page.
+   The report: pressing Ctrl+V with a picture, or dragging one onto the reply box of a customer
+   chat, did not attach it to the reply. The main chat grabbed it instead, because it listens for
+   paste on the whole document and for drop on the whole window, and it did so even while hidden
+   behind the Conversations page.
 
-   Two halves are checked by running the real code on stubs:
-   1. the reply box takes a pasted or dropped file itself (the same list as its + button), stops the event, is marked
-      data-localdrop, and keeps a Facebook comment thread to pictures, like its + button;
-   2. the main chat ignores a pasted or dropped file while it is off screen, and still takes one on the Naota screen and
-      on the pages that borrow it (Chat, Coding, Workspace mark the body "on-chat").
+   Both sides run for real here, on stub DOM objects:
+   1. Reply box: takes the pasted or dropped file itself (into the same list its + button fills),
+      stops the event, carries data-localdrop, and in a Facebook comment thread accepts pictures
+      only, exactly like its + button.
+   2. Main chat: ignores pasted or dropped files while it is off screen, but still accepts them on
+      the Naota screen and on the pages that borrow it (Chat, Coding and Workspace put "on-chat" on
+      the body).
 
-   Run: node tests/js/test_conversations_paste_drop.js */
+   Run:  node tests/js/test_conversations_paste_drop.js */
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const root = path.join(__dirname, '..', '..');
-const read = (f) => fs.readFileSync(path.join(root, 'dashboard', f), 'utf8');
-const conv = read('conversations.js');
-const app = read('app.js');
-const css = read('console.css');
 
-const fails = [];
-function check(name, cond, more) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') +
-      name +
-      (!cond && more !== undefined ? '  [' + JSON.stringify(more) + ']' : ''),
-  );
-  if (!cond) fails.push(name);
+const DASHBOARD = path.join(__dirname, '..', '..', 'dashboard');
+const readDashboard = (name) => fs.readFileSync(path.join(DASHBOARD, name), 'utf8');
+const conversationsJs = readDashboard('conversations.js');
+const appJs = readDashboard('app.js');
+const consoleCss = readDashboard('console.css');
+
+const failedLabels = [];
+function expect(label, passed, detail) {
+  let line = (passed ? 'ok   ' : 'FAIL ') + label;
+  if (!passed && detail !== undefined) line += '  [' + JSON.stringify(detail) + ']';
+  console.log(line);
+  if (!passed) failedLabels.push(label);
 }
-const tick = () => new Promise((r) => setTimeout(r, 0));
+const nextTurn = () => new Promise((resolve) => setTimeout(resolve, 0));
+// The reply box copies files asynchronously; two turns of the event loop let it finish.
+const settle = async () => {
+  await nextTurn();
+  await nextTurn();
+};
 
-// ---- 1. The reply box of a customer chat ----
-const start = conv.indexOf('\tfunction grabFile(file) {');
-const end = conv.indexOf('\tfunction addFiles(conv, incoming) {');
-check('conversations.js has its own paste and drop code', start > 0 && end > start);
-check(
-  'the compose wiring hands the reply box to it',
-  /fileInput\.onchange = function \(\) \{\s*addFiles\(conv, fileInput\.files\);\s*\};\s*(\/\/[^\n]*\s*)?wireFileDrop\(conv, threadEl\.querySelector\('\.ht-compose'\)\);/.test(
-    conv,
-  ),
-);
-check(
-  'the reply box shows where a file will land, like the Teams composer',
-  /\.ht-compose\.is-drop\b/.test(css),
-);
-
-function element() {
-  const attrs = {},
-    cls = new Set();
+// ---------- stubs ----------
+function stubElement() {
+  const attrs = {};
+  const cls = new Set();
   return {
     attrs,
     cls,
-    setAttribute(k, v) {
-      attrs[k] = v;
+    setAttribute(name, value) {
+      attrs[name] = value;
     },
     classList: {
-      add: (c) => cls.add(c),
-      remove: (c) => cls.delete(c),
-      contains: (c) => cls.has(c),
+      add: (name) => cls.add(name),
+      remove: (name) => cls.delete(name),
+      contains: (name) => cls.has(name),
     },
   };
 }
-function fakeFile(name, type) {
-  const bytes = new Uint8Array([1, 2, 3]);
-  return { name, type, size: 3, lastModified: 1, arrayBuffer: () => Promise.resolve(bytes.buffer) };
-}
-function event(extra) {
-  const e = Object.assign({ prevented: false, stopped: false }, extra);
-  e.preventDefault = () => {
-    e.prevented = true;
-    e.defaultPrevented = true;
+
+function stubFile(name, type) {
+  const content = new Uint8Array([1, 2, 3]);
+  return {
+    name,
+    type,
+    size: 3,
+    lastModified: 1,
+    arrayBuffer: () => Promise.resolve(content.buffer),
   };
-  e.stopPropagation = () => {
-    e.stopped = true;
-  };
-  return e;
-}
-function pasteEvent(files, text) {
-  const items = files.map((f) => ({ kind: 'file', getAsFile: () => f }));
-  if (text) items.push({ kind: 'string', getAsFile: () => null });
-  return event({ clipboardData: { items } });
-}
-function dragEvent(files) {
-  return event({
-    dataTransfer: { types: files ? ['Files'] : ['text/plain'], files: files || [], dropEffect: '' },
-  });
 }
 
-if (start > 0 && end > start) {
-  let mode = 'any',
-    alerts = [];
-  const added = [];
-  const make = new Function(
+// An event that records whether preventDefault / stopPropagation were called.
+function stubEvent(fields) {
+  const event = { prevented: false, stopped: false, ...fields };
+  event.preventDefault = () => {
+    event.prevented = true;
+    event.defaultPrevented = true;
+  };
+  event.stopPropagation = () => {
+    event.stopped = true;
+  };
+  return event;
+}
+
+function pasteOf(files, withText) {
+  const items = files.map((file) => ({ kind: 'file', getAsFile: () => file }));
+  if (withText) items.push({ kind: 'string', getAsFile: () => null });
+  return stubEvent({ clipboardData: { items } });
+}
+
+// `files` null means a drag of plain text, not of files.
+function dragOf(files) {
+  const dataTransfer = {
+    types: files ? ['Files'] : ['text/plain'],
+    files: files || [],
+    dropEffect: '',
+  };
+  return stubEvent({ dataTransfer });
+}
+
+// ---------- 1. the customer reply box ----------
+const replyCodeStart = conversationsJs.indexOf('\tfunction grabFile(file) {');
+const replyCodeEnd = conversationsJs.indexOf('\tfunction addFiles(conv, incoming) {');
+const replyCodeFound = replyCodeStart > 0 && replyCodeEnd > replyCodeStart;
+
+function checkReplyWiring() {
+  expect('conversations.js carries its own paste/drop handling', replyCodeFound);
+  expect(
+    'the composer setup passes the reply box to wireFileDrop',
+    /fileInput\.onchange = function \(\) \{\s*addFiles\(conv, fileInput\.files\);\s*\};\s*(\/\/[^\n]*\s*)?wireFileDrop\(conv, threadEl\.querySelector\('\.ht-compose'\)\);/.test(
+      conversationsJs,
+    ),
+  );
+  expect(
+    'CSS highlights the reply box as a drop target, as Teams does',
+    /\.ht-compose\.is-drop\b/.test(consoleCss),
+  );
+}
+
+// Evaluates grabFile..wireFileDrop from conversations.js with our own collaborators.
+function buildReplyBox() {
+  const harness = { mode: 'any', alerts: [], added: [] };
+  class CopiedFile {
+    constructor(parts, name, options) {
+      this.name = name;
+      this.type = options.type;
+      this.size = parts[0].byteLength;
+      this.copied = true;
+    }
+  }
+  const factory = new Function(
     'fileMode',
     'privOn',
     'addFiles',
     'alert',
     'window',
     'File',
-    conv.slice(start, end) + '\nreturn { wireFileDrop: wireFileDrop };',
+    conversationsJs.slice(replyCodeStart, replyCodeEnd) +
+      '\nreturn { wireFileDrop: wireFileDrop };',
   );
-  class StubFile {
-    constructor(parts, name, opt) {
-      this.name = name;
-      this.type = opt.type;
-      this.size = parts[0].byteLength;
-      this.copied = true;
-    }
-  }
-  const api = make(
-    () => mode,
+  const exported = factory(
+    () => harness.mode,
     () => false,
-    (c, list) => added.push(...Array.from(list)),
-    (m) => alerts.push(m),
-    { t: (k, v) => k + ':' + ((v && v.ten) || '') },
-    StubFile,
+    (chat, list) => harness.added.push(...Array.from(list)),
+    (message) => harness.alerts.push(message),
+    { t: (key, vars) => key + ':' + ((vars && vars.ten) || '') },
+    CopiedFile,
   );
-  const chat = { id: 'c1' };
-  const box = element();
-  api.wireFileDrop(chat, box);
-
-  (async () => {
-    check(
-      "the reply box is a data-localdrop zone, so the main chat's drop leaves it alone",
-      'data-localdrop' in box.attrs,
-    );
-
-    let e = pasteEvent([fakeFile('anh.png', 'image/png')]);
-    box.onpaste(e);
-    await tick();
-    await tick();
-    check(
-      "a pasted picture joins the reply's files",
-      added.length === 1 && added[0].name === 'anh.png',
-      added,
-    );
-    check(
-      '... copied while the event runs (phones drop the file afterwards)',
-      added[0] && added[0].copied === true,
-    );
-    check('... and the event stops there: the main chat never sees it', e.prevented && e.stopped);
-
-    added.length = 0;
-    e = pasteEvent([], 'plain words');
-    box.onpaste(e);
-    check('pasting words is left to the browser', !e.prevented && !e.stopped && added.length === 0);
-
-    added.length = 0;
-    const enter = dragEvent([fakeFile('bao-gia.pdf', 'application/pdf')]);
-    box.ondragenter(enter);
-    check('dragging a file over the box marks it', box.cls.has('is-drop'));
-    const over = dragEvent([fakeFile('bao-gia.pdf', 'application/pdf')]);
-    box.ondragover(over);
-    check(
-      '... and lets the browser drop there',
-      over.prevented && over.dataTransfer.dropEffect === 'copy',
-    );
-    e = dragEvent([fakeFile('bao-gia.pdf', 'application/pdf')]);
-    box.ondrop(e);
-    await tick();
-    await tick();
-    check(
-      "a dropped file joins the reply's files",
-      added.length === 1 && added[0].name === 'bao-gia.pdf',
-      added,
-    );
-    check('... the event stops there', e.prevented && e.stopped);
-    check('... and the mark goes', !box.cls.has('is-drop'));
-
-    added.length = 0;
-    e = dragEvent(null);
-    box.ondrop(e);
-    check('dropping dragged words is left alone', !e.prevented && added.length === 0);
-
-    // A Facebook comment thread sends pictures only, like its + button.
-    added.length = 0;
-    alerts = [];
-    mode = 'image';
-    box.onpaste(
-      pasteEvent([
-        fakeFile('anh.jpg', 'image/jpeg'),
-        fakeFile('hop-dong.docx', 'application/msword'),
-      ]),
-    );
-    await tick();
-    await tick();
-    check(
-      'a comment thread keeps the picture',
-      added.length === 1 && added[0].name === 'anh.jpg',
-      added,
-    );
-    check(
-      '... and says why the document was not added',
-      alerts.length === 1 && /ht\.file_img_only:hop-dong\.docx/.test(alerts[0]),
-      alerts,
-    );
-
-    // Nothing can be sent with this reply (a private reply, a channel without files).
-    added.length = 0;
-    alerts = [];
-    mode = '';
-    box.onpaste(pasteEvent([fakeFile('anh.png', 'image/png')]));
-    await tick();
-    await tick();
-    check('where no file can be sent, nothing is added', added.length === 0 && alerts.length === 0);
-
-    mainChat();
-  })().catch((err) => {
-    check('the reply box code ran', false, String((err && err.stack) || err));
-    mainChat();
-  });
-} else {
-  mainChat();
+  harness.box = stubElement();
+  exported.wireFileDrop({ id: 'c1' }, harness.box);
+  return harness;
 }
 
-// ---- 2. The main chat ignores files while it is off screen ----
-function mainChat() {
-  const fnSrc = (app.match(/function chatIsVisible\(\) \{[\s\S]*?\n\}/) || [''])[0];
-  const pasteSrc = (app.match(
-    /document\.addEventListener\('paste', \(ev\) => \{[\s\S]*?\n\}\);/,
-  ) || [''])[0];
-  const dropSrc = (app.match(/window\.addEventListener\('drop', \(ev\) => \{[\s\S]*?\n\}\);/) || [
-    '',
-  ])[0];
-  check('app.js has chatIsVisible (was mainChatOnScreen)', fnSrc.length > 0);
-  check(
-    'the paste handler asks it first',
+async function checkReplyBoxBehaviour() {
+  const reply = buildReplyBox();
+  const { box, added } = reply;
+  const resetCollected = () => {
+    added.length = 0;
+    reply.alerts = [];
+  };
+
+  expect(
+    'reply box is marked data-localdrop so the main chat drop skips it',
+    'data-localdrop' in box.attrs,
+  );
+
+  // Paste a picture.
+  const pastePicture = pasteOf([stubFile('anh.png', 'image/png')]);
+  box.onpaste(pastePicture);
+  await settle();
+  expect(
+    'a pasted picture is added to the reply',
+    added.length === 1 && added[0].name === 'anh.png',
+    added,
+  );
+  expect(
+    '... as a copy made during the event (phones discard the original later)',
+    added[0] && added[0].copied === true,
+  );
+  expect(
+    '... and the event is stopped so the main chat never gets it',
+    pastePicture.prevented && pastePicture.stopped,
+  );
+
+  // Paste plain text.
+  added.length = 0;
+  const pasteText = pasteOf([], 'plain words');
+  box.onpaste(pasteText);
+  expect(
+    'pasting text is left to the browser',
+    !pasteText.prevented && !pasteText.stopped && added.length === 0,
+  );
+
+  // Drag a PDF in and drop it.
+  added.length = 0;
+  const pdf = () => [stubFile('bao-gia.pdf', 'application/pdf')];
+  box.ondragenter(dragOf(pdf()));
+  expect('dragging a file over the box highlights it', box.cls.has('is-drop'));
+  const dragOver = dragOf(pdf());
+  box.ondragover(dragOver);
+  expect(
+    '... and allows the drop with a copy effect',
+    dragOver.prevented && dragOver.dataTransfer.dropEffect === 'copy',
+  );
+  const dropPdf = dragOf(pdf());
+  box.ondrop(dropPdf);
+  await settle();
+  expect(
+    'a dropped file is added to the reply',
+    added.length === 1 && added[0].name === 'bao-gia.pdf',
+    added,
+  );
+  expect('... the drop event is stopped', dropPdf.prevented && dropPdf.stopped);
+  expect('... and the highlight is removed', !box.cls.has('is-drop'));
+
+  // Drop dragged text.
+  added.length = 0;
+  const dropText = dragOf(null);
+  box.ondrop(dropText);
+  expect('dropping dragged text is not handled', !dropText.prevented && added.length === 0);
+
+  // Facebook comment threads accept pictures only, same as the + button there.
+  resetCollected();
+  reply.mode = 'image';
+  box.onpaste(
+    pasteOf([stubFile('anh.jpg', 'image/jpeg'), stubFile('hop-dong.docx', 'application/msword')]),
+  );
+  await settle();
+  expect(
+    'a comment thread accepts the picture',
+    added.length === 1 && added[0].name === 'anh.jpg',
+    added,
+  );
+  expect(
+    '... and explains why the document was skipped',
+    reply.alerts.length === 1 && /ht\.file_img_only:hop-dong\.docx/.test(reply.alerts[0]),
+    reply.alerts,
+  );
+
+  // This reply cannot carry files at all (private reply, channel without attachments).
+  resetCollected();
+  reply.mode = '';
+  box.onpaste(pasteOf([stubFile('anh.png', 'image/png')]));
+  await settle();
+  expect(
+    'when files cannot be sent, nothing is added',
+    added.length === 0 && reply.alerts.length === 0,
+  );
+}
+
+// ---------- 2. the main chat stays out of the way when hidden ----------
+const firstMatch = (source, pattern) => (source.match(pattern) || [''])[0];
+
+const onScreenSource = firstMatch(appJs, /function chatIsVisible\(\) \{[\s\S]*?\n\}/);
+const pasteHandlerSource = firstMatch(
+  appJs,
+  /document\.addEventListener\('paste', \(ev\) => \{[\s\S]*?\n\}\);/,
+);
+const dropHandlerSource = firstMatch(
+  appJs,
+  /window\.addEventListener\('drop', \(ev\) => \{[\s\S]*?\n\}\);/,
+);
+// The reply box stops its drop, so the bubbling drop handler on window never fires. Without a
+// reset in the capture phase the drag counter stayed at 1, and the next drag over the Naota screen
+// left the full-screen drop overlay stuck on top of every button.
+const dropResetSource = firstMatch(
+  appJs,
+  /window\.addEventListener\(\s*'drop',\s*\(\) => \{[^}]*\},\s*true,?\s*\);/,
+);
+
+// Runs the capture-phase reset with dragNesting starting at 1 and the overlay shown.
+function runDropReset() {
+  const probe = { depth: 1, shown: true };
+  const registered = [];
+  const fakeWindow = {
+    addEventListener: (ev, fn, capture) => registered.push({ ev, fn, capture }),
+    fire() {
+      for (const entry of registered) entry.fn();
+    },
+  };
+  const fakeOverlay = {
+    classList: {
+      remove: () => {
+        probe.shown = false;
+      },
+    },
+  };
+  const wrapped =
+    'let dragNesting = probe.depth;\n' +
+    dropResetSource +
+    '\nwindow.fire(); probe.depth = dragNesting;';
+  new Function('window', 'dropOverlay', 'probe', wrapped)(fakeWindow, fakeOverlay, probe);
+  return { probe, registered };
+}
+
+function checkMainChatSources() {
+  expect('app.js defines chatIsVisible (was mainChatOnScreen)', onScreenSource.length > 0);
+  expect(
+    'the paste handler consults it before anything else',
     /^document\.addEventListener\('paste', \(ev\) => \{\s*if \(ev\.defaultPrevented \|\| !chatIsVisible\(\)\) return;/.test(
-      pasteSrc,
+      pasteHandlerSource,
     ),
   );
-  check(
-    'the drop handler asks it before attaching',
-    /if \(!chatIsVisible\(\)\) return;[\s\S]*sendFile\(fileObj\)/.test(dropSrc),
+  expect(
+    'the drop handler consults it before uploading',
+    /if \(!chatIsVisible\(\)\) return;[\s\S]*sendFile\(fileObj\)/.test(dropHandlerSource),
   );
-  // The reply box stops its drop, so the window's bubbling drop handler never runs. Without a capture-phase reset the
-  // drag count stayed at 1 and the next drag over the Naota screen left the full-screen overlay stuck over every button.
-  const resetSrc = (app.match(
-    /window\.addEventListener\(\s*'drop',\s*\(\) => \{[^}]*\},\s*true,?\s*\);/,
-  ) || [''])[0];
-  check(
-    'every drop resets the drag count and the overlay in the capture phase, even one a local zone stops',
-    /dragNesting = 0;/.test(resetSrc) && /dropOverlay\.classList\.remove\('show'\)/.test(resetSrc),
+  expect(
+    'a capture-phase drop listener resets the drag counter and overlay, even for stopped drops',
+    /dragNesting = 0;/.test(dropResetSource) &&
+      /dropOverlay\.classList\.remove\('show'\)/.test(dropResetSource),
   );
-  if (resetSrc) {
-    const state = { depth: 1, shown: true };
-    const listeners = [];
-    new Function(
-      'window',
-      'dropOverlay',
-      'state',
-      'let dragNesting = state.depth;\n' + resetSrc + '\nwindow.fire(); state.depth = dragNesting;',
-    )(
-      {
-        addEventListener: (ev, fn, capture) => listeners.push({ ev, fn, capture }),
-        fire() {
-          listeners.forEach((l) => l.fn());
-        },
-      },
-      {
-        classList: {
-          remove: () => {
-            state.shown = false;
-          },
-        },
-      },
-      state,
-    );
-    check(
-      '... and running it clears both',
-      listeners.length === 1 &&
-        listeners[0].capture === true &&
-        state.depth === 0 &&
-        state.shown === false,
-      state,
+  if (dropResetSource) {
+    const { probe, registered } = runDropReset();
+    expect(
+      '... and executing it clears both',
+      registered.length === 1 &&
+        registered[0].capture === true &&
+        probe.depth === 0 &&
+        probe.shown === false,
+      probe,
     );
   }
-  check(
-    '... after stopping the browser from opening the file in place of Naota',
-    dropSrc.indexOf('ev.preventDefault()') > 0 &&
-      dropSrc.indexOf('ev.preventDefault()') < dropSrc.indexOf('if (!chatIsVisible()) return;'),
+  const preventAt = dropHandlerSource.indexOf('ev.preventDefault()');
+  expect(
+    '... once the browser is stopped from opening the file over Naota',
+    preventAt > 0 && preventAt < dropHandlerSource.indexOf('if (!chatIsVisible()) return;'),
   );
-
-  if (fnSrc && pasteSrc) {
-    let page = 'home';
-    const bodyCls = new Set();
-    const uploaded = [];
-    let pasteHandler = null;
-    const document = {
-      body: { classList: { contains: (c) => bodyCls.has(c) } },
-      addEventListener: (ev, fn) => {
-        if (ev === 'paste') pasteHandler = fn;
-      },
-    };
-    new Function(
-      'document',
-      'pageContext',
-      'snapshotFile',
-      'sendFile',
-      'chatInput',
-      'window',
-      fnSrc + '\n' + pasteSrc,
-    )(
-      document,
-      () => page,
-      (f) => Promise.resolve(f),
-      (f) => uploaded.push(f),
-      {},
-      {},
-    );
-    const paste = async (prevented) => {
-      const e = pasteEvent([fakeFile('anh.png', 'image/png')]);
-      if (prevented) e.preventDefault();
-      e.target = {};
-      pasteHandler(e);
-      await tick();
-      return e;
-    };
-    (async () => {
-      await paste();
-      check(
-        'on the Naota screen a pasted picture still goes to the main chat',
-        uploaded.length === 1,
-      );
-
-      uploaded.length = 0;
-      page = 'chatbots';
-      const e = await paste();
-      check('on Chatbot > Conversations it does not', uploaded.length === 0 && !e.prevented);
-
-      uploaded.length = 0;
-      page = 'chat';
-      bodyCls.add('on-chat');
-      await paste();
-      check('on the Chat page (it borrows the main chat) it does', uploaded.length === 1);
-
-      uploaded.length = 0;
-      page = 'workspace';
-      await paste();
-      check('on the Workspace page, which borrows it too, it does', uploaded.length === 1);
-
-      uploaded.length = 0;
-      page = 'home';
-      bodyCls.clear();
-      await paste(true);
-      check('a paste another box already took is left alone', uploaded.length === 0);
-
-      finish();
-    })().catch((err) => {
-      check('the main chat code ran', false, String((err && err.stack) || err));
-      finish();
-    });
-  } else {
-    finish();
-  }
 }
 
-function finish() {
-  if (fails.length) {
-    console.log('\n' + fails.length + ' FAIL');
+async function checkMainChatPaste() {
+  const view = { page: 'home' };
+  const bodyClasses = new Set();
+  const uploaded = [];
+  let onPaste = null;
+  const fakeDocument = {
+    body: { classList: { contains: (name) => bodyClasses.has(name) } },
+    addEventListener: (ev, fn) => {
+      if (ev === 'paste') onPaste = fn;
+    },
+  };
+  new Function(
+    'document',
+    'pageContext',
+    'snapshotFile',
+    'sendFile',
+    'chatInput',
+    'window',
+    onScreenSource + '\n' + pasteHandlerSource,
+  )(
+    fakeDocument,
+    () => view.page,
+    (file) => Promise.resolve(file),
+    (file) => uploaded.push(file),
+    {},
+    {},
+  );
+
+  // Pastes a picture on `page`; `alreadyTaken` simulates another box having handled it first.
+  const pasteOn = async (page, alreadyTaken) => {
+    view.page = page;
+    uploaded.length = 0;
+    const event = pasteOf([stubFile('anh.png', 'image/png')]);
+    if (alreadyTaken) event.preventDefault();
+    event.target = {};
+    onPaste(event);
+    await nextTurn();
+    return event;
+  };
+
+  await pasteOn('home');
+  expect('Naota screen: a pasted picture still reaches the main chat', uploaded.length === 1);
+
+  const onChatbots = await pasteOn('chatbots');
+  expect(
+    'Chatbot > Conversations: the main chat keeps out',
+    uploaded.length === 0 && !onChatbots.prevented,
+  );
+
+  bodyClasses.add('on-chat');
+  await pasteOn('chat');
+  expect('Chat page (borrows the main chat): it is accepted', uploaded.length === 1);
+
+  await pasteOn('workspace');
+  expect('Workspace page (also borrows it): it is accepted', uploaded.length === 1);
+
+  bodyClasses.clear();
+  await pasteOn('home', true);
+  expect('a paste some other box already handled is ignored', uploaded.length === 0);
+}
+
+async function main() {
+  checkReplyWiring();
+  if (replyCodeFound) {
+    try {
+      await checkReplyBoxBehaviour();
+    } catch (err) {
+      expect('the reply box code ran', false, String((err && err.stack) || err));
+    }
+  }
+
+  checkMainChatSources();
+  if (onScreenSource && pasteHandlerSource) {
+    try {
+      await checkMainChatPaste();
+    } catch (err) {
+      expect('the main chat code ran', false, String((err && err.stack) || err));
+    }
+  }
+
+  if (failedLabels.length) {
+    console.log('\n' + failedLabels.length + ' FAIL');
     process.exit(1);
   }
   console.log('\nAll passed.');
 }
+
+main();

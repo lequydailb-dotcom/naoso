@@ -1,27 +1,27 @@
-"""limit_resume.py - Tự chạy lại lượt chat khi gói thuê bao mở lại hạn mức.
+"""limit_resume.py - rerun a chat turn by itself once a subscription plan's quota reopens.
 
-Cảnh cụ thể nó giải: Claude Code, Codex, Grok Build hay Antigravity báo "hết lượt, mở lại
-lúc 13:01". Trước module này Naota chỉ dịch câu đó ra tiếng Việt rồi dừng. Người dùng phải
-tự nhớ giờ, tự quay lại, tự bấm "Gửi lại". Trên VPS hoặc trên điện thoại thì thường là quên,
-và câu hỏi nằm đó không có câu trả lời.
+The situation it solves: Claude Code, Codex, Grok Build or Antigravity answers "out of turns,
+resets at 13:01". Before this module Naota only translated that sentence and stopped; the owner
+had to remember the time, come back and press "Gửi lại" themselves. On a VPS or a phone that
+mostly gets forgotten, and the question sits there unanswered.
 
-Cách làm: mỗi lần một lượt vấp hạn mức mà nhà cung cấp NÓI RÕ mốc reset, ghi một mục chờ
-ở đây kèm một closure chạy lại đúng lượt đó. Một task ngủ tới mốc reset (cộng vài giây trừ
-hao lệch đồng hồ) rồi gọi closure. Lượt chạy lại là một job chat bình thường của server
-(qua `chat_runtime`), nên tab đóng hay điện thoại tắt màn hình vẫn chạy, kết quả lưu vào kho
-phiên và đẩy tới mọi tab đang mở như một lượt thường.
+How: whenever a turn hits a limit and the provider STATES the reset time, an entry is recorded
+here together with a closure that reruns exactly that turn. A task sleeps until the reset (plus
+a few seconds for clock drift) and then calls the closure. The rerun is an ordinary server-side
+chat job (through `chat_runtime`), so it runs even with the tab closed or the phone screen off;
+the result is saved in the session store and pushed to every open tab like any other turn.
 
-Ba ranh giới có chủ ý:
-  - Chỉ chạy lại khi BIẾT mốc reset. Không biết thì thẻ chỉ có nút "Chạy lại ngay"; đoán
-    một con giờ rồi gọi lại nhà cung cấp mỗi mười phút là đốt hạn mức của lần sau.
-  - Tối đa MAX_ATTEMPTS lần tự chạy lại cho một câu hỏi. Mốc reset mà nhà cung cấp nói ra
-    thỉnh thoảng sai (cửa sổ tuần chưa mở); không có trần thì Naota đợi mãi và người dùng
-    không biết vì sao câu hỏi vẫn treo.
-  - Sổ này nằm trong bộ nhớ tiến trình. Khởi động lại máy chủ là mất mục chờ; chấp nhận
-    được vì closure chạy lại gắn với vòng đời tiến trình, và câu báo hết lượt đã được lưu
-    vào kho phiên nên lịch sử không mất gì.
+Three deliberate limits:
+  - Only rerun when the reset time is KNOWN. Without it the card offers just "Chạy lại ngay";
+    guessing a time and calling the provider every ten minutes burns the next window's quota.
+  - At most MAX_ATTEMPTS automatic reruns per question. The reset time a provider gives is
+    sometimes wrong (the weekly window has not reopened); without a cap Naota would wait forever
+    and the owner would not know why the question still hangs.
+  - The registry lives in process memory. A server restart loses waiting entries; that is
+    acceptable because the rerun closure belongs to the process, and the out-of-turns message
+    is already in the session store, so no history is lost.
 
-Module KHÔNG import FastAPI hay main: chỉ asyncio, để test được bằng một event loop trần.
+The module imports neither FastAPI nor main, only asyncio, so a bare event loop can test it.
 """
 
 from __future__ import annotations
@@ -31,42 +31,52 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
-# Đợi thêm sau mốc reset. Nhà cung cấp làm tròn mốc về phút và đồng hồ hai bên lệch nhau,
-# gọi đúng giây 0 là ăn thêm một lỗi hết lượt nữa và mất một lần thử.
+# Extra wait after the reset. Providers round the time to the minute and the two clocks drift;
+# calling at second zero earns one more out-of-turns error and wastes an attempt.
 GRACE_SECONDS = 45.0
-# Xa quá thì không tự chạy lại. Cửa sổ tuần của Claude có khi mở lại sau bốn ngày; máy chủ
-# gần như chắc chắn khởi động lại trong khoảng đó nên hứa "tự chạy lại" là hứa suông.
+# Beyond this no automatic rerun. Claude's weekly window can reopen four days later; the server
+# almost surely restarts in between, so promising a rerun would be an empty promise.
 MAX_WAIT_SECONDS = 24 * 3600
-# Số lần tự chạy lại tối đa cho MỘT câu hỏi.
+# Automatic reruns allowed for ONE question.
 MAX_ATTEMPTS = 3
-# Mục chờ sống thêm bao lâu sau mốc reset khi không tự chạy (người dùng tắt tự động).
+# How long an entry that will not run by itself (auto turned off) survives past its reset.
 STALE_AFTER_SECONDS = 24 * 3600
 
-# Closure chạy lại lượt. Nhận số thứ tự lần chạy lại (1, 2, 3...).
+# Closure that reruns the turn; receives the rerun number (1, 2, 3...).
 Runner = Callable[[int], Awaitable[Any]]
+
+# Reasons nothing the owner toggles can override.
+_HARD_STOPS = frozenset({'no_reset', 'too_far', 'max_attempts', 'partial'})
+
+
+def _clock(now: Optional[float]) -> float:
+    return time.time() if now is None else float(now)
 
 
 @dataclass
 class PendingResume:
     session_id: str
-    resume_at: float  # epoch giây; 0 = nhà cung cấp không nói
+    resume_at: float  # epoch seconds; 0 = the provider did not say
     engine: str
-    notice: str  # câu tiếng Việt đã hiện cho người dùng
+    notice: str  # the Vietnamese sentence already shown to the owner
     runner: Runner
-    attempt: int = 0  # lượt vừa vấp là lần chạy lại thứ mấy (0 = lượt gốc)
-    auto: bool = True  # còn hẹn tự chạy lại không
-    reason: str = ''  # vì sao KHÔNG tự chạy: no_reset | too_far | max_attempts | off | partial
+    attempt: int = 0  # which rerun the failed turn was (0 = the original turn)
+    auto: bool = True  # whether an automatic rerun is still scheduled
+    reason: str = (
+        ''  # why it will NOT run itself: no_reset | too_far | max_attempts | off | partial
+    )
     scope: str = ''
     created: float = field(default_factory=time.time)
     task: Optional[asyncio.Task] = None
 
     def payload(self, now: Optional[float] = None) -> dict:
-        """Dạng gửi cho dashboard. Không kèm closure."""
-        ts = time.time() if now is None else float(now)
+        """What the dashboard receives (the closure stays here)."""
+        moment = _clock(now)
+        remaining = max(0, int(self.resume_at - moment)) if self.resume_at else 0
         return {
             'session_id': self.session_id,
             'resume_at': self.resume_at,
-            'wait_seconds': max(0, int(self.resume_at - ts)) if self.resume_at else 0,
+            'wait_seconds': remaining,
             'engine': self.engine,
             'scope': self.scope,
             'auto': bool(self.auto),
@@ -76,9 +86,13 @@ class PendingResume:
             'notice': self.notice,
         }
 
+    def _stop(self, reason: str) -> None:
+        self.auto = False
+        self.reason = reason
+
 
 class LimitResumeRegistry:
-    """Sổ các lượt đang chờ chạy lại, mỗi phiên tối đa một mục."""
+    """Turns waiting to be rerun, at most one entry per session."""
 
     def __init__(
         self,
@@ -91,7 +105,21 @@ class LimitResumeRegistry:
         self.max_wait = float(max_wait)
         self.max_attempts = int(max_attempts)
 
-    # ---- ghi ----
+    def _blocking_reason(self, entry: PendingResume, moment: float, partial: bool) -> str:
+        """The first rule that forbids an automatic rerun, or ""."""
+        if partial:
+            # Out of quota halfway through an answer: a tool may already have acted, so it never
+            # runs by itself; the card only offers "Run again", which takes the route that has
+            # quota now.
+            return 'partial'
+        if not entry.resume_at:
+            return 'no_reset'
+        if entry.resume_at - moment > self.max_wait:
+            return 'too_far'
+        if entry.attempt >= self.max_attempts:
+            return 'max_attempts'
+        return ''
+
     def schedule(
         self,
         session_id: str,
@@ -106,13 +134,14 @@ class LimitResumeRegistry:
         now: Optional[float] = None,
         partial: bool = False,
     ) -> PendingResume:
-        """Ghi một mục chờ cho phiên. Mục cũ của cùng phiên bị thay.
+        """Record the waiting entry of a session, replacing any earlier one.
 
-        `auto_default` là ý người dùng đã chọn (ô "tự tiếp tục"); các rào bên dưới chỉ có
-        thể TẮT thêm chứ không bật lại được, và mỗi rào để lại `reason` để thẻ nói ra."""
-        ts = time.time() if now is None else float(now)
+        `auto_default` is the owner's choice (the "tự tiếp tục" box). The rules below can only
+        switch it OFF, never back on, and each leaves a `reason` the card can state.
+        """
+        moment = _clock(now)
         self.cancel(session_id)
-        item = PendingResume(
+        entry = PendingResume(
             session_id=session_id,
             resume_at=float(resume_at or 0),
             engine=engine,
@@ -122,107 +151,104 @@ class LimitResumeRegistry:
             scope=scope,
             auto=bool(auto_default),
         )
-        if partial:
-            # out of quota halfway through an answer. Never runs by itself (a tool may already have acted);
-            # the card only offers "Run again", which goes to the route that has quota now.
-            item.auto, item.reason = False, 'partial'
-        elif not item.resume_at:
-            item.auto, item.reason = False, 'no_reset'
-        elif item.resume_at - ts > self.max_wait:
-            item.auto, item.reason = False, 'too_far'
-        elif item.attempt >= self.max_attempts:
-            item.auto, item.reason = False, 'max_attempts'
-        elif not item.auto:
-            item.reason = 'off'
-        self._items[session_id] = item
-        if item.auto:
-            self._arm(item)
-        return item
+        blocked = self._blocking_reason(entry, moment, partial)
+        if blocked:
+            entry._stop(blocked)
+        elif not entry.auto:
+            entry.reason = 'off'
+        self._items[session_id] = entry
+        if entry.auto:
+            self._arm(entry)
+        return entry
 
     def set_auto(self, session_id: str, enabled: bool) -> Optional[PendingResume]:
-        """Bật/tắt hẹn tự chạy của một mục đang chờ. Tắt thì giữ mục để còn "Chạy lại ngay"."""
-        item = self._items.get(session_id)
-        if not item:
+        """Switch the automatic rerun of a waiting entry on or off. Off keeps the entry so "Chạy
+        lại ngay" still works."""
+        entry = self._items.get(session_id)
+        if entry is None:
             return None
-        if enabled:
-            if item.reason in ('no_reset', 'too_far', 'max_attempts', 'partial'):
-                return item  # rào cứng, không bật được; giữ nguyên lý do để thẻ nói
-            if not item.auto:
-                item.auto, item.reason = True, ''
-                # Mốc đã qua trong lúc tắt thì `_wait_then_run` ngủ đúng phần trừ hao rồi
-                # chạy luôn, không hẹn một thời điểm trong quá khứ.
-                self._arm(item)
-        else:
-            self._disarm(item)
-            item.auto, item.reason = False, 'off'
-        return item
+        if not enabled:
+            self._disarm(entry)
+            entry._stop('off')
+            return entry
+        if entry.reason in _HARD_STOPS:
+            return entry  # a hard stop cannot be switched on; keep the reason for the card
+        if not entry.auto:
+            entry.auto = True
+            entry.reason = ''
+            # If the reset passed while it was off, `_wait_then_run` sleeps only the grace and
+            # then runs; nothing is scheduled in the past.
+            self._arm(entry)
+        return entry
 
     def cancel(self, session_id: str) -> Optional[PendingResume]:
-        """Bỏ mục chờ (người dùng gửi tin mới, hoặc lượt được chạy lại)."""
-        item = self._items.pop(session_id, None)
-        if item:
-            self._disarm(item)
-        return item
+        """Drop the waiting entry (the owner sent a new message, or the turn was rerun)."""
+        entry = self._items.pop(session_id, None)
+        if entry is not None:
+            self._disarm(entry)
+        return entry
 
     async def run_now(self, session_id: str) -> Optional[PendingResume]:
-        """Chạy lại ngay, không đợi mốc reset. Trả mục vừa chạy, None nếu không có."""
-        item = self.cancel(session_id)
-        if not item:
+        """Rerun at once without waiting for the reset. Returns the entry run, None if none."""
+        entry = self.cancel(session_id)
+        if entry is None:
             return None
-        await item.runner(item.attempt + 1)
-        return item
+        await entry.runner(entry.attempt + 1)
+        return entry
 
-    # ---- đọc ----
     def get(self, session_id: str) -> Optional[PendingResume]:
         return self._items.get(session_id)
 
     def snapshot(self, now: Optional[float] = None) -> list[dict]:
-        """Danh sách mục chờ cho khung `hello`, đã dọn mục quá cũ."""
-        ts = time.time() if now is None else float(now)
-        out = []
-        for sid, item in list(self._items.items()):
-            moc = item.resume_at or item.created
-            if not item.auto and ts - moc > STALE_AFTER_SECONDS:
-                self._items.pop(sid, None)
+        """Waiting entries for the `hello` frame, entries long past their time removed."""
+        moment = _clock(now)
+        listed = []
+        for session_id, entry in list(self._items.items()):
+            reference = entry.resume_at or entry.created
+            if not entry.auto and moment - reference > STALE_AFTER_SECONDS:
+                del self._items[session_id]
                 continue
-            out.append(item.payload(ts))
-        return out
+            listed.append(entry.payload(moment))
+        return listed
 
-    # ---- nội bộ ----
-    def _arm(self, item: PendingResume) -> None:
-        self._disarm(item)
+    def _arm(self, entry: PendingResume) -> None:
+        self._disarm(entry)
         try:
-            item.task = asyncio.get_running_loop().create_task(self._wait_then_run(item))
+            loop = asyncio.get_running_loop()
         except RuntimeError:
-            # Không có event loop (gọi từ luồng đồng bộ/test): không hẹn được, nói rõ.
-            item.task = None
-            item.auto, item.reason = False, 'no_loop'
+            # No event loop (called from synchronous code or a test): nothing can be scheduled,
+            # so say so.
+            entry.task = None
+            entry._stop('no_loop')
+            return
+        entry.task = loop.create_task(self._wait_then_run(entry))
 
     @staticmethod
-    def _disarm(item: PendingResume) -> None:
-        t, item.task = item.task, None
-        if t and not t.done():
-            t.cancel()
+    def _disarm(entry: PendingResume) -> None:
+        pending = entry.task
+        entry.task = None
+        if pending is not None and not pending.done():
+            pending.cancel()
 
-    async def _wait_then_run(self, item: PendingResume) -> None:
-        delay = max(0.0, item.resume_at - time.time()) + self.grace
+    async def _wait_then_run(self, entry: PendingResume) -> None:
+        pause = max(0.0, entry.resume_at - time.time()) + self.grace
         try:
-            await asyncio.sleep(delay)
+            await asyncio.sleep(pause)
         except asyncio.CancelledError:
             return
-        # Trong lúc ngủ, phiên có thể đã bị thay bằng mục khác hoặc bị huỷ.
-        if self._items.get(item.session_id) is not item:
+        # While sleeping the session may have been given another entry or cancelled.
+        if self._items.get(entry.session_id) is not entry:
             return
-        self._items.pop(item.session_id, None)
-        item.task = None
+        del self._items[entry.session_id]
+        entry.task = None
         try:
-            await item.runner(item.attempt + 1)
-        except Exception as exc:  # noqa: BLE001 - task nền, không có ai bắt phía trên
+            await entry.runner(entry.attempt + 1)
+        except Exception as error:  # noqa: BLE001 - background task, nobody above catches it
             import sys
 
             print(
-                f'[limit_resume] chạy lại {item.session_id[:12]} lỗi: '
-                f'{type(exc).__name__}: {exc}',
+                f'[limit_resume] chạy lại {entry.session_id[:12]} lỗi: '
+                f'{type(error).__name__}: {error}',
                 file=sys.stderr,
             )
 

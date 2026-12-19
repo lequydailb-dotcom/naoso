@@ -1,28 +1,48 @@
-"""Isolated worker endpoint/runtime ownership for closed startup2/startup3.
+"""The isolated worker's own endpoints and runtime, for the closed startup2 and startup3 packets.
 
-The original guardian/host process handles authenticate the worker externally.
-This owner verifies its own actual incarnation, not peer provenance or source
-qualification. Configuration follows environment adoption; no client is created here.
-"""
-
-from __future__ import annotations
+The guardian and host process handles from the original launch authenticate the worker from
+outside. Here the worker proves only its own real incarnation: it does not judge where a peer
+came from, nor qualify any source. Configuration comes from adopting the environment; this
+module builds no client."""
 
 import asyncio
 import base64
+import importlib
 import os
-from pathlib import Path, PureWindowsPath
 import socket
 import sys
+from contextlib import aclosing, asynccontextmanager, suppress
+from pathlib import Path, PureWindowsPath
 
-from improvement_native_protocol import validate_startup2, worker_binding
+import improvement_native_protocol as protocol
 
 _RETAINED = set()
 
+_LONGEST_PATH = 32766
+# FILE_ATTRIBUTE_REPARSE_POINT: a junction or another link along the scratch ancestry.
+_REPARSE_POINT = 0x400
+_SCRATCH_VARIABLES = ('HOME', 'USERPROFILE', 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA')
+_PREFLIGHT_LAYOUT = (
+    ('TEMP', 'tmp'),
+    ('TMP', 'tmp'),
+    ('NAOTA_STATE_DIR', 'host-state'),
+    ('BRAINS_DIR', 'empty-brains'),
+    ('OBSIDIAN_VAULT_PATH', 'empty-vault'),
+    ('BRAIN_PATH', 'empty-brain'),
+    ('SOURCES_PATH', 'empty-sources'),
+)
+_STARTUP2_KINDS = ('trial', 'operation', 'preflight')
+_QUALIFIED_KINDS = ('preflight', 'trial')
+_ENTRY_KINDS = {'trial': ('trial', 'preflight'), 'operation': ('operation',)}
+_PINNED_IDENTITY = ('cli_hash', 'sdk_version', 'profile_hash')
+_ADOPT_WAIT_S = 15
+_ADOPT_DRAIN_S = 8
+
 
 class NativeWorkerError(OSError):
-    def __init__(self, reason, owner):
-        super().__init__(reason)
-        self.owner = owner
+    def __init__(self, code, session):
+        super().__init__(code)
+        self.owner = session
 
 
 class NativeWorkerCleanupError(NativeWorkerError):
@@ -30,469 +50,562 @@ class NativeWorkerCleanupError(NativeWorkerError):
         super().__init__('native_worker_cleanup_unproven', owner)
 
 
-def _absolute(value):
-    if (
-        type(value) is not str
-        or not value
-        or '\x00' in value
-        or len(value) > 32766
-        or not PureWindowsPath(value).is_absolute()
-        or any(
-            part in ('.', '..') or part.endswith((' ', '.'))
-            for part in value.replace('\\', '/').split('/')[1:]
-        )
-    ):
+def _odd_segment(segment: str) -> bool:
+    return segment in ('.', '..') or segment.endswith((' ', '.'))
+
+
+def _absolute(text):
+    usable = type(text) is str and bool(text)
+    usable = usable and '\x00' not in text and len(text) <= _LONGEST_PATH
+    usable = usable and PureWindowsPath(text).is_absolute()
+    if usable:
+        tail = text.replace('\\', '/').split('/')[1:]
+        usable = not any(_odd_segment(segment) for segment in tail)
+    if not usable:
         raise ValueError('native_worker_path_invalid')
-    return Path(value)
+    return Path(text)
+
+
+def _replace_environment(values):
+    os.environ.clear()
+    os.environ.update(values)
+
+
+class _noting:
+    """Record any failure, cancellation included, and carry on with the next step."""
+
+    def __init__(self, problems):
+        self.problems = problems
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, caught, trace):
+        if caught is not None:
+            self.problems.append(caught)
+        return True
+
+
+def _socket_record(name) -> dict:
+    """A fresh endpoint record: acquisition is UNKNOWN until fromshare has returned."""
+    return {
+        'name': name,
+        'state': 'acquiring',
+        'socket': None,
+        'channel': None,
+        'acquisition_unknown': True,
+        'close_succeeded': False,
+        'close_authority_lost': False,
+    }
+
+
+class _CloseWatch:
+    """A close that fails yet still took the descriptor leaves no authority to retry it."""
+
+    def __init__(self, entry, handle):
+        self.entry, self.handle = entry, handle
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, caught, trace):
+        if caught is not None and self.handle.fileno() < 0:
+            self.entry['close_authority_lost'] = True
+        return False
+
+
+def _task_unfinished(task, done) -> bool:
+    return task not in done or task.cancelled()
 
 
 class NativeWorkerSessionV2:
-    """Adopt exactly one private host endpoint and ordered image endpoints.
+    """Adopts exactly one private host endpoint, then the image endpoints in order.
 
-    Startup environment lasts for the isolated process; it is never restored to
-    ambient host values. Private parent ACL/source/manifest authentication and
-    complete workspace/current-authority verification remain host consumers'
-    obligations. Unknown fromshare acquisition requires enclosing process drain.
-    """
+    The startup environment lives as long as the isolated process and is never put back to the
+    ambient host values. Authenticating the private parent ACL, source and manifest, and fully
+    verifying the workspace and current authority, stay with the host consumers. When a
+    fromshare acquisition ends UNKNOWN, only draining the enclosing process settles it."""
 
     def __init__(self, packet, *, namespace):
-        copied = validate_startup2(packet)
-        if (
-            type(namespace) is not str
-            or namespace not in ('trial', 'operation', 'preflight')
-            or namespace != copied['kind']
-        ):
+        checked = protocol.validate_startup2(packet)
+        fits = type(namespace) is str and namespace in _STARTUP2_KINDS
+        if not fits or namespace != checked['kind']:
             raise ValueError('native_worker_namespace_invalid')
-        self._initialize(
-            copied, namespace=namespace, binding=worker_binding(copied), qualification=False
+        self._setup(
+            checked, namespace=namespace, binding=protocol.worker_binding(checked), qualified=False
         )
 
     @classmethod
     def from_startup3(cls, packet, *, namespace):
-        from improvement_qualification_protocol import validate_startup3, worker_binding3
+        import improvement_qualification_protocol as startup3
 
-        copied = validate_startup3(packet)
-        if (
-            cls is not NativeWorkerSessionV2
-            or namespace not in ('preflight', 'trial')
-            or copied['kind'] != namespace
-            or (namespace == 'trial' and copied['qualification']['version'] != 2)
-        ):
+        checked = startup3.validate_startup3(packet)
+        refused = cls is not NativeWorkerSessionV2 or namespace not in _QUALIFIED_KINDS
+        refused = refused or checked['kind'] != namespace
+        if not refused and namespace == 'trial':
+            refused = checked['qualification']['version'] != 2
+        if refused:
             raise ValueError('qualification_preflight_required')
-        self = cls.__new__(cls)
-        self._initialize(
-            copied, namespace=namespace, binding=worker_binding3(copied), qualification=True
+        made = cls.__new__(cls)
+        made._setup(
+            checked, namespace=namespace, binding=startup3.worker_binding3(checked), qualified=True
         )
-        return self
+        return made
 
-    def _initialize(self, packet, *, namespace, binding, qualification):
-        self._packet, self._namespace, self._binding = packet, namespace, binding
-        self._qualification = qualification
-        self._private = self._runtime = self._loop = self._adopt_task = self._cleanup_task = None
-        self._records, self._channels = [], {}
-        self._runtime_owns_images = False
-        self._started = self._adopted = self._closing = self._closed = self._failed = False
-        self._environment_started = self._environment_installed = False
-        self._scratch = self._cwd = None
+    def _setup(self, packet, *, namespace, binding, qualified):
+        self._packet = packet
+        self._namespace = namespace
+        self._binding = binding
+        self._qualification = qualified
+        self._records = []
+        self._channels = {}
+        for empty in ('_private', '_runtime', '_loop', '_adopt_task', '_cleanup_task'):
+            setattr(self, empty, None)
+        for empty in ('_scratch', '_cwd'):
+            setattr(self, empty, None)
+        lifecycle = ('_started', '_adopted', '_closing', '_closed', '_failed')
+        ownership = ('_runtime_owns_images', '_environment_started', '_environment_installed')
+        for flag in lifecycle + ownership:
+            setattr(self, flag, False)
 
-    @property
-    def closed(self):
-        return self._closed
+    closed = property(lambda self: self._closed)
 
-    @property
-    def runtime(self):
-        if not self._adopted or self._closing or self._closed or self._failed:
-            raise NativeWorkerError('native_worker_runtime_unavailable', self)
-        return self._runtime
+    def _live(self) -> bool:
+        return self._adopted and not (self._closing or self._closed or self._failed)
+
+    def _refuse(self, reason):
+        raise NativeWorkerError(reason, self)
+
+    def _adopted_runtime(self):
+        return self._runtime if self._live() else self._refuse('native_worker_runtime_unavailable')
+
+    runtime = property(_adopted_runtime)
 
     def _same_loop(self):
-        if self._loop is not None and asyncio.get_running_loop() is not self._loop:
-            raise NativeWorkerError('native_worker_loop_changed', self)
+        loop = self._loop
+        if loop is not None and asyncio.get_running_loop() is not loop:
+            self._refuse('native_worker_loop_changed')
 
-    def _verify_identity_and_paths(self):
-        if os.name != 'nt' or not sys.flags.isolated or not sys.flags.no_site:
-            raise NativeWorkerError('native_worker_isolation_required', self)
-        from improvement_native_capture_win32 import backend
+    def _usable_here(self, reason):
+        self._same_loop()
+        if not self._live():
+            self._refuse(reason)
 
-        api = backend()
-        current = api.current_process()
-        if (
-            api.process_id(current) != os.getpid()
-            or os.getpid() != self._packet['worker_pid']
-            or api.birth(current) != self._packet['worker_birth']
-        ):
-            raise NativeWorkerError('native_worker_incarnation_mismatch', self)
-        if Path.cwd().resolve() != Path(__file__).resolve().parent:
-            raise NativeWorkerError('native_worker_launch_directory_mismatch', self)
-        names = ('HOME', 'USERPROFILE', 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA')
-        initial = [os.environ.get(name) for name in names]
-        scratch = _absolute(initial[0])
-        if any(type(value) is not str or _absolute(value) != scratch for value in initial):
-            raise NativeWorkerError('native_worker_initial_scratch_mismatch', self)
-        if not scratch.is_dir():
-            raise NativeWorkerError('native_worker_scratch_unavailable', self)
-        # Observe ordinary directory ancestry only; do not claim ACL authority.
-        for path in (scratch, *scratch.parents):
-            status = path.lstat()
-            if path.is_symlink() or getattr(status, 'st_file_attributes', 0) & 0x400:
-                raise NativeWorkerError('native_worker_scratch_linked', self)
-        env = self._packet['environment']
-        if self._qualification:
-            from improvement_blobs import check_ancestry
+    # ---- Proving the incarnation and the paths ----------------------------------------------
+    def _check_incarnation(self):
+        import improvement_native_capture_win32 as capture_win32
 
-            home = _absolute(env['HOME'])
-            check_ancestry(home)
-            if not home.is_dir() or tuple(home.iterdir()):
-                raise NativeWorkerError('qualification_home_not_empty', self)
-        if self._namespace == 'preflight':
-            expected = {
-                'TEMP': 'tmp',
-                'TMP': 'tmp',
-                'NAOTA_STATE_DIR': 'host-state',
-                'BRAINS_DIR': 'empty-brains',
-                'OBSIDIAN_VAULT_PATH': 'empty-vault',
-                'BRAIN_PATH': 'empty-brain',
-                'SOURCES_PATH': 'empty-sources',
-            }
-            if any(_absolute(env[key]) != scratch / leaf for key, leaf in expected.items()):
-                raise NativeWorkerError('native_worker_preflight_scratch_mismatch', self)
-            cwd = scratch
-        else:
-            cwd = _absolute(self._packet['request']['receipt']['path'])
-        self._scratch, self._cwd = str(scratch), str(cwd)
+        win32 = capture_win32.backend()
+        me = win32.current_process()
+        packet = self._packet
+        same = win32.process_id(me) == os.getpid()
+        same = same and os.getpid() == packet['worker_pid']
+        same = same and win32.birth(me) == packet['worker_birth']
+        if not same:
+            self._refuse('native_worker_incarnation_mismatch')
 
-    def _fromshare(self, name, blob):
-        record = dict(
-            name=name,
-            state='acquiring',
-            socket=None,
-            channel=None,
-            acquisition_unknown=True,
-            close_succeeded=False,
-            close_authority_lost=False,
-        )
-        self._records.append(record)
-        # No await or thread handoff. An exception before the return is stored
-        # leaves acquisition UNKNOWN, even if CPython might have closed a socket.
-        record['socket'] = socket.fromshare(base64.b64decode(blob, validate=True))
-        record['acquisition_unknown'] = False
-        record['state'] = 'raw_owned'
-        return record
+    def _initial_scratch(self) -> Path:
+        values = [os.environ.get(variable) for variable in _SCRATCH_VARIABLES]
+        root = _absolute(values[0])
+        for value in values:
+            if type(value) is not str or _absolute(value) != root:
+                self._refuse('native_worker_initial_scratch_mismatch')
+        if not root.is_dir():
+            self._refuse('native_worker_scratch_unavailable')
+        return root
 
-    async def _adopt_owned(self):
-        if self._closing:
-            raise NativeWorkerError('native_worker_closing', self)
-        self._verify_identity_and_paths()
+    def _check_plain_ancestry(self, root: Path):
+        # Only ordinary directory ancestry is looked at; no ACL authority is claimed here.
+        for step in (root, *root.parents):
+            attributes = getattr(step.lstat(), 'st_file_attributes', 0)
+            if step.is_symlink() or attributes & _REPARSE_POINT:
+                self._refuse('native_worker_scratch_linked')
+
+    def _check_qualification_home(self, environment):
+        if not self._qualification:
+            return
+        import improvement_blobs
+
+        home = _absolute(environment['HOME'])
+        improvement_blobs.check_ancestry(home)
+        fresh = home.is_dir() and not tuple(home.iterdir())
+        if not fresh:
+            self._refuse('qualification_home_not_empty')
+
+    def _working_directory(self, root, environment) -> Path:
+        if self._namespace != 'preflight':
+            return _absolute(self._packet['request']['receipt']['path'])
+        for variable, leaf in _PREFLIGHT_LAYOUT:
+            if _absolute(environment[variable]) != root / leaf:
+                self._refuse('native_worker_preflight_scratch_mismatch')
+        return root
+
+    def _prove_incarnation_and_paths(self):
+        isolated = os.name == 'nt' and sys.flags.isolated and sys.flags.no_site
+        if not isolated:
+            self._refuse('native_worker_isolation_required')
+        self._check_incarnation()
+        launched_from = Path(__file__).resolve().parent
+        if Path.cwd().resolve() != launched_from:
+            self._refuse('native_worker_launch_directory_mismatch')
+        root = self._initial_scratch()
+        self._check_plain_ancestry(root)
+        environment = self._packet['environment']
+        self._check_qualification_home(environment)
+        workdir = self._working_directory(root, environment)
+        self._scratch, self._cwd = str(root), str(workdir)
+
+    # ---- Adoption ---------------------------------------------------------------------------
+    def _acquire(self, purpose, encoded):
+        entry = _socket_record(purpose)
+        self._records.append(entry)
+        # Nothing is awaited or handed to a thread here. An exception before the socket is
+        # stored leaves the acquisition UNKNOWN, even though CPython may have closed one.
+        entry['socket'] = socket.fromshare(base64.b64decode(encoded, validate=True))
+        entry['acquisition_unknown'] = False
+        entry['state'] = 'raw_owned'
+        return entry
+
+    def _install_environment(self):
         self._environment_started = True
-        os.environ.clear()
-        os.environ.update(self._packet['environment'])
+        _replace_environment(self._packet['environment'])
         self._environment_installed = True
-        # These modules are pure on import. No SDK/application configuration is
-        # imported before installing the authenticated startup environment.
-        from improvement_private_channel import PrivateWorkerChannelV2
-        from improvement_image_channel import ImageMetadataChannel
-        from improvement_native_sdk import NativeInvocationSet
 
-        record = self._fromshare('private', self._packet['private_share'])
-        private = PrivateWorkerChannelV2(record['socket'], binding=self._binding, role='worker')
-        record['channel'], record['state'] = private, 'channel_owned'
-        self._private = private
-        for item in self._packet['images']:
-            record = self._fromshare(item['purpose'], item['share'])
-            channel = ImageMetadataChannel(
-                record['socket'],
+    def _adopt_private(self, channel_type):
+        entry = self._acquire('private', self._packet['private_share'])
+        self._private = channel_type(entry['socket'], binding=self._binding, role='worker')
+        entry['channel'] = self._private
+        entry['state'] = 'channel_owned'
+
+    def _adopt_images(self, channel_type):
+        packet = self._packet
+        for image in packet['images']:
+            purpose = image['purpose']
+            entry = self._acquire(purpose, image['share'])
+            opened = channel_type(
+                entry['socket'],
                 role='worker',
-                nonce=item['nonce'],
-                worker_pid=self._packet['worker_pid'],
-                worker_birth=self._packet['worker_birth'],
+                nonce=image['nonce'],
+                worker_pid=packet['worker_pid'],
+                worker_birth=packet['worker_birth'],
             )
-            record['channel'], record['state'] = channel, 'channel_owned'
-            self._channels[item['purpose']] = channel
-        if self._qualification:
-            self._runtime = NativeInvocationSet.from_qualification_worker(self)
-        else:
-            self._runtime = NativeInvocationSet(
-                self._packet['request']['config_pin'],
+            entry['channel'] = opened
+            entry['state'] = 'channel_owned'
+            self._channels[purpose] = opened
+
+    def _build_runtime(self, invocations):
+        if not self._qualification:
+            pin = self._packet['request']['config_pin']
+            return invocations(
+                pin,
                 image_channels=self._channels,
                 emit_dispatch=self._emit_dispatch,
                 environment=self._packet['environment'],
                 cwd=self._cwd,
-                source_policy_hash=self._packet['request']['config_pin']['profile_hash'],
+                source_policy_hash=pin['profile_hash'],
             )
-        self._runtime_owns_images = True
-        await self._private.send({'type': 'endpoints_adopted'})
+        return invocations.from_qualification_worker(self)
+
+    async def _adopt_inside(self):
         if self._closing:
-            raise NativeWorkerError('native_worker_closing', self)
+            self._refuse('native_worker_closing')
+        self._prove_incarnation_and_paths()
+        self._install_environment()
+        # Importing these has no side effects. No SDK or application configuration is imported
+        # until the authenticated startup environment is in place.
+        import improvement_image_channel
+        import improvement_native_sdk
+        import improvement_private_channel
+
+        self._adopt_private(improvement_private_channel.PrivateWorkerChannelV2)
+        self._adopt_images(improvement_image_channel.ImageMetadataChannel)
+        self._runtime = self._build_runtime(improvement_native_sdk.NativeInvocationSet)
+        self._runtime_owns_images = True
+        await self._private.send(dict(type='endpoints_adopted'))
+        if self._closing:
+            self._refuse('native_worker_closing')
         self._adopted = True
         return self
 
-    async def adopt(self):
-        if self._started or self._closing or self._closed:
-            raise NativeWorkerError('native_worker_adoption_refused', self)
-        self._started = True
-        self._loop = asyncio.get_running_loop()
-        self._adopt_task = asyncio.create_task(self._adopt_owned())
+    @asynccontextmanager
+    async def _failing_as(self, reason, *, close):
+        """Turn any failure into `reason` after marking it (and closing when asked); a
+        cancellation passes on untouched."""
         try:
-            done, _ = await asyncio.wait((self._adopt_task,), timeout=15)
-            if self._adopt_task not in done or self._adopt_task.cancelled():
-                raise NativeWorkerError('native_worker_adoption_unproven', self)
-            return self._adopt_task.result()
-        except BaseException as error:
+            yield
+        except BaseException as failure:
             self._failed = True
-            await self.aclose()
-            if isinstance(error, asyncio.CancelledError):
+            if close:
+                await self.aclose()
+            if isinstance(failure, asyncio.CancelledError):
                 raise
-            raise NativeWorkerError('native_worker_adoption_failed', self) from None
+            raise NativeWorkerError(reason, self) from None
 
-    async def _operate(self, direction, body=None):
-        self._same_loop()
-        if not self._adopted or self._closing or self._closed or self._failed:
-            raise NativeWorkerError('native_worker_channel_unavailable', self)
-        try:
-            result = await (
-                self._private.send(body) if direction == 'send' else self._private.receive()
-            )
-            return result['body']
-        except BaseException as error:
-            self._failed = True
-            await self.aclose()
-            if isinstance(error, asyncio.CancelledError):
-                raise
-            raise NativeWorkerError('native_worker_channel_failed', self) from None
+    async def adopt(self):
+        if any((self._started, self._closing, self._closed)):
+            self._refuse('native_worker_adoption_refused')
+        self._started, self._loop = True, asyncio.get_running_loop()
+        task = self._adopt_task = asyncio.create_task(self._adopt_inside())
+        async with self._failing_as('native_worker_adoption_failed', close=True):
+            done, _pending = await asyncio.wait((task,), timeout=_ADOPT_WAIT_S)
+            if _task_unfinished(task, done):
+                self._refuse('native_worker_adoption_unproven')
+            return task.result()
+
+    # ---- The private channel ----------------------------------------------------------------
+    async def _exchange(self, outgoing, body=None):
+        self._usable_here('native_worker_channel_unavailable')
+        channel = self._private
+        async with self._failing_as('native_worker_channel_failed', close=True):
+            answer = await (channel.send(body) if outgoing else channel.receive())
+            return answer['body']
 
     async def send(self, body):
-        return await self._operate('send', body)
+        return await self._exchange(True, body)
 
     async def receive(self):
-        return await self._operate('receive')
+        return await self._exchange(False)
 
-    async def _emit_dispatch(self, body):
-        self._same_loop()
-        if not self._adopted or self._closing or self._closed or self._failed:
-            raise NativeWorkerError('native_worker_dispatch_unavailable', self)
-        try:
-            return (await self._private.send(body))['body']
-        except BaseException as error:
-            # This callback runs inside the runtime's active CREATE gate.
-            # Worker close would wait runtime close and this SAME callback.
-            # Let capture/runtime unwind first; outer worker finally owns close.
-            self._failed = True
-            if isinstance(error, asyncio.CancelledError):
-                raise
-            raise NativeWorkerError('native_worker_dispatch_failed', self) from None
+    async def _emit_dispatch(self, dispatch):
+        self._usable_here('native_worker_dispatch_unavailable')
+        # This runs inside the runtime's open CREATE gate. Closing the worker here would wait for
+        # the runtime to close, which waits for this very callback. So a failure is only marked:
+        # capture and runtime unwind first, and the worker's outer finally closes.
+        async with self._failing_as('native_worker_dispatch_failed', close=False):
+            answer = await self._private.send(dispatch)
+            return answer['body']
 
-    def _close_raw(self, record):
-        if record['state'] == 'channel_owned' or record['close_succeeded']:
+    # ---- Cleanup ----------------------------------------------------------------------------
+    def _release(self, entry):
+        handle = entry['socket']
+        settled = entry['state'] == 'channel_owned' or entry['close_succeeded']
+        if settled or handle is None:
             return
-        sock = record['socket']
-        if sock is None:
-            return
-        if record['close_authority_lost'] or sock.fileno() < 0:
-            record['close_authority_lost'] = True
-            raise NativeWorkerCleanupError(self)
-        try:
-            sock.close()
-        except BaseException:
-            if sock.fileno() < 0:
-                record['close_authority_lost'] = True
-            raise
-        if sock.fileno() >= 0:
-            raise NativeWorkerCleanupError(self)
-        record['close_succeeded'], record['state'] = True, 'closed'
+        closable = not entry['close_authority_lost'] and handle.fileno() >= 0
+        # When closable the flag is still False, so this only ever turns it on.
+        entry['close_authority_lost'] = not closable
+        if closable:
+            with _CloseWatch(entry, handle):
+                handle.close()
+            if handle.fileno() < 0:
+                entry['close_succeeded'] = True
+                entry['state'] = 'closed'
+                return
+        raise NativeWorkerCleanupError(self)
 
-    async def _cleanup(self):
+    @staticmethod
+    async def _try_close(target, problems):
+        if target is None:
+            return
+        with _noting(problems):
+            await target.aclose()
+
+    async def _drain_adoption(self, problems):
+        task = self._adopt_task
+        if task is None:
+            return
+        done, _pending = await asyncio.wait((task,), timeout=_ADOPT_DRAIN_S)
+        if _task_unfinished(task, done):
+            problems.append('adopt_completion_unknown')
+            return
+        with suppress(BaseException):
+            task.result()
+
+    def _settle_records(self, problems):
+        for entry in self._records:
+            with _noting(problems):
+                self._release(entry)
+            if entry['acquisition_unknown']:
+                problems.append('socket_acquisition_unknown')
+            if entry['state'] == 'channel_owned' and not entry['channel'].closed:
+                problems.append('channel_completion_unknown')
+
+    async def _close_everything(self):
         self._closing = True
-        errors = []
-        # Close metadata I/O to wake an owned adopt/send/receive. It does not
-        # provide the guardian's independent native/job drain observation.
-        if self._private is not None:
-            try:
-                await self._private.aclose()
-            except BaseException as error:
-                errors.append(error)
-        if self._adopt_task is not None:
-            done, _ = await asyncio.wait((self._adopt_task,), timeout=8)
-            if self._adopt_task not in done or self._adopt_task.cancelled():
-                errors.append('adopt_completion_unknown')
-            elif self._adopt_task.done():
-                try:
-                    self._adopt_task.result()
-                except BaseException:
-                    pass
-        if self._runtime is not None:
-            try:
-                await self._runtime.aclose()
-            except BaseException as error:
-                errors.append(error)
-        if not self._runtime_owns_images:
-            for channel in self._channels.values():
-                try:
-                    await channel.aclose()
-                except BaseException as error:
-                    errors.append(error)
-        for record in self._records:
-            try:
-                self._close_raw(record)
-            except BaseException as error:
-                errors.append(error)
-            if record['acquisition_unknown']:
-                errors.append('socket_acquisition_unknown')
-            if record['state'] == 'channel_owned' and not record['channel'].closed:
-                errors.append('channel_completion_unknown')
-        if errors:
+        problems = []
+        # Closing the metadata I/O wakes an adopt, send or receive this owner runs. It is not
+        # the guardian's own independent watch over the native job draining.
+        await self._try_close(self._private, problems)
+        await self._drain_adoption(problems)
+        await self._try_close(self._runtime, problems)
+        loose_images = () if self._runtime_owns_images else list(self._channels.values())
+        for opened in loose_images:
+            await self._try_close(opened, problems)
+        self._settle_records(problems)
+        if problems:
             raise NativeWorkerCleanupError(self)
         self._closed = True
         _RETAINED.discard(self)
+
+    def _keep_alive_and_fail(self):
+        _RETAINED.add(self)
+        raise NativeWorkerCleanupError(self) from None
 
     async def aclose(self):
         self._same_loop()
         if self._closed:
             return
-        if self._cleanup_task is None or self._cleanup_task.done():
-            self._cleanup_task = asyncio.create_task(self._cleanup())
-        interrupted = False
-        while True:
+        running = self._cleanup_task
+        if running is None or running.done():
+            running = self._cleanup_task = asyncio.create_task(self._close_everything())
+        cancelled_meanwhile = settled = False
+        while not settled:
             try:
-                await asyncio.shield(self._cleanup_task)
-                break
-            except asyncio.CancelledError:
-                interrupted = True
-                if self._cleanup_task.cancelled():
-                    _RETAINED.add(self)
-                    raise NativeWorkerCleanupError(self) from None
-            except BaseException:
-                _RETAINED.add(self)
-                raise NativeWorkerCleanupError(self) from None
-        if interrupted:
+                await asyncio.shield(running)
+                settled = True
+            except BaseException as caught:
+                # Being cancelled while cleanup goes on is waited out; anything else is fatal.
+                cancelled = isinstance(caught, asyncio.CancelledError)
+                cancelled_meanwhile = cancelled_meanwhile or cancelled
+                if not cancelled or running.cancelled():
+                    self._keep_alive_and_fail()
+        if cancelled_meanwhile:
             raise asyncio.CancelledError
 
     async def __aenter__(self):
         return await self.adopt()
 
-    async def __aexit__(self, *args):
+    async def __aexit__(self, *exc_info):
         await self.aclose()
 
 
-async def prepare_native_runtime(session, payload, *, kind):
-    """Admit before any CLI, then verify actual guarded child observations."""
-    from improvement_native_protocol import _canonical
+def _forbid(code):
+    raise PermissionError(code)
 
-    if (
-        type(session) is not NativeWorkerSessionV2
-        or session._namespace != kind
-        or session._packet['kind'] != kind
-        or _canonical(payload) != _canonical(session._packet['request'])
-    ):
-        raise ValueError('native_worker_request_unbound')
-    runtime = session.runtime  # Also requires completed adoption on the same owner.
-    if session._qualification:
-        from improvement_claude import _runtime_identity
-        from improvement_qualification_protocol import validate_technical_observation
 
-        if (
-            not session._environment_installed
-            or runtime._preflight_started
-            or runtime._entries
-            or runtime._transport is not None
-            or runtime._used
-        ):
-            raise PermissionError('qualification_runtime_already_started')
-        # Application imports (notably config's UTF-8 initialization) may add
-        # process defaults. This isolated owner reinstalls its exact adopted
-        # environment before observations/client construction; no ambient value
-        # or caller override can enter the technical child environment.
-        os.environ.clear()
-        os.environ.update(session._packet['environment'])
-        pin = payload['config_pin']
-        if kind not in ('preflight', 'trial'):
-            raise PermissionError('qualification_query_forbidden')
-        if kind == 'trial' and session._packet['qualification']['version'] != 2:
-            raise PermissionError('qualification_query_binding_required')
-        static = _runtime_identity(pin)
-        if (
-            static.get('platform') != sys.platform
-            or static.get('managed_policy') != 'absent'
-            or any(
-                static.get(name) != pin[name]
-                for name in ('cli_hash', 'sdk_version', 'profile_hash')
-            )
-        ):
-            raise PermissionError('qualification_runtime_drift')
-        observed = validate_technical_observation(
-            await runtime.preflight(managed_policy='absent'), pin=pin
-        )
-        return {
-            'supported': False,
-            'account_ready': False,
-            'domain': 'qualification',
-            'technical_ready': True,
-        }, observed
-    from improvement_claude import ClaudeTrialAdapter
+def _runtime_fresh(runtime) -> bool:
+    return not (
+        runtime._preflight_started
+        or runtime._entries
+        or runtime._transport is not None
+        or runtime._used
+    )
 
-    adapter = ClaudeTrialAdapter(payload['config_pin'])
-    admission = adapter.admit_preflight()
+
+async def _prepare_qualified(session, payload, runtime, kind):
+    import improvement_claude
+    import improvement_qualification_protocol as startup3
+
+    if not session._environment_installed or not _runtime_fresh(runtime):
+        _forbid('qualification_runtime_already_started')
+    # Application imports (config's UTF-8 setup above all) may add process defaults. This
+    # isolated owner puts its exact adopted environment back before any observation or client,
+    # so neither an ambient value nor a caller override reaches the technical child.
+    _replace_environment(session._packet['environment'])
+    pinned = payload['config_pin']
+    if kind not in _QUALIFIED_KINDS:
+        _forbid('qualification_query_forbidden')
+    unbound = kind == 'trial' and session._packet['qualification']['version'] != 2
+    if unbound:
+        _forbid('qualification_query_binding_required')
+    identity = improvement_claude._runtime_identity(pinned)
+    drifted = identity.get('platform') != sys.platform
+    drifted = drifted or identity.get('managed_policy') != 'absent'
+    drifted = drifted or any(identity.get(field) != pinned[field] for field in _PINNED_IDENTITY)
+    if drifted:
+        _forbid('qualification_runtime_drift')
+    seen = await runtime.preflight(managed_policy='absent')
+    observed = startup3.validate_technical_observation(seen, pin=pinned)
+    verdict = {
+        'supported': False,
+        'account_ready': False,
+        'domain': 'qualification',
+        'technical_ready': True,
+    }
+    return verdict, observed
+
+
+async def _prepare_claude(payload, runtime, kind):
+    import improvement_claude
+
+    claude = improvement_claude.ClaudeTrialAdapter(payload['config_pin'])
+    admission = claude.admit_preflight()
     if admission.get('admitted') is not True:
         raise ValueError('native_preflight_not_admitted')
-    observed = await runtime.preflight(managed_policy=admission['runtime']['managed_policy'])
-    verified = adapter.verify_observed(observed)
-    if verified.get('supported') is not True or (
-        kind != 'preflight' and verified.get('capability_hash') != payload['capability_hash']
-    ):
+    policy = admission['runtime']['managed_policy']
+    seen = await runtime.preflight(managed_policy=policy)
+    verified = claude.verify_observed(seen)
+    drift = verified.get('supported') is not True
+    if not drift and kind != 'preflight':
+        drift = verified.get('capability_hash') != payload['capability_hash']
+    if drift:
         raise ValueError('native_worker_capability_drift')
-    return verified, observed
+    return verified, seen
+
+
+async def prepare_native_runtime(session, payload, *, kind):
+    """Admit before any CLI runs, then check the real guarded child observations."""
+    bound = type(session) is NativeWorkerSessionV2
+    bound = bound and session._namespace == kind and session._packet['kind'] == kind
+    canonical = protocol._canonical
+    if not bound or canonical(payload) != canonical(session._packet['request']):
+        raise ValueError('native_worker_request_unbound')
+    # Reading the runtime also demands a finished adoption on this same owner.
+    runtime = session.runtime
+    preparing = (
+        _prepare_qualified(session, payload, runtime, kind)
+        if session._qualification
+        else _prepare_claude(payload, runtime, kind)
+    )
+    return await preparing
 
 
 async def run_startup2(raw, *, entrypoint):
-    """Fixed entrypoint consumer; initial raw bytes retain strict wire grammar."""
-    from improvement_native_protocol import decode_startup2
-
-    packet = decode_startup2(raw)
-    kind = packet['kind']
-    if entrypoint not in ('trial', 'operation') or kind not in (
-        ('trial', 'preflight') if entrypoint == 'trial' else ('operation',)
-    ):
+    """The fixed entrypoint's consumer; the first raw bytes keep the strict wire grammar."""
+    startup = protocol.decode_startup2(raw)
+    role = startup['kind']
+    allowed = _ENTRY_KINDS[entrypoint] if entrypoint in ('trial', 'operation') else ()
+    if role not in allowed:
         raise ValueError('native_worker_entrypoint_mismatch')
-    owner = NativeWorkerSessionV2(packet, namespace=kind)
-    return await _run_owned(owner, packet)
+    return await _run_session(NativeWorkerSessionV2(startup, namespace=role), startup)
 
 
 async def run_startup3(raw, *, entrypoint):
-    from improvement_qualification_protocol import decode_startup3
+    import improvement_qualification_protocol as startup3
 
-    packet = decode_startup3(raw)
-    if entrypoint != 'trial' or packet['kind'] not in ('preflight', 'trial'):
+    startup = startup3.decode_startup3(raw)
+    role = startup['kind']
+    if entrypoint != 'trial' or role not in _QUALIFIED_KINDS:
         raise ValueError('qualification_preflight_required')
-    owner = NativeWorkerSessionV2.from_startup3(packet, namespace=packet['kind'])
-    return await _run_owned(owner, packet)
+    session = NativeWorkerSessionV2.from_startup3(startup, namespace=role)
+    return await _run_session(session, startup)
 
 
-async def _run_owned(owner, packet):
-    kind = packet['kind']
-    try:
-        await owner.adopt()  # Installs exact environment before application imports.
-        if kind == 'preflight':
-            _, observed = await prepare_native_runtime(owner, packet['request'], kind=kind)
-            await owner.runtime.aclose()
-            await owner.send({'type': 'preflight_complete', 'runtime': observed})
-        else:
-            if kind == 'trial':
-                from improvement_worker import run_request
-            else:
-                from improvement_operation_worker import run_request
-            await run_request(packet['request'], owner.receive, owner.send, native_session=owner)
-    except Exception as error:
-        if owner._adopted and not owner.closed:
-            try:
-                await owner.send(
-                    {
-                        'type': 'worker_error',
-                        'reason': kind + '_worker_failed',
-                        'error_type': type(error).__name__,
-                    }
-                )
-            except Exception:
-                pass  # Never invent delivery; outer owner still must close.
-        raise
-    finally:
-        await owner.aclose()
+async def _serve(session, startup, role):
+    if role != 'preflight':
+        handler = 'improvement_worker' if role == 'trial' else 'improvement_operation_worker'
+        worker = importlib.import_module(handler)
+        await worker.run_request(
+            startup['request'], session.receive, session.send, native_session=session
+        )
+        return
+    _verdict, observed = await prepare_native_runtime(session, startup['request'], kind=role)
+    await session.runtime.aclose()
+    await session.send({'type': 'preflight_complete', 'runtime': observed})
+
+
+async def _report_failure(owner, role, error):
+    if not owner._adopted or owner.closed:
+        return
+    notice = {
+        'type': 'worker_error',
+        'reason': role + '_worker_failed',
+        'error_type': type(error).__name__,
+    }
+    # A failed delivery is never covered up; the outer owner still has to close.
+    with suppress(Exception):
+        await owner.send(notice)
+
+
+async def _run_session(owner, startup):
+    role = startup['kind']
+    # Whatever happens, the owner is closed on the way out.
+    async with aclosing(owner):
+        try:
+            # Adopting installs the exact environment before any application import.
+            await owner.adopt()
+            await _serve(owner, startup, role)
+        except Exception as error:
+            await _report_failure(owner, role, error)
+            raise
     return 0

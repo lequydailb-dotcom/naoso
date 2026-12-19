@@ -1,22 +1,25 @@
-"""Batched reads: many dashboard GETs in one round trip (performance stage 2).
+"""POST /batch: many dashboard reads in a single round trip (performance stage 2).
 
-Why. The owner reaches Naota through a Cloudflare tunnel (150-400 ms per round trip). Measured over 250 ms: the app
-opens with ~32 reads, a chat switch makes 6, and most console pages read in 3 to 5 waves, each wave waiting for the one
-before it (a module asks only once the previous answer drew its part of the page). The waiting, not the server, was
-the cost: every read answers in under 10 ms.
+The owner reaches NAOTA through a Cloudflare tunnel, where each round trip costs 150 to 400 ms.
+Measured at 250 ms, opening the app made about 32 reads, switching chat made 6, and most console
+pages read in 3 to 5 waves, each waiting for the previous one because a module only asks once the
+answer before it has drawn its piece of the page. Every read answers in under 10 ms, so the cost
+was all waiting, none of it server time.
 
-How. The dashboard learns which reads each moment makes (app start, a page, a chat switch; fetch-gop.js) and at the
-next such moment posts them all at once to POST /batch. This route runs each read through the app itself (every
-middleware, the auth guard included, with the caller's own cookie), all at the same time, and streams each answer
-back as soon as it is ready, as one server-sent event per read: `data: {"p": path, "s": status, "t": type, "b": body}`.
-A slow read never holds up the quick ones, and a read missing from the stream is simply asked again by the page.
+The dashboard (fetch-gop.js) learns which reads each moment makes (app start, a page, a chat
+switch) and next time posts them together here. Each read is run through the app itself, with
+every middleware and the auth guard applied under the caller's own cookie, all concurrently, and
+each answer is streamed back the moment it is ready as one server-sent event:
+`data: {"p": path, "s": status, "t": type, "b": body}`. A slow read never delays the fast ones,
+and a read that never shows up in the stream is simply asked again by the page.
 
-Only plain reads listed in ALLOWED are run. Nothing with a side effect (web_security.SIDE_EFFECT_GET), no explicit
-refresh, no streams, no files, and never /batch itself.
-"""
+Only plain reads matching ALLOWED_PATHS run: nothing with a side effect
+(web_security.SIDE_EFFECT_GET), no forced refresh, no streams or files, and never /batch itself."""
+
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 
@@ -27,95 +30,194 @@ import web_security
 
 BATCH_MAX = 40
 PATH_MAX = 600
-# enforced with asyncio.wait_for in handle(). httpx's own timeout does nothing over ASGITransport (no
-# network I/O to time), so before this a read that never finished kept the whole batch open and its page waiting.
+# Applied with asyncio.wait_for inside the stream. httpx's own timeout never fires over
+# ASGITransport (there is no network I/O to time), so a read that hung used to keep the whole batch
+# open and its page waiting.
 SUB_TIMEOUT_S = 10.0
 
-# Keep in step with BATCH_RE in dashboard/fetch-gop.js (tests/python/test_read_batch.py compares the two).
-ALLOWED_PATHS = (
-    r"settings", r"config", r"brains", r"agents", r"agents/get", r"agents/unread", r"agents/jobs/counts",
-    r"agents/[^/?]+/pulse", r"skills", r"workflows", r"plugins", r"tools/optional", r"packs", r"logins",
-    r"share/list", r"webhooks", r"webhooks/health", r"connect/catalog", r"connect/health", r"github/status",
-    r"github/icons", r"github/session/[^/?]+", r"coding/session/[^/?]+", r"messenger/setup", r"threads/setup",
-    r"(telegram|whatsapp|zalo-bot|discord|slack|lark)/status", r"claude/status", r"autostart", r"domain/status",
-    r"remote-access/status", r"auth/status", r"auth/tokens", r"ui/order", r"pet/menu", r"voice/ear", r"voice/call",
-    r"vault/check", r"files/list", r"files/md-hong", r"graph", r"projects", r"sessions", r"sessions/[0-9a-z]{8,64}",
-    r"sessions/[0-9a-z]{8,64}/meta", r"background", r"chat/route", r"inbox", r"notifications", r"notifications/read",
-    r"resonance/agents", r"resonance/goals", r"teams", r"learn/config", r"learn/metrics", r"learn/review",
-    r"learn/log", r"auto-learning", r"backup/status", r"incidents", r"kanban", r"loops/log", r"my-tasks",
-    r"my-tasks/calendar", r"reminders", r"schedules/this-machine", r"tasks/bots", r"viec/all", r"watch",
-    r"channels/accounts", r"conversations", r"usage/insights", r"usage/summary", r"usage/theo-gio",
-    r"usage/tong-quan", r"runtime/muc", r"cache-keepwarm", r"plan-limits",
-)
-_ALLOWED = re.compile(r"^/(" + "|".join(ALLOWED_PATHS) + r")(\?[^#]*)?$")
-_REFRESH = re.compile(r"(^|[?&])(refresh|nocache)=(1|true)(&|$)", re.I)
+# Must match BATCH_RE in dashboard/fetch-gop.js; tests/python/test_read_batch.py compares the two.
+_PATH_LIST = """settings
+config
+brains
+agents
+agents/get
+agents/unread
+agents/jobs/counts
+agents/[^/?]+/pulse
+skills
+workflows
+plugins
+tools/optional
+packs
+logins
+share/list
+webhooks
+webhooks/health
+connect/catalog
+connect/health
+github/status
+github/icons
+github/session/[^/?]+
+coding/session/[^/?]+
+messenger/setup
+threads/setup
+(telegram|whatsapp|zalo-bot|discord|slack|lark)/status
+claude/status
+autostart
+domain/status
+remote-access/status
+auth/status
+auth/tokens
+ui/order
+pet/menu
+voice/ear
+voice/call
+vault/check
+files/list
+files/md-hong
+graph
+projects
+sessions
+sessions/[0-9a-z]{8,64}
+sessions/[0-9a-z]{8,64}/meta
+background
+chat/route
+inbox
+notifications
+notifications/read
+resonance/agents
+resonance/goals
+teams
+learn/config
+learn/metrics
+learn/review
+learn/log
+auto-learning
+backup/status
+incidents
+kanban
+loops/log
+my-tasks
+my-tasks/calendar
+reminders
+schedules/this-machine
+tasks/bots
+viec/all
+watch
+channels/accounts
+conversations
+usage/insights
+usage/summary
+usage/theo-gio
+usage/tong-quan
+runtime/muc
+cache-keepwarm
+plan-limits"""
+ALLOWED_PATHS = tuple(_PATH_LIST.split())
+_ALLOWED = re.compile('^/(%s)(\\?[^#]*)?$' % '|'.join(ALLOWED_PATHS))
+_REFRESH = re.compile('(^|[?&])(refresh|nocache)=(1|true)(&|$)', re.IGNORECASE)
 
-# Headers a read needs to be the caller's own read: who (cookie, API token), in which language, and the address the
-# person sees. Behind Caddy or another reverse proxy the app itself runs on http: without X-Forwarded-Proto/Host a
-# batched /messenger/setup or /threads/setup built http:// addresses, said "not over HTTPS" and locked the Facebook
-# sign-in button. These only shape public URLs (web_security.external_base), never who is calling, and
-# X-Forwarded-For still stays out.
-_FORWARD = ("cookie", "authorization", "accept-language", "user-agent", "x-forwarded-proto", "x-forwarded-host")
+# What makes a sub-read the caller's own: who they are (cookie, API token), their language and the
+# address they see. Behind Caddy or any reverse proxy the app itself runs on plain http, so without
+# X-Forwarded-Proto/Host a batched /messenger/setup or /threads/setup built http:// links, reported
+# "not over HTTPS" and locked the Facebook sign-in button. Those two only shape public URLs
+# (web_security.external_base), never identity; X-Forwarded-For is still not passed on.
+_FORWARD = (
+    'cookie',
+    'authorization',
+    'accept-language',
+    'user-agent',
+    'x-forwarded-proto',
+    'x-forwarded-host',
+)
 
 
 def allowed(path) -> bool:
-    """A path the batch may run: an allowed plain read, no explicit refresh, nothing that climbs out of the app."""
-    if not isinstance(path, str) or not path or len(path) > PATH_MAX:
-        return False
-    if ".." in path or "\\" in path or "#" in path or not _ALLOWED.match(path):
-        return False
-    if path.split("?", 1)[0] in web_security.SIDE_EFFECT_GET:
-        return False
-    query = path.split("?", 1)[1] if "?" in path else ""
-    return not _REFRESH.search(query)
+    """Whether the batch may run `path`: a listed plain read, not forced fresh, inside the app."""
+    text = path if isinstance(path, str) else ''
+    escapes = any(mark in text for mark in ('..', '\\', '#'))
+    route, _, query = text.partition('?')
+    return (
+        0 < len(text) <= PATH_MAX
+        and not escapes
+        and _ALLOWED.match(text) is not None
+        and route not in web_security.SIDE_EFFECT_GET
+        and _REFRESH.search(query) is None
+    )
 
 
 def clean_paths(raw) -> list:
-    out = []
-    for p in (raw if isinstance(raw, list) else [])[:BATCH_MAX]:
-        if allowed(p) and p not in out:
-            out.append(p)
-    return out
+    """The first BATCH_MAX entries of `raw` that may run, duplicates dropped, order kept."""
+    chosen: list = []
+    for candidate in raw[:BATCH_MAX] if isinstance(raw, list) else []:
+        if candidate not in chosen and allowed(candidate):
+            chosen.append(candidate)
+    return chosen
 
 
 def event(item: dict) -> str:
-    return "data: " + json.dumps(item, ensure_ascii=False) + "\n\n"
+    """One server-sent event carrying `item` as JSON."""
+    return f'data: {json.dumps(item, ensure_ascii=False)}\n\n'
+
+
+def _caller_headers(request) -> dict:
+    kept = {name: value for name, value in request.headers.items() if name.lower() in _FORWARD}
+    kept['accept-encoding'] = 'identity'
+    return kept
+
+
+async def _fetch(sub, path):
+    """One sub-read as a stream item, or None when it failed or ran past SUB_TIMEOUT_S."""
+    reply = None
+    with contextlib.suppress(Exception):  # left out of the stream; the page asks again
+        reply = await asyncio.wait_for(sub.get(path), SUB_TIMEOUT_S)
+    if reply is None:
+        return reply
+    kind = reply.headers.get('content-type', '')
+    return {'p': path, 's': reply.status_code, 't': kind, 'b': reply.text}
+
+
+async def _run_all(app, paths, base, headers, client):
+    """Run every read concurrently and yield an event for each one as soon as it finishes."""
+    session = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=client, raise_app_exceptions=False),
+        base_url=base,
+        headers=headers,
+        timeout=SUB_TIMEOUT_S,
+    )
+    async with session as sub:
+        pending = [asyncio.ensure_future(_fetch(sub, path)) for path in paths]
+        try:
+            for finished in asyncio.as_completed(pending):
+                item = await finished
+                if item:
+                    yield event(item)
+        finally:
+            for task in pending:
+                task.cancel()
+
+
+async def _nothing():
+    """An empty event stream, for a batch left with no runnable read."""
+    for chunk in ():
+        yield chunk
 
 
 async def handle(app, request):
-    """POST /batch {"paths": [...]} -> text/event-stream, one `data:` event per read, in the order they finish."""
+    """POST /batch {"paths": [...]}: a text/event-stream with one event per read, in finish order."""
     try:
-        body = await request.json()
-    except Exception:  # noqa: BLE001 - not JSON: nothing to run
-        return JSONResponse({"error": "bad request"}, status_code=400)
-    paths = clean_paths(body.get("paths") if isinstance(body, dict) else None)
-    headers = {k: v for k, v in request.headers.items() if k.lower() in _FORWARD}
-    headers["accept-encoding"] = "identity"
-    host = request.headers.get("host") or "localhost"
-    base = f"{request.url.scheme}://{host}"
-    client = (request.client.host, request.client.port) if request.client else ("127.0.0.1", 0)
+        payload = await request.json()
+    except Exception:  # noqa: BLE001 - not JSON, so there is nothing to run
+        return JSONResponse({'error': 'bad request'}, status_code=400)
+    paths = clean_paths(payload.get('paths') if isinstance(payload, dict) else None)
+    origin = '%s://%s' % (request.url.scheme, request.headers.get('host') or 'localhost')
+    peer = request.client
+    client = (peer.host, peer.port) if peer else ('127.0.0.1', 0)
+    headers = _caller_headers(request)
 
-    async def stream():
-        if not paths:
-            return
-        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False, client=client)
-        async with httpx.AsyncClient(transport=transport, base_url=base, headers=headers,
-                                     timeout=SUB_TIMEOUT_S) as sub:
-            async def one(p):
-                try:
-                    r = await asyncio.wait_for(sub.get(p), SUB_TIMEOUT_S)
-                    return {"p": p, "s": r.status_code, "t": r.headers.get("content-type", ""), "b": r.text}
-                except Exception:  # noqa: BLE001 - this read (failed or too slow) is left out; the page asks again
-                    return None
-            jobs = [asyncio.ensure_future(one(p)) for p in paths]
-            try:
-                for done in asyncio.as_completed(jobs):
-                    item = await done
-                    if item is not None:
-                        yield event(item)
-            finally:
-                for j in jobs:
-                    j.cancel()
-
-    return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    body = _run_all(app, paths, origin, headers, client) if paths else _nothing()
+    return StreamingResponse(
+        body,
+        media_type='text/event-stream',
+        headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+    )

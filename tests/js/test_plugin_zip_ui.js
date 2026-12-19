@@ -1,178 +1,194 @@
-// Plugins page "Install from .zip", the dashboard half.
+// Dashboard side of "Install from .zip" on the Plugins page.
 //
 //     node tests/js/test_plugin_zip_ui.js
 //
-// What must hold:
-//   1. `pluginZipView` (pure) draws only from the /plugins/inspect result: tools with their
-//      min_mode (unknown -> readonly), the notes to show, the file overflow count.
-//   2. Nothing is installed before the Install click, and the install sends the INSPECTED sha256.
-//   3. Over an existing plugin, Install stays disabled until "Replace the installed version" is on,
-//      and only then does the request carry `replace: true`.
-//   4. A full store pack zip opens the PACK confirmation and installs through /packs/install.
+// Promises kept here:
+//   1. `pluginZipView` is pure and draws only from the /plugins/inspect answer: each tool with its
+//      min_mode (anything unknown becomes readonly), the notes to show, how many files overflow.
+//   2. Nothing installs before Install is clicked, and the install sends the sha256 that was
+//      INSPECTED.
+//   3. Over an installed plugin, Install stays disabled until "Replace the installed version" is
+//      switched on; only then does the request carry `replace: true`.
+//   4. A whole store pack zip opens the PACK confirmation and installs through /packs/install.
 //   5. A file that is not a .zip never reaches the server.
 //
-// Style: load the module and CALL it with a fake DOM, like test_cai_goi_di_kem.js.
+// Approach: load the module and CALL it against a fake DOM, as test_cai_goi_di_kem.js does.
 const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (!cond && extra ? '  [' + extra + ']' : ''));
-  if (!cond) fails.push(name);
+const failedNames = [];
+function check(name, passed, detail) {
+  const extra = !passed && detail ? `  [${detail}]` : '';
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${name}${extra}`);
+  if (!passed) failedNames.push(name);
 }
 
-function env() {
-  const els = {};
-  const box = {
+const noClasses = () => ({ add() {}, remove() {}, contains: () => false });
+
+// An element of the modal, built from what the current modal HTML says about that id.
+function modalElement(id, html) {
+  const pressed = html.match(new RegExp('id="' + id + '"[^>]*aria-pressed="(\\w+)"'));
+  return {
+    id,
+    onclick: null,
+    onchange: null,
+    textContent: '',
+    files: null,
+    _pressed: pressed ? pressed[1] : 'false',
+    disabled: new RegExp('id="' + id + '"[^>]*\\sdisabled[\\s>]').test(html),
+    focus() {},
+    setAttribute(name, value) {
+      if (name === 'aria-pressed') this._pressed = value;
+    },
+    getAttribute(name) {
+      return name === 'aria-pressed' ? this._pressed : null;
+    },
+    classList: noClasses(),
+    querySelectorAll: () => [],
+    addEventListener() {},
+    appendChild() {},
+    style: {},
+  };
+}
+
+// The pack modal plus a document that hands out elements found in the modal's HTML. Rewriting
+// the modal's innerHTML forgets every element handed out before.
+function makeDocument() {
+  const handedOut = new Map();
+  const modal = {
     id: 'packModal',
     className: '',
     onclick: null,
     _html: '',
-    set innerHTML(v) {
-      this._html = v;
-      for (const k of Object.keys(els)) delete els[k];
+    set innerHTML(html) {
+      this._html = html;
+      handedOut.clear();
     },
     get innerHTML() {
       return this._html;
     },
-    classList: { add() {}, remove() {}, contains: () => false },
+    classList: noClasses(),
     querySelectorAll: () => [],
     querySelector: () => null,
     addEventListener() {},
     style: {},
   };
-  function el(id) {
-    const m = box._html.match(new RegExp('id="' + id + '"[^>]*aria-pressed="(\\w+)"'));
-    return {
-      id,
-      onclick: null,
-      onchange: null,
-      textContent: '',
-      files: null,
-      _pressed: m ? m[1] : 'false',
-      disabled: new RegExp('id="' + id + '"[^>]*\\sdisabled[\\s>]').test(box._html),
-      focus() {},
-      setAttribute(k, v) {
-        if (k === 'aria-pressed') this._pressed = v;
-      },
-      getAttribute(k) {
-        return k === 'aria-pressed' ? this._pressed : null;
-      },
-      classList: { add() {}, remove() {}, contains: () => false },
-      querySelectorAll: () => [],
-      addEventListener() {},
-      appendChild() {},
-      style: {},
-    };
-  }
   const doc = {
     getElementById(id) {
-      if (id === 'packModal') return box;
-      if (!box._html.includes('id="' + id + '"')) return null;
-      els[id] = els[id] || el(id);
-      return els[id];
+      if (id === 'packModal') return modal;
+      if (!modal._html.includes(`id="${id}"`)) return null;
+      if (!handedOut.has(id)) handedOut.set(id, modalElement(id, modal._html));
+      return handedOut.get(id);
     },
     querySelector: () => null,
     querySelectorAll: () => [],
     createElement: () => ({ innerHTML: '', appendChild() {} }),
     body: { appendChild() {} },
   };
-  return { doc, box };
+  return { doc, modal };
 }
 
-const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8');
+const PACKS_SOURCE = fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8');
 const SHA = 'c'.repeat(64);
-const INSPECT = (extra) =>
-  Object.assign(
-    {
-      ok: true,
-      kind: 'plugin',
-      staging_id: SHA,
-      sha256: SHA,
-      filename: 'demo.zip',
-      size: 900,
-      unpacked: 2048,
-      slug: 'zip-demo',
-      name: 'Zip demo',
-      version: '1.2.0',
-      author: 'Test',
-      description: 'Echo tool.',
-      tools: [{ name: 'zip_demo_echo', min_mode: 'safe' }],
-      hooks: [],
-      files: [
-        { path: 'plugin.py', size: 100 },
-        { path: 'plugin.yaml', size: 80 },
-      ],
-      file_count: 2,
-      py_files: ['plugin.py'],
-      enabled_in_zip: true,
-      existing: null,
-      vault_shadow: false,
-      user_gate: true,
-      target: '/state/plugins/zip-demo',
-    },
-    extra || {},
-  );
 
-function load(inspectResult) {
-  const { doc, box } = env();
+// A /plugins/inspect answer for a small, new, valid plugin; `overrides` replaces fields.
+function inspectAnswer(overrides) {
+  return {
+    ok: true,
+    kind: 'plugin',
+    staging_id: SHA,
+    sha256: SHA,
+    filename: 'demo.zip',
+    size: 900,
+    unpacked: 2048,
+    slug: 'zip-demo',
+    name: 'Zip demo',
+    version: '1.2.0',
+    author: 'Test',
+    description: 'Echo tool.',
+    tools: [{ name: 'zip_demo_echo', min_mode: 'safe' }],
+    hooks: [],
+    files: [
+      { path: 'plugin.py', size: 100 },
+      { path: 'plugin.yaml', size: 80 },
+    ],
+    file_count: 2,
+    py_files: ['plugin.py'],
+    enabled_in_zip: true,
+    existing: null,
+    vault_shadow: false,
+    user_gate: true,
+    target: '/state/plugins/zip-demo',
+    ...(overrides || {}),
+  };
+}
+
+function parseBody(init) {
+  const raw = (init && typeof init.body === 'string' && init.body) || '{}';
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    return {};
+  }
+}
+
+// Load packs.js with a fetch that logs every call and answers inspect with `inspectResult`.
+function loadPacks(inspectResult) {
+  const { doc, modal } = makeDocument();
   const calls = [];
   const win = { ic: () => '', Alpine: { store: () => ({ go() {} }) } };
-  const fakeFetch = (url, opt) => {
-    let body = {};
-    try {
-      body = JSON.parse((opt && typeof opt.body === 'string' && opt.body) || '{}');
-    } catch (e) {
-      body = {};
-    }
+  function fakeFetch(url, init) {
+    const body = parseBody(init);
     calls.push({ url, body });
-    let r = { ok: true };
-    if (url === '/plugins/inspect') r = inspectResult;
-    else if (url === '/plugins/install')
-      r = { ok: true, slug: 'zip-demo', enabled: false, replaced: !!body.replace };
-    else if (url === '/packs/install') r = { ok: true, id: 'acme.pz' };
-    return Promise.resolve({ json: () => Promise.resolve(r) });
-  };
-  const oldAlpine = globalThis.Alpine;
+    const answers = {
+      '/plugins/inspect': () => inspectResult,
+      '/plugins/install': () => ({
+        ok: true,
+        slug: 'zip-demo',
+        enabled: false,
+        replaced: !!body.replace,
+      }),
+      '/packs/install': () => ({ ok: true, id: 'acme.pz' }),
+    };
+    const answer = answers[url] ? answers[url]() : { ok: true };
+    return Promise.resolve({ json: () => Promise.resolve(answer) });
+  }
+  const savedAlpine = globalThis.Alpine;
   globalThis.Alpine = win.Alpine;
-  new Function('window', 'document', 'fetch', SRC)(win, doc, fakeFetch);
-  globalThis.Alpine = oldAlpine;
-  return { P: win.NaotaPacks || {}, calls, box, doc };
-}
-const tick = () => new Promise((r) => setTimeout(r, 0));
-
-async function pick(t, name, opts) {
-  let done = null;
-  t.P.caiPluginZip(
-    Object.assign(
-      {
-        brain: 'brain-a',
-        xong: (r) => {
-          done = r;
-        },
-      },
-      opts || {},
-    ),
-  );
-  const inp = t.doc.getElementById('pkTepHop');
-  inp.files = [{ name: name }];
-  inp.onchange();
-  await tick();
-  await tick();
-  await tick();
-  return () => done;
+  new Function('window', 'document', 'fetch', PACKS_SOURCE)(win, doc, fakeFetch);
+  globalThis.Alpine = savedAlpine;
+  return { packs: win.NaotaPacks || {}, calls, modal, doc };
 }
 
-(async () => {
-  // ---- 1. pure view ----
-  const P0 = load(INSPECT()).P;
+const nextTick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const posted = (app, url) => app.calls.some((call) => call.url === url);
+const findCall = (app, url) => app.calls.find((call) => call.url === url);
+
+// Open the zip installer, choose a file named `fileName`, and return a getter for the done result.
+async function chooseFile(app, fileName) {
+  let finished = null;
+  app.packs.caiPluginZip({
+    brain: 'brain-a',
+    xong: (result) => {
+      finished = result;
+    },
+  });
+  const input = app.doc.getElementById('pkTepHop');
+  input.files = [{ name: fileName }];
+  input.onchange();
+  for (let round = 0; round < 3; round++) await nextTick();
+  return () => finished;
+}
+
+function checkPureView() {
+  const { packs } = loadPacks(inspectAnswer());
   check(
     'packs.js exposes caiPluginZip + pluginZipView',
-    typeof P0.caiPluginZip === 'function' && typeof P0.pluginZipView === 'function',
+    typeof packs.caiPluginZip === 'function' && typeof packs.pluginZipView === 'function',
   );
-  const v = P0.pluginZipView(
-    INSPECT({
+  const busy = packs.pluginZipView(
+    inspectAnswer({
       tools: [
         { name: 'a', min_mode: 'full' },
         { name: 'b', min_mode: 'weird' },
@@ -184,82 +200,88 @@ async function pick(t, name, opts) {
       file_count: 15,
     }),
   );
+  const expectedTools = [
+    { name: 'a', mm: 'full' },
+    { name: 'b', mm: 'readonly' },
+  ];
   check(
     'view: tool min_mode kept, unknown becomes readonly',
-    JSON.stringify(v.tools) ===
-      JSON.stringify([
-        { name: 'a', mm: 'full' },
-        { name: 'b', mm: 'readonly' },
-      ]),
-    JSON.stringify(v.tools),
+    JSON.stringify(busy.tools) === JSON.stringify(expectedTools),
+    JSON.stringify(busy.tools),
   );
   check(
     'view: notes off, exists, vault, gate',
-    JSON.stringify(v.notes) === JSON.stringify(['off', 'exists', 'vault', 'gate']),
-    JSON.stringify(v.notes),
+    JSON.stringify(busy.notes) === JSON.stringify(['off', 'exists', 'vault', 'gate']),
+    JSON.stringify(busy.notes),
   );
-  check('view: 12 files shown, 3 more', v.files.length === 12 && v.moreFiles === 3);
-  check('view: replace needed over an existing plugin', v.needsReplace === true);
+  check('view: 12 files shown, 3 more', busy.files.length === 12 && busy.moreFiles === 3);
+  check('view: replace needed over an existing plugin', busy.needsReplace === true);
+  const plain = packs.pluginZipView(inspectAnswer());
   check(
     'view: plain plugin needs no replace, only the off note',
-    P0.pluginZipView(INSPECT()).needsReplace === false &&
-      JSON.stringify(P0.pluginZipView(INSPECT()).notes) === '["off"]',
+    plain.needsReplace === false && JSON.stringify(plain.notes) === '["off"]',
   );
+}
 
-  // ---- 2. fresh install ----
-  const a = load(INSPECT());
-  const doneA = await pick(a, 'demo.zip');
-  check(
-    'inspect called with the brain',
-    a.calls.some((c) => c.url === '/plugins/inspect'),
-  );
-  check('nothing installed before the click', !a.calls.some((c) => c.url === '/plugins/install'));
-  check('confirmation shows the red code warning', a.box.innerHTML.includes('pkm-canh do'));
+async function checkFreshInstall() {
+  const app = loadPacks(inspectAnswer());
+  const finished = await chooseFile(app, 'demo.zip');
+  const html = app.modal.innerHTML;
+  check('inspect called with the brain', posted(app, '/plugins/inspect'));
+  check('nothing installed before the click', !posted(app, '/plugins/install'));
+  check('confirmation shows the red code warning', html.includes('pkm-canh do'));
   check(
     'confirmation shows tool + min_mode',
-    a.box.innerHTML.includes('zip_demo_echo') && a.box.innerHTML.includes('được ghi file'),
+    html.includes('zip_demo_echo') && html.includes('được ghi file'),
   );
-  check('confirmation shows the forced-off note', a.box.innerHTML.includes('ghi sẵn là bật'));
-  const btn = a.doc.getElementById('pzCai');
-  check('install button enabled for a new plugin', btn && !btn.disabled);
-  await btn.onclick();
-  await tick();
-  const inst = a.calls.find((c) => c.url === '/plugins/install');
+  check('confirmation shows the forced-off note', html.includes('ghi sẵn là bật'));
+  const installButton = app.doc.getElementById('pzCai');
+  check('install button enabled for a new plugin', installButton && !installButton.disabled);
+  await installButton.onclick();
+  await nextTick();
+  const install = findCall(app, '/plugins/install');
+  const body = install && install.body;
   check(
     'install sends the inspected sha256, no replace',
-    inst &&
-      inst.body.consent_sha256 === SHA &&
-      inst.body.staging_id === SHA &&
-      inst.body.replace === false &&
-      inst.body.brain === 'brain-a',
-    JSON.stringify(inst && inst.body),
+    install &&
+      body.consent_sha256 === SHA &&
+      body.staging_id === SHA &&
+      body.replace === false &&
+      body.brain === 'brain-a',
+    JSON.stringify(body),
   );
+  const result = finished();
   check(
     'page told about the install',
-    doneA() && doneA().kind === 'plugin' && doneA().slug === 'zip-demo',
+    result && result.kind === 'plugin' && result.slug === 'zip-demo',
   );
+}
 
-  // ---- 3. replace an existing plugin ----
-  const b = load(INSPECT({ existing: { version: '1.0.0', enabled: true } }));
-  await pick(b, 'demo.zip');
-  const bBtn = b.doc.getElementById('pzCai');
-  check('over an existing plugin: install disabled', bBtn && bBtn.disabled === true);
-  await bBtn.onclick();
-  await tick();
-  check('disabled click sends nothing', !b.calls.some((c) => c.url === '/plugins/install'));
-  b.doc.getElementById('pzThay').onclick();
-  check('replace toggle enables install', bBtn.disabled === false);
-  await bBtn.onclick();
-  await tick();
-  const binst = b.calls.find((c) => c.url === '/plugins/install');
+async function checkReplaceExisting() {
+  const app = loadPacks(inspectAnswer({ existing: { version: '1.0.0', enabled: true } }));
+  await chooseFile(app, 'demo.zip');
+  const installButton = app.doc.getElementById('pzCai');
+  check(
+    'over an existing plugin: install disabled',
+    installButton && installButton.disabled === true,
+  );
+  await installButton.onclick();
+  await nextTick();
+  check('disabled click sends nothing', !posted(app, '/plugins/install'));
+  app.doc.getElementById('pzThay').onclick();
+  check('replace toggle enables install', installButton.disabled === false);
+  await installButton.onclick();
+  await nextTick();
+  const install = findCall(app, '/plugins/install');
   check(
     'install carries replace: true',
-    binst && binst.body.replace === true,
-    JSON.stringify(binst && binst.body),
+    install && install.body.replace === true,
+    JSON.stringify(install && install.body),
   );
+}
 
-  // ---- 4. full pack zip goes to the pack screen ----
-  const c = load({
+async function checkPackZip() {
+  const app = loadPacks({
     ok: true,
     kind: 'pack',
     tier: 'code',
@@ -270,32 +292,38 @@ async function pick(t, name, opts) {
     py_files: ['plugins/pz/plugin.py'],
     plugins: ['pz'],
   });
-  const doneC = await pick(c, 'pack.zip');
+  const finished = await chooseFile(app, 'pack.zip');
   check(
     'pack zip: pack confirmation drawn',
-    c.box.innerHTML.includes('id="pkCai"') && !c.box.innerHTML.includes('id="pzCai"'),
+    app.modal.innerHTML.includes('id="pkCai"') && !app.modal.innerHTML.includes('id="pzCai"'),
   );
-  c.doc.getElementById('pkCai').onclick();
-  await tick();
-  await tick();
-  const pinst = c.calls.find((c2) => c2.url === '/packs/install');
+  app.doc.getElementById('pkCai').onclick();
+  await nextTick();
+  await nextTick();
+  const packInstall = findCall(app, '/packs/install');
   check(
     'pack zip installs through /packs/install with the inspected sha',
-    pinst && pinst.body.consent_sha256 === SHA,
+    packInstall && packInstall.body.consent_sha256 === SHA,
   );
-  check(
-    'pack zip never posts /plugins/install',
-    !c.calls.some((c2) => c2.url === '/plugins/install'),
-  );
-  check('page told about the pack install', doneC() && doneC().kind === 'pack');
+  check('pack zip never posts /plugins/install', !posted(app, '/plugins/install'));
+  check('page told about the pack install', finished() && finished().kind === 'pack');
+}
 
-  // ---- 5. not a zip ----
-  const d = load(INSPECT());
-  await pick(d, 'plugin.tar.gz');
-  check('non-zip never reaches the server', !d.calls.length);
+async function checkNotAZip() {
+  const app = loadPacks(inspectAnswer());
+  await chooseFile(app, 'plugin.tar.gz');
+  check('non-zip never reaches the server', !app.calls.length);
+}
 
-  if (fails.length) {
-    console.log('\nFAIL - test_plugin_zip_ui: ' + fails.length);
+(async () => {
+  checkPureView();
+  await checkFreshInstall();
+  await checkReplaceExisting();
+  await checkPackZip();
+  await checkNotAZip();
+
+  if (failedNames.length) {
+    console.log('\nFAIL - test_plugin_zip_ui: ' + failedNames.length);
     process.exit(1);
   }
   console.log('\nOK - test_plugin_zip_ui');

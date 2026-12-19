@@ -1,226 +1,288 @@
-"""Thin GitHub REST client for the GitHub-in-chat feature (spec github-trong-chat-spec).
+"""Small GitHub REST client behind GitHub-in-chat (spec github-trong-chat-spec).
 
-Why its own module instead of an MCP connector: the spec (section 4.1) keeps everything that talks to GitHub in Naota's
-own server code, so the status icons and every step after a push come from GitHub's answers, never from what a model
-says it did. It is also built into the core (section 5.1): no Store pack, no external MCP.
+It lives in Naota's own server rather than behind an MCP connector because the spec (4.1) wants
+every GitHub conversation in our code: status icons and each step after a push are driven by what
+GitHub answers, never by what a model claims it did. It is part of the core too (5.1): no Store
+pack, no outside MCP.
 
-Design rules:
-- Sync, small, stdlib plus httpx (already a dependency). Callers run it in a worker thread.
-- The API base is configurable (`NAOTA_GITHUB_API`, or the `base` argument) so tests run against a local fake server.
-  Nothing in tests ever reaches api.github.com.
-- The token is never logged and never part of an exception message. Errors carry the HTTP status and GitHub's own
-  `message`, which is what a person needs to fix a token or a permission.
-- No FastAPI, no main import: testable in isolation.
+Ground rules:
+- Synchronous and small, standard library plus httpx (already required). Callers run it in a
+  worker thread.
+- The API base comes from `NAOTA_GITHUB_API` or the `base` argument, so tests talk to a local
+  fake and never to api.github.com.
+- The token never appears in a log line or an exception. Errors carry the HTTP status and
+  GitHub's own `message`, which is what someone needs to fix a token or a permission.
+- No FastAPI and no import of main, so it can be tested alone.
 """
+
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import httpx
 
-DEFAULT_BASE = "https://api.github.com"
+DEFAULT_BASE = 'https://api.github.com'
 TIMEOUT = 20.0
-# Pages of 100 when listing repos. Three pages cover anyone who works with GitHub by hand; a person with more than 300
-# repos still finds the rest with the search box (the list is sorted by last push, newest first).
+# Repo listing uses pages of 100. Three pages are plenty for anyone working with GitHub by hand;
+# beyond 300 repos the search box finds the rest (the list is ordered by latest push).
 MAX_REPO_PAGES = 3
+
+_PAGE_SIZE = 100
+_API_VERSION = '2022-11-28'
+_READY_FOR_REVIEW = (
+    'mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) '
+    '{ clientMutationId } }'
+)
 
 
 class GitHubError(Exception):
-    """A failed GitHub call, safe to show: status code plus GitHub's message, never the token."""
+    """A GitHub call that failed. Safe to display: status and GitHub's message, never the token."""
 
     def __init__(self, status: int, message: str):
-        super().__init__(f"GitHub {status}: {message}" if status else message)
+        text = f'GitHub {status}: {message}' if status else message
+        super().__init__(text)
         self.status = status
         self.message = message
 
 
 def api_base() -> str:
-    return (os.environ.get("NAOTA_GITHUB_API") or DEFAULT_BASE).rstrip("/")
+    configured = os.environ.get('NAOTA_GITHUB_API') or DEFAULT_BASE
+    return configured.rstrip('/')
+
+
+def _error_text(response: httpx.Response) -> str:
+    """GitHub's explanation of a failed call: `message`, plus the first entry of `errors`."""
+    try:
+        payload = response.json()
+        summary = str(payload.get('message') or '')
+        problems = payload.get('errors')
+        if not isinstance(problems, list) or not problems:
+            return summary
+        first = problems[0]
+        detail = first.get('message') if isinstance(first, dict) else str(first)
+        if not detail:
+            return summary
+        return f'{summary} ({detail})' if summary else str(detail)
+    except Exception:
+        return (response.text or '')[:200]
+
+
+def _as_list(body: Any) -> Optional[list]:
+    return body if isinstance(body, list) else None
+
+
+def _verb(method: str):
+    """Build the `get` / `post` / `put` / `patch` shortcut for one HTTP method."""
+
+    def shortcut(self, path: str, **kw):
+        return self.request(method, path, **kw)
+
+    shortcut.__name__ = method.lower()
+    return shortcut
 
 
 class GitHub:
-    """One token, one base URL. Cheap to build: make one per operation."""
+    """A token and a base URL. Cheap to create, so make a fresh one for each operation."""
 
     def __init__(self, token: str, base: Optional[str] = None, timeout: float = TIMEOUT):
-        self.token = (token or "").strip()
-        self.base = (base or api_base()).rstrip("/")
+        self.token = (token or '').strip()
+        self.base = (base or api_base()).rstrip('/')
         self.timeout = timeout
 
-    # ---- transport ----
-    def _headers(self) -> Dict[str, str]:
-        h = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
-             "User-Agent": "naota"}
-        if self.token:
-            h["Authorization"] = f"Bearer {self.token}"
-        return h
+    # Transport.
+    def _headers(self, accept: Optional[str] = None) -> Dict[str, str]:
+        headers = {
+            'Accept': accept or 'application/vnd.github+json',
+            'X-GitHub-Api-Version': _API_VERSION,
+            'User-Agent': 'naota',
+        }
+        token = self.token
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        return headers
 
-    def request(self, method: str, path: str, *, params: Optional[dict] = None, json: Any = None,
-                accept: Optional[str] = None, raw: bool = False):
-        url = path if path.startswith("http") else self.base + path
-        headers = self._headers()
-        if accept:
-            headers["Accept"] = accept
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[dict] = None,
+        json: Any = None,
+        accept: Optional[str] = None,
+        raw: bool = False,
+    ):
+        target = path if path.startswith('http') else self.base + path
+        headers = self._headers(accept)
         try:
-            with httpx.Client(timeout=self.timeout, follow_redirects=True) as c:
-                r = c.request(method, url, params=params, json=json, headers=headers)
-        except httpx.HTTPError as e:
-            raise GitHubError(0, f"cannot reach GitHub ({type(e).__name__})") from None
-        if r.status_code >= 400:
-            msg = ""
-            try:
-                body = r.json()
-                msg = str(body.get("message") or "")
-                errs = body.get("errors")
-                if isinstance(errs, list) and errs:
-                    first = errs[0]
-                    detail = first.get("message") if isinstance(first, dict) else str(first)
-                    if detail:
-                        msg = f"{msg} ({detail})" if msg else str(detail)
-            except Exception:
-                msg = (r.text or "")[:200]
-            raise GitHubError(r.status_code, msg or r.reason_phrase)
+            with httpx.Client(timeout=self.timeout, follow_redirects=True) as session:
+                reply = session.request(method, target, params=params, json=json, headers=headers)
+        except httpx.HTTPError as exc:
+            reason = f'cannot reach GitHub ({type(exc).__name__})'
+            raise GitHubError(0, reason) from None
+        if reply.status_code >= 400:
+            raise GitHubError(reply.status_code, _error_text(reply) or reply.reason_phrase)
         if raw:
-            return r
-        if r.status_code == 204 or not r.content:
+            return reply
+        if reply.status_code == 204 or not reply.content:
             return None
         try:
-            return r.json()
+            return reply.json()
         except ValueError:
-            return r.text
+            return reply.text
 
-    def get(self, path: str, **kw):
-        return self.request("GET", path, **kw)
+    get = _verb('GET')
+    post = _verb('POST')
+    put = _verb('PUT')
+    patch = _verb('PATCH')
 
-    def post(self, path: str, **kw):
-        return self.request("POST", path, **kw)
+    def _batches(
+        self,
+        path: str,
+        pages: int,
+        rows: Callable[[Any], Optional[list]] = _as_list,
+        extra: Optional[dict] = None,
+    ) -> Iterator[list]:
+        """Yield page after page of `path`; stop at a short page or when `rows` gives None."""
+        for page in range(1, pages + 1):
+            query = {'per_page': _PAGE_SIZE, 'page': page}
+            query.update(extra or {})
+            batch = rows(self.get(path, params=query))
+            if batch is None:
+                return
+            yield batch
+            if len(batch) < _PAGE_SIZE:
+                return
 
-    def put(self, path: str, **kw):
-        return self.request("PUT", path, **kw)
-
-    def patch(self, path: str, **kw):
-        return self.request("PATCH", path, **kw)
-
-    # ---- account ----
+    # The account and its repositories.
     def user(self) -> Dict[str, Any]:
-        """The token's account. Also returns the classic-token scopes header when GitHub sends one."""
-        r = self.request("GET", "/user", raw=True)
-        data = r.json()
-        scopes = r.headers.get("x-oauth-scopes")
-        data["_scopes"] = [s.strip() for s in scopes.split(",") if s.strip()] if scopes is not None else None
-        return data
+        """The account behind the token, with the classic-token scopes when GitHub sends them."""
+        reply = self.request('GET', '/user', raw=True)
+        account = reply.json()
+        header = reply.headers.get('x-oauth-scopes')
+        if header is None:
+            account['_scopes'] = None
+        else:
+            account['_scopes'] = [part.strip() for part in header.split(',') if part.strip()]
+        return account
 
     def repos(self) -> List[Dict[str, Any]]:
-        out: List[Dict[str, Any]] = []
-        for page in range(1, MAX_REPO_PAGES + 1):
-            batch = self.get("/user/repos", params={"per_page": 100, "page": page, "sort": "pushed",
-                                                     "affiliation": "owner,collaborator,organization_member"})
-            if not isinstance(batch, list):
-                break
-            out.extend(batch)
-            if len(batch) < 100:
-                break
-        return out
+        listing = dict(sort='pushed', affiliation='owner,collaborator,organization_member')
+        found: List[Dict[str, Any]] = []
+        for batch in self._batches('/user/repos', MAX_REPO_PAGES, extra=listing):
+            found.extend(batch)
+        return found
 
     def repo(self, full_name: str) -> Dict[str, Any]:
-        return self.get(f"/repos/{full_name}")
+        return self.get('/repos/' + full_name)
 
-    # ---- pull requests ----
+    # Pull requests.
     def find_pull(self, full_name: str, head_branch: str) -> Optional[Dict[str, Any]]:
-        owner = full_name.split("/", 1)[0]
-        prs = self.get(f"/repos/{full_name}/pulls", params={"head": f"{owner}:{head_branch}", "state": "all",
-                                                             "per_page": 10})
-        if isinstance(prs, list):
-            for p in prs:
-                if (p.get("head") or {}).get("ref") == head_branch:
-                    return p
-        return None
+        owner, _, _ = full_name.partition('/')
+        query = {'head': owner + ':' + head_branch, 'state': 'all', 'per_page': 10}
+        candidates = _as_list(self.get(f'/repos/{full_name}/pulls', params=query)) or []
+        matching = (
+            pull for pull in candidates if (pull.get('head') or {}).get('ref') == head_branch
+        )
+        return next(matching, None)
 
-    def create_pull(self, full_name: str, head: str, base: str, title: str, body: str,
-                    draft: bool = False) -> Dict[str, Any]:
-        return self.post(f"/repos/{full_name}/pulls", json={"head": head, "base": base, "title": title,
-                                                             "body": body, "draft": draft})
+    def create_pull(
+        self,
+        full_name: str,
+        head: str,
+        base: str,
+        title: str,
+        body: str,
+        draft: bool = False,
+    ) -> Dict[str, Any]:
+        fields = dict(head=head, base=base, title=title, body=body, draft=draft)
+        return self.post(f'/repos/{full_name}/pulls', json=fields)
+
+    def _pull_path(self, full_name: str, number: int, tail: str = '') -> str:
+        return f'/repos/{full_name}/pulls/{int(number)}{tail}'
 
     def pull(self, full_name: str, number: int) -> Dict[str, Any]:
-        return self.get(f"/repos/{full_name}/pulls/{int(number)}")
+        return self.get(self._pull_path(full_name, number))
 
     def mark_ready(self, full_name: str, pull_node_id: str) -> None:
-        """Draft -> ready for review. REST has no endpoint for this; GraphQL does."""
-        q = "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { clientMutationId } }"
-        self.post("/graphql", json={"query": q, "variables": {"id": pull_node_id}})
+        """Turn a draft into ready for review; only GraphQL can do that, REST has no endpoint."""
+        self.post('/graphql', json={'query': _READY_FOR_REVIEW, 'variables': {'id': pull_node_id}})
 
     def merge_pull(self, full_name: str, number: int, sha: str, method: str) -> Dict[str, Any]:
-        return self.put(f"/repos/{full_name}/pulls/{int(number)}/merge",
-                        json={"sha": sha, "merge_method": method})
+        choice = {'sha': sha, 'merge_method': method}
+        return self.put(self._pull_path(full_name, number, '/merge'), json=choice)
 
     def update_branch(self, full_name: str, number: int, expected_head: str) -> None:
-        """Merge the base branch into the PR branch (branch protection that wants it up to date)."""
-        self.put(f"/repos/{full_name}/pulls/{int(number)}/update-branch", json={"expected_head_sha": expected_head})
+        """Bring the base branch into the PR branch, for protection rules that want it current."""
+        target = self._pull_path(full_name, number, '/update-branch')
+        self.put(target, json={'expected_head_sha': expected_head})
 
     def comment(self, full_name: str, number: int, body: str) -> None:
-        self.post(f"/repos/{full_name}/issues/{int(number)}/comments", json={"body": body})
+        thread = f'/repos/{full_name}/issues/{int(number)}/comments'
+        self.post(thread, json=dict(body=body))
 
-    # ---- checks ----
+    # Checks, statuses, branches and Actions jobs.
     def check_runs(self, full_name: str, sha: str) -> List[Dict[str, Any]]:
-        out: List[Dict[str, Any]] = []
-        for page in range(1, 4):
-            d = self.get(f"/repos/{full_name}/commits/{sha}/check-runs", params={"per_page": 100, "page": page})
-            runs = (d or {}).get("check_runs") or []
-            out.extend(runs)
-            if len(runs) < 100:
-                break
-        return out
+        def runs_of(body: Any) -> list:
+            return (body or {}).get('check_runs') or []
+
+        found: List[Dict[str, Any]] = []
+        for batch in self._batches(f'/repos/{full_name}/commits/{sha}/check-runs', 3, runs_of):
+            found.extend(batch)
+        return found
 
     def statuses(self, full_name: str, sha: str) -> List[Dict[str, Any]]:
-        d = self.get(f"/repos/{full_name}/commits/{sha}/status")
-        return list((d or {}).get("statuses") or [])
+        combined = self.get(f'/repos/{full_name}/commits/{sha}/status') or {}
+        return list(combined.get('statuses') or [])
 
     def required_checks(self, full_name: str, branch: str) -> Optional[List[str]]:
-        """Names of required checks on a branch, or None when the token cannot read branch protection."""
+        """Required check names on a branch; None when the token may not read branch protection."""
+        path = f'/repos/{full_name}/branches/{branch}/protection/required_status_checks'
         try:
-            d = self.get(f"/repos/{full_name}/branches/{branch}/protection/required_status_checks")
-        except GitHubError as e:
-            if e.status == 404:
-                return []          # no protection: nothing is formally required
-            return None            # 403 and the rest: unknown
-        ctx = list((d or {}).get("contexts") or [])
-        for c in (d or {}).get("checks") or []:
-            if isinstance(c, dict) and c.get("context") and c["context"] not in ctx:
-                ctx.append(c["context"])
-        return ctx
+            rules = self.get(path) or {}
+        except GitHubError as exc:
+            # 404 means no protection, so nothing is formally required; 403 and others: unknown.
+            return [] if exc.status == 404 else None
+        names = list(rules.get('contexts') or [])
+        for entry in rules.get('checks') or []:
+            name = entry.get('context') if isinstance(entry, dict) else None
+            if name and name not in names:
+                names.append(name)
+        return names
 
     def branches(self, full_name: str) -> List[str]:
-        """Branch names of a repo, as GitHub lists them (paged, at most 1000)."""
-        out: List[str] = []
-        for page in range(1, 11):
-            batch = self.get(f"/repos/{full_name}/branches", params={"per_page": 100, "page": page})
-            if not isinstance(batch, list):
-                break
-            out.extend(str(b.get("name")) for b in batch if isinstance(b, dict) and b.get("name"))
-            if len(batch) < 100:
-                break
-        return out
+        """Branch names in GitHub's order, paged, at most 1000."""
+        names: List[str] = []
+        for batch in self._batches(f'/repos/{full_name}/branches', 10):
+            for entry in batch:
+                if isinstance(entry, dict) and entry.get('name'):
+                    names.append(str(entry.get('name')))
+        return names
 
     def branch_sha(self, full_name: str, branch: str) -> str:
-        """Head commit of a branch, "" when it does not exist."""
+        """Latest commit of a branch, or "" when the branch does not exist."""
         try:
-            d = self.get(f"/repos/{full_name}/branches/{branch}")
-        except GitHubError as e:
-            if e.status == 404:
-                return ""
-            raise
-        return str(((d or {}).get("commit") or {}).get("sha") or "")
+            info = self.get(f'/repos/{full_name}/branches/{branch}') or {}
+        except GitHubError as exc:
+            if exc.status != 404:
+                raise
+            return ''
+        head = info.get('commit') or {}
+        return str(head.get('sha') or '')
 
     def job_log(self, full_name: str, job_id: int, strict: bool = False) -> str:
-        """Plain-text log of one Actions job ("" when GitHub does not give one). `strict` raises the GitHubError
-        instead, so the caller can tell a token without Actions access (403) from a job that never ran (404/410)."""
+        """Plain-text log of one Actions job, "" when GitHub has none. With `strict` the
+        GitHubError is raised instead, so a caller can tell a token without Actions access (403)
+        from a job that never ran (404/410)."""
+        path = f'/repos/{full_name}/actions/jobs/{int(job_id)}/logs'
         try:
-            r = self.request("GET", f"/repos/{full_name}/actions/jobs/{int(job_id)}/logs", raw=True)
+            reply = self.request('GET', path, raw=True)
         except GitHubError:
             if strict:
                 raise
-            return ""
-        return r.text or ""
+            return ''
+        return reply.text or ''
 
     def rerun_job(self, full_name: str, job_id: int) -> None:
-        self.post(f"/repos/{full_name}/actions/jobs/{int(job_id)}/rerun")
+        job = f'/repos/{full_name}/actions/jobs/{int(job_id)}'
+        self.post(job + '/rerun')

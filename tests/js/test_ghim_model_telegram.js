@@ -1,40 +1,54 @@
-/* Khối "Model Telegram" trên trang Models đã bỏ: Telegram theo MAIN, /model trong một chat ghim chat đó.
-
-       node tests/js/test_ghim_model_telegram.js
-
-   Đi kèm tests/python/test_ghim_model_telegram.py (phần server). Ở đây canh phần vẽ: khối
-   phải nói rõ đang theo hay đang ghim, và bỏ ghim phải ghi provider RỖNG - ghi một provider
-   mặc định vào đó là biến "theo model chính" thành một ghim ngầm. */
+/*
+ * The "Model Telegram" box is gone from the Models page: Telegram follows the MAIN model, and
+ * /model typed in a chat pins that chat only.
+ *
+ *   node tests/js/test_ghim_model_telegram.js
+ *
+ * Its partner is tests/python/test_ghim_model_telegram.py, which covers the server. This file
+ * covers the page. When the box still existed it had to say whether it followed or pinned, and
+ * clearing a pin had to write an EMPTY provider, since writing a default one would quietly turn
+ * "follow the main model" into a hidden pin.
+ */
 const fs = require('fs');
 const path = require('path');
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const JS = D('console.js');
-const VI = JSON.parse(D(path.join('i18n', 'vi.json')));
-const EN = JSON.parse(D(path.join('i18n', 'en.json')));
-const fails = [];
-const check = (name, cond, them) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (!cond && them ? '  [' + them + ']' : ''));
-  if (!cond) fails.push(name);
-};
-const i = JS.indexOf('async function renderModelsCloudTab(el)');
-check('tìm được khung Cloud', i > 0);
-const CL = JS.slice(
-  i,
-  JS.indexOf('\n  async function', i + 10) > 0
-    ? JS.indexOf('\n  async function', i + 10)
-    : JS.length,
-);
-// (model-routing-spec 2.5, owner's call): the Models page has no Telegram box any more.
-// Telegram follows MAIN; /model typed in a Telegram chat pins that chat only (server side, the .py twin of this test).
-check('không còn khối Model Telegram', !/id="tgCard"/.test(CL) && !/tgPinned/.test(CL));
-check('trang không còn ghi ô telegram nào', !/telegram: \{ provider:/.test(CL));
-for (const k of ['models.h_tg', 'models.tg_pin', 'models.tg_reset', 'models.tg_warn']) {
-  check('khoá cũ đã gỡ khỏi vi/en: ' + k, !(k in VI) && !(k in EN));
+
+const DASHBOARD = path.join(__dirname, '..', '..', 'dashboard');
+const dashboardFile = (...parts) => fs.readFileSync(path.join(DASHBOARD, ...parts), 'utf8');
+const consoleSource = dashboardFile('console.js');
+const vietnamese = JSON.parse(dashboardFile('i18n', 'vi.json'));
+const english = JSON.parse(dashboardFile('i18n', 'en.json'));
+
+const failures = [];
+function check(label, passed, detail) {
+  const note = !passed && detail ? `  [${detail}]` : '';
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}${note}`);
+  if (!passed) failures.push(label);
 }
+
+// The Cloud tab body: from its async function to the next one (or the end of the file).
+const cloudStart = consoleSource.indexOf('async function renderModelsCloudTab(el)');
+check('the Cloud tab was found', cloudStart > 0);
+const nextFunction = consoleSource.indexOf('\n  async function', cloudStart + 10);
+const cloudTab = consoleSource.slice(
+  cloudStart,
+  nextFunction > 0 ? nextFunction : consoleSource.length,
+);
+
+// model-routing-spec 2.5, the owner's decision: no Telegram box on the Models page.
+check(
+  'the Model Telegram box is gone',
+  !/id="tgCard"/.test(cloudTab) && !/tgPinned/.test(cloudTab),
+);
+check('the page writes no telegram setting any more', !/telegram: \{ provider:/.test(cloudTab));
+
+const removedKeys = ['h_tg', 'tg_pin', 'tg_reset', 'tg_warn'].map((suffix) => `models.${suffix}`);
+for (const key of removedKeys) {
+  check(`old key removed from vi and en: ${key}`, !(key in vietnamese) && !(key in english));
+}
+
 console.log();
-if (fails.length) {
-  console.log('ĐỎ ' + fails.length + ' mục');
+if (failures.length) {
+  console.log(`ĐỎ ${failures.length} mục`);
   process.exit(1);
 }
 console.log('Tất cả xanh.');

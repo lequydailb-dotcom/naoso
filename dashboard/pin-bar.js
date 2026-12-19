@@ -1,116 +1,232 @@
-/* pin-bar.js - the pinned messages bar above a chat.
+/* pin-bar.js: the bar of pinned messages shown above a chat (window.NaotaPinBar).
 
-   Pin messages to the top of a chat to find them again, in customer chats and the main chat. Like Zalo:
+   Messages can be pinned to the top of a chat, in customer chats and in the main chat, the way Zalo does it:
 
-   - One bar above the messages shows the first pin: a chat icon, "Message", then "Who: text" on one line. "+N pinned"
-     opens the whole list when there is more than one; "..." beside a pin offers "Move to top" and "Unpin".
-   - The open list ("Pinned messages (N)", "Collapse") lies over the messages, so opening it never pushes them down.
-   - A tap on a pin goes to the message (the host loads older pages until it is there, then lights it up).
+   - A single bar over the messages shows the first pin: a chat icon, "Message", then "Who: text" on one line.
+     With more than one pin, "+N pinned" opens the full list; the "..." next to a pin offers "Move to top" and "Unpin".
+   - The open list ("Pinned messages (N)", "Collapse") floats over the messages instead of pushing them down.
+   - Tapping a pin jumps to its message (the host keeps loading older pages until it appears, then highlights it).
 
-   Two hosts: the Chatbot page's customer chats (conversations.js, pins in `conversations` metadata.pins) and the main
-   chat of Partners and Chat (chat-pins.js, the `message_pins` table of the session store). Both hand over a list,
-   first = the one the bar shows; this file only builds HTML from it, so node tests can run it
-   (tests/js/test_inbox_pins.js, tests/js/test_chat_pins.js). Looks: pin-bar.css. */
+   There are two hosts: customer chats on the Chatbot page (conversations.js, pins in `conversations` metadata.pins)
+   and the main chat of Partners and Chat (chat-pins.js, table `message_pins` of the session store). Each passes a
+   list whose first entry is the one the bar shows. This file only turns that list into HTML, so node tests can run
+   it (tests/js/test_inbox_pins.js, tests/js/test_chat_pins.js). Styles live in pin-bar.css. */
 (function () {
-  "use strict";
+	'use strict';
 
-  function tw(k, v) {
-    if (typeof window !== "undefined" && window.t) return window.t(k, v);
-    try {
-      var s = require("./i18n/vi.json")[k] || k;
-      return String(s).replace(/\{(\w+)\}/g, function (m, n) { return (v && v[n] != null) ? String(v[n]) : m; });
-    } catch (e) { return k; }
-  }
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
-  function media() {
-    if (typeof window !== "undefined" && window.NaotaHtMedia) return window.NaotaHtMedia;
-    try { return require("./ht-media.js"); } catch (e) { return null; }
-  }
+	var inBrowser = typeof window !== 'undefined';
+	var HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
-  // What a pin says after "Who:": a photo reads "Photo" (with its caption), a file its name, text its first words on
-  // one line. `icon` is drawn in front of the words (the photo icon Zalo puts before "Ảnh").
-  function preview(p) {
-    p = p || {};
-    var M = media();
-    var pt = M ? M.phanTich(p, p.conversation_id) : null;
-    if (pt && pt.anh) return { icon: "image", text: tw("pin.photo") + (pt.chu ? ": " + oneLine(pt.chu) : "") };
-    if (pt && pt.file) return { icon: "paperclip", text: pt.file.ten };
-    var s = oneLine(M && M.tomTat ? M.tomTat(p.text || "", tw) : p.text || "");
-    if (!s && p.message_type && p.message_type !== "text") {
-      return { icon: p.message_type === "audio" ? "mic" : "paperclip", text: p.message_type };
-    }
-    return { icon: "", text: s };
-  }
-  function oneLine(s) { return String(s == null ? "" : s).replace(/\s+/g, " ").trim(); }
+	function nothing() {
+		return '';
+	}
 
-  // An answer of the main chat is markdown: the first line with words, without the marks around them (#, **, `, >,
-  // list bullets, a link's address), so "## Báo cáo **tuần**" reads "Báo cáo tuần".
-  function plain(md) {
-    var lines = String(md == null ? "" : md).replace(/```[\s\S]*?```/g, " ").split(/\n/);
-    for (var i = 0; i < lines.length; i++) {
-      var s = lines[i].replace(/^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/, "")
-        .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/(\*\*|__|\*|~~|`)/g, "").replace(/<[^>]+>/g, "");
-      s = oneLine(s);
-      if (s && !/^[-=|:\s]+$/.test(s)) return s;
-    }
-    return "";
-  }
+	function translate(key, vars) {
+		if (inBrowser && window.t) return window.t(key, vars);
+		try {
+			var template = require('./i18n/vi.json')[key] || key;
+			return String(template).replace(/\{(\w+)\}/g, function (whole, name) {
+				return vars && vars[name] != null ? String(vars[name]) : whole;
+			});
+		} catch (err) {
+			return key;
+		}
+	}
 
-  // One pin: the part that goes to the message, then its "...". `who` names the sender (conversations.js knows the
-  // chat, the agent's name and the generic names to skip). `menu`: this pin's menu is open; `first`: it is already on
-  // top, so the menu has no "Move to top".
-  function rowHtml(p, o) {
-    var ic = o.ic || function () { return ""; };
-    var pv = o.preview ? o.preview(p) : preview(p);
-    var who = o.who ? o.who(p) : (p.sender_name || "");
-    var mid = esc(p.message_id);
-    var line = (who ? esc(who) + ": " : "") + (pv.icon ? '<span class="pb-mic">' + ic(pv.icon) + "</span>" : "") + esc(pv.text);
-    var label = tw("pin.go", { text: (who ? who + ": " : "") + pv.text });
-    var menu = o.menu ? '<div class="pb-menu" role="menu">' +
-        (o.first ? "" : '<button type="button" role="menuitem" class="pb-mi" data-pin-act="top" data-mid="' + mid + '">' +
-          esc(tw("pin.top")) + "</button>") +
-        '<button type="button" role="menuitem" class="pb-mi danger" data-pin-act="unpin" data-mid="' + mid + '">' +
-          esc(tw("pin.unpin")) + "</button></div>" : "";
-    return '<div class="pb-row' + (p.gone ? " gone" : "") + (o.menu ? " menu-on" : "") + '">' +
-      '<button type="button" class="pb-go" data-pin-go="' + mid + '" aria-label="' + esc(label) + '" title="' +
-        esc(p.gone ? tw("pin.gone") : label) + '">' +
-        '<span class="pb-ic" aria-hidden="true">' + ic("message-circle") + "</span>" +
-        '<span class="pb-t"><b>' + esc(tw("pin.kind")) + '</b><span class="pb-line">' + line + "</span></span></button>" +
-      (o.more || "") +
-      '<button type="button" class="pb-dots" data-pin-menu="' + mid + '" aria-haspopup="menu" aria-expanded="' +
-        (o.menu ? "true" : "false") + '" aria-label="' + esc(tw("pin.opts")) + '" title="' + esc(tw("pin.opts")) + '">' +
-        ic("ellipsis") + "</button>" + menu + "</div>";
-  }
+	function asText(value) {
+		return value === null || value === undefined ? '' : String(value);
+	}
 
-  // The whole bar. `o`: {open, menu (message id whose menu is open), ic, who, preview}. Empty list = "" (no bar).
-  function barHtml(pins, o) {
-    pins = pins || [];
-    o = o || {};
-    if (!pins.length) return "";
-    var ic = o.ic || function () { return ""; };
-    var n = pins.length;
-    var more = n > 1 ? '<button type="button" class="pb-more" aria-expanded="' + (o.open ? "true" : "false") + '">' +
-      esc(tw("pin.more", { n: n - 1 })) + ic("chevron-down") + "</button>" : "";
-    var row = function (p, i, extra) {
-      return rowHtml(p, { ic: ic, who: o.who, preview: o.preview, menu: String(o.menu) === String(p.message_id), first: i === 0, more: extra });
-    };
-    var bar = '<div class="pb-bar">' + row(pins[0], 0, more) + "</div>";
-    if (!o.open || n < 2) return bar;
-    return bar + '<div class="pb-panel" role="region" aria-label="' + esc(tw("pin.title", { n: n })) + '">' +
-      '<div class="pb-head"><b>' + esc(tw("pin.title", { n: n })) + "</b>" +
-      '<button type="button" class="pb-less" aria-expanded="true">' + esc(tw("pin.less")) + ic("chevron-up") + "</button></div>" +
-      '<div class="pb-list">' + pins.map(function (p, i) { return row(p, i, ""); }).join("") + "</div></div>";
-  }
+	function escapeHtml(value) {
+		return asText(value).replace(/[&<>"']/g, function (ch) {
+			return HTML_ESCAPES[ch];
+		});
+	}
 
-  // A cheap fingerprint of the list: the bar is redrawn only when it changes (the 5-second poll brings it every time).
-  function sig(pins) {
-    return (pins || []).map(function (p) { return p.message_id + ":" + (p.gone ? 1 : 0) + ":" + (p.sender_name || "") + ":" + String(p.text || "").slice(0, 80); }).join(",");
-  }
+	function oneLine(value) {
+		return asText(value).replace(/\s+/g, ' ').trim();
+	}
 
-  var api = { preview: preview, plain: plain, rowHtml: rowHtml, barHtml: barHtml, sig: sig };
-  if (typeof window !== "undefined") window.NaotaPinBar = api;
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+	function mediaHelper() {
+		if (inBrowser && window.NaotaHtMedia) return window.NaotaHtMedia;
+		try {
+			return require('./ht-media.js');
+		} catch (err) {
+			return null;
+		}
+	}
+
+	// The words after "Who:" for one pin: a photo becomes "Photo" (plus its caption), a file its name, text its first
+	// words on one line. `icon` goes in front of the words (Zalo shows a photo icon before "Ảnh").
+	function preview(pin) {
+		var item = pin || {};
+		var media = mediaHelper();
+		var parsed = media ? media.phanTich(item, item.conversation_id) : null;
+		if (parsed && parsed.anh) {
+			var caption = parsed.chu ? ': ' + oneLine(parsed.chu) : '';
+			return { icon: 'image', text: translate('pin.photo') + caption };
+		}
+		if (parsed && parsed.file) return { icon: 'paperclip', text: parsed.file.ten };
+		var raw = item.text || '';
+		var summary = oneLine(media && media.tomTat ? media.tomTat(raw, translate) : raw);
+		var kind = item.message_type;
+		if (summary === '' && kind && kind !== 'text') {
+			return { icon: kind === 'audio' ? 'mic' : 'paperclip', text: kind };
+		}
+		return { icon: '', text: summary };
+	}
+
+	var LEAD_MARK_RE = /^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/;
+	var LINK_RE = /!?\[([^\]]*)\]\([^)]*\)/g;
+	var EMPHASIS_RE = /(\*\*|__|\*|~~|`)/g;
+	var TAG_RE = /<[^>]+>/g;
+	var RULE_ONLY_RE = /^[-=|:\s]+$/;
+
+	// Main-chat answers are markdown: take the first line that has words, minus the marks around them (#, **, `, >,
+	// list bullets, a link's address), so "## Báo cáo **tuần**" comes out as "Báo cáo tuần".
+	function plain(md) {
+		var rows = asText(md)
+			.replace(/```[\s\S]*?```/g, ' ')
+			.split(/\n/);
+		for (var index = 0; index < rows.length; index++) {
+			var stripped = rows[index]
+				.replace(LEAD_MARK_RE, '')
+				.replace(LINK_RE, '$1')
+				.replace(EMPHASIS_RE, '')
+				.replace(TAG_RE, '');
+			var words = oneLine(stripped);
+			if (words && !RULE_ONLY_RE.test(words)) return words;
+		}
+		return '';
+	}
+
+	function button(attrs, inner) {
+		return '<button type="button" ' + attrs + '>' + inner + '</button>';
+	}
+
+	function menuHtml(messageId, alreadyFirst) {
+		var toTop = alreadyFirst
+			? ''
+			: button(
+					'role="menuitem" class="pb-mi" data-pin-act="top" data-mid="' + messageId + '"',
+					escapeHtml(translate('pin.top')),
+				);
+		var unpin = button(
+			'role="menuitem" class="pb-mi danger" data-pin-act="unpin" data-mid="' + messageId + '"',
+			escapeHtml(translate('pin.unpin')),
+		);
+		return '<div class="pb-menu" role="menu">' + toTop + unpin + '</div>';
+	}
+
+	// One pin: the part that leads to the message, then its "...". `who` names the sender (conversations.js knows the
+	// chat, the agent name and the generic names to leave out). `menu`: this pin's menu is open; `first`: it is
+	// already on top, so its menu offers no "Move to top".
+	function rowHtml(p, o) {
+		var icon = o.ic || nothing;
+		var shown = o.preview ? o.preview(p) : preview(p);
+		var sender = o.who ? o.who(p) : p.sender_name || '';
+		var messageId = escapeHtml(p.message_id);
+		var prefix = sender ? sender + ': ' : '';
+		var iconPart = shown.icon ? '<span class="pb-mic">' + icon(shown.icon) + '</span>' : '';
+		var line = (sender ? escapeHtml(sender) + ': ' : '') + iconPart + escapeHtml(shown.text);
+		var goLabel = translate('pin.go', { text: prefix + shown.text });
+		var optionsLabel = escapeHtml(translate('pin.opts'));
+		var classes = 'pb-row' + (p.gone ? ' gone' : '') + (o.menu ? ' menu-on' : '');
+		var goButton = button(
+			'class="pb-go" data-pin-go="' +
+				messageId +
+				'" aria-label="' +
+				escapeHtml(goLabel) +
+				'" title="' +
+				escapeHtml(p.gone ? translate('pin.gone') : goLabel) +
+				'"',
+			'<span class="pb-ic" aria-hidden="true">' +
+				icon('message-circle') +
+				'</span><span class="pb-t"><b>' +
+				escapeHtml(translate('pin.kind')) +
+				'</b><span class="pb-line">' +
+				line +
+				'</span></span>',
+		);
+		var dotsButton = button(
+			'class="pb-dots" data-pin-menu="' +
+				messageId +
+				'" aria-haspopup="menu" aria-expanded="' +
+				(o.menu ? 'true' : 'false') +
+				'" aria-label="' +
+				optionsLabel +
+				'" title="' +
+				optionsLabel +
+				'"',
+			icon('ellipsis'),
+		);
+		var menu = o.menu ? menuHtml(messageId, o.first) : '';
+		return (
+			'<div class="' + classes + '">' + goButton + (o.more || '') + dotsButton + menu + '</div>'
+		);
+	}
+
+	// The full bar. `o`: {open, menu (id of the message whose menu is open), ic, who, preview}. No pins gives "".
+	function barHtml(pins, o) {
+		var list = pins || [];
+		var opts = o || {};
+		if (list.length === 0) return '';
+		var icon = opts.ic || nothing;
+		var count = list.length;
+		var drawRow = function (pin, position, extra) {
+			return rowHtml(pin, {
+				ic: icon,
+				who: opts.who,
+				preview: opts.preview,
+				menu: String(opts.menu) === String(pin.message_id),
+				first: position === 0,
+				more: extra,
+			});
+		};
+		var moreButton =
+			count > 1
+				? button(
+						'class="pb-more" aria-expanded="' + (opts.open ? 'true' : 'false') + '"',
+						escapeHtml(translate('pin.more', { n: count - 1 })) + icon('chevron-down'),
+					)
+				: '';
+		var bar = '<div class="pb-bar">' + drawRow(list[0], 0, moreButton) + '</div>';
+		if (!opts.open || count < 2) return bar;
+		var title = escapeHtml(translate('pin.title', { n: count }));
+		var rows = list
+			.map(function (pin, position) {
+				return drawRow(pin, position, '');
+			})
+			.join('');
+		return (
+			bar +
+			'<div class="pb-panel" role="region" aria-label="' +
+			title +
+			'"><div class="pb-head"><b>' +
+			title +
+			'</b>' +
+			button(
+				'class="pb-less" aria-expanded="true"',
+				escapeHtml(translate('pin.less')) + icon('chevron-up'),
+			) +
+			'</div><div class="pb-list">' +
+			rows +
+			'</div></div>'
+		);
+	}
+
+	// Cheap fingerprint of the list so the bar is only redrawn on change (the 5-second poll sends it every time).
+	function sig(pins) {
+		return (pins || [])
+			.map(function (pin) {
+				var gone = pin.gone ? 1 : 0;
+				var text = String(pin.text || '').slice(0, 80);
+				return pin.message_id + ':' + gone + ':' + (pin.sender_name || '') + ':' + text;
+			})
+			.join(',');
+	}
+
+	var api = { preview: preview, plain: plain, rowHtml: rowHtml, barHtml: barHtml, sig: sig };
+	if (inBrowser) window.NaotaPinBar = api;
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

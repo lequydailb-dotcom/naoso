@@ -58,8 +58,8 @@ check(
 const src = read('chat-nho.js');
 check(
   'Undo forgets it on the server (not learnt again), success only after the reply',
-  src.includes('fetch("/memory/forget"') &&
-    /r\.status !== 200 && r\.status !== 404\) throw/.test(src),
+  src.includes("fetch('/memory/forget'") &&
+    /(\w+)\.status !== 200 && \1\.status !== 404\) throw/.test(src),
 );
 const app = read('app.js');
 check(

@@ -1,216 +1,228 @@
-/* The pet rests on CSS when nothing happens, and wakes up on anything.
+/* When nothing happens the pet hands its idle motion to CSS and timers; any event wakes it.
 
        node tests/js/test_pet_nghi_yen.js
 
-   Measured on a simulated phone (Team page, app idle): the pet's JS loop at 30 frames a second kept the main thread
-   busy about 26% of the time and forced a layout every frame; without the pet, 13%. Sitting still, the pet only spins
-   its ring, glances now and then, blinks and dozes off. So the JS loop now stops ("rest"): the ring moves on a slow
-   timer (2026-11-12; a CSS animation before, which the browser ticked on every frame), the glance is a CSS transition,
-   blinks and dozing are timers. Measured again: 14%. Anything (pointer, state change, a reaction, new words) calls chay(), which leaves the rest and restarts
-   the loop. Run for real with the fake DOM of test_pet_huong_liec.js: reading the source would stay green if the loop
-   never stopped or never woke up. */
+   Why: on a simulated phone (Team page, app idle) the pet's 30 fps JS loop kept the main thread
+   busy about 26% of the time and forced a layout per frame, against 13% with no pet at all. An
+   idle pet only turns its ring, glances, blinks and dozes, none of which needs a frame loop. So
+   the loop now parks itself ("rest"): the ring advances on a slow timer (since 2026-11-12; it was
+   a CSS animation, which the browser still ticks every frame), the glance is a CSS transition,
+   blinking and dozing are timers. Measured afterwards: 14%. Pointer moves, state changes,
+   reactions and new words call chay(), which ends the rest and restarts the loop.
+
+   pet.js really runs here on the same fake DOM as test_pet_huong_liec.js. A source-only check
+   would stay green even if the loop never parked or never woke. */
 const path = require('path');
 const fs = require('fs');
-const root = path.join(__dirname, '..', '..');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const REPO = path.join(__dirname, '..', '..');
+
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-const lop = new Set();
-function nutGia() {
-  const n = {
+// A do-nothing element that is enough for pet.js to build and style its markup.
+function stubElement() {
+  const element = {
     innerHTML: '',
     hidden: false,
     dataset: {},
     childElementCount: 1,
     style: {
-      setProperty(k, v) {
-        this[k] = v;
+      setProperty(name, value) {
+        this[name] = value;
       },
       removeProperty() {},
     },
     classList: { add() {}, remove() {}, contains: () => false, toggle() {} },
-    setAttribute() {},
+    getBoundingClientRect: () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 56, height: 56 }),
     getAttribute: () => null,
+    setAttribute() {},
     addEventListener() {},
     appendChild() {},
-    getBoundingClientRect: () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 56, height: 56 }),
     querySelectorAll: () => [],
     focus() {},
   };
-  n.querySelector = () => n;
-  return n;
+  element.querySelector = () => element;
+  return element;
 }
-const nut = {
-  '.pet-body': nutGia(),
-  '.pet-menu': nutGia(),
-  '.pet-rig': nutGia(),
-  '.pet-ring': nutGia(),
-  '.pet-face': nutGia(),
-  '.pet-eyes': nutGia(),
-  svg: nutGia(),
-};
-const goc = nutGia();
-goc.querySelector = (sel) => nut[sel] || null;
-goc.classList = {
-  add: (c) => lop.add(c),
-  remove: (c) => lop.delete(c),
-  contains: (c) => lop.has(c),
+
+const parts = {};
+for (const selector of ['.pet-body', '.pet-menu', '.pet-rig', '.pet-ring', '.pet-face']) {
+  parts[selector] = stubElement();
+}
+parts['.pet-eyes'] = stubElement();
+parts.svg = stubElement();
+
+// Only the root element keeps real classes, so the test can see the resting mark.
+const rootClasses = new Set();
+const petRoot = stubElement();
+petRoot.querySelector = (selector) => parts[selector] || null;
+petRoot.classList = {
+  add: (name) => rootClasses.add(name),
+  remove: (name) => rootClasses.delete(name),
+  contains: (name) => rootClasses.has(name),
   toggle() {},
 };
 
-let dongHo = 1000;
-let khungCho = null;
-const nghe = {};
-const mqGiam = { matches: false, addEventListener() {}, addListener() {} };
+let now = 1000;
+let queuedFrame = null;
+const windowListeners = {};
+const reducedMotionQuery = { matches: false, addEventListener() {}, addListener() {} };
+
 global.window = {
-  t: (k, d) => d || k,
+  t: (key, fallback) => fallback || key,
   ic: () => '',
   innerWidth: 1280,
   innerHeight: 900,
-  matchMedia: () => mqGiam,
-  addEventListener(ten, fn) {
-    nghe[ten] = fn;
+  matchMedia: () => reducedMotionQuery,
+  addEventListener(type, handler) {
+    windowListeners[type] = handler;
   },
   dispatchEvent() {},
-  requestAnimationFrame: (fn) => {
-    khungCho = fn;
+  requestAnimationFrame: (callback) => {
+    queuedFrame = callback;
     return 1;
   },
   cancelAnimationFrame: () => {
-    khungCho = null;
+    queuedFrame = null;
   },
 };
 global.document = {
   readyState: 'complete',
   hidden: false,
-  createElement: () => goc,
-  getElementById: () => null,
-  addEventListener() {},
   body: { appendChild() {} },
+  createElement: () => petRoot,
+  getElementById: () => null,
   querySelectorAll: () => [],
+  addEventListener() {},
 };
 global.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
-global.performance = { now: () => dongHo };
+global.performance = { now: () => now };
 global.requestAnimationFrame = window.requestAnimationFrame;
 global.cancelAnimationFrame = window.cancelAnimationFrame;
 global.fetch = () => new Promise(() => {});
-// Timers on the fake clock: a blink ends 130 ms after it starts, the rest's glance and blink timers fire as the clock
-// moves. Real timers would never fire inside the synchronous frame loop below.
-let hang = [],
-  soHen = 0;
-global.setTimeout = (fn, ms) => {
-  hang.push({ id: ++soHen, luc: dongHo + (ms || 0), fn });
-  return soHen;
-};
-global.clearTimeout = (id) => {
-  hang = hang.filter((h) => h.id !== id);
-};
-function chayHen() {
-  for (;;) {
-    hang.sort((a, b) => a.luc - b.luc);
-    const h = hang[0];
-    if (!h || h.luc > dongHo) return;
-    hang.shift();
-    h.fn();
-  }
-}
 global.CustomEvent = function () {};
 global.FormData = function () {
   this.append = function () {};
 };
 Math.random = () => 0.5;
 
-require(path.join(root, 'dashboard', 'pet.js'));
-const P = window.NaotaPet;
-
-// Run frames 16 ms apart until the loop stops asking for one (rest) or a limit.
-function chayKhung(toiDa) {
-  for (let i = 0; i < toiDa && khungCho; i++) {
-    const f = khungCho;
-    khungCho = null;
-    dongHo += 16;
-    chayHen();
-    f(dongHo);
+// Timers follow the fake clock. The frame loop below is synchronous, so real timers would never
+// get a chance to fire; these fire whenever the clock passes their due time.
+let timers = [];
+let lastTimerId = 0;
+global.setTimeout = (callback, delay) => {
+  lastTimerId += 1;
+  timers.push({ id: lastTimerId, due: now + (delay || 0), callback });
+  return lastTimerId;
+};
+global.clearTimeout = (id) => {
+  timers = timers.filter((timer) => timer.id !== id);
+};
+function fireDueTimers() {
+  for (;;) {
+    timers.sort((a, b) => a.due - b.due);
+    const next = timers[0];
+    if (!next || next.due > now) return;
+    timers.shift();
+    next.callback();
   }
 }
 
-check('the pet exists and runs its loop', !!P && !!khungCho);
-chayKhung(2000); // up to 32 s of frames
-check('sitting still, the JS loop stops by itself (no frame requested)', khungCho === null);
-check('and the pet is marked resting (CSS takes over)', lop.has('pet-nghi'));
-// 2026-11-12: the resting ring moves on a timer. A running CSS animation is ticked by the browser on every frame
-// whatever its steps() say (measured: 60 style recalculations a second from the old petVanh animation alone).
-check('resting, no CSS animation runs on the ring', !nut['.pet-ring'].style.animation);
-const ringAt = () => Number(nut['.pet-ring'].style.strokeDashoffset);
-const ringStart = ringAt();
-let ringWrites = 0,
-  ringLast = ringStart;
-for (let i = 0; i < 100; i++) {
-  // one second, 10 ms at a time
-  dongHo += 10;
-  chayHen();
-  if (ringAt() !== ringLast) {
-    ringWrites++;
-    ringLast = ringAt();
+function advance(ms) {
+  now += ms;
+  fireDueTimers();
+}
+
+// Plays frames 16 ms apart until the pet stops requesting one, or the limit is reached.
+function playFrames(limit) {
+  for (let played = 0; played < limit && queuedFrame; played++) {
+    const frame = queuedFrame;
+    queuedFrame = null;
+    advance(16);
+    frame(now);
+  }
+}
+
+require(path.join(REPO, 'dashboard', 'pet.js'));
+const pet = window.NaotaPet;
+const ring = parts['.pet-ring'];
+const ringOffset = () => Number(ring.style.strokeDashoffset);
+
+check('the pet exists and runs its loop', !!pet && !!queuedFrame);
+playFrames(2000); // 32 seconds of frames at most
+check('sitting still, the JS loop stops by itself (no frame requested)', queuedFrame === null);
+check('and the pet is marked resting (CSS takes over)', rootClasses.has('pet-nghi'));
+
+// Since 2026-11-12 the resting ring turns on a timer: a live CSS animation is recalculated by the
+// browser every frame regardless of steps() (the old petVanh alone cost 60 style passes a second).
+check('resting, no CSS animation runs on the ring', !ring.style.animation);
+const offsetAtRest = ringOffset();
+let ringUpdates = 0;
+let previousOffset = offsetAtRest;
+for (let step = 0; step < 100; step++) {
+  advance(10); // a full second in 10 ms slices
+  if (ringOffset() !== previousOffset) {
+    ringUpdates += 1;
+    previousOffset = ringOffset();
   }
 }
 check(
   'the ring still turns at its idle speed (about 7 units a second) with no frame requested',
-  khungCho === null && Math.abs(ringStart - ringAt() - 7) < 1.5,
+  queuedFrame === null && Math.abs(offsetAtRest - ringOffset() - 7) < 1.5,
 );
-check('and it is written at most 10 times a second', ringWrites >= 4 && ringWrites <= 10);
-const truocLiec = nut['.pet-eyes'].style.transform;
-dongHo += 8000;
-chayHen();
+check('and it is written at most 10 times a second', ringUpdates >= 4 && ringUpdates <= 10);
+
+const eyesBefore = parts['.pet-eyes'].style.transform;
+advance(8000);
 check(
   'resting, the glance still moves on a timer (no frame needed)',
-  khungCho === null && typeof truocLiec === 'string',
+  queuedFrame === null && typeof eyesBefore === 'string',
 );
 
-P.setState('thinking');
-check('a state change wakes it: the loop asks for a frame again', !!khungCho);
-check('and the resting mark is gone', !lop.has('pet-nghi') && !nut['.pet-ring'].style.animation);
-// The pending frame is not run here, so only the rest timer could move the ring during this second.
-const ringAwake = ringAt();
-dongHo += 1000;
-chayHen();
+pet.setState('thinking');
+check('a state change wakes it: the loop asks for a frame again', !!queuedFrame);
+check('and the resting mark is gone', !rootClasses.has('pet-nghi') && !ring.style.animation);
+// The requested frame is left unplayed, so during this second only a leftover rest timer could
+// still move the ring.
+const offsetAwake = ringOffset();
+advance(1000);
 check(
   'the rest timer stops with the rest (the frame loop owns the ring again)',
-  ringAt() === ringAwake,
+  ringOffset() === offsetAwake,
 );
 
-P.setState('idle');
-chayKhung(2000);
-check('back to idle it rests again', khungCho === null && lop.has('pet-nghi'));
+pet.setState('idle');
+playFrames(2000);
+check('back to idle it rests again', queuedFrame === null && rootClasses.has('pet-nghi'));
 
-dongHo += 10;
-nghe.pointermove({ clientX: 300, clientY: 200 });
-check('a pointer move wakes it so the eyes follow', !!khungCho && !lop.has('pet-nghi'));
+now += 10;
+windowListeners.pointermove({ clientX: 300, clientY: 200 });
+check('a pointer move wakes it so the eyes follow', !!queuedFrame && !rootClasses.has('pet-nghi'));
 
-const css = fs.readFileSync(path.join(root, 'dashboard', 'style.css'), 'utf8');
+const styleSheet = fs.readFileSync(path.join(REPO, 'dashboard', 'style.css'), 'utf8');
 check(
   'CSS: the petVanh animation is gone (nothing left to tick on every frame)',
-  !/petVanh/.test(css),
+  !/petVanh/.test(styleSheet),
 );
 check(
   'CSS: the resting glance moves in 10 steps (a smooth SVG transform transition relayouts every frame)',
   /\.pet\.pet-nghi \.pet-rig, \.pet\.pet-nghi \.pet-eyes \{ transition: transform 2\.4s steps\(10\); \}/.test(
-    css,
+    styleSheet,
   ),
 );
-const src = fs.readFileSync(path.join(root, 'dashboard', 'pet.js'), 'utf8');
+const petSource = fs.readFileSync(path.join(REPO, 'dashboard', 'pet.js'), 'utf8');
 check(
   'reduced motion never enters the CSS rest (the loop already stands still there)',
-  /root\.dataset\.menu !== '1' &&\s*\n\s*!motionReduced\(\)\s*\n\s*\);/.test(src) &&
-    /const motionReduced = \(\) => !!\(reducedMotion && reducedMotion\.matches\);/.test(src),
+  /root\.dataset\.menu !== '1' &&\s*\n\s*!motionReduced\(\)\s*\n\s*\);/.test(petSource) &&
+    /const motionReduced = \(\) => !!\(reducedMotion && reducedMotion\.matches\);/.test(petSource),
 );
 
-if (fails.length) {
-  console.log('\nFAIL - test_pet_nghi_yen: ' + fails.length);
+if (failed.length) {
+  console.log('\nFAIL - test_pet_nghi_yen: ' + failed.length);
   process.exit(1);
 }
 console.log('\nOK - test_pet_nghi_yen: all pass');

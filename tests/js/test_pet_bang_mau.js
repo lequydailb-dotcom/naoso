@@ -1,197 +1,218 @@
-/* Bảng màu linh vật: tông TỐI phải giữ đúng SẮC của tông sáng.
+/* Pet palettes: the dark-theme shade of every colour must keep the hue of its light shade.
 
        node tests/js/test_pet_bang_mau.js
 
-   Người dùng báo: "bảng màu hiện giờ hơi đơn điệu, các màu sắc không thay đổi rõ rệt.
-   Ví dụ rất thích linh vật màu cam mà không có."
+   Background: a user said the palette felt flat and that there was no orange pet, even though
+   they liked orange. Orange did exist: `amber` is #F28C28 in the light theme, a true 30 degree
+   orange. Its dark shade had been picked by hand as #E8C97A, which sits at 43 degrees, i.e.
+   yellow. All twelve dark shades were hand picked the same way, so the hue drifted, saturation
+   was shaved off and lightness piled up between 63 and 83 percent. On a dark screen every pet
+   became the same washed-out pastel, and choosing "amber" gave a yellow pet.
 
-   Màu cam CÓ SẴN: `amber` ở tông sáng là #F28C28, đúng 30 độ, cam thật. Nhưng tông TỐI của nó
-   được đặt tay thành #E8C97A, tức 43 độ - đã trôi sang VÀNG. Cả 12 tông tối đều bị đặt tay
-   như vậy: sắc trôi, độ bão hoà bị gọt, độ sáng dồn hết vào dải 63-83%, nên ở giao diện tối
-   màu nào cũng hoá pastel nhợt na ná nhau. Người dùng chọn "Hổ phách" rồi nhận về một con pet
-   vàng, và kết luận là bảng màu không có màu cam - hoàn toàn hợp lý từ chỗ họ đứng.
-
-   Test này khoá lại luật suy tông tối, thứ đã trôi một lần rồi và sẽ trôi lại nếu ai đó thêm
-   màu mới bằng cách đặt tay. Nó KHÔNG khoá từng mã màu cụ thể (đổi gu là quyền của người dùng),
-   chỉ khoá QUAN HỆ giữa hai tông. */
+   What is pinned here is the RELATIONSHIP between the two shades, so a new hand-picked colour
+   cannot drift again. Individual hex codes are left free, since taste may change. */
 const fs = require('fs');
 const path = require('path');
-const root = path.join(__dirname, '..', '..');
-const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
-const pet = read('dashboard/pet.js');
-const consoleJs = read('dashboard/console.js');
-const vi = JSON.parse(read('dashboard/i18n/vi.json'));
-const en = JSON.parse(read('dashboard/i18n/en.json'));
 
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepoFile = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+
+const petSource = readRepoFile('dashboard/pet.js');
+const consoleSource = readRepoFile('dashboard/console.js');
+const dictionaries = [
+  ['vi', JSON.parse(readRepoFile('dashboard/i18n/vi.json'))],
+  ['en', JSON.parse(readRepoFile('dashboard/i18n/en.json'))],
+];
+
+const failed = [];
+function check(label, passed, detail) {
+  const suffix = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failed.push(label);
 }
 
-function hls(hex) {
-  const r = parseInt(hex.slice(1, 3), 16) / 255,
-    g = parseInt(hex.slice(3, 5), 16) / 255,
-    b = parseInt(hex.slice(5, 7), 16) / 255;
-  const mx = Math.max(r, g, b),
-    mn = Math.min(r, g, b),
-    l = (mx + mn) / 2;
-  if (mx === mn) return { h: 0, l, s: 0, xam: true };
-  const d = mx - mn;
-  const s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
-  let h = mx === r ? (g - b) / d + (g < b ? 6 : 0) : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
-  return { h: h * 60, l, s, xam: false };
+// Hex "#rrggbb" to hue (degrees), saturation and lightness (0..1).
+function toHsl(hex) {
+  const [red, green, blue] = [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16) / 255);
+  const high = Math.max(red, green, blue);
+  const low = Math.min(red, green, blue);
+  const lightness = (high + low) / 2;
+  if (high === low) return { h: 0, l: lightness, s: 0, grey: true };
+  const span = high - low;
+  const saturation = lightness > 0.5 ? span / (2 - high - low) : span / (high + low);
+  let sector;
+  if (high === red) sector = (green - blue) / span + (green < blue ? 6 : 0);
+  else if (high === green) sector = (blue - red) / span + 2;
+  else sector = (red - green) / span + 4;
+  return { h: sector * 60, l: lightness, s: saturation, grey: false };
 }
-// Khoảng cách SẮC trên vòng tròn màu (0..180 độ).
-const lechSac = (a, b) => {
-  const d = Math.abs(a - b) % 360;
-  return d > 180 ? 360 - d : d;
-};
 
-// ---- Đọc bảng màu thẳng từ mã nguồn ----
-const blk = pet.slice(pet.indexOf('var PALETTES = {'), pet.indexOf('// END OF CATALOGUE'));
-const re =
+// Distance between two hues around the colour wheel, 0..180 degrees.
+function hueGap(first, second) {
+  const raw = Math.abs(first - second) % 360;
+  return raw > 180 ? 360 - raw : raw;
+}
+
+const percent = (fraction) => Math.round(fraction * 100) + '%';
+const lightMain = (palette) => toHsl(palette.sun[0]);
+const darkMain = (palette) => toHsl(palette.moon[0]);
+
+// ---- The palette table, parsed straight out of pet.js ----
+const paletteBlock = petSource.slice(
+  petSource.indexOf('var PALETTES = {'),
+  petSource.indexOf('// END OF CATALOGUE'),
+);
+const paletteLine =
   /(\w+): tones\(\s*'pet\.color\.(\w+)',\s*'(#\w{6}) (#\w{6}) (#\w{6})',\s*'(#\w{6}) (#\w{6}) (#\w{6})',?\s*\)/g;
-const bang = [...blk.matchAll(re)].map((m) => ({
-  ten: m[1],
-  key: m[2],
-  sun: [m[3], m[4], m[5]],
-  moon: [m[6], m[7], m[8]],
+const palettes = Array.from(paletteBlock.matchAll(paletteLine), (found) => ({
+  name: found[1],
+  key: found[2],
+  sun: found.slice(3, 6),
+  moon: found.slice(6, 9),
 }));
 
-check('đọc được bảng màu từ pet.js', bang.length >= 20, `thấy ${bang.length}`);
+check('đọc được bảng màu từ pet.js', palettes.length >= 20, `thấy ${palettes.length}`);
 check(
   'khoá `key` luôn khớp tên bảng màu',
-  bang.every((p) => p.ten === p.key),
+  palettes.every((palette) => palette.name === palette.key),
 );
 
-// ---- 1. LUẬT: tông tối giữ đúng sắc của tông sáng ----
-// Đây là phép thử trung tâm. Lệch quá 8 độ là mắt thường đã gọi tên khác (30 độ cam so với
-// 43 độ vàng, đúng con số của lỗi gốc). Màu xám không có sắc nên miễn.
-const troiSac = bang.filter((p) => {
-  const s = hls(p.sun[0]),
-    m = hls(p.moon[0]);
-  return !s.xam && !m.xam && s.s > 0.12 && lechSac(s.h, m.h) > 8;
+// ---- 1. Dark shade keeps the light hue ----
+// The core rule. Past 8 degrees people call it a different colour (the original bug was 30 vs
+// 43). Greys have no hue and are exempt.
+const hueDrifted = palettes.filter((palette) => {
+  const light = lightMain(palette);
+  const dark = darkMain(palette);
+  if (light.grey || dark.grey || light.s <= 0.12) return false;
+  return hueGap(light.h, dark.h) > 8;
 });
 check(
   'không màu nào trôi sắc giữa hai giao diện',
-  troiSac.length === 0,
-  troiSac
-    .map((p) => `${p.ten} ${Math.round(hls(p.sun[0]).h)}do->${Math.round(hls(p.moon[0]).h)}do`)
-    .join(', '),
-);
-
-// ---- 2. LUẬT: tông tối không được chói, và không được nhợt hết thành một dải ----
-const choi = bang.filter((p) => hls(p.moon[0]).l > 0.8);
-check(
-  'tông tối không màu nào chói lên giữa nền tối (độ sáng <= 80%)',
-  choi.length === 0,
-  choi.map((p) => `${p.ten} ${Math.round(hls(p.moon[0]).l * 100)}%`).join(', '),
-);
-
-// Độ bão hoà tông tối phải theo sát tông sáng. Bản cũ gọt nó xuống nên màu nào cũng thành
-// pastel: đó CHÍNH LÀ cái "không thay đổi rõ rệt" người dùng nói.
-const bigot = bang.filter((p) => {
-  const s = hls(p.sun[0]),
-    m = hls(p.moon[0]);
-  return s.s > 0.3 && m.s < s.s * 0.7;
-});
-check(
-  'tông tối không bị gọt bão hoà thành pastel',
-  bigot.length === 0,
-  bigot
+  hueDrifted.length === 0,
+  hueDrifted
     .map(
-      (p) =>
-        `${p.ten} ${Math.round(hls(p.sun[0]).s * 100)}%->${Math.round(hls(p.moon[0]).s * 100)}%`,
+      (palette) =>
+        `${palette.name} ${Math.round(lightMain(palette).h)}do->${Math.round(darkMain(palette).h)}do`,
     )
     .join(', '),
 );
 
-// ---- 3. Phải THẬT SỰ có một màu cam, ở CẢ HAI giao diện ----
-// Đúng thứ người dùng đòi. Cam nằm khoảng 15-40 độ, và phải đủ bão hoà để gọi là cam.
-const laCam = (hex) => {
-  const c = hls(hex);
-  return c.h >= 15 && c.h <= 40 && c.s >= 0.6;
-};
+// ---- 2. Dark shade is neither glaring nor washed out ----
+const glaring = palettes.filter((palette) => darkMain(palette).l > 0.8);
+check(
+  'tông tối không màu nào chói lên giữa nền tối (độ sáng <= 80%)',
+  glaring.length === 0,
+  glaring.map((palette) => `${palette.name} ${percent(darkMain(palette).l)}`).join(', '),
+);
+
+// Saturation has to follow the light shade. Shaving it off is exactly what made every colour
+// look alike.
+const desaturated = palettes.filter((palette) => {
+  const light = lightMain(palette);
+  return light.s > 0.3 && darkMain(palette).s < light.s * 0.7;
+});
+check(
+  'tông tối không bị gọt bão hoà thành pastel',
+  desaturated.length === 0,
+  desaturated
+    .map(
+      (palette) =>
+        `${palette.name} ${percent(lightMain(palette).s)}->${percent(darkMain(palette).s)}`,
+    )
+    .join(', '),
+);
+
+// ---- 3. A real orange exists in both themes ----
+// Orange here means a hue of 15 to 40 degrees with enough saturation to read as orange.
+function isOrange(hex) {
+  const colour = toHsl(hex);
+  return colour.h >= 15 && colour.h <= 40 && colour.s >= 0.6;
+}
+const findPalette = (name) => palettes.find((palette) => palette.name === name);
+
 check(
   "có bảng màu tên 'cam'",
-  bang.some((p) => p.ten === 'cam'),
+  palettes.some((palette) => palette.name === 'cam'),
 );
-const cam = bang.find((p) => p.ten === 'cam') || { sun: ['#000000'], moon: ['#000000'] };
-check("màu 'cam' ra cam ở giao diện SÁNG", laCam(cam.sun[0]), cam.sun[0]);
-check("màu 'cam' ra cam ở giao diện TỐI", laCam(cam.moon[0]), cam.moon[0]);
+const orange = findPalette('cam') || { sun: ['#000000'], moon: ['#000000'] };
+check("màu 'cam' ra cam ở giao diện SÁNG", isOrange(orange.sun[0]), orange.sun[0]);
+check("màu 'cam' ra cam ở giao diện TỐI", isOrange(orange.moon[0]), orange.moon[0]);
+const amberDark = (findPalette('amber') || { moon: ['#000'] }).moon[0];
 check(
   "và 'amber' cũng ra cam ở giao diện tối (lỗi gốc)",
-  laCam((bang.find((p) => p.ten === 'amber') || { moon: ['#000'] }).moon[0]),
-  (bang.find((p) => p.ten === 'amber') || { moon: ['?'] }).moon[0],
+  isOrange(amberDark),
+  (findPalette('amber') || { moon: ['?'] }).moon[0],
 );
 
-// ---- 4. Bảng màu phải TRẢI RỘNG, không dồn cục ----
-// "Đơn điệu" đo được: đếm xem có bao nhiêu cung 60 độ được phủ.
-const cung = new Set(
-  bang.filter((p) => hls(p.sun[0]).s > 0.35).map((p) => Math.floor(hls(p.sun[0]).h / 60)),
+// ---- 4. The palette spreads around the wheel ----
+// "Flat" made measurable: how many of the six 60 degree arcs hold a saturated colour.
+const coveredArcs = new Set();
+for (const palette of palettes) {
+  const light = lightMain(palette);
+  if (light.s > 0.35) coveredArcs.add(Math.floor(light.h / 60));
+}
+check(
+  'màu no sắc phủ ít nhất 5 trong 6 cung của vòng màu',
+  coveredArcs.size >= 5,
+  `phủ ${coveredArcs.size}/6`,
 );
-check('màu no sắc phủ ít nhất 5 trong 6 cung của vòng màu', cung.size >= 5, `phủ ${cung.size}/6`);
 
-// ---- 5. Màu mắt ----
-const matBlk = pet.slice(pet.indexOf('const EYE_COLORS = {'));
-const mats = [
-  ...matBlk
-    .slice(0, matBlk.indexOf('};'))
-    .matchAll(/(\w+):\s*\{ key: '(pet\.eye\.\w+)',\s*mau: '(#\w{6})' \}/g),
-].map((m) => [m[1], m[3], m[2]]);
+// ---- 5. Eye colours ----
+const eyeTail = petSource.slice(petSource.indexOf('const EYE_COLORS = {'));
+const eyeBlock = eyeTail.slice(0, eyeTail.indexOf('};'));
+const eyeColours = Array.from(
+  eyeBlock.matchAll(/(\w+):\s*\{ key: '(pet\.eye\.\w+)',\s*mau: '(#\w{6})' \}/g),
+  (found) => ({ name: found[1], hex: found[3], key: found[2] }),
+);
+const eyeNames = eyeColours.map((eye) => eye.name).join(',');
+
 check(
   'mỗi màu mắt mang đúng khoá i18n của tên nó',
-  mats.every(([k, , key]) => key === 'pet.eye.' + k),
+  eyeColours.every((eye) => eye.key === 'pet.eye.' + eye.name),
 );
-// đã rút về đúng hai màu sẵn (đen, trắng) cộng ô MÀU TỰ CHỌN theo mã.
-check(
-  'màu mắt có sẵn là đúng đen và trắng',
-  mats.map((m) => m[0]).join(',') === 'den,trang',
-  mats.map((m) => m[0]).join(','),
-);
+// Only two ready-made eye colours remain (black, white); anything else goes through the hex box.
+check('màu mắt có sẵn là đúng đen và trắng', eyeNames === 'den,trang', eyeNames);
 check(
   'có ô màu mắt tự chọn',
-  /customSwatch\(\s*'eye'/.test(pet) && /hexField\('eye'/.test(pet) && /\$\{colorAttr\(kind\)\}-hex/.test(pet),
+  /customSwatch\(\s*'eye'/.test(petSource) &&
+    /hexField\('eye'/.test(petSource) &&
+    /\$\{colorAttr\(kind\)\}-hex/.test(petSource),
 );
-// Con ngươi phải ĐỌC RA là con ngươi trên thân sáng nhất. Nhạt quá là mặt trống trơn.
-const matNhat = mats.filter(([, hex]) => hls(hex).l > 0.62 && hex.toLowerCase() !== '#ffffff');
+// A pupil must stay visible on the palest body, so light eye colours fail (white is deliberate).
+const paleEyes = eyeColours.filter(
+  (eye) => toHsl(eye.hex).l > 0.62 && eye.hex.toLowerCase() !== '#ffffff',
+);
 check(
   'màu mắt đều đủ đậm để thấy trên thân sáng (trừ trắng, cố ý)',
-  matNhat.length === 0,
-  matNhat.map((m) => m.join(' ')).join(', '),
+  paleEyes.length === 0,
+  paleEyes.map((eye) => [eye.name, eye.hex, eye.key].join(' ')).join(', '),
 );
 
-// ---- 6. Nhãn: giao diện phải tra theo khoá, và hai từ điển phải đủ ----
-// Ghép chuỗi "pet.eye." + k thì bộ quét i18n (test_i18n.mjs) không thấy khoá, nên phải tra
-// qua chính khoá của màu - đúng cách hàng bảng màu vẫn làm.
+// ---- 6. Labels ----
+// A label built as "pet.eye." + name hides the key from the i18n scanner (test_i18n.mjs), so the
+// UI has to look it up through the colour's own key, as the body palette rows already do.
 check(
   'nhãn màu mắt tra qua khoá của màu, không viết cứng và không ghép chuỗi',
-  /tr\(\(EYE_COLORS\[look\.eye\] \|\| EYE_COLORS\.den\)\.key\)/.test(pet) &&
-    /tr\(EYE_COLORS\[name\]\.key\)/.test(pet) &&
-    !/t\("pet\.eye\." \+/.test(consoleJs) &&
-    !/tr?\(['"]pet\.eye\.['"] \+/.test(pet),
+  /tr\(\(EYE_COLORS\[look\.eye\] \|\| EYE_COLORS\.den\)\.key\)/.test(petSource) &&
+    /tr\(EYE_COLORS\[name\]\.key\)/.test(petSource) &&
+    !/t\("pet\.eye\." \+/.test(consoleSource) &&
+    !/tr?\(['"]pet\.eye\.['"] \+/.test(petSource),
 );
-const thieu = [];
-for (const p of bang)
-  for (const [ten, d] of [
-    ['vi', vi],
-    ['en', en],
-  ])
-    if (!d['pet.color.' + p.ten]) thieu.push(`${ten}:pet.color.${p.ten}`);
-for (const [k] of mats)
-  for (const [ten, d] of [
-    ['vi', vi],
-    ['en', en],
-  ])
-    if (!d['pet.eye.' + k]) thieu.push(`${ten}:pet.eye.${k}`);
+const neededKeys = [
+  ...palettes.map((palette) => 'pet.color.' + palette.name),
+  ...eyeColours.map((eye) => 'pet.eye.' + eye.name),
+];
+const missingLabels = [];
+for (const key of neededKeys) {
+  for (const [lang, dictionary] of dictionaries) {
+    if (!dictionary[key]) missingLabels.push(`${lang}:${key}`);
+  }
+}
 check(
   'mọi màu thân và màu mắt đều có nhãn ở CẢ hai ngôn ngữ',
-  thieu.length === 0,
-  thieu.join(', '),
+  missingLabels.length === 0,
+  missingLabels.join(', '),
 );
 
-console.log(fails.length ? '\nFAIL: ' + fails.join(', ') : '\nTat ca OK');
-process.exit(fails.length ? 1 : 0);
+console.log(failed.length ? '\nFAIL: ' + failed.join(', ') : '\nTat ca OK');
+process.exit(failed.length ? 1 : 0);

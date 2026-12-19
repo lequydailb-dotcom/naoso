@@ -1,285 +1,347 @@
-/* Instant UI. Owner: "load các trang, load lịch sử chuyển từ hội thoại này sang hội thoại khác bị delay
-   mấy giây". Measured over a 250 ms tunnel: a chat not in memory took ~330 ms to appear, pages 0.3-1.4 s, every visit.
-
-   What is pinned here:
-   - chat-cache.js keeps at most 50 chats, none older than 7 days, and degrades to "nothing kept" without IndexedDB;
-   - app.js reads the kept chats at start, draws a kept chat at once even right after a reload, keeps a chat that grew
-     while open (asking for its new copy instead of dropping it), refreshes a chat that answered in the background, and
-     warms the first chats of the history list one at a time (none on a data-saving connection);
-   - fetch-gop.js answers the reads of a console page's first drawing from the last visit's copy (also those with their
-     own timeout) while it asks the server, tells console.js when the answer differs, sends later reads of the same
-     visit to the server, and drops every copy on a write (except the bookkeeping posts) and at the end of a chat turn;
-   - console.js draws such a page again unless the owner already clicked or typed on it; signing out clears the kept
-     chats.
-
-    node tests/js/test_instant_ui.js
-*/
+// Making pages and chats show up without waiting.
+//
+// Run: node tests/js/test_instant_ui.js
+//
+// The owner complained that switching pages or jumping between chats in the history paused for
+// a few seconds ("load các trang, load lịch sử chuyển từ hội thoại này sang hội thoại khác bị
+// delay mấy giây"). Over a tunnel with 250 ms of latency, a chat not held in memory needed about
+// 330 ms to appear and a page between 0.3 and 1.4 s, on every single visit.
+//
+// The fix has four parts, and each section below guards one of them:
+//   1. chat-cache.js, the IndexedDB store of chats: at most 50, nothing older than a week, and it
+//      quietly keeps nothing when IndexedDB is missing.
+//   2. app.js: loads that store on start, paints a stored chat immediately (even straight after
+//      a reload), asks for a fresh copy when the open chat has grown instead of throwing it away,
+//      refreshes chats that finished answering off screen, and pre-loads the top of the history
+//      list one chat at a time (skipped entirely when the browser asks to save data).
+//   3. fetch-gop.js: during the first paint of a console page it answers reads (including ones
+//      carrying their own timeout signal) from the copy kept from the last visit while it asks
+//      the server, tells console.js when the fresh answer differs, sends later reads of that
+//      visit to the server, and throws all copies away on any write (bookkeeping posts aside)
+//      and when a chat turn finishes.
+//   4. console.js: repaints such a page unless the owner has already clicked or typed on it,
+//      and clears the stored chats on sign out.
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
-const fails = [];
-const check = (name, cond, extra) => {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') +
-      name +
-      (!cond && extra !== undefined ? '  ' + JSON.stringify(extra) : ''),
-  );
-  if (!cond) fails.push(name);
-};
-const tick = () => new Promise((r) => setTimeout(r, 0));
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepoFile = (relPath) => fs.readFileSync(path.join(repoRoot, relPath), 'utf8');
 
-// ───────── chat-cache.js ─────────
-async function chatCacheStore() {
-  const C = require(path.join(ROOT, 'dashboard', 'chat-cache.js'));
-  const now = 1e12,
-    day = 864e5;
-  const recs = [];
-  for (let i = 0; i < 60; i++) recs.push({ id: 'c' + i, at: now - i * 1000 });
-  recs.push({ id: 'old', at: now - 8 * day });
-  const drop = C.toDrop(recs, now, C.MAX, C.MAX_AGE);
-  check('the store keeps at most 50 chats', C.MAX === 50 && drop.length === 11);
-  check(
-    'the ones opened least recently go first',
-    drop.includes('c59') && drop.includes('c50') && !drop.includes('c49'),
-  );
-  check('a chat kept more than 7 days goes', drop.includes('old') && C.MAX_AGE === 7 * day);
-  check(
-    'without IndexedDB nothing is kept and nothing throws',
-    (await C.all()).length === 0 &&
-      (await C.put('x', { messages: [] })) === null &&
-      (await C.clear()) === null,
-  );
+const failedLabels = [];
+
+function check(label, passed, detail) {
+  let line = (passed ? 'ok   ' : 'FAIL ') + label;
+  if (!passed && detail !== undefined) line += '  ' + JSON.stringify(detail);
+  console.log(line);
+  if (!passed) failedLabels.push(label);
 }
 
-// ───────── app.js: kept chats ─────────
-const APP = read('dashboard/app.js');
-function fnSrc(name) {
-  const start = APP.indexOf('function ' + name + '(');
-  if (start < 0) throw new Error('missing ' + name);
-  const head = APP.lastIndexOf('\n', start) + 1;
-  return APP.slice(head, APP.indexOf('\n}', start) + 2);
-}
-function constLine(name) {
-  const m = new RegExp('^const ' + name + ' = [^\\n]*$', 'm').exec(APP);
-  if (!m) throw new Error('missing const ' + name);
-  return m[0].replace(/^const /, 'var ');
-}
-function appCtx(extra) {
-  const answers = {};
-  const st = { fetches: [], drawn: [], answers };
-  const ctx = Object.assign(
-    {
-      MSGS_PER_PAGE: 30,
-      activeSid: null,
-      chatLog: [],
-      talkMode: false,
-      openCounter: 0,
-      currentBrainPath: () => 'b',
-      stopHandsFree() {},
-      dropOldSessionWork() {},
-      ignoreError() {},
-      Date,
-      Map,
-      JSON,
-      Promise,
-      encodeURIComponent,
-      setTimeout,
-      clearTimeout,
-      OPEN_SLOW_MS: 8000,
-      clearOpenNotice() {},
-      showOpenNoticeLine() {}, // the slow/failed line: test_chat_open_notice.js
-      navigator: {},
-      fetch: (url) => {
-        const id = decodeURIComponent(url.split('/')[2].split('?')[0]);
-        st.fetches.push(id);
-        return new Promise((r) =>
-          setTimeout(
-            () => r({ json: () => Promise.resolve(JSON.parse(JSON.stringify(answers[id]))) }),
-            5,
-          ),
-        );
-      },
-    },
-    extra || {},
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const nextTurn = () => sleep(0);
+
+const ONE_DAY_MS = 864e5;
+
+// Section 1: the chat store on its own (under node there is no IndexedDB).
+async function testChatStore() {
+  const chatCache = require(path.join(repoRoot, 'dashboard', 'chat-cache.js'));
+  const now = 1e12;
+
+  // Sixty chats opened one second apart, newest first, plus one that is eight days old.
+  const records = Array.from({ length: 60 }, (_, index) => ({
+    id: 'c' + index,
+    at: now - index * 1000,
+  }));
+  records.push({ id: 'old', at: now - 8 * ONE_DAY_MS });
+
+  const dropped = chatCache.toDrop(records, now, chatCache.MAX, chatCache.MAX_AGE);
+  check('the store holds 50 chats at most', chatCache.MAX === 50 && dropped.length === 11);
+  check(
+    'the least recently opened chats are dropped first',
+    dropped.includes('c59') && dropped.includes('c50') && !dropped.includes('c49'),
   );
-  vm.createContext(ctx);
-  [
-    'SESSION_CACHE_LIMIT',
-    'SESSION_CACHE_AGE',
-    'PREFETCH_FRESH_MS',
-    'WARM_LIMIT',
-    'WARM_FRESH_FOR',
-    'sessionCache',
-    'sessionLoads',
-  ].forEach((n) => vm.runInContext(constLine(n), ctx));
+  check(
+    'a chat stored for more than a week is dropped',
+    dropped.includes('old') && chatCache.MAX_AGE === 7 * ONE_DAY_MS,
+  );
+
+  const allStored = await chatCache.all();
+  const putResult = await chatCache.put('x', { messages: [] });
+  const clearResult = await chatCache.clear();
+  check(
+    'with no IndexedDB the store keeps nothing and never throws',
+    allStored.length === 0 && putResult === null && clearResult === null,
+  );
+}
+
+// Section 2: app.js. We lift only the functions and constants we need out of the real source
+// and run them inside a vm sandbox whose globals stand in for the rest of the page.
+const appSource = readRepoFile('dashboard/app.js');
+
+// Cut a top-level `function name(...) { ... }` out of app.js, from its line start to the
+// closing brace sitting at column 0.
+function extractFunction(name) {
+  const declAt = appSource.indexOf('function ' + name + '(');
+  if (declAt < 0) throw new Error('missing ' + name);
+  const lineStart = appSource.lastIndexOf('\n', declAt) + 1;
+  const bodyEnd = appSource.indexOf('\n}', declAt) + 2;
+  return appSource.slice(lineStart, bodyEnd);
+}
+
+// Cut a one-line top-level `const name = ...;` out of app.js and turn it into `var`, so it
+// becomes a property of the sandbox that the test can reach.
+function extractConstAsVar(name) {
+  const match = new RegExp('^const ' + name + ' = [^\\n]*$', 'm').exec(appSource);
+  if (!match) throw new Error('missing const ' + name);
+  return match[0].replace(/^const /, 'var ');
+}
+
+const APP_CONSTANTS = [
+  'SESSION_CACHE_LIMIT',
+  'SESSION_CACHE_AGE',
+  'PREFETCH_FRESH_MS',
+  'WARM_LIMIT',
+  'WARM_FRESH_FOR',
+  'sessionCache',
+  'sessionLoads',
+];
+
+const APP_FUNCTIONS = [
+  'sessionUrl',
+  'writeSessionCache',
+  'readSessionCache',
+  'sessionFingerprint',
+  'fetchSession',
+  'warmSession',
+  'prefetchMany',
+  'forgetSessionIfChanged',
+  'loadSession',
+];
+
+// Fake /sessions/<id> endpoint: records which chat was asked for and answers after 5 ms with a
+// deep copy of whatever the test placed in `serverChats`.
+function makeSessionFetch(log) {
+  return (url) => {
+    const chatId = decodeURIComponent(url.split('/')[2].split('?')[0]);
+    log.requested.push(chatId);
+    const reply = () => JSON.parse(JSON.stringify(log.serverChats[chatId]));
+    return new Promise((resolve) =>
+      setTimeout(() => resolve({ json: () => Promise.resolve(reply()) }), 5),
+    );
+  };
+}
+
+function buildAppSandbox(overrides) {
+  const log = { requested: [], painted: [], serverChats: {} };
+  const pageGlobals = {
+    MSGS_PER_PAGE: 30,
+    activeSid: null,
+    chatLog: [],
+    talkMode: false,
+    openCounter: 0,
+    currentBrainPath: () => 'b',
+    stopHandsFree() {},
+    dropOldSessionWork() {},
+    ignoreError() {},
+    Date,
+    Map,
+    JSON,
+    Promise,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    OPEN_SLOW_MS: 8000,
+    clearOpenNotice() {},
+    // The "slow / failed to open" notice has its own test: test_chat_open_notice.js
+    showOpenNoticeLine() {},
+    navigator: {},
+    fetch: makeSessionFetch(log),
+  };
+  const sandbox = Object.assign(pageGlobals, overrides || {});
+  vm.createContext(sandbox);
+
+  for (const name of APP_CONSTANTS) vm.runInContext(extractConstAsVar(name), sandbox);
   vm.runInContext(
     'var openedSnapshot = null; var keptChatsPromise = null; var warmingUp = false;',
-    ctx,
+    sandbox,
   );
-  [
-    'sessionUrl',
-    'writeSessionCache',
-    'readSessionCache',
-    'sessionFingerprint',
-    'fetchSession',
-    'warmSession',
-    'prefetchMany',
-    'forgetSessionIfChanged',
-    'loadSession',
-  ].forEach((n) => vm.runInContext(fnSrc(n), ctx));
-  ctx.repaintSession = (id, sess, ticket, capNhat) => {
-    st.drawn.push({ id, n: sess.messages.length, capNhat });
-    ctx.activeSid = id;
-    ctx.chatLog = sess.messages.slice();
-    vm.runInContext('openedSnapshot = { id: activeSid, len: chatLog.length };', ctx);
+  for (const name of APP_FUNCTIONS) vm.runInContext(extractFunction(name), sandbox);
+
+  // Stand-in for the real painter: note what was drawn and update the "open chat" state the
+  // way app.js does after a paint.
+  sandbox.repaintSession = (id, sess, ticket, capNhat) => {
+    log.painted.push({ id, n: sess.messages.length, capNhat });
+    sandbox.activeSid = id;
+    sandbox.chatLog = sess.messages.slice();
+    vm.runInContext('openedSnapshot = { id: activeSid, len: chatLog.length };', sandbox);
   };
-  return { ctx, st };
+  return { sandbox, log };
 }
-const msg = (id) => ({ id, role: 'assistant', content: 'x' + id, content_sha: 's' + id, ts: id });
 
-async function keptChats() {
+const assistantMessage = (n) => ({
+  id: n,
+  role: 'assistant',
+  content: 'x' + n,
+  content_sha: 's' + n,
+  ts: n,
+});
+
+const chatWith = (...messageNumbers) => ({
+  brain: 'b',
+  has_more: false,
+  messages: messageNumbers.map(assistantMessage),
+});
+
+async function testStoredChats() {
   check(
-    '50 chats, no 5-minute limit',
-    /^const SESSION_CACHE_LIMIT = 50;$/m.test(APP) &&
-      /^const SESSION_CACHE_AGE = 7 \* 24 \* 3600 \* 1000;$/m.test(APP),
+    'room for 50 chats, kept for a week instead of five minutes',
+    /^const SESSION_CACHE_LIMIT = 50;$/m.test(appSource) &&
+      /^const SESSION_CACHE_AGE = 7 \* 24 \* 3600 \* 1000;$/m.test(appSource),
   );
   check(
-    'every fresh copy is written to the kept store',
-    /window\.NaotaChatCache\.put\(sessId, session, stamp\)/.test(APP),
+    'each fresh copy is saved into the store',
+    /window\.NaotaChatCache\.put\(sessId, session, stamp\)/.test(appSource),
   );
   check(
-    'the kept chats are read once at start',
-    /window\.NaotaChatCache\.all\(\)\s*\.then/.test(APP),
+    'the store is loaded a single time on start',
+    /window\.NaotaChatCache\.all\(\)\s*\.then/.test(appSource),
   );
 
-  // Right after a reload: the kept copy arrives from IndexedDB before the server, and is drawn at once.
-  const { ctx, st } = appCtx();
-  st.answers.A = { brain: 'b', has_more: false, messages: [msg(1), msg(2)] };
-  let release;
-  ctx.keptChatsPromise = new Promise((r) => {
-    release = r;
+  // Just after a reload the stored copy comes out of IndexedDB before the server replies,
+  // and it should be painted the moment it arrives.
+  const { sandbox, log } = buildAppSandbox();
+  log.serverChats.A = chatWith(1, 2);
+  let finishLoadingStore;
+  sandbox.keptChatsPromise = new Promise((resolve) => {
+    finishLoadingStore = resolve;
   });
-  const opening = ctx.loadSession('A');
-  check('the server is asked at once, before the kept copies are read', st.fetches.join() === 'A');
-  ctx.sessionCache.set('A', {
-    sess: { brain: 'b', has_more: false, messages: [msg(1), msg(2)] },
-    at: Date.now() - 3600e3,
-  });
-  release();
-  await tick();
-  await tick();
+  const openingA = sandbox.loadSession('A');
   check(
-    'a kept chat is drawn as soon as its copy is read, before the server answers',
-    st.drawn.length === 1 && st.drawn[0].n === 2,
-  );
-  await opening;
-  check("the server's answer, equal to it, redraws nothing", st.drawn.length === 1);
-
-  // An hour-old copy is still drawn first (it used to expire after 5 minutes), then corrected.
-  st.answers.B = { brain: 'b', has_more: false, messages: [msg(3), msg(4)] };
-  ctx.sessionCache.set('B', {
-    sess: { brain: 'b', has_more: false, messages: [msg(3)] },
-    at: Date.now() - 3600e3,
-  });
-  st.drawn.length = 0;
-  await ctx.loadSession('B');
-  check(
-    'an hour-old copy is drawn at once, then the newer answer once more',
-    st.drawn.length === 2 &&
-      st.drawn[0].n === 1 &&
-      st.drawn[1].n === 2 &&
-      st.drawn[1].capNhat === true,
+    'the server request goes out first, without waiting for the store',
+    log.requested.join() === 'A',
   );
 
-  // Background answer: app.js refreshes the kept copy of a chat that is not on screen.
+  const oneHourAgo = Date.now() - 3600e3;
+  sandbox.sessionCache.set('A', { sess: chatWith(1, 2), at: oneHourAgo });
+  finishLoadingStore();
+  await nextTurn();
+  await nextTurn();
   check(
-    'a chat that answered off screen has its copy refreshed',
+    'the stored chat is painted once loaded, ahead of the server reply',
+    log.painted.length === 1 && log.painted[0].n === 2,
+  );
+  await openingA;
+  check('a server reply identical to the copy causes no repaint', log.painted.length === 1);
+
+  // Copies used to expire after five minutes; an hour-old one must still be painted first,
+  // then corrected by the newer reply.
+  log.serverChats.B = chatWith(3, 4);
+  sandbox.sessionCache.set('B', { sess: chatWith(3), at: Date.now() - 3600e3 });
+  log.painted.length = 0;
+  await sandbox.loadSession('B');
+  const [firstPaint, secondPaint] = log.painted;
+  check(
+    'an hour-old copy paints immediately, then the newer reply paints once more',
+    log.painted.length === 2 &&
+      firstPaint.n === 1 &&
+      secondPaint.n === 2 &&
+      secondPaint.capNhat === true,
+  );
+
+  check(
+    'a chat that finished answering off screen gets its copy reloaded',
     /pkt\.type === 'turn_saved' && chatId && chatId !== activeSid && sessionCache\.has\(chatId\)\)\s*fetchSession\(chatId\)/.test(
-      APP,
+      appSource,
     ),
   );
 }
 
-async function warming() {
-  const { ctx, st } = appCtx({ requestIdleCallback: (fn) => setTimeout(fn, 0) });
-  ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'].forEach((id) => {
-    st.answers[id] = { brain: 'b', has_more: false, messages: [msg(1)] };
-  });
-  ctx.activeSid = 'a';
-  ctx.sessionCache.set('b', { sess: st.answers.b, at: Date.now() });
-  ctx.prefetchMany(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']);
-  await tick();
-  check('warming starts with one chat, not all at once', st.fetches.length === 1);
-  for (let i = 0; i < 40; i++) await new Promise((r) => setTimeout(r, 6));
+async function testPreloading() {
+  const historyIds = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'];
+  const { sandbox, log } = buildAppSandbox({ requestIdleCallback: (fn) => setTimeout(fn, 0) });
+  for (const id of historyIds) log.serverChats[id] = chatWith(1);
+
+  // 'a' is the chat on screen and 'b' already has a fresh copy, so both should be skipped.
+  sandbox.activeSid = 'a';
+  sandbox.sessionCache.set('b', { sess: log.serverChats.b, at: Date.now() });
+  sandbox.prefetchMany(historyIds);
+  await nextTurn();
+  check('preloading asks for one chat at a time', log.requested.length === 1);
+
+  for (let round = 0; round < 40; round++) await sleep(6);
   check(
-    'it skips the open chat and fresh copies, and stops at 8',
-    st.fetches.join() === 'c,d,e,f,g,h,i,j',
-    st.fetches,
+    'it passes over the open chat and fresh copies, and stops after 8',
+    log.requested.join() === 'c,d,e,f,g,h,i,j',
+    log.requested,
   );
-  const saver = appCtx({ navigator: { connection: { saveData: true } } });
-  saver.ctx.prefetchMany(['x', 'y']);
-  await tick();
-  check('nothing is warmed on a data-saving connection', saver.st.fetches.length === 0);
-  const ui = read('dashboard/sessions-ui.js');
+
+  const dataSaver = buildAppSandbox({ navigator: { connection: { saveData: true } } });
+  dataSaver.sandbox.prefetchMany(['x', 'y']);
+  await nextTurn();
   check(
-    'the history list warms its first 8 chats',
-    /const api = sessionsApi\(\);\s*if \(api && api\.prefetchMany\)\s*attempt\(\(\) => api\.prefetchMany\(rows\.slice\(0, 8\)/.test(ui) &&
-      /const sessionsApi = \(\) => window\.NaotaSessions;/.test(ui) &&
-      /prefetchMany: prefetchMany/.test(APP),
+    'nothing is preloaded when the browser asks to save data',
+    dataSaver.log.requested.length === 0,
+  );
+
+  const sessionsUi = readRepoFile('dashboard/sessions-ui.js');
+  check(
+    'the history list preloads its top 8 chats',
+    /const api = sessionsApi\(\);\s*if \(api && api\.prefetchMany\)\s*attempt\(\(\) => api\.prefetchMany\(rows\.slice\(0, 8\)/.test(
+      sessionsUi,
+    ) &&
+      /const sessionsApi = \(\) => window\.NaotaSessions;/.test(sessionsUi) &&
+      /prefetchMany: prefetchMany/.test(appSource),
   );
 }
 
-// ───────── fetch-gop.js: page reads from the last visit ─────────
-async function pageCopies() {
-  const G = require(path.join(ROOT, 'dashboard', 'fetch-gop.js'));
-  const O = 'https://j.example';
+// Section 3: fetch-gop.js, answering page reads from the previous visit.
+const TEST_ORIGIN = 'https://j.example';
+
+// A fake browser window whose fetch logs "METHOD url" and replies with the current value of
+// `server.body` after 5 ms. fetch-gop.js wraps this fetch when it is loaded.
+function buildFakeWindow(server) {
+  const win = new EventTarget();
+  const jsonReply = () =>
+    new Response(JSON.stringify(server.body), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  win.location = { origin: TEST_ORIGIN };
+  win.fetch = (url, init) => {
+    const method = (init && init.method) || 'GET';
+    server.calls.push(method + ' ' + url);
+    return new Promise((resolve) => setTimeout(() => resolve(jsonReply()), 5));
+  };
+  return win;
+}
+
+async function testPageCopies() {
+  const fetchGop = require(path.join(repoRoot, 'dashboard', 'fetch-gop.js'));
   check(
-    'console page reads may come from a copy',
-    G.swrKey('/skills?brain=brain', undefined, O) === '/skills?brain=brain' &&
-      G.swrKey('/connect/catalog', undefined, O) !== '' &&
-      G.swrKey('/telegram/status', undefined, O) !== '',
+    'reads made by console pages may be served from a copy',
+    fetchGop.swrKey('/skills?brain=brain', undefined, TEST_ORIGIN) === '/skills?brain=brain' &&
+      fetchGop.swrKey('/connect/catalog', undefined, TEST_ORIGIN) !== '' &&
+      fetchGop.swrKey('/telegram/status', undefined, TEST_ORIGIN) !== '',
   );
   check(
-    'chat, live boards and explicit refreshes never do',
-    G.swrKey('/sessions/abc?limit=30', undefined, O) === '' &&
-      G.swrKey('/kanban?brain=b', undefined, O) === '' &&
-      G.swrKey('/settings', { cache: 'no-store' }, O) === '' &&
-      G.swrKey('/usage/insights?refresh=1', undefined, O) === '',
+    'chats, live boards and forced refreshes are never served from a copy',
+    fetchGop.swrKey('/sessions/abc?limit=30', undefined, TEST_ORIGIN) === '' &&
+      fetchGop.swrKey('/kanban?brain=b', undefined, TEST_ORIGIN) === '' &&
+      fetchGop.swrKey('/settings', { cache: 'no-store' }, TEST_ORIGIN) === '' &&
+      fetchGop.swrKey('/usage/insights?refresh=1', undefined, TEST_ORIGIN) === '',
   );
   check(
-    'marking a chat read keeps the copies, saving a setting does not',
-    G.keepsCopies('/sessions/x/read', { method: 'POST' }, O) &&
-      !G.keepsCopies('/settings', { method: 'POST', body: '{}' }, O),
+    'marking a chat read leaves copies alone, saving a setting does not',
+    fetchGop.keepsCopies('/sessions/x/read', { method: 'POST' }, TEST_ORIGIN) &&
+      !fetchGop.keepsCopies('/settings', { method: 'POST', body: '{}' }, TEST_ORIGIN),
   );
 
-  // The real wrapper, on a fake window.
-  const net = [];
-  let body = { v: 1 };
-  const events = [];
-  const win = new EventTarget();
-  Object.assign(win, {
-    location: { origin: O },
-    fetch: (url, init) => {
-      net.push(((init && init.method) || 'GET') + ' ' + url);
-      return new Promise((r) =>
-        setTimeout(
-          () =>
-            r(
-              new Response(JSON.stringify(body), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json' },
-              }),
-            ),
-          5,
-        ),
-      );
-    },
-  });
-  win.addEventListener('naota:page-data', (e) => events.push(e.detail));
-  const ctx = vm.createContext({
+  // Now load the real script into a sandbox with the fake window and drive it.
+  const server = { calls: [], body: { v: 1 } };
+  const win = buildFakeWindow(server);
+  const pageDataEvents = [];
+  win.addEventListener('naota:page-data', (event) => pageDataEvents.push(event.detail));
+  const sandbox = vm.createContext({
     window: win,
     location: win.location,
     Response,
@@ -290,139 +352,177 @@ async function pageCopies() {
     setTimeout,
     document: {},
   });
-  vm.runInContext(read('dashboard/fetch-gop.js'), ctx);
-  const F = win.NaotaFetchGop;
-  const get = async (u) => (await win.fetch(u)).json();
+  vm.runInContext(readRepoFile('dashboard/fetch-gop.js'), sandbox);
+  const gop = win.NaotaFetchGop;
+  const getJson = async (url) => (await win.fetch(url)).json();
+  const SKILLS_URL = '/skills?brain=b';
 
-  F.pageStart('skills');
+  // First visit: nothing kept yet.
+  gop.pageStart('skills');
   check(
-    'first visit: the read goes to the server',
-    (await get('/skills?brain=b')).v === 1 && net.length === 1,
+    'on the first visit the read reaches the server',
+    (await getJson(SKILLS_URL)).v === 1 && server.calls.length === 1,
   );
   check(
-    'reads while the page is first drawn share that answer',
-    (await get('/skills?brain=b')).v === 1 && net.length === 1,
+    'reads during the first paint reuse that one reply',
+    (await getJson(SKILLS_URL)).v === 1 && server.calls.length === 1,
   );
-  await new Promise((r) => setTimeout(r, 1600)); // past the 1.5 s sharing window
-  body = { v: 2 };
-  F.pageStart('skills');
-  const t0 = Date.now();
-  const first = await get('/skills?brain=b');
-  check('next visit: the page gets the last copy at once', first.v === 1 && Date.now() - t0 < 5);
-  await new Promise((r) => setTimeout(r, 20));
-  check('...while the server is asked again', net.length === 2);
-  check(
-    '...and the page hears that the answer changed',
-    events.length === 1 && events[0].page === 'skills',
-  );
-  check(
-    'the redraw that follows gets the new answer without another request',
-    (await get('/skills?brain=b')).v === 2 && net.length === 2,
-  );
-  await new Promise((r) => setTimeout(r, 2600)); // past the first drawing of the visit
-  check(
-    'a later read on the same visit goes to the server (no step behind)',
-    (await get('/skills?brain=b')).v === 2 && net.length === 3,
-  );
-  // A read with its own timeout (the Settings, Channels and Models pages) is answered from the copy too.
-  await new Promise((r) => setTimeout(r, 1600));
-  F.pageStart('channels');
-  const ac = new AbortController();
-  const t1 = Date.now();
-  const withSignal = await (await win.fetch('/skills?brain=b', { signal: ac.signal })).json();
-  check(
-    'a read with its own timeout gets the copy at once too',
-    withSignal.v === 2 && Date.now() - t1 < 5,
-  );
-  await new Promise((r) => setTimeout(r, 20));
 
-  await new Promise((r) => setTimeout(r, 1600));
+  // Second visit, after the 1.5 s sharing window has closed; the server now says v=2.
+  await sleep(1600);
+  server.body = { v: 2 };
+  gop.pageStart('skills');
+  const startedAt = Date.now();
+  const copyReply = await getJson(SKILLS_URL);
+  check(
+    'on the next visit the page gets the kept copy instantly',
+    copyReply.v === 1 && Date.now() - startedAt < 5,
+  );
+  await sleep(20);
+  check('...and the server is asked again behind it', server.calls.length === 2);
+  check(
+    '...and the page is told the reply changed',
+    pageDataEvents.length === 1 && pageDataEvents[0].page === 'skills',
+  );
+  check(
+    'the repaint that follows reads the new reply with no extra request',
+    (await getJson(SKILLS_URL)).v === 2 && server.calls.length === 2,
+  );
+
+  // Once the first paint of this visit is over, reads go back to the server so the page is
+  // never a step behind.
+  await sleep(2600);
+  check(
+    'a later read in the same visit goes to the server',
+    (await getJson(SKILLS_URL)).v === 2 && server.calls.length === 3,
+  );
+
+  // Settings, Channels and Models pass their own abort signal for a timeout; those reads must
+  // still be served from the copy.
+  await sleep(1600);
+  gop.pageStart('channels');
+  const timeout = new AbortController();
+  const signalStartedAt = Date.now();
+  const signalReply = await (await win.fetch(SKILLS_URL, { signal: timeout.signal })).json();
+  check(
+    'a read with its own timeout signal also gets the copy instantly',
+    signalReply.v === 2 && Date.now() - signalStartedAt < 5,
+  );
+  await sleep(20);
+
+  // A bookkeeping post (mark as read) must not throw the copies away.
+  await sleep(1600);
   await win.fetch('/sessions/abc/read', { method: 'POST' });
-  body = { v: 3 };
-  F.pageStart('skills');
-  check('marking a chat read leaves the copy in place', (await get('/skills?brain=b')).v === 2);
-  await new Promise((r) => setTimeout(r, 20));
-  await new Promise((r) => setTimeout(r, 20));
+  server.body = { v: 3 };
+  gop.pageStart('skills');
+  check('marking a chat read keeps the copy', (await getJson(SKILLS_URL)).v === 2);
+  await sleep(20);
+  await sleep(20);
+
+  // Any real write does, so the next read has to wait for the server.
   await win.fetch('/skills', { method: 'POST', body: 'x' });
-  F.pageStart('skills');
-  const before = net.length;
-  await get('/skills?brain=b');
+  gop.pageStart('skills');
+  const callsBeforeRead = server.calls.length;
+  await getJson(SKILLS_URL);
   check(
-    'any other write drops the copies (the next read waits for the server)',
-    net.length === before + 1,
+    'any other write discards the copies, so the next read waits for the server',
+    server.calls.length === callsBeforeRead + 1,
   );
-  F.forget();
+
+  gop.forget();
   check(
-    'forget() is there for the end of a chat turn',
-    typeof F.forget === 'function' &&
+    'forget() exists and runs when a chat turn ends',
+    typeof gop.forget === 'function' &&
       /pkt\.type === 'turn_done'\) \{[\s\S]{0,3000}window\.NaotaFetchGop\.forget\(\);[\s\S]{0,40}announceSessions\(\);/.test(
-        APP,
+        appSource,
       ),
   );
 }
 
-// ───────── console.js / index.html wiring ─────────
-function wiring() {
-  const con = read('dashboard/console.js');
+// Section 4: how console.js and index.html hook all this up.
+const PAGES_REPAINTED = [
+  'skills',
+  'mcp',
+  'channels',
+  'settings',
+  'models',
+  'learn',
+  'usage',
+  'webhooks',
+];
+const PAGES_NOT_REPAINTED = ['chat', 'workspace', 'teams', 'conversations', 'files', 'tasks'];
+
+// Also scan this file itself: it is listed so nobody slips a long dash into the test.
+const FILES_WITHOUT_LONG_DASH = [
+  'dashboard/chat-cache.js',
+  'dashboard/fetch-gop.js',
+  'tests/js/test_instant_ui.js',
+];
+
+function testWiring() {
+  const consoleSource = readRepoFile('dashboard/console.js');
   check(
-    'every page draw tells fetch-gop which page it is',
+    'each page paint tells fetch-gop which page is showing',
     /async function renderPage\((\w+)\) \{[\s\S]{0,400}window\.NaotaFetchGop\.pageStart\(\1\);/.test(
-      con,
+      consoleSource,
     ),
   );
-  const pages = /const REDRAW_PAGES = new Set\(\[([^\]]+)\]\)/.exec(con);
-  const list = pages ? pages[1] : '';
-  const quoted = (p) => list.includes('"' + p + '"') || list.includes("'" + p + "'");
+
+  const redrawMatch = /const REDRAW_PAGES = new Set\(\[([^\]]+)\]\)/.exec(consoleSource);
+  const redrawList = redrawMatch ? redrawMatch[1] : '';
+  const isListed = (page) =>
+    redrawList.includes('"' + page + '"') || redrawList.includes("'" + page + "'");
+  check('list and card pages repaint when their data changed', PAGES_REPAINTED.every(isListed));
   check(
-    'list and card pages are drawn again when their data changed',
-    ['skills', 'mcp', 'channels', 'settings', 'models', 'learn', 'usage', 'webhooks'].every((p) =>
-      quoted(p),
+    'chat pages, the editor and the live Tasks board do not',
+    PAGES_NOT_REPAINTED.every((page) => !isListed(page)),
+  );
+
+  check(
+    'a page the owner has already clicked or typed on is not repainted',
+    /if \(Alpine\.store\(['"]nav['"]\)\.active !== (\w+) \|\| _pageTouched\) return;/.test(consoleSource) &&
+      /\[['"]click['"], ['"]keydown['"], ['"]input['"], ['"]change['"]\]/.test(consoleSource),
+  );
+  check(
+    'signing out empties the chat store',
+    /await fetch\(['"]\/auth\/logout['"][\s\S]{0,300}window\.NaotaChatCache\.clear\(\)/.test(
+      consoleSource,
     ),
   );
+
+  const indexHtml = readRepoFile('dashboard/index.html');
+  const chatCacheTagAt = indexHtml.indexOf('/static/chat-cache.js?v=');
   check(
-    'chat pages, the editor and the live Tasks board are not',
-    ['chat', 'workspace', 'teams', 'conversations', 'files', 'tasks'].every((p) => !quoted(p)),
+    'index.html loads chat-cache.js ahead of app.js',
+    chatCacheTagAt > 0 && chatCacheTagAt < indexHtml.indexOf('/static/app.js?v='),
   );
-  check(
-    'a page the owner already clicked or typed on is left as it is',
-    /if \(Alpine\.store\(['"]nav['"]\)\.active !== (\w+) \|\| _pageTouched\) return;/.test(con) &&
-      /\[['"]click['"], ['"]keydown['"], ['"]input['"], ['"]change['"]\]/.test(con),
-  );
-  check(
-    'signing out clears the kept chats',
-    /await fetch\(['"]\/auth\/logout['"][\s\S]{0,300}window\.NaotaChatCache\.clear\(\)/.test(con),
-  );
-  const html = read('dashboard/index.html');
-  const at = html.indexOf('/static/chat-cache.js?v=');
-  check('chat-cache.js loads before app.js', at > 0 && at < html.indexOf('/static/app.js?v='));
-  for (const f of [
-    'dashboard/chat-cache.js',
-    'dashboard/fetch-gop.js',
-    'tests/js/test_instant_ui.js',
-  ]) {
-    const s = read(f);
-    check(
-      f + ' has no long dash',
-      s.indexOf(String.fromCharCode(0x2014)) < 0 && s.indexOf(String.fromCharCode(0x2013)) < 0,
-    );
+
+  const emDash = String.fromCharCode(0x2014);
+  const enDash = String.fromCharCode(0x2013);
+  for (const relPath of FILES_WITHOUT_LONG_DASH) {
+    const text = readRepoFile(relPath);
+    check(relPath + ' has no long dash', !text.includes(emDash) && !text.includes(enDash));
   }
 }
 
-chatCacheStore()
-  .then(keptChats)
-  .then(warming)
-  .then(pageCopies)
-  .then(wiring)
-  .then(
-    () => {
-      if (fails.length) {
-        console.log('\nFAIL - test_instant_ui: ' + fails.length);
-        process.exit(1);
-      }
-      console.log('\nOK - test_instant_ui: all pass');
-    },
-    (e) => {
-      console.log('FAIL crashed: ' + ((e && e.stack) || e));
+async function main() {
+  await testChatStore();
+  await testStoredChats();
+  await testPreloading();
+  await testPageCopies();
+  testWiring();
+}
+
+main().then(
+  () => {
+    if (failedLabels.length) {
+      console.log('\nFAIL - test_instant_ui: ' + failedLabels.length);
       process.exit(1);
-    },
-  );
+    }
+    console.log('\nOK - test_instant_ui: all pass');
+  },
+  (error) => {
+    console.log('FAIL crashed: ' + ((error && error.stack) || error));
+    process.exit(1);
+  },
+);

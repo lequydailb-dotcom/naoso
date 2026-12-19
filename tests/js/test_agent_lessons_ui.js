@@ -95,7 +95,7 @@ check(
   'ô chọn hạn mức mang giá trị đang lưu (data-prev) và đặt lại khi lưu lỗi',
   h.includes('class="lessons-budget-sel" data-prev="6"') &&
     hu.includes('data-prev="unlimited"') &&
-    /sel\.value = sel\.getAttribute\("data-prev"\)/.test(lsrc),
+    /sel\.value = sel\.getAttribute\(["']data-prev["']\)/.test(lsrc),
 );
 check(
   'thông báo chỉ sau khi máy chủ xác nhận (msg/err do người gọi truyền)',
@@ -141,7 +141,7 @@ check(
     vi['teams.limits.agent_daily_calls'].includes(vi['lessons.title']),
 );
 const keys = Array.from(
-  new Set((lsrc.match(/"lessons\.[a-z_.]+"/g) || []).map((s) => s.slice(1, -1))),
+  new Set((lsrc.match(/["']lessons\.[a-z_.]+["']/g) || []).map((s) => s.slice(1, -1))),
 );
 const miss = keys.filter((k) => !(k in vi) || !(k in en));
 check(
@@ -170,7 +170,9 @@ check(
   'bản gọn dùng chung ô chọn và đường lưu, vẽ lại đúng bản gọn sau khi lưu',
   cap.includes('class="lessons-part lessons-cap" data-compact="1" data-slug="viet"') &&
     cap.includes('lessons-budget-sel') &&
-    /data-compact"\) === "1"\) \{ box\.outerHTML = capHtml\(view, o\); return; \}/.test(lsrc),
+    /getAttribute\(["']data-compact["']\) === ["']1["'][\s\S]{0,60}box\.outerHTML = capHtml\(view, \w+\);\s*return;/.test(
+      lsrc,
+    ),
 );
 const comp = P.compactHtml(
   Object.assign({}, view, {

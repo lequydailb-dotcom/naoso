@@ -1,22 +1,20 @@
-"""Hòm thư: mọi kết quả chạy nền phải để lại một mẩu thư BỀN ở server.
+"""Inbox: every background result must leave a DURABLE message on the server.
 
-    python tests/python/test_hom_thu.py
+Run with: python tests/python/test_hom_thu.py
 
-Vì sao có file này ================== Trước đây kết quả việc nền tìm đường
-về người dùng bằng ba lối, lối nào cũng hụt:
+Why this file exists
+====================
+Background results used to find their way back to the user by three routes, each of which fell
+short:
 
-  - việc Kanban / loop: đẩy vào ĐÚNG khung chat web đã giao việc. Tin còn
-    sau F5, nhưng đang mở hội thoại KHÁC hoặc đã đóng tab thì không có gì
-    báo là kết quả đã về;
-  - nhắc hẹn: CHỈ đi Telegram, và chưa đấu bot thì `reminders.py` chặn không
-    cho tạo;
-  - chuông "Thông báo": kênh phát tin chung (changelog + tin cộng đồng),
-    không phải thư riêng.
+  - Kanban jobs / loops: pushed into the SAME web chat that queued the work. The message survived a
+    refresh, but with ANOTHER conversation open or the tab closed nothing said a result had arrived;
+  - reminders: went ONLY to Telegram, and with no bot connected `reminders.py` refused to create them;
+  - the "Thông báo" bell: a broadcast channel (changelog plus community news), not personal mail.
 
-Hòm thư đóng cả ba bằng một ý: kết quả nào cũng để lại một mẩu thư, BẤT KỂ
-gửi bằng kênh gì. Cái đáng khoá lại nhất là chỗ MÓC: nếu ai đó sau này thêm
-một nguồn việc nền mới mà không đi qua `_notify_owner`, nguồn đó lại rơi vào
-im lặng như nhắc hẹn ngày xưa.
+The inbox closes all three with one idea: every result leaves a message, WHATEVER channel delivered
+it. The part most worth pinning is the HOOK: if someone later adds a new source of background work
+that does not go through `_notify_owner`, that source falls silent the way reminders once did.
 """
 
 import asyncio
@@ -30,343 +28,350 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-homthu-'
 import inbox  # noqa: E402
 import main  # noqa: E402
 
-# Naota Core rings only urgent notices by default (that default is tested in
-# test_notify_commander.py). This file checks how important notices are
-# routed, so every group rings from "important" up, as before.
+# By default Naota Core only rings for urgent notices (that default is tested in test_notify_commander.py).
+# This file checks how important notices are routed, so every group rings from "important" up, as before.
 import notify_policy  # noqa: E402
 
-for _g in notify_policy.GROUPS:
-    notify_policy.set_mode(_g, 'important')
+for group in notify_policy.GROUPS:
+    notify_policy.set_mode(group, 'important')
 
 failures = []
 
 
-def expect(name, cond, extra=None):
-    print(
-        ('PASS: ' if cond else 'FAIL: ') + name + ('' if cond or extra is None else f'  [{extra}]')
-    )
-    if not cond:
-        failures.append(name)
+def check(label, passed, detail=None):
+    note = '' if passed or detail is None else f'  [{detail}]'
+    print(('PASS: ' if passed else 'FAIL: ') + label + note)
+    if not passed:
+        failures.append(label)
 
 
-# ─────────── 1. Kho thư: thêm, đọc, đếm ───────────
-it = inbox.add(
+def wait(coro):
+    return asyncio.get_event_loop().run_until_complete(coro)
+
+
+def title_of(text):
+    return inbox._title_from_text(text)
+
+
+def everything():
+    return inbox.danh_sach(10_000)
+
+
+# Part 1: the store. Add, read, count.
+first = inbox.add(
     'Báo cáo doanh thu\nHôm nay 12 đơn.',
     kind='report',
     session_id='sid-1',
     source='loop',
     label='bao-cao-sang',
 )
-expect('thêm thư trả về id', bool(it.get('id')))
-expect('tiêu đề lấy từ dòng đầu có chữ', it['title'] == 'Báo cáo doanh thu', it['title'])
-expect('thư mới luôn CHƯA đọc', it['read'] is False)
-expect('giữ địa chỉ hội thoại để còn quay về', it['session_id'] == 'sid-1')
-expect('đếm chưa đọc', inbox.so_chua_doc() == 1, inbox.so_chua_doc())
+check('adding a message returns an id', bool(first.get('id')))
+check(
+    'the title comes from the first line with words',
+    first['title'] == 'Báo cáo doanh thu',
+    first['title'],
+)
+check('a new message is always UNREAD', first['read'] is False)
+check('it keeps the conversation address to go back to', first['session_id'] == 'sid-1')
+check('unread messages are counted', inbox.so_chua_doc() == 1, inbox.so_chua_doc())
 
 inbox.add('# Xong việc rồi nhé', kind='answer', session_id='sid-2')
-expect('thư mới nhất đứng đầu', inbox.danh_sach()[0]['title'] == 'Xong việc rồi nhé')
-# Tiêu đề đi thẳng ra thông báo đẩy của hệ điều hành, nơi không ai dịch
-# markdown. Cắt kiểu cũ (chỉ lstrip) để lại cái đuôi "**" lơ lửng ngay giữa
-# màn hình khoá.
-expect(
-    'tiêu đề bỏ dấu nhấn markdown ở CẢ HAI ĐẦU',
-    inbox._title_from_text('**Nhắc bạn:** họp lúc 3h') == 'Nhắc bạn: họp lúc 3h',
-    inbox._title_from_text('**Nhắc bạn:** họp lúc 3h'),
+check('the newest message comes first', inbox.danh_sach()[0]['title'] == 'Xong việc rồi nhé')
+# Titles go straight into the operating system's push notification, where nobody renders markdown.
+# The old trim (lstrip only) left a dangling "**" in the middle of the lock screen.
+reminder_title = '**Nhắc bạn:** họp lúc 3h'
+check(
+    'markdown emphasis is removed from BOTH ENDS of a title',
+    title_of(reminder_title) == 'Nhắc bạn: họp lúc 3h',
+    title_of(reminder_title),
 )
-expect(
-    'CANARY: dấu câu trong tiêu đề giữ nguyên',
-    inbox._title_from_text('- **Kết quả:** 12 đơn (tăng 3)') == 'Kết quả: 12 đơn (tăng 3)',
-    inbox._title_from_text('- **Kết quả:** 12 đơn (tăng 3)'),
+bullet_title = '- **Kết quả:** 12 đơn (tăng 3)'
+check(
+    'CANARY: punctuation in the title is kept',
+    title_of(bullet_title) == 'Kết quả: 12 đơn (tăng 3)',
+    title_of(bullet_title),
 )
-expect(
-    'CANARY: tiêu đề không có markdown thì y nguyên',
-    inbox._title_from_text("✅ Loop 'sang' vừa chạy (cron).") == "✅ Loop 'sang' vừa chạy (cron).",
-)
-# a reminder starting "Anh ơi, 20:00 tối nay là [Naota K8 Buổi
-# 2](https://www.google.com/ calendar/event?eid=...)" put the whole raw link
-# in the bell card's title, and the unbroken URL ran past the card's edge. A
-# markdown link keeps only its words, in a title made from the text and in
-# one passed in.
-_cal = 'Anh ơi, 20:00 tối nay là [Naota K8 Buổi 2](https://www.google.com/calendar/event?eid=a2E4dTM4Zm5zbDRk) nhé'
-expect(
+plain_title = "✅ Loop 'sang' vừa chạy (cron)."
+check('CANARY: a title without markdown is unchanged', title_of(plain_title) == plain_title)
+# A reminder starting "Anh ơi, 20:00 tối nay là [Naota K8 Buổi 2](https://www.google.com/calendar/event?eid=...)"
+# put the whole raw link into the bell card's title, and the unbroken URL ran past the card's edge. A
+# markdown link keeps only its words, in a title made from the text and in one passed in.
+calendar_text = 'Anh ơi, 20:00 tối nay là [Naota K8 Buổi 2](https://www.google.com/calendar/event?eid=a2E4dTM4Zm5zbDRk) nhé'
+check(
     'a markdown link in the title keeps only its words',
-    inbox._title_from_text(_cal) == 'Anh ơi, 20:00 tối nay là Naota K8 Buổi 2 nhé',
-    inbox._title_from_text(_cal),
+    title_of(calendar_text) == 'Anh ơi, 20:00 tối nay là Naota K8 Buổi 2 nhé',
+    title_of(calendar_text),
 )
-_given = inbox.add(
-    'x', title='Xem [lịch](https://calendar.google.com/x?eid=abc) tối nay', read=True
-)
-expect(
+given = inbox.add('x', title='Xem [lịch](https://calendar.google.com/x?eid=abc) tối nay', read=True)
+check(
     'a markdown link in a title passed in keeps only its words',
-    _given['title'] == 'Xem lịch tối nay',
-    _given['title'],
+    given['title'] == 'Xem lịch tối nay',
+    given['title'],
 )
-expect(
+check(
     'an image link keeps its alt text',
-    inbox._title_from_text('![Ảnh bìa](https://x.io/a.png) xong') == 'Ảnh bìa xong',
+    title_of('![Ảnh bìa](https://x.io/a.png) xong') == 'Ảnh bìa xong',
 )
-expect(
+not_a_link = 'Đơn [mới] (3 cái)'
+check(
     'CANARY: brackets that are not a link stay',
-    inbox._title_from_text('Đơn [mới] (3 cái)') == 'Đơn [mới] (3 cái)',
-    inbox._title_from_text('Đơn [mới] (3 cái)'),
+    title_of(not_a_link) == not_a_link,
+    title_of(not_a_link),
 )
-expect('tiêu đề bỏ dấu markdown mở đầu', inbox.danh_sach()[0]['title'][0] != '#')
-expect('đếm chưa đọc = 2', inbox.so_chua_doc() == 2)
+check(
+    'a leading markdown marker is removed from the title', inbox.danh_sach()[0]['title'][0] != '#'
+)
+check('two unread messages are counted', inbox.so_chua_doc() == 2)
 
-expect('đọc một mẩu', inbox.danh_dau_doc(it['id']) and inbox.so_chua_doc() == 1)
-expect('đọc mẩu không có thật trả False', inbox.danh_dau_doc('khong-co') is False)
+check(
+    'one message can be marked read', inbox.danh_dau_doc(first['id']) and inbox.so_chua_doc() == 1
+)
+check(
+    'marking a message that does not exist returns False', inbox.danh_dau_doc('khong-co') is False
+)
 
-# Đây là luật chống ĐẾM HAI LẦN: đã đọc nội dung trong khung chat rồi thì
-# chuông phải tắt.
+# The rule against COUNTING TWICE: once the content was read in the chat box, the bell must go quiet.
 inbox.add('Thêm một tin nữa của cùng hội thoại', session_id='sid-2')
-expect(
-    'mở hội thoại nào thì thư của hội thoại đó coi như đã đọc',
+check(
+    "opening a conversation marks that conversation's messages read",
     inbox.doc_theo_phien('sid-2') == 2 and inbox.so_chua_doc() == 0,
 )
-expect('đọc theo phiên rỗng thì không đụng gì', inbox.doc_theo_phien('') == 0)
+check('marking an empty session touches nothing', inbox.doc_theo_phien('') == 0)
 
 inbox.add('còn nợ một tin')
-expect('đọc tất cả', inbox.doc_het() == 1 and inbox.so_chua_doc() == 0)
+check('everything can be marked read', inbox.doc_het() == 1 and inbox.so_chua_doc() == 0)
 # The bell's "Mark these read" for one kind sends the ids it shows.
-_a = inbox.add('Kind A', kind='report')['id']
-_b = inbox.add('Kind B', kind='report')['id']
-expect(
-    'đọc một nhóm thư theo id, thư khác giữ chưa đọc',
-    inbox.mark_read_many([_a, '', 'khong-co']) == 1
+kind_a = inbox.add('Kind A', kind='report')['id']
+kind_b = inbox.add('Kind B', kind='report')['id']
+check(
+    'a group of messages is marked read by id, the others stay unread',
+    inbox.mark_read_many([kind_a, '', 'khong-co']) == 1
     and inbox.so_chua_doc() == 1
-    and not inbox.lay(_b).get('read'),
+    and not inbox.lay(kind_b).get('read'),
 )
-expect(
-    'route /inbox/read nhận danh sách ids',
+check(
+    'the /inbox/read route takes a list of ids',
     'inbox.mark_read_many(body["ids"])' in (SERVER / 'main.py').read_text(encoding='utf-8'),
 )
 inbox.doc_het()
 
-# ─────────── 2. Trần số thư: cắt thư ĐÃ ĐỌC trước ─────────── Thư chưa đọc
-# là thứ người dùng còn nợ; cắt nó đi là cắt đúng cái đáng giữ nhất.
-earlier = len(inbox.danh_sach(10_000))
-for i in range(inbox.MAX_ITEMS + 20):
-    inbox.add(f'thư số {i}')
-tat_ca = inbox.danh_sach(10_000)
-expect('không vượt trần MAX_ITEMS', len(tat_ca) <= inbox.MAX_ITEMS, len(tat_ca))
-expect(
-    'CANARY: cắt bớt nhưng KHÔNG xoá thư chưa đọc',
-    sum(1 for x in tat_ca if not x.get('read')) >= inbox.MAX_ITEMS - earlier - 1,
+# Part 2: the message cap trims READ messages first.
+# Unread messages are what the user still owes; trimming them cuts exactly what is worth keeping.
+before = len(everything())
+for number in range(inbox.MAX_ITEMS + 20):
+    inbox.add(f'thư số {number}')
+stored = everything()
+check('the store never exceeds MAX_ITEMS', len(stored) <= inbox.MAX_ITEMS, len(stored))
+check(
+    'CANARY: trimming does NOT delete unread messages',
+    sum(1 for message in stored if not message.get('read')) >= inbox.MAX_ITEMS - before - 1,
 )
 
-# ─────────── 3. Móc vào _notify_owner - cửa DUY NHẤT của mọi việc nền
-# ─────────── Dọn hòm trước khi đo: mục 2 vừa đẩy nó chạm trần, nên "thêm
-# một mẩu" sẽ không làm SỐ LƯỢNG đổi (thêm một, cắt một) và phép đếm mất ý
-# nghĩa.
+# Part 3: the hook in _notify_owner, the ONLY door for all background work.
+# Empty the store before measuring: part 2 just pushed it to the cap, so "add one" would not change
+# the COUNT (one added, one trimmed) and the comparison would mean nothing.
 inbox.STORE.unlink(missing_ok=True)
-count0 = len(inbox.danh_sach(10_000))
-gui = []
-# a `web:` target is that chat only while the chat exists (a deleted one
-# goes to the brain's Naota Core, or stays in the bell when the brain is
-# unknown, test_naota_core_routing.py). These two chats exist.
-for _session_id in ('phien-abc', 'phien-xyz'):
-    main.get_store().create_session(session_id=_session_id)
+count_before = len(everything())
+delivered = []
+# A `web:` target means that chat only while it exists (a deleted one goes to the brain's Naota Core,
+# or stays in the bell when the brain is unknown, test_naota_core_routing.py). These two chats exist.
+for session_id in ('phien-abc', 'phien-xyz'):
+    main.get_store().create_session(session_id=session_id)
 
 
-async def _gia_kenh(owner_chat, text, **_kw):
-    gui.append((owner_chat, text))
+async def fake_channel(owner_chat, text, **_kwargs):
+    delivered.append((owner_chat, text))
     return True, ''
 
 
-actual_channel = main._gui_qua_kenh
-main._gui_qua_kenh = _gia_kenh
+real_channel = main._gui_qua_kenh
+main._gui_qua_kenh = fake_channel
 try:
-    ok, failure = asyncio.get_event_loop().run_until_complete(
+    ok, error = wait(
         main._notify_owner('web:phien-abc', 'Việc xong rồi\nchi tiết ở đây', kind='answer')
     )
 finally:
-    main._gui_qua_kenh = actual_channel
+    main._gui_qua_kenh = real_channel
 
-expect('_notify_owner vẫn gửi qua kênh như cũ', len(gui) == 1 and gui[0][0] == 'web:phien-abc')
-expect('_notify_owner trả ok', ok is True and failure == '')
-fresh = inbox.danh_sach(10_000)
-# 2026-11-19 (owner): "answers of chats, partners and teams need no
-# notification, a red dot on the menu is enough". A result that lands in a
-# chat with its own unread dot is not filed in the bell; one that needs the
-# owner still is.
-expect(
-    'CANARY: kết quả đã nằm trong khung chat có chấm đỏ riêng thì không vào chuông',
-    len(fresh) == count0,
-    f'{count0} -> {len(fresh)}',
+check(
+    '_notify_owner still sends through the channel as before',
+    len(delivered) == 1 and delivered[0][0] == 'web:phien-abc',
 )
-gui.clear()
-main._gui_qua_kenh = _gia_kenh
+check('_notify_owner returns ok', ok is True and error == '')
+stored = everything()
+# 2026-11-19 (owner): "answers of chats, partners and teams need no notification, a red dot on the menu is enough".
+# A result that lands in a chat with its own unread dot is not filed in the bell; one that needs the owner still is.
+check(
+    'CANARY: a result already in a chat box with its own red dot does not go to the bell',
+    len(stored) == count_before,
+    f'{count_before} -> {len(stored)}',
+)
+delivered.clear()
+main._gui_qua_kenh = fake_channel
 try:
-    asyncio.get_event_loop().run_until_complete(
+    wait(
         main._notify_owner(
             'web:phien-abc', 'Cần anh duyệt\nchi tiết ở đây', kind='answer', level='urgent'
         )
     )
 finally:
-    main._gui_qua_kenh = actual_channel
-fresh = inbox.danh_sach(10_000)
-expect(
-    'CANARY: tin cần chủ ra tay vẫn để lại MỘT mẩu thư',
-    len(fresh) == count0 + 1,
-    f'{count0} -> {len(fresh)}',
+    main._gui_qua_kenh = real_channel
+stored = everything()
+check(
+    'CANARY: a notice the owner must act on still leaves ONE message',
+    len(stored) == count_before + 1,
+    f'{count_before} -> {len(stored)}',
 )
-expect(
-    'thư bóc đúng mã phiên từ tiền tố web:',
-    fresh[0]['session_id'] == 'phien-abc',
-    fresh[0]['session_id'],
+check(
+    'the message takes the session id from the web: prefix',
+    stored[0]['session_id'] == 'phien-abc',
+    stored[0]['session_id'],
 )
 
 
-# Kênh hỏng (chưa đấu Telegram) mà thư vẫn vào hòm thì lượt báo vẫn tính là
-# TỚI ĐƯỢC người dùng. Thiếu luật này thì nhắc hẹn trên máy chưa đấu bot bị
-# ghi "failed" trong khi nội dung đang nằm sẵn trong hòm - đúng cảnh khó
-# hiểu mà bản này sinh ra để bỏ.
-async def _kenh_hong(owner_chat, text, **_kw):
+# A broken channel (no Telegram connected) with the message still filed in the inbox counts as having
+# REACHED the user. Without this rule a reminder on a machine without a bot is logged "failed" while
+# its content sits right there in the inbox, the confusing scene this version set out to remove.
+async def broken_channel(owner_chat, text, **_kwargs):
     return False, 'Bot Telegram chưa bật hoặc chưa có chat_id'
 
 
-main._gui_qua_kenh = _kenh_hong
+main._gui_qua_kenh = broken_channel
 try:
-    ok2, err2 = asyncio.get_event_loop().run_until_complete(
+    ok, error = wait(
         main._notify_owner('', 'Nhắc bạn: họp lúc 3h', kind='report', source='reminder')
     )
 finally:
-    main._gui_qua_kenh = actual_channel
-expect('CANARY: kênh hỏng nhưng vào được hòm thì vẫn tính là đã báo', ok2 is True, (ok2, err2))
-expect('thư của nhắc hẹn vào đúng nhóm báo cáo', inbox.danh_sach()[0]['kind'] == 'report')
+    main._gui_qua_kenh = real_channel
+check(
+    'CANARY: a broken channel still counts as notified when the inbox took it',
+    ok is True,
+    (ok, error),
+)
+check("the reminder's message goes into the report group", inbox.danh_sach()[0]['kind'] == 'report')
 
-# ─────────── 4. Chấm đỏ phải nhảy NGAY, không đợi tải lại trang ───────────
-su_kien = []
+# Part 4: the red dot must update AT ONCE, without reloading the page.
+published = []
 
 
-async def _bat_publish(ev):
-    su_kien.append(ev)
+async def capture_publish(event):
+    published.append(event)
 
 
-actual_publish = main._CHAT_RUNTIME.publish
-main._CHAT_RUNTIME.publish = _bat_publish
-main._gui_qua_kenh = _gia_kenh
+real_publish = main._CHAT_RUNTIME.publish
+main._CHAT_RUNTIME.publish = capture_publish
+main._gui_qua_kenh = fake_channel
 try:
-    asyncio.get_event_loop().run_until_complete(
-        main._notify_owner('web:phien-xyz', 'Xong rồi nhé', level='urgent')
-    )
-    # 2026-11-19: a plain answer is not filed in the bell, but the rail dot
-    # still hears about it at once.
-    asyncio.get_event_loop().run_until_complete(
-        main._notify_owner('web:phien-xyz', 'Câu trả lời thường')
-    )
+    wait(main._notify_owner('web:phien-xyz', 'Xong rồi nhé', level='urgent'))
+    # 2026-11-19: a plain answer is not filed in the bell, but the rail dot still hears of it at once.
+    wait(main._notify_owner('web:phien-xyz', 'Câu trả lời thường'))
 finally:
-    main._CHAT_RUNTIME.publish = actual_publish
-    main._gui_qua_kenh = actual_channel
+    main._CHAT_RUNTIME.publish = real_publish
+    main._gui_qua_kenh = real_channel
 
-inbox_ev = [error for error in su_kien if error.get('type') == 'inbox']
-expect(
-    'CANARY: có thư mới thì bắn sự kiện WebSocket cho chuông cập nhật ngay',
-    len(inbox_ev) == 1,
-    [error.get('type') for error in su_kien],
+inbox_events = [event for event in published if event.get('type') == 'inbox']
+check(
+    'CANARY: a new message fires a WebSocket event so the bell updates at once',
+    len(inbox_events) == 1,
+    [event.get('type') for event in published],
 )
-expect(
-    'sự kiện mang mã phiên để khung chat đang mở tự đánh dấu đã đọc',
-    inbox_ev and inbox_ev[0].get('session_id') == 'phien-xyz',
+check(
+    'the event carries the session id so an open chat box marks itself read',
+    inbox_events and inbox_events[0].get('session_id') == 'phien-xyz',
 )
-expect(
-    'câu trả lời thường bắn chat_unread cho chấm đỏ trên menu',
+check(
+    'a plain answer fires chat_unread for the red dot on the menu',
     any(
-        error.get('type') == 'chat_unread' and error.get('session_id') == 'phien-xyz'
-        for error in su_kien
+        event.get('type') == 'chat_unread' and event.get('session_id') == 'phien-xyz'
+        for event in published
     ),
-    [error.get('type') for error in su_kien],
+    [event.get('type') for event in published],
 )
 
-
-# ─────────── 4b. Mẩu thư mang theo KÊNH để bấm vào là về đúng trang
-# ─────────── Hội thoại của một trợ lý / quy trình phải mở ở trang Cộng sự.
-# Thiếu trường `channel` thì dashboard đổ nó vào khung chat của bộ não
-# chính, và tin gõ tiếp bay vào phiên của trợ lý mà người dùng không hay -
-# đúng lỗi cũ đã chữa cho đường rời trang.
-_kenh_cua_phien = {'phien-cs': 'workflow:gui-zalo', 'phien-thuong': 'web'}
+# Part 4b: a message carries its CHANNEL so a click leads back to the right page.
+# A conversation of an assistant or a workflow must open on the Cộng sự page. Without a `channel`
+# field the dashboard drops it into the main brain's chat box, and the next message the user types
+# flies into the assistant's session without them noticing, the old bug fixed for the page-leave path.
+CHANNEL_OF_SESSION = {'phien-cs': 'workflow:gui-zalo', 'phien-thuong': 'web'}
 
 
-class _GiaStore:
-    def get_session(self, sid):
-        key = _kenh_cua_phien.get(sid)
-        return {'channel': key} if key else None
+class FakeSessionStore:
+    def get_session(self, session_id):
+        channel = CHANNEL_OF_SESSION.get(session_id)
+        return {'channel': channel} if channel else None
 
 
-_actual_store = main.get_store
-main.get_store = lambda: _GiaStore()
-main._gui_qua_kenh = _gia_kenh
+real_get_store = main.get_store
+main.get_store = lambda: FakeSessionStore()
+main._gui_qua_kenh = fake_channel
 try:
-    asyncio.get_event_loop().run_until_complete(
-        main._notify_owner('web:phien-cs', 'Quy trình chạy xong', kind='answer', level='urgent')
-    )
-    asyncio.get_event_loop().run_until_complete(
+    wait(main._notify_owner('web:phien-cs', 'Quy trình chạy xong', kind='answer', level='urgent'))
+    wait(
         main._notify_owner(
             'web:phien-thuong', 'Việc thường chạy xong', kind='answer', level='urgent'
         )
     )
-    asyncio.get_event_loop().run_until_complete(
-        main._notify_owner('12345678', 'Tin đi Telegram', kind='report')
-    )
+    wait(main._notify_owner('12345678', 'Tin đi Telegram', kind='report'))
 finally:
-    main.get_store = _actual_store
-    main._gui_qua_kenh = actual_channel
+    main.get_store = real_get_store
+    main._gui_qua_kenh = real_channel
 
-_thu = {x['title']: x for x in inbox.danh_sach(50)}
-expect(
-    'thư của hội thoại cộng sự mang đúng kênh',
-    _thu['Quy trình chạy xong']['channel'] == 'workflow:gui-zalo',
-    _thu['Quy trình chạy xong'].get('channel'),
+by_title = {message['title']: message for message in inbox.danh_sach(50)}
+workflow_message = by_title['Quy trình chạy xong']
+check(
+    "a partner conversation's message carries the right channel",
+    workflow_message['channel'] == 'workflow:gui-zalo',
+    workflow_message.get('channel'),
 )
-expect('thư của hội thoại thường mang kênh web', _thu['Việc thường chạy xong']['channel'] == 'web')
-expect(
-    'CANARY: owner là Telegram (không có phiên web) thì kênh để trống, không đoán bừa',
-    _thu['Tin đi Telegram']['channel'] == '' and _thu['Tin đi Telegram']['session_id'] == '',
+check(
+    "a plain conversation's message carries the web channel",
+    by_title['Việc thường chạy xong']['channel'] == 'web',
 )
-
-
-# ─────────── 4c. Loop chạy TRÓT LỌT thì không rung chuông ─────────── Một
-# loop 15 phút một vòng mà vòng nào cũng đẩy thông báo lên điện thoại thì
-# người dùng tắt hẳn thông báo - lúc đó cái đáng báo (loop hỏng, loop tự tạm
-# dừng) cũng mất theo. Đây đúng luật việc Kanban đã theo.
-_si = (ROOT / 'server' / 'self_improve.py').read_text(encoding='utf-8')
-_index = _si.index('def _send_round_report(')
-_start = _si[_index : _index + 3600]  # the whole report method, brain/dedup keywords included
-expect('loop báo kèm cờ quiet', 'quiet=not (failed or paused_now)' in _start)
-expect(
-    'CANARY: vòng HỎNG và vòng tự tạm dừng vẫn kêu',
-    'failed or paused_now' in _start and 'quiet=True' not in _start,
+telegram_message = by_title['Tin đi Telegram']
+check(
+    'CANARY: a Telegram owner (no web session) leaves the channel empty, no guessing',
+    telegram_message['channel'] == '' and telegram_message['session_id'] == '',
 )
 
-# Cảnh báo ngân sách là Naota TỰ nói, không phải trả lời ai - inbox.py đặt
-# sẵn nhãn "system" cho đúng ca này, và nhãn đó là thứ người dùng đọc trên
-# thẻ thư để biết tin từ đâu ra.
-_mp = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-expect(
-    'cảnh báo ngân sách vào hòm với nhãn hệ thống',
-    '"", _budget_message(state, spent, cap, braking), kind="system", source="cost",' in _mp,
+# Part 4c: a loop that runs CLEANLY does not ring the bell.
+# A loop that runs every 15 minutes and pushes a phone notification each round makes the user turn
+# notifications off altogether, and then what is worth reporting (a broken loop, a loop pausing itself)
+# is lost as well. This is the rule Kanban jobs already follow.
+self_improve = (ROOT / 'server' / 'self_improve.py').read_text(encoding='utf-8')
+start = self_improve.index('def _send_round_report(')
+report_block = self_improve[start : start + 3600]  # the whole report method, brain/dedup keywords included
+check('a loop reports with a quiet flag', 'quiet=not (failed or paused_now)' in report_block)
+check(
+    'CANARY: FAILED rounds and self-paused rounds still ring',
+    'failed or paused_now' in report_block and 'quiet=True' not in report_block,
+)
+
+# A budget warning is Naota speaking for ITSELF, not answering anyone; inbox.py has a "system" label
+# for exactly this case, and that label is what the user reads on the card to know where it came from.
+main_source = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+check(
+    'budget warnings go to the inbox with the system label',
+    '"", _budget_message(state, spent, cap, braking), kind="system", source="cost",' in main_source,
 )  # includes its group for Naota Core
 
-_tk = (ROOT / 'server' / 'tasks.py').read_text(encoding='utf-8')
-# A done job that leaves steps for the owner ("Left for you", `handoff`)
-# rings like a review.
-expect(
-    'CANARY: việc Kanban vẫn giữ luật cũ (xong thì lặng, chặn/chờ duyệt thì kêu, còn bước để lại cho chủ thì kêu)',
-    "quiet=status == 'done' and not owner_steps," in _tk
-    and 'owner_steps = clean_lines(meta.get(HANDOFF))' in _tk
-    and "meta = task.get('metadata') or {}" in _tk,
+tasks_source = (ROOT / 'server' / 'tasks.py').read_text(encoding='utf-8')
+# A finished job that leaves steps for the owner ("Left for you", `handoff`) rings like a review.
+check(
+    'CANARY: Kanban jobs keep the old rule (done is quiet, blocked or awaiting review rings, steps left for the owner ring)',
+    "quiet=status == 'done' and not owner_steps," in tasks_source
+    and 'owner_steps = clean_lines(meta.get(HANDOFF))' in tasks_source
+    and "meta = task.get('metadata') or {}" in tasks_source,
 )
 
-
-# ─────────── 5. Nhắc hẹn phải đi qua cùng một cửa ───────────
-expect(
-    'CANARY: reminders dùng _bao_nhac_hen (qua _notify_owner), không gọi thẳng Telegram nữa',
+# Part 5: reminders must go through the same door.
+check(
+    'CANARY: reminders use _bao_nhac_hen (via _notify_owner), never Telegram directly',
     main.reminders_feature.deps.send_telegram is main._bao_nhac_hen,
 )
-ready, _ = main._notify_ready()
-expect('hòm thư luôn có nên không còn chặn tạo nhắc hẹn', ready is True)
+ready, _reason = main._notify_ready()
+check('the inbox always exists, so creating reminders is no longer blocked', ready is True)
 
 if failures:
-    print(f"\nFAIL - test_hom_thu: {len(failures)} lỗi: {', '.join(failures)}")
+    print(f'\nFAIL - test_hom_thu: {len(failures)} lỗi: {", ".join(failures)}')
     raise SystemExit(1)
 print('\nOK - test_hom_thu: tất cả pass')

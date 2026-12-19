@@ -1,57 +1,72 @@
-/* Hồi quy: Enter khi bộ gõ tiếng Việt/IME còn composition không được gửi tin. */
+/* Regression guard: pressing Enter while a Vietnamese input method (or any IME) is still
+   composing a word must not send the message. */
 const fs = require('fs');
 const path = require('path');
 
-const root = path.join(__dirname, '..', '..');
-const app = fs.readFileSync(path.join(root, 'dashboard', 'app.js'), 'utf8');
-const html = fs.readFileSync(path.join(root, 'dashboard', 'index.html'), 'utf8');
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const readDashboard = (fileName) => fs.readFileSync(path.join(dashboardDir, fileName), 'utf8');
+const appJs = readDashboard('app.js');
+const indexHtml = readDashboard('index.html');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failedChecks = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedChecks.push(label);
 }
 
-// The rules live in chat-acts.js (shared with the Team chat): checked by behaviour.
-const Acts = require(path.join(root, 'dashboard', 'chat-acts.js'));
-const mouse = { matchMedia: () => ({ matches: false }) };
-const enter = { key: 'Enter', shiftKey: false, keyCode: 13 };
-const seen = {};
-const fakeInput = {
-  addEventListener: (n, fn) => {
-    seen[n] = fn;
+// The Enter rules sit in chat-acts.js, shared with the Team chat, so they are exercised
+// by calling them rather than by reading their text.
+const chatActs = require(path.join(dashboardDir, 'chat-acts.js'));
+const desktopPointer = { matchMedia: () => ({ matches: false }) };
+const plainEnter = { key: 'Enter', shiftKey: false, keyCode: 13 };
+const enterWith = (overrides) => Object.assign({}, plainEnter, overrides);
+
+const listeners = {};
+const stubInput = {
+  addEventListener: (eventName, handler) => {
+    listeners[eventName] = handler;
   },
 };
-const composing = Acts.trackComposition(fakeInput);
+const isComposing = chatActs.trackComposition(stubInput);
 check(
-  'tracks compositionstart and compositionend',
-  typeof seen.compositionstart === 'function' && typeof seen.compositionend === 'function',
+  'listens to compositionstart and compositionend',
+  typeof listeners.compositionstart === 'function' &&
+    typeof listeners.compositionend === 'function',
 );
-seen.compositionstart();
-check(
-  'keydown blocked by our own composition flag',
-  composing() === true && Acts.enterSends(enter, composing(), mouse) === false,
-);
-seen.compositionend();
-check('flag clears on compositionend', composing() === false);
-check(
-  'keydown blocked by the standard isComposing',
-  Acts.enterSends(Object.assign({}, enter, { isComposing: true }), false, mouse) === false,
-);
-check(
-  'keydown blocked by the IME keyCode 229 fallback',
-  Acts.enterSends(Object.assign({}, enter, { keyCode: 229 }), false, mouse) === false,
-);
-check('plain Enter still sends', Acts.enterSends(enter, false, mouse) === true);
-check(
-  'main chat wires the composition tracker on its input',
-  /const imeState = window\.NaotaActs\.trackComposition\(chatInput\);/.test(app),
-);
-const appVersion = Number((html.match(/app\.js\?v=(\d+)/) || [])[1] || 0);
-check('app.js đã bump cache', appVersion >= 80);
 
-if (fails.length) {
-  console.log('\nFAIL - test_chat_ime_enter: ' + fails.length + ' lỗi: ' + fails.join(', '));
+listeners.compositionstart();
+check(
+  'Enter is held back by our own composition flag',
+  isComposing() === true &&
+    chatActs.enterSends(plainEnter, isComposing(), desktopPointer) === false,
+);
+listeners.compositionend();
+check('flag resets on compositionend', isComposing() === false);
+
+check(
+  'Enter is held back by the standard isComposing field',
+  chatActs.enterSends(enterWith({ isComposing: true }), false, desktopPointer) === false,
+);
+check(
+  'Enter is held back by the IME keyCode 229 fallback',
+  chatActs.enterSends(enterWith({ keyCode: 229 }), false, desktopPointer) === false,
+);
+check(
+  'an ordinary Enter still sends',
+  chatActs.enterSends(plainEnter, false, desktopPointer) === true,
+);
+
+check(
+  'main chat attaches the composition tracker to its input',
+  /const imeState = window\.NaotaActs\.trackComposition\(chatInput\);/.test(appJs),
+);
+const appCacheVersion = Number((indexHtml.match(/app\.js\?v=(\d+)/) || [])[1] || 0);
+check('app.js cache version was bumped', appCacheVersion >= 80);
+
+if (failedChecks.length) {
+  console.log(
+    '\nFAIL - test_chat_ime_enter: ' + failedChecks.length + ' failed: ' + failedChecks.join(', '),
+  );
   process.exit(1);
 }
-console.log('\nOK - test_chat_ime_enter: tất cả pass');
+console.log('\nOK - test_chat_ime_enter: every check passed');

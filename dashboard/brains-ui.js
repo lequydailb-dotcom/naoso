@@ -1,280 +1,320 @@
-// ============================================================
-// brains-ui.js - Nhiều second brain trong 1 thư mục (BRAINS_DIR), nạp TỪ SERVER.
-// Bổ sung cho app.js, KHÔNG sửa app.js (file UTF-16 dễ hỏng). Chỉ thao tác DOM:
-//   - Đổ dropdown #graphSource từ GET /brains (thay vì localStorage).
-//   - window.NaotaBrains.create / rename / remove / forget / adopt: what the brain picker panel (brain-picker.js)
-//     calls from each brain's row (POST /brains/new, /brains/label, /brains/delete; delete needs the folder name typed).
-// Vẫn giữ "chọn folder ngoài bất kỳ" (option data-custom do app.js thêm).
-// ============================================================
-(function () {
-  const sel = document.getElementById("graphSource");
-  if (!sel) return;
+// brains-ui.js: several second brains in one folder (BRAINS_DIR), listed BY THE SERVER.
+//
+// It adds to app.js without editing it (that file is UTF-16 and breaks easily), and only works
+// on the DOM:
+//   - fills the #graphSource dropdown from GET /brains (instead of localStorage);
+//   - window.NaotaBrains.create / rename / remove / forget / adopt / setDefault: what the brain
+//     picker panel (brain-picker.js) calls from each brain's row (POST /brains/new,
+//     /brains/label, /brains/delete, /brains/default; deleting needs the folder name typed).
+// Picking any outside folder still works (the data-custom options app.js adds).
+(() => {
+	const sel = document.getElementById('graphSource');
+	if (!sel) return;
 
-  function label(b) {
-    // notes_capped = server dừng đếm ở trần, con số là SÀN chứ không phải tổng thật.
-    // Thêm dấu + để không nói dối; brain thường không bao giờ chạm trần này.
-    const n = b.notes ? " · " + b.notes + (b.notes_capped ? "+" : "") : "";
-    // Không gắn icon: <option> chỉ nhận chữ. Thư mục ngoài được app.js xếp vào
-    // <optgroup> riêng nên vẫn phân biệt được mà không cần ký hiệu nào.
-    // tên hiển thị (label) tách khỏi thư mục; server luôn trả label, bản cũ chưa có thì dùng tên thư mục.
-    return (b.label || b.name) + n;
-  }
+	const CHOICE_KEY = 'naota.graphSource';
+	const OUTSIDE_KEY = 'naota.brains';
+	const DEFAULT = 'brain';
+	const UNKNOWN = { exists: null, is_dir: null };
 
-  // Chuẩn hoá path để so trùng: bỏ dấu phân cách cuối, \ -> /, thường hoá (Windows không phân biệt hoa/thường).
-  function normPath(p) {
-    return (p || "").replace(/[\\/]+$/, "").replace(/\\/g, "/").toLowerCase();
-  }
+	// The dropdown text of a brain. With notes_capped the server stopped counting at its ceiling,
+	// so the number is a floor rather than the real total; a "+" keeps it honest (an ordinary brain
+	// never reaches that ceiling). No icon: an <option> takes text only, and app.js already puts
+	// outside folders in an <optgroup> of their own. The shown name (label) is separate from the
+	// folder; the server always sends a label, and an older server falls back to the folder name.
+	const capMark = (brain) => (brain.notes_capped ? '+' : '');
+	const optionText = (brain) => {
+		const shown = brain.label || brain.name;
+		return brain.notes ? `${shown} · ${brain.notes}${capMark(brain)}` : shown;
+	};
 
-  // Hỏi server 1 path còn là thư mục không. FAIL-SAFE: mọi trường hợp không CHẮC CHẮN (lỗi
-  // mạng, endpoint thiếu/404 vì server chưa restart, JSON méo) → {is_dir:null} = CHƯA xác định
-  // → GIỮ entry. Chỉ dọn khi server trả rõ is_dir=false. Tránh xoá nhầm folder ngoài hợp lệ.
-  async function pathExists(p) {
-    try {
-      const resp = await fetch("/path/exists?path=" + encodeURIComponent(p));
-      if (!resp.ok) return { exists: null, is_dir: null };
-      const j = await resp.json();
-      if (!j || typeof j.is_dir === "undefined") return { exists: null, is_dir: null };
-      return j;
-    } catch (e) {
-      return { exists: null, is_dir: null };
-    }
-  }
+	// A path made comparable: no trailing separator, forward slashes, lower case (Windows ignores
+	// case).
+	const comparable = (p) =>
+		(p || '')
+			.replace(/[\\/]+$/, '')
+			.replace(/\\/g, '/')
+			.toLowerCase();
 
-  // Dọn danh sách thư mục ngoài (localStorage) đã hỏng: bỏ entry TRÙNG path với 1 não thật,
-  // và entry mà path KHÔNG còn là thư mục (đã xoá khỏi ổ đĩa). Giữ folder ngoài hợp lệ + entry
-  // chưa xác định được (tránh xoá nhầm khi server chớp lỗi). Nguồn sự thật là localStorage nên
-  // dọn cả nó → lần app.js render sau vẫn đúng, không "sống lại" qua update.
-  // Returns true when it moved the selection off a removed folder (it then fired `change` itself).
-  async function pruneCustomBrains(realBrains) {
-    let moved = false;
-    let list;
-    try { list = JSON.parse(localStorage.getItem("naota.brains") || "[]"); }
-    catch (e) { list = []; }
-    if (!Array.isArray(list)) list = [];
-    const realPaths = new Set((realBrains || []).map((b) => normPath(b.path)));
-    const kept = [];
-    for (const b of list) {
-      if (!b || !b.path) continue;
-      if (realPaths.has(normPath(b.path))) continue;   // đã là não thật -> bỏ thư mục ngoài trùng
-      const chk = await pathExists(b.path);
-      if (chk && chk.is_dir === true) { kept.push(b); continue; }   // còn thư mục → giữ
-      if (chk && chk.exists === null) { kept.push(b); continue; }   // chưa xác định → giữ
-      // còn lại: đã bị xoá / không phải thư mục → loại
-    }
-    if (kept.length !== list.length) {
-      localStorage.setItem("naota.brains", JSON.stringify(kept));
-    }
-    // Gỡ các option thư mục ngoài (do app.js đã render) không còn trong danh sách giữ lại.
-    const keepVals = new Set(kept.map((b) => "path:" + b.path));
-    [...sel.querySelectorAll("option[data-custom]")].forEach((o) => {
-      if (keepVals.has(o.value)) return;
-      if (sel.value === o.value) {           // đang chọn đúng cái bị gỡ → về brain mặc định
-        sel.value = "brain";
-        localStorage.setItem("naota.graphSource", "brain");
-        sel.dispatchEvent(new Event("change"));
-        moved = true;
-      }
-      o.remove();
-    });
-    // Gỡ hết option trong nhóm thì gỡ luôn nhóm, kẻo menu còn trơ lại cái nhãn
-    // "Thư mục ngoài" không có gì bên dưới.
-    [...sel.querySelectorAll("optgroup")].forEach((g) => {
-      if (!g.querySelector || !g.querySelector("option")) g.remove();
-    });
-    return moved;
-  }
+	// Ask the server whether a path is still a folder. Fail safe: whenever the answer is not
+	// CERTAIN (network error, endpoint missing or 404 because the server has not restarted, odd
+	// JSON) the result is {is_dir: null}, "unknown", and the entry is KEPT. Only a clear
+	// is_dir=false removes it, so a valid outside folder is never dropped by mistake.
+	const pathExists = (p) =>
+		Promise.resolve()
+			.then(() => fetch('/path/exists?path=' + encodeURIComponent(p)))
+			.then((res) => (res.ok ? res.json() : null))
+			.then((info) => (info && typeof info.is_dir !== 'undefined' ? info : UNKNOWN))
+			.catch(() => UNKNOWN);
 
-  // The first load of the list is retried until it arrives: until then the picker only holds Brain Default, the
-  // external folders and the provisional option app.js made for the saved brain, so the owner could not switch brains.
-  // Before a failed first load (the page opened while the server restarted after an update) was never
-  // retried, and the saved brain was never restored for the whole visit.
-  const RETRY_MS = [2000, 3000, 5000, 8000, 13000, 20000, 30000];
-  let retries = 0, retryTimer = null;
+	// Run `job`, or give `fallback` when it throws.
+	const attempt = (job, fallback) => {
+		try {
+			return job();
+		} catch (err) {
+			return fallback;
+		}
+	};
 
-  async function fetchBrains() {
-    try {
-      const resp = await fetch("/brains");
-      if (!resp || resp.ok === false) return null;
-      const data = await resp.json();
-      return data && Array.isArray(data.brains) ? data : null;
-    } catch (e) {
-      return null;
-    }
-  }
+	const savedOutside = () => {
+		const list = attempt(() => JSON.parse(localStorage.getItem(OUTSIDE_KEY) || '[]'), []);
+		return Array.isArray(list) ? list : [];
+	};
 
-  async function loadBrains(selectPath, restoreSaved) {
-    const data = await fetchBrains();
-    if (!data) {
-      // server chưa sẵn sàng → giữ nguyên dropdown. The boot load tries again; a reload asked later keeps the list it has.
-      if (restoreSaved && !retryTimer) {
-        const wait = RETRY_MS[Math.min(retries, RETRY_MS.length - 1)];
-        retries += 1;
-        retryTimer = setTimeout(() => { retryTimer = null; loadBrains(selectPath, restoreSaved); }, wait);
-      }
-      return;
-    }
-    retries = 0;
-    // Another load got the list while the boot load waited to try again: it finishes the boot's job (restore the saved
-    // brain) instead of a second fetch later.
-    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; restoreSaved = true; }
-    const brains = data.brains;
-    // Redrawing the list is not a brain switch: the brain in use before is selected again afterwards, silently.
-    const before = sel.value;
-    [...sel.querySelectorAll("option[data-brain]")].forEach((o) => o.remove());
+	// Switch the dropdown to Brain Default and remember that choice.
+	const toDefault = () => {
+		sel.value = DEFAULT;
+		localStorage.setItem(CHOICE_KEY, DEFAULT);
+	};
+	const announce = () => sel.dispatchEvent(new Event('change'));
+	const goHome = () => {
+		toDefault();
+		announce();
+	};
 
-    const defOpt = sel.querySelector('option[value="brain"]');
-    const frag = document.createDocumentFragment();
-    // keep the SERVER's order (the owner's own order, then by label; server/brain_order.py), Brain Default
-    // included: it no longer sits on top by force. External folders (app.js optgroup) stay after all of these.
-    brains.forEach((b) => {
-      const opt = b.is_default && defOpt ? defOpt : document.createElement("option");
-      if (!b.is_default) {
-        opt.value = "path:" + b.path;
-        opt.dataset.brain = "1";
-      }
-      opt.textContent = label(b);
-      opt.dataset.brainName = b.name; // tên folder để xoá chính xác, và là khoá của thứ tự đã sắp
-      opt.dataset.brainPath = b.path || "";
-      opt.dataset.brainLabel = b.label || b.name;
-      opt.dataset.notes = String(b.notes || 0) + (b.notes_capped ? "+" : "");
-      frag.appendChild(opt);
-    });
-    const firstOther = sel.querySelector("optgroup");
-    if (firstOther) sel.insertBefore(frag, firstOther);
-    else sel.appendChild(frag);
+	// Whether an outside folder stays in the list: a real brain at the same path replaces it, and
+	// a folder gone from the disk is dropped. A folder whose state is unknown stays.
+	const stillOutside = async (entry, realPaths) => {
+		if (!entry || !entry.path || realPaths.has(comparable(entry.path))) return false;
+		const state = await pathExists(entry.path);
+		return !!state && (state.is_dir === true || state.exists === null);
+	};
 
-    // Dọn folder ngoài hỏng/trùng TRƯỚC khi khôi phục lựa chọn (đừng khôi phục về path đã chết).
-    const moved = await pruneCustomBrains(brains);
-    const has = (v) => [...sel.options].some((o) => o.value === v);
-    if (!moved) {
-      if (!before || has(before)) {
-        if (before && sel.value !== before) sel.value = before;
-      } else {
-        // The brain in use is gone from the list: deleted (here or on another device), or the saved choice app.js
-        // selected at startup no longer exists. Go to Brain Default and say so, so every page follows.
-        sel.value = "brain";
-        localStorage.setItem("naota.graphSource", "brain");
-        sel.dispatchEvent(new Event("change"));
-      }
-    }
+	// Clean the outside-folder list (localStorage) of broken entries: one at the same path as a
+	// real brain, or one whose path is no longer a folder. Valid outside folders and entries that
+	// cannot be checked (the server may be hiccuping) stay. localStorage is the source of truth, so
+	// it is cleaned too: the next app.js render stays right and nothing comes back after an update.
+	// Returns true when it moved the selection off a removed folder (it fired `change` itself).
+	const pruneCustomBrains = async (realBrains) => {
+		const saved = savedOutside();
+		const realPaths = new Set((realBrains || []).map((brain) => comparable(brain.path)));
+		const survivors = [];
+		for (const entry of saved) if (await stillOutside(entry, realPaths)) survivors.push(entry);
+		if (survivors.length !== saved.length) {
+			localStorage.setItem(OUTSIDE_KEY, JSON.stringify(survivors));
+		}
+		// Remove the outside-folder options (drawn by app.js) that did not survive. When the
+		// selected one goes, the dropdown falls back to Brain Default.
+		const values = new Set(survivors.map((entry) => 'path:' + entry.path));
+		const leaving = [...sel.querySelectorAll('option[data-custom]')].filter(
+			(opt) => !values.has(opt.value),
+		);
+		const switched = leaving.some((opt) => opt.value === sel.value);
+		leaving.forEach((opt) => {
+			if (opt.value === sel.value) goHome();
+			opt.remove();
+		});
+		// A group left empty goes too, or the menu would keep an "Outside folders" heading with
+		// nothing under it.
+		sel.querySelectorAll('optgroup').forEach((group) => {
+			if (!group.querySelector || !group.querySelector('option')) group.remove();
+		});
+		return switched;
+	};
 
-    if (selectPath) {
-      const want = "path:" + selectPath;
-      if ([...sel.options].some((o) => o.value === want)) {
-        sel.value = want;
-        localStorage.setItem("naota.graphSource", want);
-        sel.dispatchEvent(new Event("change"));
-      }
-    } else if (restoreSaved) {
-      const saved = localStorage.getItem("naota.graphSource");
-      if (saved && saved !== sel.value && [...sel.options].some((o) => o.value === saved)) {
-        sel.value = saved;
-        sel.dispatchEvent(new Event("change"));
-      }
-    }
-  }
+	// The first load of the list is retried until it arrives. Until then the picker holds only
+	// Brain Default, the outside folders and the provisional option app.js made for the saved
+	// brain, so the owner could not switch brains. A failed first load (the page opened while the
+	// server restarted after an update) used to stay failed, and the saved brain never came back
+	// for the whole visit.
+	const RETRY_MS = [2000, 3000, 5000, 8000, 13000, 20000, 30000];
+	let retries = 0;
+	let retryTimer = null;
 
-  // ---- what the brain picker (brain-picker.js) asks for ----
-  // The four buttons beside the picker are gone: create, rename, delete and "outside folder" now live inside the picker
-  // panel, on each brain's row. These functions do the work and RETURN {ok, error}; the panel says the result in its own
-  // words (no alert, no prompt).
-  async function post(url, fields) {
-    const fd = new FormData();
-    Object.keys(fields).forEach((k) => fd.append(k, fields[k]));
-    try {
-      const r = await fetch(url, { method: "POST", body: fd });
-      const d = await r.json().catch(() => ({}));
-      return d && typeof d === "object" ? d : {};
-    } catch (e) {
-      return { ok: false, error: window.t("bpick.net_err"), net: true };
-    }
-  }
-  function optionOf(value) {
-    return [...sel.options].find((o) => o.value === value) || null;
-  }
+	const fetchBrains = () =>
+		Promise.resolve()
+			.then(() => fetch('/brains'))
+			.then((res) => (!res || res.ok === false ? null : res.json()))
+			.then((listing) => (listing && Array.isArray(listing.brains) ? listing : null))
+			.catch(() => null);
 
-  async function create(name) {
-    const r = await post("/brains/new", { name: (name || "").trim() });
-    if (!r.ok) return { ok: false, error: r.error || window.t("brains.create_failed") };
-    await loadBrains(r.path, false);   // selects the new brain and tells every page
-    return r;
-  }
+	const hasOption = (value) => [...sel.options].some((opt) => opt.value === value);
 
-  // Rename: only the SHOWN name changes, kept inside the brain (Naota/brain.json). The folder stays, so saved
-  // choices, bots, reminders, background work and /brains/<folder>/... links keep pointing right. Brain Default too.
-  async function rename(value, label) {
-    const r = await post("/brains/label", { brain: value, label: (label || "").trim() });
-    if (!r.ok) return { ok: false, error: r.error || window.t("brains.rename_failed") };
-    await loadBrains(null, false);
-    try { window.dispatchEvent(new CustomEvent("naota:brain-renamed", { detail: { brain: value, label: r.label } })); } catch (e) {}
-    return r;
-  }
+	// One option per brain, in the SERVER's order (the owner's own order, then by label; see
+	// server/brain_order.py), Brain Default included: it is no longer forced to the top. Outside
+	// folders (the app.js optgroup) stay after all of these.
+	const drawBrains = (brains) => {
+		sel.querySelectorAll('option[data-brain]').forEach((opt) => opt.remove());
+		const defaultOption = sel.querySelector('option[value="brain"]');
+		const batch = document.createDocumentFragment();
+		brains.forEach((brain) => {
+			const reuse = brain.is_default && defaultOption;
+			const opt = reuse ? defaultOption : document.createElement('option');
+			if (!brain.is_default) {
+				opt.value = 'path:' + brain.path;
+				opt.dataset.brain = '1';
+			}
+			opt.textContent = optionText(brain);
+			// The folder name: deletes go by it, and it is the key of the saved order.
+			opt.dataset.brainName = brain.name;
+			opt.dataset.brainPath = brain.path || '';
+			opt.dataset.brainLabel = brain.label || brain.name;
+			opt.dataset.notes = String(brain.notes || 0) + capMark(brain);
+			batch.appendChild(opt);
+		});
+		const firstGroup = sel.querySelector('optgroup');
+		if (firstGroup) sel.insertBefore(batch, firstGroup);
+		else sel.appendChild(batch);
+	};
 
-  // Delete = to the local trash for 30 days, and the delete spreads to every synced machine. The panel asks for the
-  // folder name typed exactly; the server checks it again.
-  async function remove(value, typed) {
-    const opt = optionOf(value);
-    if (value === "brain") return { ok: false, error: window.t("brains.cannot_delete_default") };
-    if (!opt || !opt.dataset.brain) return { ok: false, error: window.t("brains.only_listed") };
-    const name = opt.dataset.brainName;
-    const r = await post("/brains/delete", { name: name, confirm: (typed || "").trim() });
-    if (!r.ok) return { ok: false, error: r.error || window.t("brains.delete_failed") };
-    const wasCurrent = sel.value === value;
-    if (wasCurrent) {
-      sel.value = "brain";
-      localStorage.setItem("naota.graphSource", "brain");
-    }
-    await loadBrains(null, false);
-    if (wasCurrent) sel.dispatchEvent(new Event("change"));
-    return r;
-  }
+	// Put back the brain that was in use before the redraw, quietly: redrawing is not a switch. If
+	// it left the list (deleted here or on another device, or the saved choice app.js picked at
+	// startup no longer exists), go to Brain Default and say so, so every page follows.
+	const keepSelection = (before) => {
+		if (before && !hasOption(before)) goHome();
+		else if (before && sel.value !== before) sel.value = before;
+	};
 
-  // Make another brain the default: the old default becomes an ordinary brain that can be deleted. The
-  // picker's "brain" entry now names the new default, so someone looking at the old default is moved to that same
-  // folder by its path: the screen keeps showing the brain it showed.
-  async function setDefault(value) {
-    const opt = optionOf(value);
-    if (!opt || !opt.dataset.brain) return { ok: false, error: window.t("brains.only_listed") };
-    const def = optionOf("brain");
-    const stayOn = sel.value === "brain" && def && def.dataset.brainPath ? "path:" + def.dataset.brainPath : "";
-    const r = await post("/brains/default", { brain: value });
-    if (!r.ok) return { ok: false, error: r.error || window.t("brains.default_failed") };
-    await loadBrains(null, false);
-    if (stayOn && optionOf(stayOn)) {
-      sel.value = stayOn;
-      localStorage.setItem("naota.graphSource", stayOn);
-      sel.dispatchEvent(new Event("change"));
-    }
-    return r;
-  }
+	const pick = (value, remember) => {
+		sel.value = value;
+		if (remember) localStorage.setItem(CHOICE_KEY, value);
+		announce();
+	};
 
-  // An outside folder only leaves the list (and this browser's memory); nothing on the disk is touched.
-  function forget(value) {
-    const opt = optionOf(value);
-    if (!opt || !opt.dataset.custom) return { ok: false, error: window.t("brains.only_listed") };
-    let list;
-    try { list = JSON.parse(localStorage.getItem("naota.brains") || "[]"); } catch (e) { list = []; }
-    if (!Array.isArray(list)) list = [];
-    list = list.filter((b) => b && ("path:" + b.path) !== value);
-    localStorage.setItem("naota.brains", JSON.stringify(list));
-    const wasCurrent = sel.value === value;
-    if (wasCurrent) {
-      sel.value = "brain";
-      localStorage.setItem("naota.graphSource", "brain");
-    }
-    const grp = opt.parentNode;
-    opt.remove();
-    if (grp && grp.tagName === "OPTGROUP" && !grp.children.length) grp.remove();
-    if (wasCurrent) sel.dispatchEvent(new Event("change"));
-    return { ok: true };
-  }
+	const scheduleRetry = (target, boot) => {
+		const delay = RETRY_MS[Math.min(retries, RETRY_MS.length - 1)];
+		retries += 1;
+		const again = () => {
+			retryTimer = null;
+			loadBrains(target, boot);
+		};
+		retryTimer = setTimeout(again, delay);
+	};
 
-  // An uploaded brain (POST /brains/import, done by the panel with upload progress): list it and switch to it.
-  async function adopt(path) {
-    await loadBrains(path, false);
-  }
+	async function loadBrains(target, boot) {
+		const listing = await fetchBrains();
+		// The server is not ready, so the dropdown stays as it is. The boot load tries again; a
+		// reload asked for later keeps the list it has.
+		if (!listing) {
+			if (boot && !retryTimer) scheduleRetry(target, boot);
+			return;
+		}
+		retries = 0;
+		let restore = boot;
+		// Another load got the list while the boot load waited to try again: it finishes the boot's
+		// job (restoring the saved brain) instead of a second fetch later.
+		if (retryTimer) {
+			clearTimeout(retryTimer);
+			retryTimer = null;
+			restore = true;
+		}
+		const previous = sel.value;
+		drawBrains(listing.brains);
+		// Clean broken or duplicate outside folders BEFORE restoring the choice, so it never lands
+		// on a dead path.
+		const switched = await pruneCustomBrains(listing.brains);
+		if (!switched) keepSelection(previous);
 
-  loadBrains(null, true);
+		const wanted = target ? 'path:' + target : '';
+		if (wanted) {
+			if (hasOption(wanted)) pick(wanted, true);
+		} else if (restore) {
+			const saved = localStorage.getItem(CHOICE_KEY);
+			if (saved && saved !== sel.value && hasOption(saved)) pick(saved, false);
+		}
+	}
 
-  window.NaotaBrains = { reload: () => loadBrains(null, false), create, rename, remove, forget, adopt, setDefault };
+	// What the brain picker (brain-picker.js) asks for. The four buttons that sat beside the
+	// picker are gone: create, rename, delete and "outside folder" now live in the picker panel,
+	// on each brain's row. These functions do the work and RETURN {ok, error}; the panel reports
+	// the result in its own words (no alert, no prompt).
+	const post = (url, fields) => {
+		const form = new FormData();
+		Object.entries(fields).forEach(([name, value]) => form.append(name, value));
+		return Promise.resolve()
+			.then(() => fetch(url, { method: 'POST', body: form }))
+			.then((res) => res.json().catch(() => ({})))
+			.then((reply) => (reply && typeof reply === 'object' ? reply : {}))
+			.catch(() => ({ ok: false, error: window.t('bpick.net_err'), net: true }));
+	};
+	const reloadList = () => loadBrains(null, false);
+	const optionOf = (value) => [...sel.options].find((opt) => opt.value === value) || null;
+	const failed = (reply, key) => ({ ok: false, error: reply.error || window.t(key) });
+	const notListed = () => ({ ok: false, error: window.t('brains.only_listed') });
+	const trimmed = (text) => (text || '').trim();
+
+	const create = async (name) => {
+		const reply = await post('/brains/new', { name: trimmed(name) });
+		if (!reply.ok) return failed(reply, 'brains.create_failed');
+		// Selects the new brain and tells every page.
+		await loadBrains(reply.path, false);
+		return reply;
+	};
+
+	// Renaming changes only the SHOWN name, kept inside the brain (Naota/brain.json). The folder
+	// stays, so saved choices, bots, reminders, background work and /brains/<folder>/... links
+	// keep pointing right. Brain Default can be renamed too.
+	const rename = async (value, label) => {
+		const reply = await post('/brains/label', { brain: value, label: trimmed(label) });
+		if (!reply.ok) return failed(reply, 'brains.rename_failed');
+		await reloadList();
+		// Without CustomEvent (an old browser or a test) the rename is still done.
+		const detail = { brain: value, label: reply.label };
+		attempt(() => window.dispatchEvent(new CustomEvent('naota:brain-renamed', { detail })));
+		return reply;
+	};
+
+	// Deleting moves the brain to the local trash for 30 days, and the delete spreads to every
+	// synced machine. The panel asks for the folder name typed exactly; the server checks it again.
+	const remove = async (value, typed) => {
+		const target = optionOf(value);
+		if (value === DEFAULT) return { ok: false, error: window.t('brains.cannot_delete_default') };
+		if (!target || !target.dataset.brain) return notListed();
+		const fields = { name: target.dataset.brainName, confirm: trimmed(typed) };
+		const reply = await post('/brains/delete', fields);
+		if (!reply.ok) return failed(reply, 'brains.delete_failed');
+		const inUse = sel.value === value;
+		if (inUse) toDefault();
+		await reloadList();
+		if (inUse) announce();
+		return reply;
+	};
+
+	// Make another brain the default; the old default becomes an ordinary brain that can be
+	// deleted. The picker's "brain" entry now names the new default, so someone looking at the old
+	// default is moved to that same folder by its path: the screen keeps showing the same brain.
+	const setDefault = async (value) => {
+		const chosen = optionOf(value);
+		if (!chosen || !chosen.dataset.brain) return notListed();
+		const current = optionOf(DEFAULT);
+		const onOld = sel.value === DEFAULT && current && current.dataset.brainPath;
+		const stayOn = onOld ? 'path:' + current.dataset.brainPath : '';
+		const reply = await post('/brains/default', { brain: value });
+		if (!reply.ok) return failed(reply, 'brains.default_failed');
+		await reloadList();
+		if (stayOn && optionOf(stayOn)) pick(stayOn, true);
+		return reply;
+	};
+
+	// An outside folder only leaves the list (and this browser's memory); nothing on the disk is
+	// touched.
+	const forget = (value) => {
+		const folder = optionOf(value);
+		if (!folder || !folder.dataset.custom) return notListed();
+		const rest = savedOutside().filter((entry) => entry && 'path:' + entry.path !== value);
+		localStorage.setItem(OUTSIDE_KEY, JSON.stringify(rest));
+		const inUse = sel.value === value;
+		if (inUse) toDefault();
+		const group = folder.parentNode;
+		folder.remove();
+		const emptyGroup = group && group.tagName === 'OPTGROUP' && !group.children.length;
+		if (emptyGroup) group.remove();
+		if (inUse) announce();
+		return { ok: true };
+	};
+
+	// An uploaded brain (POST /brains/import, done by the panel with upload progress): list it
+	// and switch to it.
+	const adopt = (folderPath) => loadBrains(folderPath, false).then(() => undefined);
+
+	loadBrains(null, true);
+
+	window.NaotaBrains = {
+		reload: reloadList,
+		create,
+		rename,
+		remove,
+		forget,
+		adopt,
+		setDefault,
+	};
 })();

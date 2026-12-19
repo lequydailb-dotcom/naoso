@@ -1,48 +1,56 @@
-/* The fold button of the chat column beside an open file must sit above the chat outline strip.
-
-       node tests/js/test_edit_chat_fold_above_outline.js
-
-   Bug: with a file open on the Chat page, the chat column moves to the right and gets a fold button in its
-   top-right corner (.cedit-thu-btn, console.js). The chat outline strip (#chatMarks, chat-marks.js) runs the full height
-   of that same right edge. The button had z-index 3 and the strip 4, so the strip covered the button: hovering it opened
-   the outline list and a click never reached the button. Reproduced in Chromium with elementFromPoint.
-
-   Both live in the same stacking context (the transcript has no z-index), so the button's z-index must stay above the
-   strip's. */
+/*
+ * With a file open, the fold button of the chat column must sit above the chat outline strip.
+ *
+ *   node tests/js/test_edit_chat_fold_above_outline.js
+ *
+ * The bug: opening a file on the Chat page moves the chat column to the right and gives it a fold
+ * button in its top-right corner (.cedit-thu-btn, console.js). The outline strip (#chatMarks,
+ * chat-marks.js) runs down that same right edge. The button had z-index 3 and the strip 4, so
+ * the strip covered it: hovering opened the outline list and clicks never reached the button.
+ * Reproduced in Chromium with elementFromPoint.
+ *
+ * Both live in one stacking context (the transcript sets no z-index), so the button's z-index has
+ * to stay above the strip's.
+ */
 const fs = require('fs');
 const path = require('path');
 
-const D = (f) => fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', f), 'utf8');
-const CON = D('console.js');
-const CSS = D('style.css');
+const dashboardFile = (name) =>
+  fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', name), 'utf8');
+const consoleSource = dashboardFile('console.js');
+const stylesheet = dashboardFile('style.css');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failures = [];
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failures.push(label);
 }
 
-const marks = CSS.match(/#chatMarks\s*\{[^}]*z-index:\s*(\d+)/);
-check('#chatMarks has a z-index', !!marks);
-const btn = CON.match(
+const stripLayer = stylesheet.match(/#chatMarks\s*\{[^}]*z-index:\s*(\d+)/);
+check('#chatMarks sets a z-index', Boolean(stripLayer));
+const buttonLayer = consoleSource.match(
   /\.chatpage-main\.edit-on > \.chatpage-slot > \.cedit-thu-btn\{[^}]*z-index:\s*(\d+)/,
 );
-check('.cedit-thu-btn has a z-index', !!btn);
-if (marks && btn) {
+check('.cedit-thu-btn sets a z-index', Boolean(buttonLayer));
+
+if (stripLayer && buttonLayer) {
+  const [buttonZ, stripZ] = [buttonLayer[1], stripLayer[1]];
   check(
-    'fold button (' + btn[1] + ') sits above the outline strip (' + marks[1] + ')',
-    parseInt(btn[1], 10) > parseInt(marks[1], 10),
+    `the fold button (${buttonZ}) is above the outline strip (${stripZ})`,
+    Number.parseInt(buttonZ, 10) > Number.parseInt(stripZ, 10),
   );
 }
-// The outline list (.cm-hop) lives inside #chatMarks, whose sticky z-index makes a stacking context, so its own z-index
-// cannot lift it over the button. If someone takes that z-index off #chatMarks this test must be revisited.
+
+// The outline list (.cm-hop) sits inside #chatMarks, whose sticky position plus z-index forms a
+// stacking context, so the list's own z-index cannot raise it over the button. Should that
+// z-index ever leave #chatMarks, this test needs another look.
 check(
   '#chatMarks is sticky (its own stacking context)',
-  /#chatMarks\s*\{[^}]*position:\s*sticky/.test(CSS),
+  /#chatMarks\s*\{[^}]*position:\s*sticky/.test(stylesheet),
 );
 
-if (fails.length) {
-  console.error('\n' + fails.length + ' FAIL');
+if (failures.length) {
+  console.error(`\n${failures.length} FAIL`);
   process.exit(1);
 }
 console.log('\nOK - the edit-mode chat fold button is clickable over the outline strip');

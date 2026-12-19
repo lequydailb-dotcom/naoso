@@ -1,133 +1,142 @@
-/* Thẻ "Mã TEXT · 30 dòng · bấm để xem" nằm giữa file .md: KHÔNG mở được, KHÔNG xem được.
+/* A "TEXT code, 30 lines, click to view" card in the middle of a .md file could not be opened
+   or read.
 
        node tests/js/test_the_ma_text_trong_trinh_sua.js
 
-   Lỗi thật: một thẻ "Mã TEXT / 30 dòng · bấm để xem"
-   nằm giữa AGENTS.md, bấm không ra gì. Hai tầng cộng lại thành nội dung MẤT HÚT:
+   The real report: such a card sat in the middle of AGENTS.md and clicking it did nothing.
+   Two layers together made the content vanish:
 
-     1. renderFence thu MỌI fence dài (>= 24 dòng hoặc >= 800 ký tự) thành thẻ artifact -
-        hợp lý trong bong bóng chat (đỡ chiếm chỗ, bấm để bung panel), nhưng trong TRÌNH SỬA
-        thì đó là nội dung của chính file đang mở: người dùng cần NHÌN THẤY và SỬA tại chỗ.
-     2. Handler click đặt nhánh `.nt-art` SAU chốt `trongTrinhSua()`, mà `.note-editor` nằm
-        trọn trong chốt đó -> trong trình sửa thẻ chết hẳn, bấm không mở panel.
+     1. renderFence folds every long fence (24+ lines or 800+ characters) into an artifact
+        card. That suits a chat bubble (less space, click to open the side panel), but in the
+        EDITOR the fence is part of the open file, and the user needs to see and edit it there.
+     2. The click handler checked `.nt-art` only AFTER the `trongTrinhSua()` early return,
+        and `.note-editor` is entirely inside that guard, so in the editor the card was dead.
 
-   Cách chữa: trình sửa truyền {trinhSua:true} nên fence dài giữ nguyên hình khối code
-   (turndown đã có luật jvcodewrap nên lưu vẫn trả về đúng fence ```), và nhánh `.nt-art`
-   chuyển lên TRƯỚC chốt trongTrinhSua để mermaid/svg/html vẫn bấm xem được ngay trong
-   trình sửa (panel chỉ để XEM, không phải editor lồng nhau). */
+   The fix: the editor passes {trinhSua:true}, so a long fence stays a plain code block (the
+   turndown rule jvcodewrap already turns it back into a ``` fence on save), and the `.nt-art`
+   branch moved ABOVE the trongTrinhSua guard, so mermaid/svg/html cards still open their
+   preview panel from the editor (the panel only shows, it is not a nested editor). */
 const fs = require('fs');
 const path = require('path');
 const { mdToHtml } = require('../../dashboard/chat-render.js');
 
-const ROOT = path.join(__dirname, '..', '..');
-const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
-const RENDER = read('dashboard/chat-render.js');
-const CONSOLE = read('dashboard/console.js');
-const HTML = read('dashboard/index.html');
+const repoRoot = path.join(__dirname, '..', '..');
+const readSource = (relativePath) => fs.readFileSync(path.join(repoRoot, relativePath), 'utf8');
+const chatRenderJs = readSource('dashboard/chat-render.js');
+const consoleJs = readSource('dashboard/console.js');
+const indexHtml = readSource('dashboard/index.html');
 
-let fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const failedNames = [];
+// `detail` is printed only when the check fails, to show what was actually found.
+function check(label, passed, detail) {
+  const suffix = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failedNames.push(label);
 }
 
-const DAI =
-  '```text\n' + Array.from({ length: 30 }, (_, i) => 'dong ' + (i + 1)).join('\n') + '\n```';
+// A fresh options object per call, the same way console.js passes it.
+const renderInEditor = (markdown) => mdToHtml(markdown, null, { trinhSua: true });
 
-// ---- 1. Trong TRÌNH SỬA: fence dài phải xem được tại chỗ ----
-const sua = mdToHtml(DAI, null, { trinhSua: true });
-check('trình sửa KHÔNG thu fence dài thành thẻ artifact', sua.indexOf('nt-art') === -1);
-check('trình sửa render thành khối code thật', sua.indexOf('code-wrap') !== -1);
-const chuThuan = sua.replace(/<[^>]+>/g, '');
-check(
-  'thấy ĐỦ 30 dòng nội dung (không phải một cái thẻ)',
-  chuThuan.trim().split('\n').length === 30,
-  chuThuan.trim().split('\n').length,
-);
-check(
-  'thấy cả dòng giữa lẫn dòng cuối',
-  chuThuan.includes('dong 17') && chuThuan.includes('dong 30'),
-);
+const thirtyLines = [];
+for (let n = 1; n <= 30; n++) thirtyLines.push('dong ' + n);
+const longFence = '```text\n' + thirtyLines.join('\n') + '\n```';
+const shortJsFence = '```js\nlet a=1;\n```';
 
-// ---- 2. Trong CHAT: giữ nguyên hành vi cũ (thẻ gọn, bấm bung panel) ----
-const chat = mdToHtml(DAI);
-check('chat vẫn thu fence dài thành thẻ artifact', chat.indexOf('nt-art') !== -1);
+// 1. In the editor a long fence must be readable where it is.
+const editorHtml = renderInEditor(longFence);
+check('trình sửa không gói fence dài vào thẻ artifact', editorHtml.indexOf('nt-art') === -1);
+check('trình sửa vẽ ra khối code thật', editorHtml.indexOf('code-wrap') !== -1);
+const visibleText = editorHtml.replace(/<[^>]+>/g, '');
+const visibleLineCount = visibleText.trim().split('\n').length;
+check('đọc được đủ 30 dòng chứ không phải một cái thẻ', visibleLineCount === 30, visibleLineCount);
 check(
-  'cờ trinhSua không rò sang lần gọi sau (finally khôi phục)',
-  mdToHtml(DAI).indexOf('nt-art') !== -1,
+  'có cả dòng ở giữa và dòng cuối cùng',
+  visibleText.includes('dong 17') && visibleText.includes('dong 30'),
 );
 
-// ---- 3. mermaid/svg/html vẫn là thẻ trong trình sửa (chúng có bản xem trước thật) ----
+// 2. In chat nothing changes: compact card, click to open the panel.
+check('trong chat fence dài vẫn thành thẻ artifact', mdToHtml(longFence).indexOf('nt-art') !== -1);
+check(
+  'cờ trinhSua không lọt sang lần gọi kế tiếp (finally trả lại)',
+  mdToHtml(longFence).indexOf('nt-art') !== -1,
+);
+
+// 3. mermaid/svg/html stay cards in the editor, because they have a real preview.
 check(
   'mermaid trong trình sửa vẫn là thẻ xem trước',
-  mdToHtml('```mermaid\ngraph TD;A-->B;\n```', null, { trinhSua: true }).indexOf('nt-art') !== -1,
+  renderInEditor('```mermaid\ngraph TD;A-->B;\n```').indexOf('nt-art') !== -1,
 );
 check(
-  'code NGẮN vẫn là khối code ở cả hai chế độ',
-  mdToHtml('```js\nlet a=1;\n```').indexOf('code-wrap') !== -1 &&
-    mdToHtml('```js\nlet a=1;\n```', null, { trinhSua: true }).indexOf('code-wrap') !== -1,
+  'code ngắn là khối code ở cả chat lẫn trình sửa',
+  mdToHtml(shortJsFence).indexOf('code-wrap') !== -1 &&
+    renderInEditor(shortJsFence).indexOf('code-wrap') !== -1,
 );
 
-// ---- 4. CANARY thứ tự trong handler click: .nt-art phải đứng TRƯỚC chốt trongTrinhSua ----
-// Đây chính là tầng lỗi thứ hai. Đảo lại thứ tự là thẻ chết trong trình sửa như cũ.
-// Các nhánh của handler click nằm trong mảng CLICK_ROUTES, chạy theo đúng thứ tự viết.
-const tuyen = RENDER.slice(
-  RENDER.indexOf('var CLICK_ROUTES = ['),
-  RENDER.indexOf('];', RENDER.indexOf('var CLICK_ROUTES = [')),
-);
-const iArt = tuyen.indexOf('openArtifactCard,');
-const iChot = tuyen.indexOf('stopInsideEditor,');
-check('tìm thấy cả hai mốc trong handler', iArt !== -1 && iChot !== -1);
-check('CANARY: nhánh .nt-art đứng TRƯỚC chốt trongTrinhSua', iArt < iChot, iArt + ' vs ' + iChot);
+// 4. CANARY on the click handler order: `.nt-art` must come BEFORE the trongTrinhSua guard.
+// This was the second layer of the bug; swapping them back kills the card in the editor again.
+// The click handler's branches live in the CLICK_ROUTES array and run in written order.
+const routesStart = chatRenderJs.indexOf('var CLICK_ROUTES = [');
+const clickRoutes = chatRenderJs.slice(routesStart, chatRenderJs.indexOf('];', routesStart));
+const cardBranchAt = clickRoutes.indexOf('openArtifactCard,');
+const editorGuardAt = clickRoutes.indexOf('stopInsideEditor,');
+check('tìm được cả hai mốc trong handler', cardBranchAt !== -1 && editorGuardAt !== -1);
 check(
   'chốt đó đúng là dò khung sửa',
-  /const stopInsideEditor = \(event\) => insideEditor\(event\.target\);/.test(RENDER),
+  /const stopInsideEditor = \(event\) => insideEditor\(event\.target\);/.test(chatRenderJs),
 );
 check(
-  'bấm thẻ xong thì dừng hẳn (return), không rơi tiếp xuống các nhánh dưới',
-  /showArtifact\(cardEl\.dataset\.art\);\s*return true;\s*\};/.test(RENDER) &&
-    /CLICK_ROUTES\.some\(\(route\) => route\(event\)\)/.test(RENDER),
+  'CANARY: nhánh .nt-art nằm trên chốt trongTrinhSua',
+  cardBranchAt < editorGuardAt,
+  cardBranchAt + ' vs ' + editorGuardAt,
+);
+check(
+  'mở thẻ xong thì return luôn, không chạy xuống nhánh bên dưới',
+  /showArtifact\(cardEl\.dataset\.art\);\s*return true;\s*\};/.test(chatRenderJs) &&
+    /CLICK_ROUTES\.some\(\(route\) => route\(event\)\)/.test(chatRenderJs),
 );
 
-// ---- 5. console.js phải truyền cờ ở CẢ HAI chỗ render ----
-// Thiếu chỗ thứ hai (srcToWys) thì bấm Nguồn rồi quay lại Sửa là thẻ chết hiện về.
-// Dò từng lời gọi rồi soi CỜ trong đó, thay vì ghim nguyên văn cả chuỗi tham số: bản cũ
-// thêm `thuMuc` vào cùng đối tượng đó (để ảnh trong note phân giải theo thư mục của note) và
-// phép thử ghim nguyên văn đỏ oan, dù `trinhSua: true` vẫn còn nguyên ở cả hai chỗ.
-{
-  const goi = CONSOLE.match(/mdToHtml\(ta\.value[^)]*\)/g) || [];
-  check(
-    'cả hai lần render của trình sửa đều truyền {trinhSua:true}',
-    goi.length === 2 && goi.every((g) => /trinhSua:\s*true/.test(g)),
-    goi.join('  ||  '),
-  );
+// 5. console.js renders the editor in two places, and both must pass the flag. Missing the
+// second one (srcToWys) brings the dead card back after Source then Edit. Each call is found
+// and then searched for the flag, rather than pinning the whole argument text: an earlier
+// version added `thuMuc` to the same object (so images resolve against the note's folder),
+// and a verbatim match went red for no reason while `trinhSua: true` was still in both calls.
+const editorRenderCalls = consoleJs.match(/mdToHtml\(ta\.value[^)]*\)/g) || [];
+check(
+  'cả hai lần trình sửa render đều truyền {trinhSua:true}',
+  editorRenderCalls.length === 2 &&
+    editorRenderCalls.every((call) => /trinhSua:\s*true/.test(call)),
+  editorRenderCalls.join('  ||  '),
+);
+check(
+  'không còn lời gọi mdToHtml(ta.value) trơn nào trong trình sửa',
+  consoleJs.indexOf('mdToHtml(ta.value) ') === -1 &&
+    consoleJs.indexOf('mdToHtml(ta.value);') === -1,
+);
+
+// 6. Saving must round-trip: turndown needs rules that turn blocks back into fences.
+check(
+  'turndown có luật jvcodewrap đổi khối code về fence ``` khi lưu',
+  /addRule\(['"]jvcodewrap['"]/.test(consoleJs),
+);
+check(
+  'turndown còn luật jvartifact cho thẻ mermaid/svg/html',
+  /addRule\(['"]jvartifact['"]/.test(consoleJs),
+);
+
+// 7. Cache busting: read the ?v= number index.html loads each script with.
+function scriptVersion(fileName) {
+  const pattern = new RegExp(fileName.replace('.', '\\.') + '\\?v=(\\d+)');
+  const found = indexHtml.match(pattern) || [];
+  return Number(found[1] || 0);
 }
-check(
-  'không còn lời gọi mdToHtml(ta.value) trần trong trình sửa',
-  CONSOLE.indexOf('mdToHtml(ta.value) ') === -1 && CONSOLE.indexOf('mdToHtml(ta.value);') === -1,
-);
-
-// ---- 6. Lưu không được làm hỏng: khối code phải có luật turndown trả về fence ----
-check(
-  'turndown có luật jvcodewrap (khối code -> fence ``` khi lưu)',
-  /addRule\(['"]jvcodewrap['"]/.test(CONSOLE),
-);
-check(
-  'turndown vẫn giữ luật jvartifact (thẻ mermaid/svg/html -> fence)',
-  /addRule\(['"]jvartifact['"]/.test(CONSOLE),
-);
-
-// ---- 7. cache-bust ----
-const v = (f) =>
-  Number((HTML.match(new RegExp(f.replace('.', '\\.') + '\\?v=(\\d+)')) || [])[1] || 0);
-check('chat-render.js đã bump ?v= (>= 10)', v('chat-render.js') >= 10, v('chat-render.js'));
-check('console.js đã bump ?v= (>= 116)', v('console.js') >= 116, v('console.js'));
+const chatRenderVersion = scriptVersion('chat-render.js');
+const consoleVersion = scriptVersion('console.js');
+check('chat-render.js đã tăng ?v= (từ 10 trở lên)', chatRenderVersion >= 10, chatRenderVersion);
+check('console.js đã tăng ?v= (từ 116 trở lên)', consoleVersion >= 116, consoleVersion);
 
 console.log();
-if (fails.length) {
-  console.log('THAT BAI ' + fails.length + ': ' + fails.join(', '));
+if (failedNames.length) {
+  console.log('THAT BAI ' + failedNames.length + ': ' + failedNames.join(', '));
   process.exit(1);
 }
-console.log('OK - test_the_ma_text_trong_trinh_sua: tat ca pass');
+console.log('OK - test_the_ma_text_trong_trinh_sua: mọi mục đều qua');

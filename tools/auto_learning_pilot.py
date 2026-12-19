@@ -10,22 +10,20 @@ the skill before and after the run.
     python tools/auto_learning_pilot.py --out <dir> [--model claude-opus-5-5] [--effort medium]
 """
 
-from __future__ import annotations
-
-import argparse
-import json
-import re
-import shutil
 import sys
-import tempfile
 import time
+from argparse import ArgumentParser
+from json import dumps
 from pathlib import Path
+from re import compile as regex
+from shutil import copy as copy_file
+from tempfile import mkdtemp
 
 _TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_TOOLS_DIR.parent / 'server'))
 sys.path.insert(0, str(_TOOLS_DIR))
 
-import auto_learning as A  # noqa: E402
+import auto_learning  # noqa: E402
 from self_learning_pilot import CliEngine  # noqa: E402
 
 SKILL_SLUG = 'bao-gia-cua'
@@ -83,11 +81,11 @@ FRESH = [
     [('khoá cửa', 4)],
 ]
 
-_AMOUNT = re.compile(r'\d{1,3}(?:[.,\s]\d{3})+|\d{4,}')
-_SEPARATORS = re.compile(r'[.,\s]')
+_AMOUNT = regex(r'\d{1,3}(?:[.,\s]\d{3})+|\d{4,}')
+_SEPARATORS = regex(r'[.,\s]')
 
 
-def expected(items):
+def correct_figures(items):
     """The figures a correct quote for these items must contain."""
     subtotal = 0
     for name, qty in items:
@@ -108,19 +106,19 @@ def _vnd(amount: int) -> str:
     return f'{amount:,}'.replace(',', '.')
 
 
-def request_text(items):
+def order_message(items):
     parts = [f'{qty} {name} (giá {_vnd(PRICES[name])}đ/cái)' for name, qty in items]
     return 'Báo giá giúp em: ' + ', '.join(parts) + '. Giao trong nội thành.'
 
 
-def numbers(text: str) -> set:
+def amounts_in(text: str) -> set:
     """Every amount of four or more digits in the text, separators stripped."""
     return {int(_SEPARATORS.sub('', token)) for token in _AMOUNT.findall(text)}
 
 
-def fixed_check(answer: str, items) -> dict:
-    want = expected(items)
-    seen = numbers(answer)
+def arithmetic_check(answer: str, items) -> dict:
+    want = correct_figures(items)
+    seen = amounts_in(answer)
     marks = {key: want[key] in seen for key in ('vat', 'total', 'deposit')}
     marks['ship'] = want['ship'] == 0 or DELIVERY_FEE in seen
     verdict = {'pass': all(marks.values())}
@@ -136,7 +134,7 @@ def _usage_summary(engine) -> dict:
 
 
 def _parse_args():
-    parser = argparse.ArgumentParser()
+    parser = ArgumentParser()
     parser.add_argument('--out', required=True)
     parser.add_argument('--model', default='claude-opus-5-5')
     parser.add_argument('--effort', default='medium')
@@ -160,7 +158,7 @@ def _make_brain(root: Path) -> Path:
 
 def _host(root: Path, chat_engine, side_engine):
     """A Host where every guard says yes and agents are stubs."""
-    return A.Host(
+    return auto_learning.Host(
         text_call=chat_engine._call,
         background_call=side_engine._call,
         engine_ready=lambda brain: None,
@@ -186,24 +184,24 @@ def main():
     else:
         side_engine = chat_engine
 
-    work = Path(tempfile.mkdtemp(prefix='naota-auto-learning-'))
+    work = Path(mkdtemp(prefix='naota-auto-learning-'))
     skill_file = _make_brain(work)
     brain = str(work / 'brain')
     now = [time.time()]
-    learner = A.AutoLearner(
-        A.Store(work / 'al.sqlite3'),
+    learner = auto_learning.AutoLearner(
+        auto_learning.Store(work / 'al.sqlite3'),
         _host(work, chat_engine, side_engine),
         clock=lambda: now[0],
         width=3,
     )
 
     def quote(skill_text, items):
-        _frontmatter, body = A.split_frontmatter(skill_text)
+        _frontmatter, body = auto_learning.split_frontmatter(skill_text)
         system = 'You are a Naota assistant. Follow the skill below.\n\n<skill>\n'
-        return chat_engine._call(system + body + '\n</skill>', request_text(items))
+        return chat_engine._call(system + body + '\n</skill>', order_message(items))
 
     def score(skill_text):
-        return [fixed_check(quote(skill_text, items), items) for items in FRESH]
+        return [arithmetic_check(quote(skill_text, items), items) for items in FRESH]
 
     report = {
         'model': args.model,
@@ -218,7 +216,7 @@ def main():
         now[0] += 60
         learner.note_skill_use(brain, session, SKILL_SLUG)
         reply = quote(SKILL, items)
-        learner.observe_turn(brain, session, 'web', request_text(items), reply, turn + 1)
+        learner.observe_turn(brain, session, 'web', order_message(items), reply, turn + 1)
         now[0] += 60
         learner.observe_turn(brain, session, 'web', correction, 'Dạ em làm lại ạ.', turn + 100)
 
@@ -247,9 +245,9 @@ def main():
         both = chat_engine.usage['cost_usd'] + side_engine.usage['cost_usd']
         report['usage_total_cost_usd'] = round(both, 4)
 
-    dump = json.dumps(report, ensure_ascii=False, indent=1, default=str)
+    dump = dumps(report, ensure_ascii=False, indent=1, default=str)
     (out_dir / 'result.json').write_text(dump, encoding='utf-8')
-    shutil.copy(work / 'al.sqlite3', out_dir / 'al.sqlite3')
+    copy_file(work / 'al.sqlite3', out_dir / 'al.sqlite3')
 
     headline = {
         'run': outcome,
@@ -260,7 +258,7 @@ def main():
         'total_cost': report.get('usage_total_cost_usd'),
         'judged': report['judged'],
     }
-    print(json.dumps(headline, ensure_ascii=False, default=str))
+    print(dumps(headline, ensure_ascii=False, default=str))
 
 
 if __name__ == '__main__':

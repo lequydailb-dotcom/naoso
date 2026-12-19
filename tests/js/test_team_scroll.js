@@ -1,229 +1,269 @@
-// The Team chat scrolls like the main chat (one module, dashboard/chat-scroll.js): it follows the latest message only
-// at the end, shows the jump button and its "New messages" pill, holds while the mouse is on a message's buttons, keeps
-// the reader on the same message when older messages load, and keeps the end in view while pictures load.
+// Team chat scrolling uses the same module as the main chat (dashboard/chat-scroll.js). It follows
+// the newest message only when already at the end, shows the jump button and its "New messages"
+// pill, pauses while the mouse sits on a message's buttons, keeps the reader on the same message
+// when older ones load above, and keeps the end visible while pictures finish loading.
 //
 //     node tests/js/test_team_scroll.js
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const D = path.join(__dirname, '..', '..', 'dashboard');
-const CS = require(path.join(D, 'chat-scroll.js'));
-const teamsJs = fs.readFileSync(path.join(D, 'teams.js'), 'utf8');
-const css = fs.readFileSync(path.join(D, 'style.css'), 'utf8');
-const indexHtml = fs.readFileSync(path.join(D, 'index.html'), 'utf8');
-let fails = 0;
-function check(name, cond, extra) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (cond || !extra ? '' : '  ' + extra));
-  if (!cond) fails++;
+
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const chatScroll = require(path.join(dashboardDir, 'chat-scroll.js'));
+const readDashboard = (file) => fs.readFileSync(path.join(dashboardDir, file), 'utf8');
+const teamsSrc = readDashboard('teams.js');
+const styleSrc = readDashboard('style.css');
+const indexSrc = readDashboard('index.html');
+
+let failCount = 0;
+function check(label, passed, detail) {
+  const note = passed || !detail ? '' : '  ' + detail;
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failCount++;
 }
 
-// A fake message list: messages are boxes stacked from y = 0 inside the area (area top at screen y 100).
-function makeArea(heights) {
-  const ls = {};
+// Fake button element with a working classList, as chat-scroll.js creates for the jump button.
+function fakeButton() {
+  const classes = new Set();
+  return {
+    parentNode: null,
+    attrs: {},
+    classList: {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      contains: (name) => classes.has(name),
+      toggle: (name, force) => {
+        const on = force === undefined ? !classes.has(name) : force;
+        if (on) classes.add(name);
+        else classes.delete(name);
+        return on;
+      },
+    },
+    setAttribute(name, value) {
+      this.attrs[name] = value;
+    },
+    addEventListener(eventName, handler) {
+      this['on' + eventName] = handler;
+    },
+    removeEventListener() {},
+  };
+}
+
+// Fake message list. Messages are boxes stacked from y = 0 inside the area, and the area's top
+// edge sits at screen y = 100. `area.set(list)` replaces the messages, like a redraw.
+function fakeMessageArea(messages) {
+  const listeners = {};
   const area = {
     msgs: [],
     clientHeight: 400,
     scrollTop: 0,
     top: 100,
     get scrollHeight() {
-      return this.msgs.reduce((a, m) => a + m.h, 0);
+      return this.msgs.reduce((total, msg) => total + msg.h, 0);
     },
-    addEventListener(n, f) {
-      ls[n] = f;
+    addEventListener(eventName, handler) {
+      listeners[eventName] = handler;
     },
-    removeEventListener(n) {
-      delete ls[n];
+    removeEventListener(eventName) {
+      delete listeners[eventName];
     },
-    fire(n, e) {
-      if (ls[n]) ls[n](e || {});
+    fire(eventName, event) {
+      if (listeners[eventName]) listeners[eventName](event || {});
     },
     getBoundingClientRect() {
       return { top: this.top };
     },
     querySelector: () => null,
     querySelectorAll() {
-      return this.msgs.map((m) => m.el);
+      return this.msgs.map((msg) => msg.el);
     },
-    ownerDocument: { createElement: () => btnEl() },
+    ownerDocument: { createElement: () => fakeButton() },
   };
-  area.set = function (list) {
-    area.msgs = list.map((x) => ({ h: x.h, el: null, id: x.id }));
-    let y = 0;
-    area.msgs.forEach((m) => {
-      const my = y;
-      m.el = {
-        getAttribute: (k) => (k === 'data-mid' ? String(m.id) : null),
+  area.set = (list) => {
+    let offset = 0;
+    area.msgs = list.map(({ id, h }) => {
+      const msgTop = offset;
+      offset += h;
+      const msg = { h, id, el: null };
+      msg.el = {
+        getAttribute: (name) => (name === 'data-mid' ? String(id) : null),
         getBoundingClientRect: () => ({
-          top: area.top + my - area.scrollTop,
-          bottom: area.top + my + m.h - area.scrollTop,
+          top: area.top + msgTop - area.scrollTop,
+          bottom: area.top + msgTop + msg.h - area.scrollTop,
         }),
       };
-      y += m.h;
+      return msg;
     });
   };
-  area.set(heights);
+  area.set(messages);
   return area;
 }
-function btnEl() {
-  const set = new Set();
-  return {
-    parentNode: null,
-    attrs: {},
-    classList: {
-      add: (c) => set.add(c),
-      remove: (c) => set.delete(c),
-      contains: (c) => set.has(c),
-      toggle: (c, on) => {
-        if (on === undefined) on = !set.has(c);
-        if (on) set.add(c);
-        else set.delete(c);
-        return on;
-      },
-    },
-    setAttribute(k, v) {
-      this.attrs[k] = v;
-    },
-    addEventListener(n, f) {
-      this['on' + n] = f;
-    },
-    removeEventListener() {},
-  };
-}
-const win = {
+
+const plainWindow = {
   matchMedia: () => ({ matches: false }),
   addEventListener() {},
   removeEventListener() {},
 };
-
-// keep(): older messages go in above; the reader stays on the same message, even when pictures below are still loading.
-const ids = (from, to, h) => {
-  const out = [];
-  for (let i = from; i <= to; i++) out.push({ id: i, h: h });
-  return out;
+// Messages with ids first..last, all the same height.
+function messageRange(first, last, height) {
+  const list = [];
+  for (let id = first; id <= last; id++) list.push({ id, h: height });
+  return list;
+}
+const scrollToEnd = (area) => {
+  area.scrollTop = area.scrollHeight - area.clientHeight;
+  area.fire('scroll');
 };
-let area = makeArea(ids(41, 80, 100));
-let ctl = CS.attach(area, { buttonClass: 'nt-new-msg', msg: '.tm-msg', key: 'data-mid', win });
-area.scrollTop = 250; // message 43 is the first in view, 50 px of it hidden
-ctl.keep(() => {
-  // 40 older messages of 120 px added above; the redraw also left a picture below at 0 px (not loaded yet).
-  const list = ids(1, 40, 120).concat(ids(41, 80, 100));
-  list[list.length - 1].h = 0;
-  area.set(list);
-});
-const m43 = area.msgs.find((m) => m.id === 43).el.getBoundingClientRect().top - area.top;
-check(
-  'older messages above: the same message stays at the same height (anchor by data-mid)',
-  m43 === -50,
-  String(m43),
-);
-area = makeArea(ids(41, 80, 100));
-ctl = CS.attach(area, { msg: '.tm-msg', win });
-area.scrollTop = 250;
-ctl.keep(() => area.set(ids(1, 40, 120).concat(ids(41, 80, 100))));
-check('without a key: measured from the bottom', area.scrollTop === 250 + 40 * 120);
+const pictureLoaded = (area) => area.fire('load', { target: { tagName: 'IMG' } });
 
-// followLoads: a picture loading while at the end keeps the end in view; reading higher up, nothing moves.
-area = makeArea(ids(1, 20, 100));
-ctl = CS.attach(area, { msg: '.tm-msg', key: 'data-mid', followLoads: true, win });
-area.scrollTop = area.scrollHeight - area.clientHeight;
-area.fire('scroll');
-area.msgs[19].h = 300;
-area.fire('load', { target: { tagName: 'IMG' } });
-check('a picture loading at the end: still at the end', area.scrollTop === area.scrollHeight);
-area.scrollTop = 200;
-area.fire('scroll');
-area.msgs[19].h = 500;
-area.fire('load', { target: { tagName: 'IMG' } });
-check('a picture loading while reading higher up: the view does not move', area.scrollTop === 200);
-ctl.detach();
-check('detach removes the listeners', area.fire('scroll') === undefined && ctl.stuck() === false);
+// ----- keep(): older messages land above, the reader stays on the same message -----
+// Holds even when a picture further down has not loaded yet.
+{
+  const area = fakeMessageArea(messageRange(41, 80, 100));
+  const scroller = chatScroll.attach(area, {
+    buttonClass: 'nt-new-msg',
+    msg: '.tm-msg',
+    key: 'data-mid',
+    win: plainWindow,
+  });
+  area.scrollTop = 250; // message 43 is the first visible, with 50 px of it cut off
+  scroller.keep(() => {
+    // 40 older messages of 120 px go in above; the redraw also left the last picture at 0 px.
+    const redrawn = messageRange(1, 40, 120).concat(messageRange(41, 80, 100));
+    redrawn[redrawn.length - 1].h = 0;
+    area.set(redrawn);
+  });
+  const msg43 = area.msgs.find((msg) => msg.id === 43);
+  const msg43Offset = msg43.el.getBoundingClientRect().top - area.top;
+  check(
+    'older messages above: the same message stays at the same height (anchored by data-mid)',
+    msg43Offset === -50,
+    String(msg43Offset),
+  );
+}
+{
+  const area = fakeMessageArea(messageRange(41, 80, 100));
+  const scroller = chatScroll.attach(area, { msg: '.tm-msg', win: plainWindow });
+  area.scrollTop = 250;
+  scroller.keep(() => area.set(messageRange(1, 40, 120).concat(messageRange(41, 80, 100))));
+  check(
+    'no anchor key: the position is measured from the bottom',
+    area.scrollTop === 250 + 40 * 120,
+  );
+}
 
-// Team wiring.
+// ----- followLoads: a picture loading at the end keeps the end in view; higher up nothing moves -----
+{
+  const area = fakeMessageArea(messageRange(1, 20, 100));
+  const scroller = chatScroll.attach(area, {
+    msg: '.tm-msg',
+    key: 'data-mid',
+    followLoads: true,
+    win: plainWindow,
+  });
+  scrollToEnd(area);
+  area.msgs[19].h = 300;
+  pictureLoaded(area);
+  check('a picture loads while at the end: still at the end', area.scrollTop === area.scrollHeight);
+  area.scrollTop = 200;
+  area.fire('scroll');
+  area.msgs[19].h = 500;
+  pictureLoaded(area);
+  check('a picture loads while reading higher up: the view stays put', area.scrollTop === 200);
+  scroller.detach();
+  check(
+    'detach drops the listeners',
+    area.fire('scroll') === undefined && scroller.stuck() === false,
+  );
+}
+
+// ----- How teams.js wires it up -----
 check(
-  'Team attaches the shared scroll to its message list with its selectors, the anchor key and picture follow',
+  'Team attaches the shared scroll to its list with its selectors, anchor key and picture follow',
   /state\.scroll =\s*COLUMN_STATE && msgsEl\s*\? COLUMN_STATE\.attach\(msgsEl, \{\s*buttonClass: 'nt-new-msg tm-new-msg',\s*msg: '\.tm-msg',\s*hold: '\.tm-hacts:hover, \.tm-rx:hover',\s*key: 'data-mid',\s*followLoads: true,\s*\}\)\s*: null;/.test(
-    teamsJs,
+    teamsSrc,
   ),
 );
 check(
-  'Team puts the jump button last in the list on every redraw',
+  'Team moves the jump button to the end of the list on every redraw',
   /if \(state\.scroll\) \{\s*if \(boxEl\.lastChild !== state\.scroll\.button\) boxEl\.appendChild\(state\.scroll\.button\);\s*state\.scroll\.update\(\);\s*\}/.test(
-    teamsJs,
+    teamsSrc,
   ),
 );
 check(
-  'Team: open or own message jumps; other redraws follow only at the end',
+  'Team: opening or sending jumps; any other redraw follows only at the end',
   /if \(stickToBottom\) scrollToLatest\(true\);\s*else if \(!state\.scroll \|\| state\.scroll\.stuck\(\)\) scrollToLatest\(false\);/.test(
-    teamsJs,
-  ) && !/var isAtEnd = boxEl\.scrollHeight - boxEl\.scrollTop - boxEl\.clientHeight < 80;/.test(teamsJs),
+    teamsSrc,
+  ) && !/var isAtEnd = boxEl\.scrollHeight - boxEl\.scrollTop - boxEl\.clientHeight < 80;/.test(teamsSrc),
 );
 check(
   'Team: a new message while reading higher up turns the button into New messages',
-  /if \(idx < 0 && state\.scroll && !state\.scroll\.stuck\(\)\) scrollToLatest\(false\);/.test(teamsJs),
+  /if \(idx < 0 && state\.scroll && !state\.scroll\.stuck\(\)\) scrollToLatest\(false\);/.test(teamsSrc),
 );
 check(
   'Team: loading older messages keeps the reading position',
   /if \(olderList && state\.scroll\)\s*state\.scroll\.keep\(function \(\) \{\s*renderMessages\(false\);\s*\}\);/.test(
-    teamsJs,
+    teamsSrc,
   ),
 );
 check(
-  'Team: a second render detaches the old scroll listeners',
-  /if \(state && state\.scroll\) state\.scroll\.detach\(\);/.test(teamsJs),
+  'Team: rendering again detaches the previous scroll listeners',
+  /if \(state && state\.scroll\) state\.scroll\.detach\(\);/.test(teamsSrc),
 );
 check(
-  "CSS: the Team button looks like the main chat's",
-  /#newMsgBtn, \.nt-new-msg \{ position: sticky;/.test(css) &&
-    /#newMsgBtn\.has-new, \.nt-new-msg\.has-new \{/.test(css),
+  "CSS: the Team jump button is styled like the main chat's",
+  /#newMsgBtn, \.nt-new-msg \{ position: sticky;/.test(styleSrc) &&
+    /#newMsgBtn\.has-new, \.nt-new-msg\.has-new \{/.test(styleSrc),
 );
+const scrollScriptAt = indexSrc.indexOf('/static/chat-scroll.js?v=');
 check(
-  'chat-scroll.js loads before app.js and teams.js',
-  indexHtml.indexOf('/static/chat-scroll.js?v=') > 0 &&
-    indexHtml.indexOf('/static/chat-scroll.js?v=') < indexHtml.indexOf('/static/app.js?v='),
+  'chat-scroll.js is loaded before app.js and teams.js',
+  scrollScriptAt > 0 && scrollScriptAt < indexSrc.indexOf('/static/app.js?v='),
 );
 
-// The list getting shorter (phone keyboard, a taller composer)
-// fires no scroll event; while following the end, the end stays in view. Reading higher up, nothing moves.
+// ----- The list gets shorter without a scroll event -----
+// A phone keyboard opening or a taller composer only fires ResizeObserver. While following the end
+// the end must stay visible; while reading higher up nothing should move.
 {
-  let roCb = null,
-    observed = null,
-    disconnected = false;
-  const rwin = Object.assign({}, win, {
-    ResizeObserver: function (cb) {
-      roCb = cb;
-      this.observe = (el) => {
-        observed = el;
+  let resizeCallback = null;
+  let watchedElement = null;
+  let disconnected = false;
+  const resizeWindow = {
+    ...plainWindow,
+    ResizeObserver: function (callback) {
+      resizeCallback = callback;
+      this.observe = (element) => {
+        watchedElement = element;
       };
       this.disconnect = () => {
         disconnected = true;
       };
     },
-  });
-  const ra = makeArea(ids(1, 20, 100));
-  const rc = CS.attach(ra, { msg: '.tm-msg', win: rwin });
-  ra.scrollTop = ra.scrollHeight - ra.clientHeight;
-  ra.fire('scroll');
-  ra.clientHeight = 339; // the composer grew by 61px
-  roCb();
+  };
+  const area = fakeMessageArea(messageRange(1, 20, 100));
+  const scroller = chatScroll.attach(area, { msg: '.tm-msg', win: resizeWindow });
+  scrollToEnd(area);
+  area.clientHeight = 339; // the composer grew by 61 px
+  resizeCallback();
   check(
-    'resize while at the end: the newest message stays above the composer',
-    observed === ra && rc.stuck() && ra.scrollTop === ra.scrollHeight,
-    ra.scrollTop,
+    'resized while at the end: the newest message stays above the composer',
+    watchedElement === area && scroller.stuck() && area.scrollTop === area.scrollHeight,
+    area.scrollTop,
   );
-  ra.scrollTop = 200;
-  ra.fire('scroll');
-  ra.clientHeight = 300;
-  roCb();
+  area.scrollTop = 200;
+  area.fire('scroll');
+  area.clientHeight = 300;
+  resizeCallback();
   check(
-    'resize while reading higher up: the view does not move',
-    ra.scrollTop === 200 && !rc.stuck(),
+    'resized while reading higher up: the view stays put',
+    area.scrollTop === 200 && !scroller.stuck(),
   );
-  rc.detach();
+  scroller.detach();
   check('detach stops watching the size', disconnected);
 }
 
-if (fails) {
-  console.log('\nFAIL - test_team_scroll: ' + fails);
+if (failCount) {
+  console.log('\nFAIL - test_team_scroll: ' + failCount);
   process.exit(1);
 }
 console.log('\nOK - test_team_scroll');

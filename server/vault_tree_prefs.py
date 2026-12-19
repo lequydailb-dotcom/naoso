@@ -1,118 +1,139 @@
-"""Pinned folders and folders open by default in the Vault tree (user request, 2026-11-11).
+"""Vault tree preferences: folders pinned to the top and folders unfolded on load (asked 2026-11-11).
 
-A user who moved from a local Naota to a VPS asked for two things in the Vault panel: pin a folder to the top, and have
-a folder already unfolded when the tree loads ("I pin the wiki folder and keep it open"). On the local install they had
-patched the dashboard by hand; on a VPS that is not an option, so it is a setting now.
+A user moving from a local Naota to a VPS wanted both in the Vault panel ("I pin the wiki folder and
+keep it open"). Locally they had hacked the dashboard; a VPS gives no such option, hence a setting.
 
-Stored in settings.json under "vault_tree", one entry per brain:
+settings.json keeps one entry per brain under "vault_tree", for example
+`{"vault_tree": {"<brain root>": {"pinned": ["03 - Wiki"], "open": ["03 - Wiki", "projects/shop"]}}}`.
 
-    {"vault_tree": {"<brain root>": {"pinned": ["03 - Wiki"], "open": ["03 - Wiki", "projects/shop"]}}}
+- It lives on the server, as the brain order does (brain_order.py), so phone and laptop agree.
+- Paths are POSIX and relative to the BRAIN ROOT, not to the browse ceiling: the ceiling moves with
+  how the server is reached (a whole drive on localhost, just the brain on a public bind), the
+  brain root never does.
+- Reading skips folders that do not exist, but they stay stored until the next save, so a folder
+  briefly missing (say during a git sync) reappears by itself.
+- Renaming or deleting a folder through Naota (/files/rename, /files/delete) carries its entries
+  along via `moved`: pinned "Wiki" renamed to "03 - Wiki" stays pinned, nested entries included."""
 
-- Server side, like the brain order (brain_order.py), so the phone and the laptop show the same tree.
-- Paths are relative to the BRAIN ROOT, POSIX style, never to the browse ceiling: the ceiling changes with how the
-  server is reached (a whole drive on localhost, the brain on a public bind) while the brain root does not.
-- A folder that no longer exists is left out of what is read, and stays in the store until the next save. A folder
-  that is missing for a moment (a git sync in progress) therefore comes back on its own.
-- A folder renamed or deleted through Naota (/files/rename, /files/delete) takes its entries along (`moved`): a pinned
-  "Wiki" renamed "03 - Wiki" stays pinned, and so does every saved folder inside it.
-"""
-
-from __future__ import annotations
-
+from itertools import islice
 from pathlib import Path
 
 SETTINGS_KEY = 'vault_tree'
 FIELDS = ('pinned', 'open')
-MAX_ITEMS = 50
-MAX_PATH = 1024
+MAX_ITEMS: int = 50
+MAX_PATH: int = 1024
+
+_BAD_SEGMENTS = frozenset(('', '.', '..'))
 
 
-def clean_paths(raw) -> list:
-    """A list of distinct brain-relative folder paths: POSIX separators, no empty, "." or ".." segment."""
-    out, seen = [], set()
-    if not isinstance(raw, (list, tuple)):
-        return out
-    for x in raw:
-        if not isinstance(x, str):
-            continue
-        path = x.strip().replace('\\', '/').strip('/')
-        if not path or len(path) > MAX_PATH or '\0' in path:
-            continue
-        parts = path.split('/')
-        if any(seg.strip() in ('', '.', '..') for seg in parts):
-            continue
-        if path in seen:
-            continue
-        seen.add(path)
-        out.append(path)
-        if len(out) >= MAX_ITEMS:
-            break
-    return out
+def _normalized(candidate: object) -> str | None:
+    """One folder path in canonical form, or None when it is unusable."""
+    text = candidate if isinstance(candidate, str) else ''
+    posix = text.strip().replace('\\', '/').strip('/')
+    usable = (
+        bool(posix)
+        and len(posix) <= MAX_PATH
+        and '\0' not in posix
+        and not any(part.strip() in _BAD_SEGMENTS for part in posix.split('/'))
+    )
+    return posix if usable else None
 
 
-def clean(raw) -> dict:
-    """{"pinned": [...], "open": [...]} from anything a client or a hand-edited settings.json may hold."""
-    raw = raw if isinstance(raw, dict) else {}
-    return {field: clean_paths(raw.get(field)) for field in FIELDS}
+def clean_paths(raw: object) -> list[str]:
+    """Distinct folder paths relative to the brain: POSIX slashes, no empty, "." or ".." part.
+
+    At most MAX_ITEMS survive, in first-seen order."""
+    items = raw if isinstance(raw, (list, tuple)) else ()
+    distinct = dict.fromkeys(filter(None, map(_normalized, items)))
+    return list(islice(distinct, MAX_ITEMS))
 
 
-def brain_key(brain_root) -> str:
-    """The key of a brain in the store: its resolved root, so "brain" and the full path of the default brain agree."""
+def clean(raw: object) -> dict[str, list[str]]:
+    """Sanitized {"pinned": [...], "open": [...]} from whatever a client or a hand edit supplied."""
+    source = raw if isinstance(raw, dict) else {}
+    return {field: clean_paths(source.get(field)) for field in FIELDS}
+
+
+def brain_key(brain_root: str | Path) -> str:
+    """Store key of a brain: its resolved root, so "brain" and the default brain's full path match."""
     try:
-        return str(Path(brain_root).resolve())
+        resolved = Path(brain_root).resolve()
     except OSError:
         return str(brain_root)
+    return str(resolved)
 
 
-def read(settings, brain_root) -> dict:
-    """The saved preferences of one brain, without the folders that are not there (any more)."""
-    store = (settings or {}).get(SETTINGS_KEY)
-    prefs = clean((store if isinstance(store, dict) else {}).get(brain_key(brain_root)))
-    root = Path(brain_key(brain_root))
-    return {field: [p for p in prefs[field] if _is_dir_inside(root, p)] for field in FIELDS}
+def _saved(settings: dict | None, key: str) -> dict[str, list[str]]:
+    """Sanitized stored preferences of the brain stored under `key`."""
+    per_brain = (settings or {}).get(SETTINGS_KEY)
+    if not isinstance(per_brain, dict):
+        per_brain = {}
+    return clean(per_brain.get(key))
 
 
-def patch(brain_root, raw) -> dict:
-    """The settings patch (for config.update_settings) that saves `raw` as the preferences of this brain."""
-    return {SETTINGS_KEY: {brain_key(brain_root): clean(raw)}}
+def read(settings: dict | None, brain_root: str | Path) -> dict[str, list[str]]:
+    """Stored preferences of one brain, minus folders that are not on disk right now."""
+    key = brain_key(brain_root)
+    root = Path(key)
+    prefs = _saved(settings, key)
+    return {
+        field: [folder for folder in prefs[field] if _folder_exists_within(root, folder)]
+        for field in FIELDS
+    }
 
 
-def moved(settings, brain_root, old, new=None):
-    """The settings patch after the folder `old` became `new` (a rename) or went away (`new` is None), or None when
-    no saved entry is touched. Both are absolute paths; entries of folders inside `old` follow it."""
-    root = Path(brain_key(brain_root))
-    old_rel = _rel_inside(root, old)
-    if not old_rel:
+def patch(brain_root: str | Path, raw: object) -> dict:
+    """Patch for config.update_settings that stores `raw` as this brain's preferences."""
+    key = brain_key(brain_root)
+    return {SETTINGS_KEY: {key: clean(raw)}}
+
+
+def _follow(folders: list[str], source: str, dest: str | None) -> tuple[list[str], bool]:
+    """Apply a move of `source` to `dest` (None or "" = deleted) on one list of folders."""
+    nested = source + '/'
+    result: list[str] = []
+    hit = False
+    for folder in folders:
+        if folder == source or folder.startswith(nested):
+            hit = True
+            if dest:
+                result.append(dest + folder[len(source) :])
+        else:
+            result.append(folder)
+    return result, hit
+
+
+def moved(settings: dict | None, brain_root: str | Path, old, new=None) -> dict | None:
+    """Settings patch after folder `old` was renamed to `new` or removed (`new` None).
+
+    Both arguments are absolute paths and entries under `old` move with it. Returns None when no
+    stored entry is affected."""
+    key = brain_key(brain_root)
+    root = Path(key)
+    source_rel = _relative_posix(root, old)
+    if not source_rel:
         return None
-    new_rel = _rel_inside(root, new) if new is not None else None
-    store = (settings or {}).get(SETTINGS_KEY)
-    prefs = clean((store if isinstance(store, dict) else {}).get(brain_key(brain_root)))
-    changed, out = False, {}
-    for field in FIELDS:
-        rows = []
-        for path in prefs[field]:
-            if path == old_rel or path.startswith(old_rel + '/'):
-                changed = True
-                if new_rel:
-                    rows.append(new_rel + path[len(old_rel) :])
-            else:
-                rows.append(path)
-        out[field] = rows
-    return patch(brain_root, out) if changed else None
+    dest_rel = None if new is None else _relative_posix(root, new)
+    prefs = _saved(settings, key)
+    results = {field: _follow(prefs[field], source_rel, dest_rel) for field in FIELDS}
+    if not any(hit for _, hit in results.values()):
+        return None
+    return patch(brain_root, {field: folders for field, (folders, _) in results.items()})
 
 
-def _rel_inside(root: Path, target) -> str:
-    """`target` as a POSIX path relative to `root`, "" when it is the root itself or outside it."""
+def _relative_posix(root: Path, target: str | Path | None) -> str:
+    """POSIX form of `target` relative to `root`; "" for the root itself or anything outside it."""
     try:
-        rel = Path(target).relative_to(root)
+        relative = str(Path(target).relative_to(root))
     except (ValueError, TypeError):
         return ''
-    return '' if str(rel) == '.' else str(rel).replace('\\', '/')
+    return relative.replace('\\', '/') if relative != '.' else ''
 
 
-def _is_dir_inside(root: Path, rel: str) -> bool:
+def _folder_exists_within(root: Path, rel: str) -> bool:
+    """Is `root/rel` an existing directory strictly below `root` once links are resolved?"""
     try:
-        target = (root / rel).resolve()
-        return root in target.parents and target.is_dir()
+        resolved = (root / rel).resolve()
     except OSError:
         return False
+    return root in resolved.parents and resolved.is_dir()

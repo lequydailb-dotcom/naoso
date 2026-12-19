@@ -1,187 +1,207 @@
-// an assistant card on the Partners page carries a second line under the name, beside the avatar:
-// the System badge (Naota Core) and the assistant's tags. The line ends where the time / Auto corner starts, so
-// fitCardTags keeps as many WHOLE chips as fit and folds the rest into "+n".
+// Partners page, assistant card: under the name sits one extra line holding the System badge (Naota Core)
+// and the assistant's tags. That line stops at the time / Auto corner, and fitCardTags keeps only the chips
+// that fit in full, folding the rest into a "+n" chip.
 //
 //     node tests/js/test_agent_card_tags.js
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const root = path.join(__dirname, '..', '..');
-const src = fs.readFileSync(path.join(root, 'dashboard', 'workspace.js'), 'utf8');
 
-let fails = 0;
-function check(name, cond, extra) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (cond || !extra ? '' : '  ' + extra));
-  if (!cond) fails++;
+const repoRoot = path.join(__dirname, '..', '..');
+const readDashboard = (name) => fs.readFileSync(path.join(repoRoot, 'dashboard', name), 'utf8');
+const workspaceJs = readDashboard('workspace.js');
+
+let failures = 0;
+function check(label, passed, detail) {
+  const note = !passed && detail ? '  ' + detail : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failures++;
 }
 
-// The chip, sub line and fit helpers, run as they are in the page.
-const part = src.slice(src.indexOf('\tvar MAX_CHIPS = 3;'), src.indexOf('\tfunction rowHtml('));
-const agents = [
-  { slug: 'w', name: 'Writer', tags: ['Marketing', 'Content writing', 'Email'] },
-  { slug: 'core', name: 'Naota Core', system: true, tags: [] },
-];
-const ctx = vm.createContext({
-  t: (k, o) => (k === 'ws.tag_more' ? '+' + o.n : k),
-  escapeHtml: (s) => String(s),
-  tagNames: (x) => x.tags || [],
-  currentList: () => agents,
+const writer = { slug: 'w', name: 'Writer', tags: ['Marketing', 'Content writing', 'Email'] };
+const naotaCore = { slug: 'core', name: 'Naota Core', system: true, tags: [] };
+
+// Cut the chip, sub-line and fitting helpers out of workspace.js and run them in a sandbox.
+const helpersSource = workspaceJs.slice(
+  workspaceJs.indexOf('\tvar MAX_CHIPS = 3;'),
+  workspaceJs.indexOf('\tfunction rowHtml('),
+);
+const sandbox = vm.createContext({
   view: {},
+  escapeHtml: (text) => String(text),
+  currentList: () => [writer, naotaCore],
+  tagNames: (agent) => agent.tags || [],
+  t: (key, vars) => (key === 'ws.tag_more' ? '+' + vars.n : key),
 });
 vm.runInContext(
-  part + '\nglobalThis.api = { cardSubHtml: cardLineHtml, fitCardTags: fitChips };',
-  ctx,
+  helpersSource + '\nglobalThis.api = { cardSubHtml: cardLineHtml, fitCardTags: fitChips };',
+  sandbox,
 );
-const { cardSubHtml, fitCardTags } = ctx.api;
+const { cardSubHtml, fitCardTags } = sandbox.api;
 
+// --- markup of the sub line ---
+const writerHtml = cardSubHtml(writer, false);
 check(
-  'an assistant with tags: one sub line with two chips and +1',
-  cardSubHtml(agents[0], false) ===
+  'tagged assistant: a single sub line, two chips, then +1',
+  writerHtml ===
     '<span class="ws-item-sub"><span class="ws-tags" aria-label="ws.tags_aria">' +
       '<span class="ws-tag" title="Marketing">Marketing</span><span class="ws-tag" title="Content writing">Content writing</span>' +
       '<span class="ws-tag ws-tag-more" title="Email">+1</span></span></span>',
-  cardSubHtml(agents[0], false),
+  writerHtml,
 );
 check(
-  'Naota Core without tags: the System badge alone on the line',
-  cardSubHtml(agents[1], true) ===
+  'Naota Core has no tags: only the System badge on its line',
+  cardSubHtml(naotaCore, true) ===
     '<span class="ws-item-sub"><span class="ws-sys">ws.system_badge</span></span>',
 );
-check('no badge and no tags: no line at all', cardSubHtml({ slug: 'z', name: 'Z' }, false) === '');
+check(
+  'neither badge nor tags: the line is left out',
+  cardSubHtml({ slug: 'z', name: 'Z' }, false) === '',
+);
 
-// A fake row: each chip is as wide as its text in px (8px a letter + 14px padding), 4px gaps, and the time / Auto
-// corner starts `room + 8` px to the right of where the line starts.
-function fakeRow(slug, room) {
-  const sub = {
-    style: {},
-    cls: new Set(),
+// --- fitting against a fake layout ---
+// Each chip measures 8px per letter plus 14px padding, chips are 4px apart, and the time / Auto corner
+// begins `room + 8` px to the right of the line's left edge.
+const CHIP_PATTERN = /<span class="ws-tag[^"]*"[^>]*>[^<]*<\/span>/g;
+const stripTags = (html) => html.replace(/<[^>]+>/g, '');
+
+function measureTags(html, room) {
+  const widths = (html.match(CHIP_PATTERN) || []).map((chip) => stripTags(chip).length * 8 + 14);
+  const gaps = 4 * Math.max(0, widths.length - 1);
+  const total = widths.reduce((sum, width) => sum + width, 0) + gaps;
+  return { scrollWidth: total, clientWidth: Math.min(total, room) };
+}
+
+function makeSubLine(slug, room) {
+  const classes = new Set();
+  const line = {
     innerHTML: '',
+    style: {},
+    cls: classes,
     clientWidth: 200,
     classList: {
-      add(c) {
-        sub.cls.add(c);
-      },
-      remove(c) {
-        sub.cls.delete(c);
-      },
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
     },
     getBoundingClientRect: () => ({ left: 100 }),
-    querySelector(sel) {
-      if (sel !== '.ws-tags') return null;
-      const chips = (
-        sub.innerHTML.match(/<span class="ws-tag[^"]*"[^>]*>[^<]*<\/span>/g) || []
-      ).map((h) => h.replace(/<[^>]+>/g, '').length * 8 + 14);
-      const content = chips.reduce((a, b) => a + b, 0) + 4 * Math.max(0, chips.length - 1);
-      return { scrollWidth: content, clientWidth: Math.min(content, room) };
+    querySelector: (selector) =>
+      selector === '.ws-tags' ? measureTags(line.innerHTML, room) : null,
+  };
+  const card = {
+    classList: { contains: (name) => name === 'he' && slug === 'core' },
+    querySelector(selector) {
+      if (selector === '[data-slug]') return { dataset: { slug } };
+      if (selector === '.ws-item-end')
+        return { getBoundingClientRect: () => ({ left: 100 + room + 8 }) };
+      return null;
     },
   };
-  const wrap = {
-    classList: { contains: (c) => c === 'he' && slug === 'core' },
-    querySelector: (sel) =>
-      sel === '[data-slug]'
-        ? { dataset: { slug } }
-        : sel === '.ws-item-end'
-          ? { getBoundingClientRect: () => ({ left: 100 + room + 8 }) }
-          : null,
-  };
-  sub.closest = () => wrap;
-  return sub;
+  line.closest = () => card;
+  return line;
 }
-function fit(room) {
-  const sub = fakeRow('w', room);
-  sub.innerHTML = cardSubHtml(agents[0], false);
-  fitCardTags({ querySelectorAll: () => [sub] });
-  return sub;
+
+const fitAll = (line) => fitCardTags({ querySelectorAll: () => [line] });
+
+function drawAndFit(agent, isSystem, slug, room) {
+  const line = makeSubLine(slug, room);
+  line.innerHTML = cardSubHtml(agent, isSystem);
+  fitAll(line);
+  return line;
 }
-const chipsOf = (sub) =>
-  (sub.innerHTML.match(/<span class="ws-tag[^"]*"[^>]*>([^<]*)<\/span>/g) || []).map((h) =>
-    h.replace(/<[^>]+>/g, ''),
-  );
 
-let s = fit(400);
-check(
-  'wide column: all three tags show, nothing folded',
-  chipsOf(s).join('|') === 'Marketing|Content writing|Email',
-  chipsOf(s).join('|'),
-);
-check(
-  'the line is sized up to the corner, the CSS 104px fallback dropped',
-  s.style.maxWidth === '400px' && s.style.paddingRight === '0',
-);
-s = fit(260);
-check(
-  'medium: two whole chips and +1',
-  chipsOf(s).join('|') === 'Marketing|Content writing|+1',
-  chipsOf(s).join('|'),
-);
-s = fit(200);
-check(
-  'a second chip that would be cut is folded, not shown cut',
-  chipsOf(s).join('|') === 'Marketing|+2',
-  chipsOf(s).join('|'),
-);
-s = fit(110);
-check(
-  'narrow (the default column): one whole chip and +2, the folded names in its title',
-  chipsOf(s).join('|') === 'Marketing|+2' && s.innerHTML.includes('title="Content writing, Email"'),
-  chipsOf(s).join('|'),
-);
-s = fit(40);
-check(
-  'very narrow: the first chip still stays (CSS lets only it shrink)',
-  chipsOf(s).join('|') === 'Marketing|+2',
-);
-check('measuring class is removed after the fit', !s.cls.has('measure'));
+const fitWriter = (room) => drawAndFit(writer, false, 'w', room);
+const visibleChips = (line) => (line.innerHTML.match(CHIP_PATTERN) || []).map(stripTags).join('|');
 
-const hidden = fakeRow('w', 0);
-hidden.clientWidth = 0;
-hidden.innerHTML = cardSubHtml(agents[0], false);
-const before = hidden.innerHTML;
-fitCardTags({ querySelectorAll: () => [hidden] });
+let line = fitWriter(400);
 check(
-  'hidden page (no layout): the row is left as drawn, CSS fallback applies',
-  hidden.innerHTML === before && hidden.style.maxWidth === undefined,
+  'roomy column: every tag visible, none folded',
+  visibleChips(line) === 'Marketing|Content writing|Email',
+  visibleChips(line),
+);
+check(
+  'line width runs to the corner and the 104px CSS fallback is dropped',
+  line.style.maxWidth === '400px' && line.style.paddingRight === '0',
 );
 
-const core = fakeRow('core', 300);
-core.innerHTML = cardSubHtml(agents[1], true);
-const coreBefore = core.innerHTML;
-fitCardTags({ querySelectorAll: () => [core] });
-check('Naota Core without tags: the badge is kept as drawn', core.innerHTML === coreBefore);
+line = fitWriter(260);
 check(
-  'but its line still ends where the time / Auto corner starts, so a narrow column never puts the badge under the time',
-  core.style.maxWidth === '300px' && core.style.paddingRight === '0',
-  JSON.stringify(core.style),
+  'medium column: two full chips plus +1',
+  visibleChips(line) === 'Marketing|Content writing|+1',
+  visibleChips(line),
 );
-const tight = fakeRow('core', 30);
-tight.innerHTML = cardSubHtml(agents[1], true);
-fitCardTags({ querySelectorAll: () => [tight] });
+
+line = fitWriter(200);
 check(
-  'too little room even for the cut badge: the badge steps aside, the time stays readable',
-  tight.style.visibility === 'hidden' && core.style.visibility === '',
-  JSON.stringify([tight.style, core.style]),
+  'a second chip that would be clipped gets folded instead',
+  visibleChips(line) === 'Marketing|+2',
+  visibleChips(line),
 );
-const CON = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'console.css'), 'utf8');
+
+line = fitWriter(110);
 check(
-  'the System badge shrinks with its own ellipsis when the room is short',
+  'default narrow column: one full chip and +2 whose title lists the folded tags',
+  visibleChips(line) === 'Marketing|+2' &&
+    line.innerHTML.includes('title="Content writing, Email"'),
+  visibleChips(line),
+);
+
+line = fitWriter(40);
+check(
+  'tiny column: the first chip is never dropped (CSS shrinks only that one)',
+  visibleChips(line) === 'Marketing|+2',
+);
+check('the measure class is gone once fitting ends', !line.cls.has('measure'));
+
+// A page that is not laid out yet reports zero width; the row must stay untouched.
+const unlaid = makeSubLine('w', 0);
+unlaid.clientWidth = 0;
+unlaid.innerHTML = cardSubHtml(writer, false);
+const unlaidBefore = unlaid.innerHTML;
+fitAll(unlaid);
+check(
+  'page without layout: row stays as drawn and the CSS fallback holds',
+  unlaid.innerHTML === unlaidBefore && unlaid.style.maxWidth === undefined,
+);
+
+const coreLine = makeSubLine('core', 300);
+coreLine.innerHTML = cardSubHtml(naotaCore, true);
+const coreBefore = coreLine.innerHTML;
+fitAll(coreLine);
+check('Naota Core without tags keeps its badge untouched', coreLine.innerHTML === coreBefore);
+check(
+  'yet its line still stops at the time / Auto corner, so the badge never slides under the time',
+  coreLine.style.maxWidth === '300px' && coreLine.style.paddingRight === '0',
+  JSON.stringify(coreLine.style),
+);
+
+const crampedCore = drawAndFit(naotaCore, true, 'core', 30);
+check(
+  'not even a clipped badge fits: the badge hides so the time stays legible',
+  crampedCore.style.visibility === 'hidden' && coreLine.style.visibility === '',
+  JSON.stringify([crampedCore.style, coreLine.style]),
+);
+
+const consoleCss = readDashboard('console.css');
+check(
+  'System badge has its own ellipsis and shrinks when space is short',
   /\.ws-item-sub \.ws-sys \{ flex: 0 1 auto; min-width: 2\.6em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;/.test(
-    CON,
+    consoleCss,
   ),
 );
 
-// 2026-11-13: "each draw" is each draw that replaced the rows (the same list again keeps its fitted rows), and the
-// observer's first report, which only repeats the width the fitting was just done for, no longer fits a second time.
+// Since 2026-11-13 a refit happens only when a draw really replaced the rows (redrawing the same list keeps
+// the fitted rows), and the observer's first callback, which just echoes the width already fitted, is ignored.
 check(
-  'the list refits after each draw and when the column is resized (ResizeObserver)',
-  /wireList\(box\);\s*if \(byTag\) watchChips\(box\);/.test(src) &&
+  'refit after each draw and on column resize (ResizeObserver)',
+  /wireList\(box\);\s*if \(byTag\) watchChips\(box\);/.test(workspaceJs) &&
     /view\.tagRo = new ResizeObserver\(function \(\) \{\s*var width = box\.clientWidth;\s*if \(typeof width === 'number' && width > 0 && width === view\.tagFitW\) return;\s*fitChips\(box\);\s*\}\);/.test(
-      src,
+      workspaceJs,
     ),
 );
 
-if (fails) {
-  console.log('\nFAIL ' + fails);
+if (failures) {
+  console.log('\nFAIL ' + failures);
   process.exit(1);
 }
 console.log('\nOK test_agent_card_tags');

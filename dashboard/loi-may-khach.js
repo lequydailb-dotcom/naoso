@@ -1,111 +1,165 @@
-/* loi-may-khach.js - hộp đen lỗi giao diện.
+/* loi-may-khach.js: the black box for interface errors (window.NaotaLoiMayKhach).
 
-   Lỗi JS chỉ sống trong trình duyệt của người gặp nó. Nếu không bắt lỗi thì rất khó biết trang
-   đã nhận về trang lỗi HTML thay vì JSON. File này bắt lỗi (`error`) và promise hỏng không ai bắt (`unhandledrejection`)
-   rồi gửi về máy chủ (POST /client-errors, server/loi_may_khach.py); trang Sức khoẻ liệt kê theo nhóm.
+   A JS error only lives in the browser of whoever hits it, and without catching it there is no way to
+   know, say, that a page got an HTML error page back instead of JSON. This file catches errors
+   (`error`) and promises that fail with nobody listening (`unhandledrejection`) and sends them to the
+   server (POST /client-errors, server/loi_may_khach.py), where the Health page lists them by group.
 
-   Dè dặt để không thành nguồn ồn: mỗi lỗi chỉ gửi một lần mỗi trang (cùng thông điệp, file, dòng), tối đa 20 lỗi một
-   lần mở trang, gom 2 giây một chuyến. Bỏ qua lỗi không phải của Naota (tiện ích trình duyệt, script từ nơi khác, "Script
-   error." không có chi tiết). Không gửi nội dung chat, chỉ thông tin kỹ thuật.
+   It is careful not to become noise itself: each error is sent once per page (same message, file and
+   line), at most 20 errors per page load, batched every 2 seconds. Errors that are not Naota's are
+   skipped (browser extensions, scripts from elsewhere, a bare "Script error." with no detail). No chat
+   content is sent, only technical details.
 
-   Số dòng báo về khớp mã nguồn dù file đã nén gọn (server/tinh_gon.py giữ nguyên số dòng). nenGui là hàm thuần cho test. */
-(function () {
-  "use strict";
+   Reported line numbers match the source even in the compacted file (server/tinh_gon.py keeps every
+   line count). nenGui is a pure function for the tests. */
+(() => {
+	'use strict';
 
-  var TOI_DA = 20;
-  // Tiếng ồn quen thuộc, không phải lỗi của Naota.
-  var BO_QUA = /^(Script error\.?|ResizeObserver loop|.*AbortError|The operation was aborted)/i;
+	const TOI_DA = 20;
+	const BATCH_MS = 2000;
+	const MAX_MESSAGE = 500;
+	const MAX_STACK = 2000;
+	// Familiar noise that is not a Naota bug.
+	const NOISE_RE = /^(Script error\.?|ResizeObserver loop|.*AbortError|The operation was aborted)/i;
+	const EXTENSION_RE = /^(chrome|moz|safari|webkit)-extension:/;
+	const BUNDLE_RE = /\/static\/_bundle\/([\w]+)\.js/;
+	// The first /static/ frame of a stack: Chrome "at f (http://h/static/x.js?v=1:12:5)",
+	// Safari "f@http://h/static/x.js?v=1:12:5".
+	const FRAME_RE = /(https?:\/\/[^\s)]+\/static\/[^\s):]+):(\d+):(\d+)/;
 
-  // Có nên gửi lỗi này không. `goc` là location.origin.
-  function nenGui(msg, src, goc) {
-    msg = String(msg || "");
-    if (!msg || BO_QUA.test(msg)) return false;
-    src = String(src || "");
-    if (!src) return true;
-    if (/^(chrome|moz|safari|webkit)-extension:/.test(src)) return false;
-    return src.indexOf(goc + "/") === 0 || src.charAt(0) === "/";
-  }
+	// Is this error worth sending? `goc` is location.origin.
+	function nenGui(msg, src, goc) {
+		const message = String(msg || '');
+		if (message === '' || NOISE_RE.test(message)) return false;
+		const file = String(src || '');
+		if (file === '') return true;
+		if (EXTENSION_RE.test(file)) return false;
+		return file.startsWith(goc + '/') || file.startsWith('/');
+	}
 
-  // the startup scripts reach the browser as one bundle (/static/_bundle/<id>.js, server/static_bundle.py).
-  // Its first line holds a table of where each file starts ([[first line, file], ...]), and the minifier keeps every
-  // file's line count, so an error at bundle line L maps back to the original file and line. Returns [src, line] or null.
-  function mapBundle(src, line, maps) {
-    var m = /\/static\/_bundle\/([\w]+)\.js/.exec(String(src || ""));
-    var table = m && maps && maps[m[1]];
-    if (!table || !line) return null;
-    for (var i = table.length - 1; i >= 0; i--) {
-      if (line >= table[i][0]) return ["/static/" + table[i][1], line - table[i][0] + 1];
-    }
-    return null;
-  }
+	// The startup scripts reach the browser as a single bundle (/static/_bundle/<id>.js,
+	// server/static_bundle.py). Its first line carries a table of where each file starts
+	// ([[first line, file], ...]) and the minifier keeps every file's line count, so bundle line L maps
+	// back to the original file and line. Returns [src, line], or null.
+	function mapBundle(src, line, maps) {
+		const match = BUNDLE_RE.exec(String(src || ''));
+		const starts = match && maps && maps[match[1]];
+		if (!starts || !line) return null;
+		const owner = Array.from(starts)
+			.reverse()
+			.find(([firstLine]) => line >= firstLine);
+		return owner ? ['/static/' + owner[1], line - owner[0] + 1] : null;
+	}
 
-  var api = { nenGui: nenGui, mapBundle: mapBundle, TOI_DA: TOI_DA };
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
-  if (typeof window === "undefined") return;
+	const api = { nenGui, mapBundle, TOI_DA };
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
+	if (typeof window === 'undefined') return;
 
-  var cho = [], daGui = {}, dem = 0, hen = 0;
+	let pending = [];
+	const alreadySent = new Set();
+	let sentCount = 0;
+	let flushTimer = 0;
 
-  function phienBan() {
-    try { return JSON.parse(document.getElementById("naota-fresh").textContent).version || ""; } catch (e) { return ""; }
-  }
-  function trang() {
-    try { return (window.Alpine && Alpine.store("nav") && Alpine.store("nav").active) || ""; } catch (e) { return ""; }
-  }
+	// The value `read` returns, or '' when it throws.
+	const quietly = (read) => {
+		let value = '';
+		guarded(() => {
+			value = read();
+		});
+		return value;
+	};
+	const appVersion = () =>
+		quietly(() => JSON.parse(document.getElementById('naota-fresh').textContent).version || '');
+	const currentPage = () =>
+		quietly(() => (window.Alpine && Alpine.store('nav') && Alpine.store('nav').active) || '');
 
-  function day() {
-    hen = 0;
-    if (!cho.length) return;
-    var lo = cho.splice(0);
-    try {
-      fetch("/client-errors", {
-        method: "POST", credentials: "same-origin", keepalive: true,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ version: phienBan(), errors: lo }),
-      }).catch(function () {});
-    } catch (e) { /* hộp đen không bao giờ được tự gây lỗi */ }
-  }
+	function flush() {
+		flushTimer = 0;
+		if (pending.length === 0) return;
+		const batch = pending;
+		pending = [];
+		guarded(() => {
+			const request = {
+				method: 'POST',
+				credentials: 'same-origin',
+				keepalive: true,
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ version: appVersion(), errors: batch }),
+			};
+			fetch('/client-errors', request).catch(() => {});
+		});
+	}
 
-  function them(loai, msg, src, dong, cot, stack) {
-    try {
-      if (!nenGui(msg, src, location.origin)) return;
-      var goc = mapBundle(src, dong, window.__naotaBundleMap);
-      if (goc) { src = goc[0]; dong = goc[1]; }
-      src = String(src || "").replace(location.origin, "").replace(/\?v=[\w.]+/, "");
-      var khoa = msg + "|" + src + "|" + dong;
-      if (daGui[khoa] || dem >= TOI_DA) return;
-      daGui[khoa] = 1;
-      dem++;
-      cho.push({ loai: loai, msg: String(msg).slice(0, 500), src: src, dong: dong || 0, cot: cot || 0,
-        stack: String(stack || "").slice(0, 2000), trang: trang() });
-      if (!hen) hen = setTimeout(day, 2000);
-    } catch (e) { /* noop */ }
-  }
+	function record(kind, msg, src, line, column, stack) {
+		const wanted = nenGui(msg, src, location.origin);
+		if (!wanted) return;
+		const original = mapBundle(src, line, window.__naotaBundleMap);
+		if (original) [src, line] = original;
+		const file = String(src || '')
+			.replace(location.origin, '')
+			.replace(/\?v=[\w.]+/, '');
+		const key = msg + '|' + file + '|' + line;
+		if (alreadySent.has(key) || sentCount >= TOI_DA) return;
+		alreadySent.add(key);
+		sentCount += 1;
+		pending.push({
+			loai: kind,
+			msg: String(msg).slice(0, MAX_MESSAGE),
+			src: file,
+			dong: line || 0,
+			cot: column || 0,
+			stack: String(stack || '').slice(0, MAX_STACK),
+			trang: currentPage(),
+		});
+		if (!flushTimer) flushTimer = setTimeout(flush, BATCH_MS);
+	}
 
-  window.addEventListener("error", function (e) {
-    // Ảnh hay script tải hỏng cũng bắn "error" (trên chính phần tử, không phải window): không phải lỗi code.
-    if (!e || (e.target && e.target !== window)) return;
-    them("error", e.message, e.filename, e.lineno, e.colno, e.error && e.error.stack);
-  }, true);
-  window.addEventListener("unhandledrejection", function (e) {
-    var r = e && e.reason;
-    var msg = r && r.message ? r.message : String(r);
-    var st = r && r.stack ? String(r.stack) : "";
-    // Lấy file và dòng từ dòng đầu của ngăn xếp có /static/ (Chrome: "at f (http://h/static/x.js?v=1:12:5)",
-    // Safari: "f@http://h/static/x.js?v=1:12:5").
-    var m = /(https?:\/\/[^\s)]+\/static\/[^\s):]+):(\d+):(\d+)/.exec(st);
-    them("promise", msg, m ? m[1] : "", m ? Number(m[2]) : 0, m ? Number(m[3]) : 0, st);
-  });
-  window.addEventListener("pagehide", day);
-  // An error the app caught on purpose (so one bad message does not blank a chat) still reaches the Health page.
-  // Customer report 2026-11-20: chats showed an old last message for a week and nothing was logged, because the chat
-  // drawing swallowed its errors. `where` names the step, e.g. "chat.message".
-  api.report = function (where, err) {
-    try {
-      var st = err && err.stack ? String(err.stack) : "";
-      var m = /(https?:\/\/[^\s)]+\/static\/[^\s):]+):(\d+):(\d+)/.exec(st);
-      var msg = (where ? "[" + where + "] " : "") + (err && err.message ? err.message : String(err));
-      them("caught", msg, m ? m[1] : "", m ? Number(m[2]) : 0, m ? Number(m[3]) : 0, st);
-    } catch (e) { /* noop */ }
-  };
-  window.NaotaLoiMayKhach = api;
+	// Run `work`, swallowing anything it throws: the black box must never raise an error itself.
+	function guarded(work) {
+		try {
+			work();
+		} catch (err) {
+			// Dropping one report is better than breaking the page that hit it.
+		}
+	}
+	const safeRecord = (...args) => guarded(() => record(...args));
+
+	// Report through the first /static/ frame of a stack, when there is one.
+	function recordWithStack(kind, msg, stack) {
+		const frame = FRAME_RE.exec(stack);
+		const file = frame ? frame[1] : '';
+		safeRecord(kind, msg, file, frame ? Number(frame[2]) : 0, frame ? Number(frame[3]) : 0, stack);
+	}
+
+	const stackOf = (value) => (value && value.stack ? String(value.stack) : '');
+
+	window.addEventListener(
+		'error',
+		(event) => {
+			// A broken image or script also fires "error", on the element rather than on window:
+			// that is not a code error.
+			if (!event || (event.target && event.target !== window)) return;
+			const stack = event.error && event.error.stack;
+			safeRecord('error', event.message, event.filename, event.lineno, event.colno, stack);
+		},
+		true,
+	);
+	window.addEventListener('unhandledrejection', (event) => {
+		const reason = event && event.reason;
+		const msg = reason && reason.message ? reason.message : String(reason);
+		recordWithStack('promise', msg, stackOf(reason));
+	});
+	window.addEventListener('pagehide', flush);
+
+	// An error the app caught on purpose (so one bad message does not blank a chat) still reaches the
+	// Health page. Customer report 2026-11-20: chats showed a stale last message for a week and nothing
+	// was logged, because the chat drawing swallowed its errors. `where` names the step, e.g.
+	// "chat.message".
+	api.report = (where, err) =>
+		guarded(() => {
+			const label = where ? '[' + where + '] ' : '';
+			const msg = label + (err && err.message ? err.message : String(err));
+			recordWithStack('caught', msg, stackOf(err));
+		});
+	window.NaotaLoiMayKhach = api;
 })();

@@ -293,7 +293,7 @@ ct._viec.clear()
 tr = open(os.path.join(ROOT, 'server', 'routes', 'tools.py'), encoding='utf-8').read()
 check(
     'download starts from a startup hook, never at import (tests import main.py)',
-    '@app.on_event("startup")' in tr and 'auto_install_browser(on_ready=_DEPS.lam_moi_hub)' in tr,
+    "@app.on_event('startup')" in tr and 'auto_install_browser(on_ready=_DEPS.lam_moi_hub)' in tr,
 )
 check(
     'Dockerfile tells the server when the image lacks the libraries',

@@ -1,52 +1,51 @@
-/* Every dictation ends with a rewrite by the main brain, in context.
+/* Each dictation finishes with the main brain rewriting it, using the chat as context.
 
        node tests/js/test_dictate_polish.js
 
-   "nói xong ấn Enter hoặc ấn tắt thì nó tự dùng mô hình viết lại thành câu đúng ngữ cảnh, không
-   phải câu nghe được", "đừng chỉ sửa vài từ, hãy sửa cả cấu trúc", "dùng ngay chính mô hình chính". Drives dictate.js
-   create() with a fake recognizer, recorder and server. Pins: when the recording ends the words go to POST /stt/fix with
-   `final` and the chat's recent messages; the run stays "transcribing" until the rewrite is back and onText gets the
-   REWRITTEN sentence before idle; the ear's text (Groq/OpenAI) is what gets rewritten when there is one; a failing or
-   slow server keeps the words as heard; X while rewriting drops everything; recentMessages reads the last messages. */
+   The owner's ask, kept as said: "nói xong ấn Enter hoặc ấn tắt thì nó tự dùng mô hình viết
+   lại thành câu đúng ngữ cảnh, không phải câu nghe được", "đừng chỉ sửa vài từ, hãy sửa cả cấu
+   trúc", "dùng ngay chính mô hình chính". This drives dictate.js create() with a stub
+   recognizer, recorder and server, and pins down: at the end the words go to POST /stt/fix with
+   `final` and the recent chat messages; the run stays "transcribing" until the rewrite returns,
+   and onText receives the REWRITTEN sentence before idle; with an ear (Groq/OpenAI) the ear's
+   text is what gets rewritten; a failing or slow server leaves the words as heard; X during the
+   rewrite drops everything; recentMessages reads the latest messages. */
 const path = require('path');
-const ROOT = path.join(__dirname, '../..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+
+const DICTATE_PATH = path.join(__dirname, '../..', 'dashboard/dictate.js');
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
-const tick = () => new Promise((r) => setTimeout(r, 0));
-const settle = async () => {
-  for (let i = 0; i < 12; i++) await tick();
-};
+// Let the stubs' zero-delay timers and promise chains run out.
+async function drain() {
+  for (let round = 0; round < 12; round++) await new Promise((done) => setTimeout(done, 0));
+}
 
-const PC = {
-  userAgent:
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36',
-};
+const DESKTOP_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';
+const REWRITTEN = 'Bạn kiểm tra giúp anh NAOTA đã nghe đúng chưa.';
+const EAR_TEXT = 'NAOTA đã nghe được rồi.';
 
-let runs = [],
-  ear = '',
-  calls = [],
-  fixMode = 'ok',
-  sttText = 'NAOTA đã nghe được rồi.';
-class SR {
+// Shared stub state; each scenario resets it through prepare().
+const stub = { recognizers: [], earKind: '', requests: [], fixBehaviour: 'ok' };
+
+class StubRecognizer {
   constructor() {
-    runs.push(this);
+    stub.recognizers.push(this);
   }
   start() {}
   stop() {
     setTimeout(() => this.onend && this.onend(), 0);
   }
   abort() {}
-  say(text) {
-    this.onresult({
-      resultIndex: 0,
-      results: [Object.assign([{ transcript: text }], { isFinal: true })],
-    });
+  say(transcript) {
+    const result = Object.assign([{ transcript }], { isFinal: true });
+    this.onresult({ resultIndex: 0, results: [result] });
   }
 }
-class Rec {
+class StubRecorder {
   constructor() {
     this.state = 'inactive';
     this.mimeType = 'audio/webm';
@@ -60,202 +59,184 @@ class Rec {
     setTimeout(() => this.onstop && this.onstop(), 0);
   }
 }
+
+const fakeStream = { getTracks: () => [{ stop() {} }] };
 Object.defineProperty(globalThis, 'navigator', {
-  value: Object.assign({}, PC, {
-    mediaDevices: { getUserMedia: () => Promise.resolve({ getTracks: () => [{ stop() {} }] }) },
-  }),
+  value: {
+    userAgent: DESKTOP_UA,
+    mediaDevices: { getUserMedia: () => Promise.resolve(fakeStream) },
+  },
   configurable: true,
   writable: true,
 });
-global.window = { SpeechRecognition: SR };
-global.MediaRecorder = Rec;
-const json = (v) => Promise.resolve({ json: () => Promise.resolve(v) });
-global.fetch = (url, init) => {
-  url = String(url);
-  if (url.indexOf('/voice/ear') !== -1) return json({ kind: ear });
-  if (url.indexOf('/stt/fix') !== -1) {
-    const body = JSON.parse(init.body);
-    calls.push(body);
-    if (fixMode === 'fail') return Promise.reject(new Error('down'));
-    if (fixMode === 'hang') return new Promise(() => {});
-    return json({ ok: true, text: 'Bạn kiểm tra giúp anh NAOTA đã nghe đúng chưa.' });
+global.window = { SpeechRecognition: StubRecognizer };
+global.MediaRecorder = StubRecorder;
+
+const reply = (body) => Promise.resolve({ json: () => Promise.resolve(body) });
+global.fetch = (rawUrl, init) => {
+  const url = String(rawUrl);
+  if (url.includes('/voice/ear')) return reply({ kind: stub.earKind });
+  if (url.includes('/stt/fix')) {
+    stub.requests.push(JSON.parse(init.body));
+    if (stub.fixBehaviour === 'fail') return Promise.reject(new Error('down'));
+    if (stub.fixBehaviour === 'hang') return new Promise(() => {});
+    return reply({ ok: true, text: REWRITTEN });
   }
-  if (url.indexOf('/stt') !== -1) {
-    calls.push({ stt: true });
-    return json({ ok: true, text: sttText });
+  if (url.includes('/stt')) {
+    stub.requests.push({ stt: true });
+    return reply({ ok: true, text: EAR_TEXT });
   }
-  return json({});
+  return reply({});
 };
-function fresh() {
-  delete require.cache[require.resolve(path.join(ROOT, 'dashboard/dictate.js'))];
-  return require(path.join(ROOT, 'dashboard/dictate.js'));
+
+// A freshly loaded dictate.js, so module level caches (the ear lookup) start clean.
+function loadDictate() {
+  delete require.cache[require.resolve(DICTATE_PATH)];
+  return require(DICTATE_PATH);
 }
-const ctx = () => ['Anh vừa thêm Groq', 'Dạ, em đã thấy khoá Groq.'];
+function prepare(earKind, fixBehaviour) {
+  stub.earKind = earKind;
+  stub.recognizers = [];
+  stub.requests = [];
+  stub.fixBehaviour = fixBehaviour;
+}
+const chatContext = () => ['Anh vừa thêm Groq', 'Dạ, em đã thấy khoá Groq.'];
+
+// Start a dictation with the given create() options, recording every onText and onState.
+async function startDictation(lib, extraOptions) {
+  const run = { states: [], texts: [] };
+  await lib.warm();
+  run.session = lib.create(
+    Object.assign(
+      {
+        onText: (text, isFinal) => run.texts.push([text, !!isFinal]),
+        onState: (state) => run.states.push(state),
+      },
+      extraOptions,
+    ),
+  );
+  run.session.start();
+  await drain();
+  run.lastText = () => run.texts[run.texts.length - 1];
+  run.lastState = () => run.states[run.states.length - 1];
+  return run;
+}
+async function speakThenStop(run, words) {
+  stub.recognizers[0].say(words);
+  run.session.stop();
+  await drain();
+}
 
 (async () => {
-  // 1. Browser words only (no ear): stop, the rewrite comes back, then idle.
-  ear = '';
-  runs = [];
-  calls = [];
-  fixMode = 'ok';
-  let D = fresh(),
-    states = [],
-    texts = [];
-  await D.warm();
-  let d = D.create({
-    context: ctx,
-    onText: (t, f) => texts.push([t, !!f]),
-    onState: (s) => states.push(s),
-  });
-  d.start();
-  await settle();
-  runs[0].say('bạn kiểm tra giúp anh nauta os đã nghe đúng chưa');
+  /* 1. Browser recognition only, no ear: stop, rewrite returns, then idle. */
+  prepare('', 'ok');
+  let lib = loadDictate();
+  let run = await startDictation(lib, { context: chatContext });
+  const heard = 'bạn kiểm tra giúp anh nauta os đã nghe đúng chưa';
+  stub.recognizers[0].say(heard);
   check(
-    'while speaking the words as heard reach onText (not final)',
-    texts.length === 1 &&
-      texts[0][0] === 'bạn kiểm tra giúp anh nauta os đã nghe đúng chưa' &&
-      !texts[0][1],
+    'heard words reach onText while speaking, not marked final',
+    run.texts.length === 1 && run.texts[0][0] === heard && !run.texts[0][1],
   );
-  d.stop();
-  await settle();
+  run.session.stop();
+  await drain();
+  const [firstRequest] = stub.requests;
   check(
-    '/stt/fix is asked once, with final and the chat context',
-    calls.length === 1 &&
-      calls[0].final === true &&
-      calls[0].text === 'bạn kiểm tra giúp anh nauta os đã nghe đúng chưa' &&
-      calls[0].context.length === 2 &&
-      calls[0].context[0] === 'Anh vừa thêm Groq',
+    'one /stt/fix request carries final and the chat context',
+    stub.requests.length === 1 &&
+      firstRequest.final === true &&
+      firstRequest.text === heard &&
+      firstRequest.context.length === 2 &&
+      firstRequest.context[0] === 'Anh vừa thêm Groq',
+  );
+  check('the run sits in transcribing during the rewrite', run.states.includes('transcribing'));
+  check(
+    'onText receives the rewritten sentence as final',
+    run.lastText()[0] === REWRITTEN && run.lastText()[1],
   );
   check(
-    'the run waits in transcribing while the sentence is rewritten',
-    states.indexOf('transcribing') !== -1,
-  );
-  const last = texts[texts.length - 1];
-  check(
-    'onText gets the rewritten sentence, marked final',
-    last[0] === 'Bạn kiểm tra giúp anh NAOTA đã nghe đúng chưa.' && last[1],
-  );
-  check(
-    'then idle, after the rewrite',
-    states[states.length - 1] === 'idle' &&
-      states.lastIndexOf('transcribing') < states.lastIndexOf('idle'),
+    'idle comes last, after the rewrite',
+    run.lastState() === 'idle' &&
+      run.states.lastIndexOf('transcribing') < run.states.lastIndexOf('idle'),
   );
 
-  // 2. With an ear: the ear's text is what gets rewritten.
-  ear = 'upload';
-  runs = [];
-  calls = [];
-  fixMode = 'ok';
-  D = fresh();
-  states = [];
-  texts = [];
-  await D.warm();
-  d = D.create({
-    context: ctx,
-    onText: (t, f) => texts.push([t, !!f]),
-    onState: (s) => states.push(s),
-  });
-  d.start();
-  await settle();
-  runs[0].say('tra vít ô ét');
-  d.stop();
-  await settle();
-  const fix = calls.filter((c) => c.final);
-  check('ear: /stt runs first, then the rewrite', calls[0] && calls[0].stt && fix.length === 1);
+  /* 2. With an ear: the ear's transcript is what gets rewritten. */
+  prepare('upload', 'ok');
+  lib = loadDictate();
+  run = await startDictation(lib, { context: chatContext });
+  await speakThenStop(run, 'tra vít ô ét');
+  const rewriteRequests = stub.requests.filter((request) => request.final);
   check(
-    "ear: the rewrite gets the ear's text, not the browser draft",
-    fix[0] && fix[0].text === sttText,
+    'ear: /stt goes first, then the rewrite',
+    stub.requests[0] && stub.requests[0].stt && rewriteRequests.length === 1,
   );
   check(
-    'ear: the rewritten sentence is the final text',
-    texts[texts.length - 1][0] === 'Bạn kiểm tra giúp anh NAOTA đã nghe đúng chưa.',
+    "ear: the rewrite is given the ear's text, not the browser draft",
+    rewriteRequests[0] && rewriteRequests[0].text === EAR_TEXT,
+  );
+  check('ear: the rewritten sentence is the final text', run.lastText()[0] === REWRITTEN);
+
+  /* 3. Server down: the words as heard are kept, never lost. */
+  prepare('', 'fail');
+  lib = loadDictate();
+  run = await startDictation(lib, {});
+  await speakThenStop(run, 'giữ nguyên câu này');
+  check(
+    'failed rewrite: the heard words land as final',
+    run.lastText()[0] === 'giữ nguyên câu này' && run.lastText()[1],
+  );
+  check('failed rewrite: the run still ends idle', run.lastState() === 'idle');
+
+  /* 4. X while the rewrite is outstanding: nothing lands, a single idle. */
+  prepare('', 'hang');
+  lib = loadDictate();
+  run = await startDictation(lib, {});
+  await speakThenStop(run, 'bỏ câu này đi');
+  check(
+    'pending rewrite: the session is busy',
+    run.session.busy() && run.lastState() === 'transcribing',
+  );
+  const textsBeforeCancel = run.texts.length;
+  run.session.cancel();
+  await drain();
+  check(
+    'X during the rewrite: idle right away, no final text',
+    run.lastState() === 'idle' && run.texts.length === textsBeforeCancel,
   );
 
-  // 3. Server down: the words as heard, never lost.
-  ear = '';
-  runs = [];
-  calls = [];
-  fixMode = 'fail';
-  D = fresh();
-  states = [];
-  texts = [];
-  await D.warm();
-  d = D.create({ onText: (t, f) => texts.push([t, !!f]), onState: (s) => states.push(s) });
-  d.start();
-  await settle();
-  runs[0].say('giữ nguyên câu này');
-  d.stop();
-  await settle();
+  /* 5. polish: false never calls the server (for callers that want the raw words). */
+  prepare('', 'ok');
+  lib = loadDictate();
+  run = await startDictation(lib, { polish: false, onState: () => {} });
+  await speakThenStop(run, 'không cần viết lại');
   check(
-    'rewrite fails: the words as heard land as final',
-    texts[texts.length - 1][0] === 'giữ nguyên câu này' && texts[texts.length - 1][1],
-  );
-  check('rewrite fails: still ends idle', states[states.length - 1] === 'idle');
-
-  // 4. X while the rewrite is out: nothing lands, one idle.
-  ear = '';
-  runs = [];
-  calls = [];
-  fixMode = 'hang';
-  D = fresh();
-  states = [];
-  texts = [];
-  await D.warm();
-  d = D.create({ onText: (t, f) => texts.push([t, !!f]), onState: (s) => states.push(s) });
-  d.start();
-  await settle();
-  runs[0].say('bỏ câu này đi');
-  d.stop();
-  await settle();
-  check('rewrite pending: busy', d.busy() && states[states.length - 1] === 'transcribing');
-  const before = texts.length;
-  d.cancel();
-  await settle();
-  check(
-    'X during the rewrite: idle at once, no final text',
-    states[states.length - 1] === 'idle' && texts.length === before,
+    'polish: false keeps the words and requests no rewrite',
+    stub.requests.length === 0 && run.lastText()[0] === 'không cần viết lại',
   );
 
-  // 5. polish: false skips the server (kept for a caller that wants raw words).
-  ear = '';
-  runs = [];
-  calls = [];
-  fixMode = 'ok';
-  D = fresh();
-  texts = [];
-  await D.warm();
-  d = D.create({ polish: false, onText: (t, f) => texts.push([t, !!f]), onState: () => {} });
-  d.start();
-  await settle();
-  runs[0].say('không cần viết lại');
-  d.stop();
-  await settle();
+  /* 6. polishText stops waiting after its timeout and returns the words. */
+  stub.fixBehaviour = 'hang';
+  lib = loadDictate();
+  const startedAt = Date.now();
+  const polished = await lib.polishText('câu chậm', [], 60);
   check(
-    'polish: false keeps the words and asks no rewrite',
-    calls.length === 0 && texts[texts.length - 1][0] === 'không cần viết lại',
+    'polishText: a slow server gives the words back after the wait',
+    polished === 'câu chậm' && Date.now() - startedAt < 1000,
   );
 
-  // 6. polishText gives up after its wait and keeps the words.
-  fixMode = 'hang';
-  D = fresh();
-  const t0 = Date.now();
-  const out = await D.polishText('câu chậm', [], 60);
+  /* 7. recentMessages: the latest n, trimmed, oldest first. */
+  const messageNodes = ['một', '  hai  ba ', '', 'bốn', 'x'.repeat(400)].map((textContent) => ({
+    textContent,
+  }));
+  const recent = lib.recentMessages({ querySelectorAll: () => messageNodes }, '.m', 3);
   check(
-    'polishText: a slow server keeps the words after the wait',
-    out === 'câu chậm' && Date.now() - t0 < 1000,
+    'recentMessages: last 3 non-empty, whitespace folded, long ones cut',
+    recent.length === 2 && recent[0] === 'bốn' && recent[1].length === 303,
   );
+  check('recentMessages: a missing root gives []', lib.recentMessages(null, '.m').length === 0);
 
-  // 7. recentMessages: the last n, trimmed, oldest first.
-  const nodes = ['một', '  hai  ba ', '', 'bốn', 'x'.repeat(400)].map((t) => ({ textContent: t }));
-  const got = D.recentMessages({ querySelectorAll: () => nodes }, '.m', 3);
-  check(
-    'recentMessages: last 3 non-empty, spaces folded, long ones cut',
-    got.length === 2 && got[0] === 'bốn' && got[1].length === 303,
-  );
-  check('recentMessages: no root gives []', D.recentMessages(null, '.m').length === 0);
-
-  if (fails.length) {
-    console.log('\nFAIL - test_dictate_polish: ' + fails.length);
+  if (failed.length) {
+    console.log('\nFAIL - test_dictate_polish: ' + failed.length);
     process.exit(1);
   }
   console.log('\nOK - test_dictate_polish: all pass');

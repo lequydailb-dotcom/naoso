@@ -1,66 +1,31 @@
-/* Dictate button in the main chat composer: record, the words land in the box, nothing is sent by itself.
-
-       node tests/js/test_composer_dictate.js
-*/
+/*
+ * The dictate button in the main chat composer: it records, the words go into the box, and
+ * nothing is ever sent on its own.
+ *
+ *     node tests/js/test_composer_dictate.js
+ */
 const fs = require('fs');
 const path = require('path');
 const ROOT = path.join(__dirname, '../..');
-const html = fs.readFileSync(path.join(ROOT, 'dashboard/index.html'), 'utf8');
-const css = fs.readFileSync(path.join(ROOT, 'dashboard/style.css'), 'utf8');
-const app = fs.readFileSync(path.join(ROOT, 'dashboard/app.js'), 'utf8');
-const vi = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/vi.json'), 'utf8'));
-const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/en.json'), 'utf8'));
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const readDashboard = (rel) => fs.readFileSync(path.join(ROOT, 'dashboard', rel), 'utf8');
+const html = readDashboard('index.html');
+const css = readDashboard('style.css');
+const app = readDashboard('app.js');
+const vi = JSON.parse(readDashboard('i18n/vi.json'));
+const en = JSON.parse(readDashboard('i18n/en.json'));
+
+const failedNames = [];
+function check(name, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${name}`);
+  if (!passed) failedNames.push(name);
 }
 
-// ───────────── markup ─────────────
-const card = (html.match(/<div class="hud-voice" id="hudVoice">[\s\S]*?<!-- \/hudVoice -->/) || [
-  '',
-])[0];
-const row = card.slice(card.indexOf('id="cpRow"'));
-check(
-  'the row has the dictate mic right before the voice chat button, both before send',
-  row.indexOf('id="dictBtn"') !== -1 &&
-    row.indexOf('id="dictBtn"') < row.indexOf('id="voiceBtn"') &&
-    row.indexOf('id="voiceBtn"') < row.indexOf('id="sendBtn"'),
-);
-check(
-  'the dictation bar has cancel, meter, timer and stop, and sits before send',
-  ['dictBar', 'dictCancel', 'dictWave', 'dictTime', 'dictStop', 'dictBusy'].every(
-    (id) => row.indexOf('id="' + id + '"') !== -1,
-  ) && row.indexOf('id="dictBar"') < row.indexOf('id="sendBtn"'),
-);
-const voiceTag = (row.match(/<button[^>]*id="voiceBtn"[\s\S]*?<\/button>/) || [''])[0];
-check(
-  'the voice chat button now draws a sound wave, not a mic',
-  /M2 10v3M6 6v11M10 3v18/.test(voiceTag) && !/a3 3 0 0 0-3 3v8/.test(voiceTag),
-);
-check(
-  'composer-dictate.js loads after dictate.js',
-  html.indexOf('/static/dictate.js') !== -1 &&
-    html.indexOf('/static/dictate.js') < html.indexOf('/static/composer-dictate.js'),
-);
-check(
-  'CSS: while dictating the bar shows and +, the row under the card and both voice buttons hide',
-  /\.hud-voice\.dictating \.dict-bar \{ display: flex; \}/.test(css) &&
-    /\.hud-voice\.dictating \.cp-plus, \.hud-voice\.dictating \.cp-under,\s*\.hud-voice\.dictating \.dict-btn, \.hud-voice\.dictating #voiceBtn \{ display: none; \}/.test(
-      css,
-    ),
-);
-// One-row card: while recording the text takes the first line and the dictation bar the second.
-check(
-  'CSS: while dictating the text and the dictation bar each take a whole line',
-  css.includes('.hud-voice.dictating > .voice-input { grid-column: 1 / -1; }') &&
-    css.includes('.hud-voice.dictating .cp-right { grid-column: 1 / -1; grid-row: 3; }'),
-);
-check(
-  'app.js shares its passing note for mic errors',
-  /window\.NaotaNoteFlash = flashNote;/.test(app),
-);
-[
+const last = (list) => list[list.length - 1];
+
+// ---------- markup, CSS and i18n ----------
+
+const DICTATION_BAR_IDS = ['dictBar', 'dictCancel', 'dictWave', 'dictTime', 'dictStop', 'dictBusy'];
+const DICTATE_KEYS = [
   'bar.mic',
   'dict.btn',
   'dict.stop',
@@ -70,124 +35,199 @@ check(
   'dict.unsupported',
   'dict.denied',
   'dict.failed',
-].forEach((k) => check('key ' + k + ' in vi and en', !!(vi[k] && en[k])));
-check(
-  'the voice chat tooltip says it is a live conversation',
-  /Đàm thoại/.test(vi['bar.mic']) && /Voice chat/.test(en['bar.mic']),
-);
+];
 
-// ───────────── two buttons, voice chat turns into send ─────────────
-function grab(name) {
-  const i = app.indexOf('function ' + name + '(');
-  let depth = 0,
-    j = app.indexOf('{', i);
-  for (; j < app.length; j++) {
-    if (app[j] === '{') depth++;
-    else if (app[j] === '}' && --depth === 0) break;
-  }
-  return app.slice(i, j + 1);
-}
-function buttons(state) {
-  const el = () => ({ style: {}, title: '' });
-  const env = { sendBtn: el(), voiceBtn: el(), stopBtn: el(), dict: el() };
-  const run = new Function(
-    'st',
-    'env',
-    `
-    let isBusyTurn = st.processing, queuedFiles = st.atts || [];
-    const voice = { isSpeaking: () => !!st.speaking };
-    const chatInput = { value: st.text || "" };
-    const sendBtn = env.sendBtn, voiceBtn = env.voiceBtn, stopBtn = env.stopBtn;
-    const document = { getElementById: () => env.dict };
-    const window = { t: k => k };
-    function handsFreeActive() { return !!st.call; }
-    ${grab('refreshStopBtn')} ${grab('composerHasContent')} ${grab('canSendAddon')}
-    refreshStopBtn();`,
+function checkMarkup() {
+  const voiceCard = (html.match(
+    /<div class="hud-voice" id="hudVoice">[\s\S]*?<!-- \/hudVoice -->/,
+  ) || [''])[0];
+  const row = voiceCard.slice(voiceCard.indexOf('id="cpRow"'));
+  const at = (id) => row.indexOf(`id="${id}"`);
+  check(
+    'the row has the dictate mic right before the voice chat button, both before send',
+    at('dictBtn') !== -1 && at('dictBtn') < at('voiceBtn') && at('voiceBtn') < at('sendBtn'),
   );
-  run(state, env);
-  buttons.last = env;
-  const shown = (b) => b.style.display !== 'none';
-  return ['dict', 'voiceBtn', 'stopBtn', 'sendBtn'].filter((k) => shown(env[k])).join(',');
+  check(
+    'the dictation bar has cancel, meter, timer and stop, and sits before send',
+    DICTATION_BAR_IDS.every((id) => at(id) !== -1) && at('dictBar') < at('sendBtn'),
+  );
+  const voiceButton = (row.match(/<button[^>]*id="voiceBtn"[\s\S]*?<\/button>/) || [''])[0];
+  check(
+    'the voice chat button now draws a sound wave, not a mic',
+    /M2 10v3M6 6v11M10 3v18/.test(voiceButton) && !/a3 3 0 0 0-3 3v8/.test(voiceButton),
+  );
+  const engineAt = html.indexOf('/static/dictate.js');
+  check(
+    'composer-dictate.js loads after dictate.js',
+    engineAt !== -1 && engineAt < html.indexOf('/static/composer-dictate.js'),
+  );
+  check(
+    'CSS: while dictating the bar shows and +, the row under the card and both voice buttons hide',
+    /\.hud-voice\.dictating \.dict-bar \{ display: flex; \}/.test(css) &&
+      /\.hud-voice\.dictating \.cp-plus, \.hud-voice\.dictating \.cp-under,\s*\.hud-voice\.dictating \.dict-btn, \.hud-voice\.dictating #voiceBtn \{ display: none; \}/.test(
+        css,
+      ),
+  );
+  // The card is one row; while recording, the text fills the first line and the bar the second.
+  check(
+    'CSS: while dictating the text and the dictation bar each take a whole line',
+    css.includes('.hud-voice.dictating > .voice-input { grid-column: 1 / -1; }') &&
+      css.includes('.hud-voice.dictating .cp-right { grid-column: 1 / -1; grid-row: 3; }'),
+  );
+  check(
+    'app.js shares its passing note for mic errors',
+    /window\.NaotaNoteFlash = flashNote;/.test(app),
+  );
+  for (const key of DICTATE_KEYS) check(`key ${key} in vi and en`, !!(vi[key] && en[key]));
+  check(
+    'the voice chat tooltip says it is a live conversation',
+    /Đàm thoại/.test(vi['bar.mic']) && /Voice chat/.test(en['bar.mic']),
+  );
 }
-check('empty box: mic and voice chat, no send', buttons({}) === 'dict,voiceBtn');
-check('typed text: voice chat turns into send', buttons({ text: 'chào' }) === 'dict,sendBtn');
-check(
-  'an attachment alone also shows send',
-  buttons({ atts: [{ path: 'a.png' }] }) === 'dict,sendBtn',
-);
-check('Naota answering, empty box: mic and stop', buttons({ processing: true }) === 'dict,stopBtn');
-// 2026-11-19 (owner): typing while Naota works turns Stop into the add-on send, one button in one spot.
-check(
-  'Naota answering with typed text: Stop turns into send (add-on)',
-  buttons({ processing: true, text: 'thêm' }) === 'dict,sendBtn',
-);
-check(
-  "Naota answering with an attachment: send takes Stop's spot",
-  buttons({ processing: true, atts: [{ path: 'a.png' }] }) === 'dict,sendBtn',
-);
-check(
-  "the send in Stop's spot is unlocked when text arrives without a keystroke",
-  /if \(isBusyTurn\) sendBtn\.disabled = !canAddon \|\| \(sendBtn\.dataset \|\| \{\}\)\.wsLock === '1';/.test(
-    app,
-  ),
-);
-buttons({ processing: true, atts: [{ path: 'a.png' }] });
-check(
-  'an attachment added while Naota works: the send is pressable',
-  buttons.last.sendBtn.disabled === false,
-);
-buttons({ processing: true });
-check(
-  'empty box while Naota works: send stays locked behind Stop',
-  buttons.last.sendBtn.disabled === true,
-);
-check(
-  'dictating while Naota works: Stop steps aside for send',
-  /\.hud-voice\.dictating #stopBtn \{ display: none !important; \}/.test(css),
-);
-check(
-  'Naota speaking aloud, nothing running: Stop stays',
-  buttons({ speaking: true, text: 'thêm' }) === 'dict,stopBtn',
-);
-check(
-  'in a call: the red hang-up stays, the dictate mic steps aside',
-  buttons({ call: true }) === 'voiceBtn',
-);
-check(
-  'the box value is watched, so code that empties or fills it flips the button too',
-  /Object\.defineProperty\(chatInput, 'value'/.test(app) &&
-    /set\(next\) \{\s*nativeValue\.set\.call\(this, next\);\s*try \{\s*refreshStopBtn\(\);\s*\}/.test(app),
-);
-check(
-  'attachments refresh the button',
-  /function drawChips\(\) \{\n\ttry \{\s*refreshStopBtn\(\);\s*\}/.test(app),
-);
-check(
-  'CSS: send stays while dictating, voice chat wears the filled circle',
-  /\.hud-voice\.dictating #sendBtn \{ display: flex !important; \}/.test(css) &&
-    /#voiceBtn:not\(\.in-call\):not\(\.handsfree\) \{ background: var\(--accent-solid\)/.test(css),
+
+// ---------- which composer buttons show (voice chat becomes send) ----------
+
+// Text of `function <name>(...) {...}` in app.js, found by counting braces.
+function appFunction(name) {
+  const start = app.indexOf(`function ${name}(`);
+  let depth = 0;
+  let pos = app.indexOf('{', start);
+  for (; pos < app.length; pos++) {
+    if (app[pos] === '{') depth += 1;
+    else if (app[pos] === '}' && --depth === 0) break;
+  }
+  return app.slice(start, pos + 1);
+}
+
+const BUTTON_ORDER = ['dict', 'voiceBtn', 'stopBtn', 'sendBtn'];
+const runRefreshStopBtn = new Function(
+  'state',
+  'els',
+  `
+    let isBusyTurn = state.processing, queuedFiles = state.atts || [];
+    const voice = { isSpeaking: () => !!state.speaking };
+    const chatInput = { value: state.text || "" };
+    const sendBtn = els.sendBtn, voiceBtn = els.voiceBtn, stopBtn = els.stopBtn;
+    const document = { getElementById: () => els.dict };
+    const window = { t: k => k };
+    function handsFreeActive() { return !!state.call; }
+    ${appFunction('refreshStopBtn')} ${appFunction('composerHasContent')} ${appFunction('canSendAddon')}
+    refreshStopBtn();`,
 );
 
-// ───────────── pure helpers ─────────────
-const CD = require(path.join(ROOT, 'dashboard/composer-dictate.js'));
-check(
-  'timer reads m:ss',
-  CD.fmtTime(0) === '0:00' &&
-    CD.fmtTime(9.7) === '0:09' &&
-    CD.fmtTime(75) === '1:15' &&
-    CD.fmtTime(-3) === '0:00',
-);
-const silence = new Uint8Array(512).fill(128);
-const loud = new Uint8Array(512).map((_, i) => (i % 2 ? 228 : 28));
-check(
-  'meter: silence is flat, loud speech fills the bar',
-  CD.levelOf(silence) === 0 && CD.levelOf(loud) > 0.8 && CD.levelOf(loud) <= 1,
-);
-check('recording stops by itself after 5 minutes', CD.MAX_SECONDS === 300);
+// The buttons last drawn, so a case can look at one of them after visibleButtons().
+let lastButtons = null;
 
-// ───────────── dictate.js engine with a fake Web Speech ─────────────
+// Run app.js's refreshStopBtn for a composer state and list the buttons left visible, in order.
+function visibleButtons(state) {
+  const blank = () => ({ style: {}, title: '' });
+  const els = { sendBtn: blank(), voiceBtn: blank(), stopBtn: blank(), dict: blank() };
+  runRefreshStopBtn(state, els);
+  lastButtons = els;
+  return BUTTON_ORDER.filter((key) => els[key].style.display !== 'none').join(',');
+}
+
+function checkButtons() {
+  const image = [{ path: 'a.png' }];
+  check('empty box: mic and voice chat, no send', visibleButtons({}) === 'dict,voiceBtn');
+  check(
+    'typed text: voice chat turns into send',
+    visibleButtons({ text: 'chào' }) === 'dict,sendBtn',
+  );
+  check('an attachment alone also shows send', visibleButtons({ atts: image }) === 'dict,sendBtn');
+  check(
+    'Naota answering, empty box: mic and stop',
+    visibleButtons({ processing: true }) === 'dict,stopBtn',
+  );
+  // 2026-11-19 (owner): typing while Naota works swaps Stop for the add-on send, one button, one spot.
+  check(
+    'Naota answering with typed text: Stop turns into send (add-on)',
+    visibleButtons({ processing: true, text: 'thêm' }) === 'dict,sendBtn',
+  );
+  check(
+    "Naota answering with an attachment: send takes Stop's spot",
+    visibleButtons({ processing: true, atts: image }) === 'dict,sendBtn',
+  );
+  check(
+    "the send in Stop's spot is unlocked when text arrives without a keystroke",
+    /if \(isBusyTurn\) sendBtn\.disabled = !canAddon \|\| \(sendBtn\.dataset \|\| \{\}\)\.wsLock === '1';/.test(
+      app,
+    ),
+  );
+  visibleButtons({ processing: true, atts: image });
+  check(
+    'an attachment added while Naota works: the send is pressable',
+    lastButtons.sendBtn.disabled === false,
+  );
+  visibleButtons({ processing: true });
+  check(
+    'empty box while Naota works: send stays locked behind Stop',
+    lastButtons.sendBtn.disabled === true,
+  );
+  check(
+    'dictating while Naota works: Stop steps aside for send',
+    /\.hud-voice\.dictating #stopBtn \{ display: none !important; \}/.test(css),
+  );
+  check(
+    'Naota speaking aloud, nothing running: Stop stays',
+    visibleButtons({ speaking: true, text: 'thêm' }) === 'dict,stopBtn',
+  );
+  check(
+    'in a call: the red hang-up stays, the dictate mic steps aside',
+    visibleButtons({ call: true }) === 'voiceBtn',
+  );
+  check(
+    'the box value is watched, so code that empties or fills it flips the button too',
+    /Object\.defineProperty\(chatInput, 'value'/.test(app) &&
+      /set\(next\) \{\s*nativeValue\.set\.call\(this, next\);\s*try \{\s*refreshStopBtn\(\);\s*\}/.test(app),
+  );
+  check(
+    'attachments refresh the button',
+    /function drawChips\(\) \{\n\ttry \{\s*refreshStopBtn\(\);\s*\}/.test(app),
+  );
+  check(
+    'CSS: send stays while dictating, voice chat wears the filled circle',
+    /\.hud-voice\.dictating #sendBtn \{ display: flex !important; \}/.test(css) &&
+      /#voiceBtn:not\(\.in-call\):not\(\.handsfree\) \{ background: var\(--accent-solid\)/.test(
+        css,
+      ),
+  );
+}
+
+// ---------- pure helpers of composer-dictate.js ----------
+
+function checkPureHelpers() {
+  const Composer = require(path.join(ROOT, 'dashboard/composer-dictate.js'));
+  const timerCases = [
+    [0, '0:00'],
+    [9.7, '0:09'],
+    [75, '1:15'],
+    [-3, '0:00'],
+  ];
+  check(
+    'timer reads m:ss',
+    timerCases.every(([seconds, shown]) => Composer.fmtTime(seconds) === shown),
+  );
+  const silence = new Uint8Array(512).fill(128);
+  const loud = new Uint8Array(512).map((_, i) => (i % 2 ? 228 : 28));
+  const loudLevel = Composer.levelOf(loud);
+  check(
+    'meter: silence is flat, loud speech fills the bar',
+    Composer.levelOf(silence) === 0 && loudLevel > 0.8 && loudLevel <= 1,
+  );
+  check('recording stops by itself after 5 minutes', Composer.MAX_SECONDS === 300);
+}
+
+// ---------- the dictate.js engine against a fake Web Speech ----------
+
 const runs = [];
-class FakeSR {
+const finishSoon = (run) => Promise.resolve().then(() => run.onend && run.onend());
+const speechEvent = (text, isFinal) => ({
+  resultIndex: 0,
+  results: [Object.assign([{ transcript: text }], { isFinal })],
+});
+
+class FakeSpeechRecognition {
   constructor() {
     runs.push(this);
     this.stopped = false;
@@ -195,94 +235,107 @@ class FakeSR {
   start() {}
   stop() {
     this.stopped = true;
-    Promise.resolve().then(() => this.onend && this.onend());
+    finishSoon(this);
   }
   abort() {
     this.aborted = true;
-    Promise.resolve().then(() => this.onend && this.onend());
+    finishSoon(this);
   }
-  say(text, final) {
-    this.onresult({
-      resultIndex: 0,
-      results: [Object.assign([{ transcript: text }], { isFinal: !!final })],
-    });
+  say(text, isFinal) {
+    this.onresult(speechEvent(text, !!isFinal));
   }
 }
-global.window = { SpeechRecognition: FakeSR };
+global.window = { SpeechRecognition: FakeSpeechRecognition };
 global.fetch = () => Promise.resolve({ json: () => Promise.resolve({ kind: '' }) });
-const D = require(path.join(ROOT, 'dashboard/dictate.js'));
-const tick = () => new Promise((r) => setTimeout(r, 0));
+const Dictate = require(path.join(ROOT, 'dashboard/dictate.js'));
+const nextTick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-(async () => {
-  // A run the browser ends on its own restarts and keeps the words; stop then finishes.
-  let texts = [],
-    states = [];
-  let d = D.create({ onText: (t) => texts.push(t), onState: (s) => states.push(s) });
-  d.start();
-  await tick();
-  check('start listens', states[states.length - 1] === 'listening' && runs.length === 1);
+// A run the browser ends by itself restarts and keeps the words; stop then finishes.
+async function checkBrowserEndedRun() {
+  const texts = [];
+  const states = [];
+  const dictation = Dictate.create({
+    onText: (text) => texts.push(text),
+    onState: (state) => states.push(state),
+  });
+  dictation.start();
+  await nextTick();
+  check('start listens', last(states) === 'listening' && runs.length === 1);
   runs[0].say('xin chào', true);
-  runs[0].onend(); // Chrome stops after a silence, the owner has not pressed stop
+  // Chrome ends the run after a silence; the owner has not pressed stop.
+  runs[0].onend();
   check(
     'a run ended by the browser restarts while still recording',
-    runs.length === 2 && d.active(),
+    runs.length === 2 && dictation.active(),
   );
   runs[1].say('Naota', false);
-  check('the new run keeps the words heard before', texts[texts.length - 1] === 'xin chào Naota');
-  d.stop();
-  await tick();
+  check('the new run keeps the words heard before', last(texts) === 'xin chào Naota');
+  dictation.stop();
+  await nextTick();
   check(
     'stop ends with idle and no further run',
-    states[states.length - 1] === 'idle' && runs.length === 2 && !d.active(),
+    last(states) === 'idle' && runs.length === 2 && !dictation.active(),
   );
+}
 
-  // Cancel drops the recording: idle at once, no text after it.
-  texts = [];
-  states = [];
-  d = D.create({ onText: (t) => texts.push(t), onState: (s) => states.push(s) });
-  d.start();
-  await tick();
-  const r = runs[runs.length - 1];
-  r.say('bỏ đi', false);
-  d.cancel();
-  await tick();
-  r.onresult &&
-    r.onresult({
-      resultIndex: 0,
-      results: [Object.assign([{ transcript: 'muộn' }], { isFinal: true })],
-    });
-  check(
-    'cancel reports idle and aborts the run',
-    states[states.length - 1] === 'idle' && r.aborted === true,
-  );
+// Cancel throws the recording away: idle at once and no text afterwards.
+async function checkCancel() {
+  const texts = [];
+  const states = [];
+  const dictation = Dictate.create({
+    onText: (text) => texts.push(text),
+    onState: (state) => states.push(state),
+  });
+  dictation.start();
+  await nextTick();
+  const run = last(runs);
+  run.say('bỏ đi', false);
+  dictation.cancel();
+  await nextTick();
+  if (run.onresult) run.onresult(speechEvent('muộn', true));
+  check('cancel reports idle and aborts the run', last(states) === 'idle' && run.aborted === true);
   check('no text arrives after cancel', texts.join('|') === 'bỏ đi');
-  check('cancel does not start another run', runs[runs.length - 1] === r);
+  check('cancel does not start another run', last(runs) === run);
+}
 
-  // Cancel right after stop (last result still pending) still drops it.
-  states = [];
-  d = D.create({ onState: (s) => states.push(s) });
-  d.start();
-  await tick();
-  const r2 = runs[runs.length - 1];
-  r2.stop = function () {
+// Cancel straight after stop, while the last result is still pending, still drops it.
+async function checkCancelAfterStop() {
+  const states = [];
+  const dictation = Dictate.create({ onState: (state) => states.push(state) });
+  dictation.start();
+  await nextTick();
+  const run = last(runs);
+  // The browser has not delivered onend yet.
+  run.stop = function () {
     this.stopped = true;
-  }; // the browser has not sent onend yet
-  d.stop();
-  d.cancel();
-  await tick();
+  };
+  dictation.stop();
+  dictation.cancel();
+  await nextTick();
   check(
     'cancel after stop, before the browser ends the run, still settles idle',
-    states[states.length - 1] === 'idle' && r2.aborted === true,
+    last(states) === 'idle' && run.aborted === true,
   );
-
-  // The teams composer API is unchanged.
+  // The teams composer relies on this API staying the same.
   check(
     'create still returns start, stop, active (teams composer)',
-    ['start', 'stop', 'active', 'cancel', 'busy'].every((k) => typeof d[k] === 'function'),
+    ['start', 'stop', 'active', 'cancel', 'busy'].every(
+      (key) => typeof dictation[key] === 'function',
+    ),
   );
+}
 
-  if (fails.length) {
-    console.log('\nFAIL - test_composer_dictate: ' + fails.length);
+checkMarkup();
+checkButtons();
+checkPureHelpers();
+
+(async () => {
+  await checkBrowserEndedRun();
+  await checkCancel();
+  await checkCancelAfterStop();
+
+  if (failedNames.length) {
+    console.log('\nFAIL - test_composer_dictate: ' + failedNames.length);
     process.exit(1);
   }
   console.log('\nOK - test_composer_dictate: all pass');

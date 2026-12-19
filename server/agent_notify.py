@@ -1,144 +1,166 @@
-"""Unread counts and mute for private partner chats.
+"""Mute (and the old read marks) of private partner chats, kept per (brain, partner).
 
-The Teams list has an unread count and a mute switch; private partner chats on the Partners
-page had neither, and the list only re-sorted when the page loaded. This store keeps, per (brain, partner):
+The Teams list had an unread count and a mute switch, while private partner chats on the Partners
+page had neither and their list only re-sorted on page load. Each record here holds:
 
-    read_at       when the owner last had that partner's chat open (messages after it are unread)
-    muted_until   0 = notifications on; a timestamp = off until then; MUTE_FOREVER = off until turned back on
+    read_at       when the owner last had that partner's chat open (later messages were unread)
+    muted_until   0 means notifications on, a timestamp means off until then, and MUTE_FOREVER
+                  means off until switched back on
 
-The first time a partner is seen its read_at is set to now, so an existing chat history is not suddenly all
-"unread" after the upgrade (same rule teams used). A muted partner's reports still land in its chat and in the bell,
-filed as read and without a push (server/main.py `_bo_vao_hom_thu`).
+A partner seen for the first time starts with read_at = now, so an existing history does not turn
+"unread" all at once after the upgrade (the rule teams use too). Reports from a muted partner still
+reach its chat and the bell, filed as read and without a push (server/main.py `_bo_vao_hom_thu`).
 
-Stored in <STATE_DIR>/agent_notify.json, small and rewritten atomically.
+The file is <STATE_DIR>/agent_notify.json: small, and always replaced atomically.
 
-Only the mute still matters. The unread count of a partner's row is now read from its chats' own read marks
-(SessionStore.channel_unread), the same marks behind the red dots of its history: `read_at` here cleared the count as
-soon as any one chat of the partner was opened, while its other chats kept their dots.
-"""
+Only the mute still matters. The unread count of a partner's row now comes from its chats' own read
+marks (SessionStore.channel_unread), the same marks behind the red dots in its history: the
+`read_at` kept here cleared the count the moment any single chat of the partner was opened, while
+its other chats kept their dots."""
 
 from __future__ import annotations
 
+import contextlib
+import datetime as dt
 import json
 import os
 import tempfile
-import threading
-import time
-from datetime import datetime, timedelta
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Optional
+from threading import Lock
+from time import time as _now
 
 FILE = 'agent_notify.json'
 MUTE_FOREVER = -1.0
 CHOICES = ('1h', '4h', '8am', 'forever', 'off')
 
+_FIXED = {'off': 0.0, 'forever': MUTE_FOREVER}
+_SPANS = {'1h': dt.timedelta(hours=1), '4h': dt.timedelta(hours=4)}
 
-def mute_until(choice: str, now: Optional[datetime] = None) -> float:
-    """The muted_until value for a menu choice. `now` is an aware datetime in the owner's time zone; "8am" means the
-    next 08:00 there (tomorrow when it is already past 08:00)."""
-    c = str(choice or '').strip().lower()
-    if c not in CHOICES:
+
+def mute_until(choice: str, now: dt.datetime | None = None) -> float:
+    """The muted_until value of a mute menu choice; ValueError for an unknown one."""
+    # `now` is an aware datetime in the owner's time zone. "8am" means the next 08:00 there, which
+    # is tomorrow once 08:00 has passed.
+    picked = str(choice or '').strip().lower()
+    if picked not in CHOICES:
         raise ValueError(f'unknown mute choice: {choice}')
-    if c == 'off':
-        return 0.0
-    if c == 'forever':
-        return MUTE_FOREVER
-    if now is None:
-        now = datetime.now().astimezone()
-    if c == '1h':
-        return (now + timedelta(hours=1)).timestamp()
-    if c == '4h':
-        return (now + timedelta(hours=4)).timestamp()
-    at = now.replace(hour=8, minute=0, second=0, microsecond=0)
-    if at <= now:
-        at = at + timedelta(days=1)
-    return at.timestamp()
+    if picked in _FIXED:
+        return _FIXED[picked]
+    moment = now if now is not None else dt.datetime.now().astimezone()
+    if picked in _SPANS:
+        return (moment + _SPANS[picked]).timestamp()
+    morning = moment.replace(hour=8, minute=0, second=0, microsecond=0)
+    if morning <= moment:
+        morning += dt.timedelta(days=1)
+    return morning.timestamp()
 
 
-def is_muted(muted_until: float, now_ts: Optional[float] = None) -> bool:
-    m = float(muted_until or 0)
-    if m == MUTE_FOREVER:
-        return True
-    return m > (time.time() if now_ts is None else now_ts)
+def is_muted(muted_until: float, now_ts: float | None = None) -> bool:
+    """Whether a muted_until value still silences the partner at `now_ts` (default: now)."""
+    until = float(muted_until or 0)
+    current = _now() if now_ts is None else now_ts
+    return until == MUTE_FOREVER or until > current
+
+
+def _fresh(read_at: float) -> dict:
+    return {'read_at': read_at, 'muted_until': 0.0}
+
+
+def _partner_key(brain: str, slug: str) -> str:
+    """The record name of one partner of one brain."""
+    return f'{brain}|{slug}'
 
 
 class AgentNotify:
-    def __init__(self, state_dir: Callable[[], Path], clock: Callable[[], float] = time.time):
-        self._dir = state_dir
-        self._clock = clock
-        self._lock = threading.Lock()
+    """The per-partner store; every read-modify-write holds one lock."""
 
-    def _path(self) -> Path:
-        return Path(self._dir()) / FILE
+    key = staticmethod(_partner_key)
 
-    def _load(self) -> Dict[str, dict]:
+    def __init__(self, state_dir: Callable[[], Path], clock: Callable[[], float] = _now):
+        self._dir, self._clock = state_dir, clock
+        self._lock = Lock()
+
+    def _file(self) -> Path:
+        return Path(self._dir(), FILE)
+
+    def _read_all(self) -> dict[str, dict]:
+        loaded = None
+        with contextlib.suppress(OSError, ValueError):
+            loaded = json.loads(self._file().read_text(encoding='utf-8'))
+        return loaded if isinstance(loaded, dict) else {}
+
+    def _write_all(self, data: dict[str, dict]) -> None:
+        """Write `data` through a temp file in the same folder, then swap it in."""
+        target = self._file()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle, scratch = tempfile.mkstemp(prefix='.agent_notify-', dir=str(target.parent))
         try:
-            d = json.loads(self._path().read_text(encoding='utf-8'))
-            return d if isinstance(d, dict) else {}
-        except (OSError, ValueError):
-            return {}
+            with os.fdopen(handle, 'w', encoding='utf-8') as out:
+                json.dump(data, out, ensure_ascii=False)
+            os.replace(scratch, target)
+        finally:
+            # Still there only when the write failed; after os.replace it is already gone.
+            with contextlib.suppress(OSError):
+                os.unlink(scratch)
 
-    def _save(self, data: Dict[str, dict]) -> None:
-        p = self._path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix='.agent_notify-', dir=str(p.parent))
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False)
-            os.replace(tmp, p)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-
-    @staticmethod
-    def key(brain: str, slug: str) -> str:
-        return f'{brain}|{slug}'
-
-    def records(self, brain: str, slugs: Iterable[str]) -> Dict[str, dict]:
-        """{slug: {read_at, muted_until}} for these partners; a partner seen for the first time starts as read now."""
-        now = self._clock()
-        out: Dict[str, dict] = {}
+    @contextlib.contextmanager
+    def _held(self) -> Iterator[dict[str, dict]]:
+        """The whole store, read under the lock; the caller writes it back when it changed it."""
         with self._lock:
-            data = self._load()
-            changed = False
-            for s in slugs:
-                k = self.key(brain, s)
-                rec = data.get(k)
-                if not isinstance(rec, dict):
-                    rec = {'read_at': now, 'muted_until': 0.0}
-                    data[k] = rec
-                    changed = True
-                out[s] = {
-                    'read_at': float(rec.get('read_at') or 0),
-                    'muted_until': float(rec.get('muted_until') or 0),
+            yield self._read_all()
+
+    def _update(self, brain: str, slug: str, change: Callable[[dict], None]) -> None:
+        """Apply `change` to one partner's record (created empty when missing) and save."""
+        with self._held() as data:
+            name = _partner_key(brain, slug)
+            record = data.get(name) or {}
+            change(record)
+            data[name] = record
+            self._write_all(data)
+
+    def records(self, brain: str, slugs: Iterable[str]) -> dict[str, dict]:
+        """{slug: {read_at, muted_until}} for these partners; a new partner starts as read now."""
+        stamp = self._clock()
+        result: dict[str, dict] = {}
+        with self._held() as data:
+            added = False
+            for slug in slugs:
+                name = _partner_key(brain, slug)
+                record = data.get(name)
+                if not isinstance(record, dict):
+                    record = data[name] = _fresh(stamp)
+                    added = True
+                result[slug] = {
+                    field: float(record.get(field) or 0) for field in ('read_at', 'muted_until')
                 }
-            if changed:
-                self._save(data)
-        return out
+            if added:
+                self._write_all(data)
+        return result
 
     def mark_read(self, brain: str, slug: str) -> float:
-        now = self._clock()
-        with self._lock:
-            data = self._load()
-            rec = data.get(self.key(brain, slug)) or {}
-            rec['read_at'] = now
-            rec.setdefault('muted_until', 0.0)
-            data[self.key(brain, slug)] = rec
-            self._save(data)
-        return now
+        """Record that the partner's chat was read now; returns that time."""
+        stamp = self._clock()
+
+        def opened(record: dict) -> None:
+            record['read_at'] = stamp
+            record.setdefault('muted_until', 0.0)
+
+        self._update(brain, slug, opened)
+        return stamp
 
     def set_mute(self, brain: str, slug: str, until: float) -> float:
-        with self._lock:
-            data = self._load()
-            rec = data.get(self.key(brain, slug)) or {'read_at': self._clock()}
-            rec['muted_until'] = float(until)
-            data[self.key(brain, slug)] = rec
-            self._save(data)
-        return float(until)
+        """Store a mute deadline (see mute_until) and return it as a float."""
+        deadline = float(until)
+
+        def silenced(record: dict) -> None:
+            if not record:
+                record['read_at'] = self._clock()
+            record['muted_until'] = deadline
+
+        self._update(brain, slug, silenced)
+        return deadline
 
     def muted(self, brain: str, slug: str) -> bool:
-        rec = self._load().get(self.key(brain, slug)) or {}
-        return is_muted(rec.get('muted_until') or 0, self._clock())
+        record = self._read_all().get(_partner_key(brain, slug)) or {}
+        return is_muted(record.get('muted_until') or 0, self._clock())

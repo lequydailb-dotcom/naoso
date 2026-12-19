@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""Sinh logo + favicon + icon PWA của Naota từ hình linh vật.
+"""Vẽ logo, favicon và icon PWA của Naota từ hình linh vật.
 
     python tools/gen_logo.py
 
-Linh vật: một khối tròn CAM ĐẶC viền hổ phách nhạt rất mảnh, và hai mắt đen hình bầu dục
-dọc LIẾC LÊN PHÍA TRÊN BÊN PHẢI. Mắt lệch là cố ý, không phải vẽ ẩu: đặt giữa mặt thì ra
-một cái mặt cười vô hồn, liếc đi thì nó thành một thực thể đang để ý tới cái gì đó.
+Linh vật là một khối tròn CAM ĐẶC có viền hổ phách nhạt rất mảnh, với hai mắt đen bầu dục đứng đang
+LIẾC LÊN GÓC TRÊN BÊN PHẢI. Mắt lệch là cố ý: đặt chính giữa thì thành cái mặt cười vô hồn, còn liếc
+đi thì nó trông như đang chú ý tới thứ gì đó.
 
-Đây là dáng CHÂN DUNG, chỉ dùng cho logo/favicon. Con pet ở mép màn hình (dashboard/pet.js)
-có mắt nhìn theo con trỏ thật, nên lúc nghỉ nó nhìn thẳng chứ không đóng băng ở dáng này.
+Đây là dáng CHÂN DUNG, chỉ cho logo và favicon. Con pet ở mép màn hình (dashboard/pet.js) có mắt nhìn
+theo con trỏ thật, nên lúc nghỉ nó nhìn thẳng chứ không đứng yên ở dáng này.
 
-Vẽ BẰNG HÌNH HỌC chứ không nhúng file ảnh: mọi cỡ đều sắc nét, và đổi màu hay tỉ lệ chỉ
-là sửa vài hằng số ở đây rồi chạy lại. Vẽ ở cỡ gấp 8 lần rồi thu nhỏ (khử răng cưa bằng
-tay) vì Pillow không có antialias cho hình vẽ. Cung tròn được rải bằng nhiều chấm tròn
-nhỏ chồng nhau thay vì dùng ImageDraw.arc, chỉ để hai đầu cung được BO TRÒN.
+Vẽ BẰNG HÌNH HỌC thay vì nhúng ảnh: cỡ nào cũng sắc, và muốn đổi màu hay tỉ lệ chỉ cần sửa vài hằng
+số ở đây rồi chạy lại. Pillow không khử răng cưa khi vẽ hình, nên vẽ to gấp nhiều lần rồi thu nhỏ.
 
 Ghi ra:
   dashboard/logo.png      - logo chính, cũng là nguồn của /brand-logo và /favicon.ico
@@ -21,9 +19,7 @@ Ghi ra:
   dashboard/icon-192.png  - icon PWA (manifest.json)
   dashboard/icon-512.png
 
-Cùng hình học này được vẽ lại bằng SVG trong dashboard/pet.js (con pet góc màn hình),
-nên sửa tỉ lệ ở đây thì ngó sang bên đó cho khớp.
-"""
+dashboard/pet.js vẽ lại đúng hình học này bằng SVG, nên đổi tỉ lệ ở đây thì sửa bên đó cho khớp."""
 
 from __future__ import annotations
 
@@ -34,59 +30,71 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / 'dashboard'
 
-# Bảng màu "Hổ phách" - tông mặc định của linh vật (khớp PALETTES.amber.sun trong pet.js).
-CAM = (242, 140, 40, 255)  # #F28C28 thân
-VANH = (247, 201, 143, 255)  # #F7C98F viền ngoài
-MAT = (30, 30, 30, 255)  # #1E1E1E mắt
+# Bảng màu "Hổ phách", tông mặc định của linh vật (khớp PALETTES.amber.sun trong pet.js).
+BODY_COLOR = (242, 140, 40, 255)  # #F28C28
+RIM_COLOR = (247, 201, 143, 255)  # #F7C98F
+EYE_COLOR = (30, 30, 30, 255)  # #1E1E1E
+CLEAR = (0, 0, 0, 0)
 
-SS = 8  # hệ số vẽ phóng đại để khử răng cưa
+# Vẽ phóng to bấy nhiêu lần rồi thu nhỏ, để khử răng cưa.
+SUPERSAMPLE = 8
 
-# Tỉ lệ theo CẠNH ảnh (ảnh vuông). Giữ khớp với pet.js.
-THAN_R = 0.425  # bán kính thân
-VANH_R = 0.433  # bán kính viền (nằm sát ngoài thân)
-VANH_DAY = 0.013  # bề dày viền
+# Mọi tỉ lệ tính theo cạnh ảnh vuông; giữ khớp với pet.js.
+BODY_RADIUS = 0.425
+RIM_RADIUS = 0.433  # viền nằm sát bên ngoài thân
+RIM_WIDTH = 0.013
 
-MAT_X = 0.078  # nửa khoảng cách giữa hai mắt
-MAT_LECH_X = 0.150  # cả cặp mắt liếc sang phải bao nhiêu
-MAT_LECH_Y = -0.125  # ... và liếc lên trên bao nhiêu
-MAT_RX = 0.037  # bán trục ngang của mắt
-MAT_RY = 0.092  # bán trục dọc của mắt
+EYE_HALF_GAP = 0.078  # nửa khoảng cách giữa hai mắt
+GAZE_X = 0.150  # cả cặp mắt dời sang phải
+GAZE_Y = -0.125  # và dời lên trên
+EYE_RADIUS_X = 0.037
+EYE_RADIUS_Y = 0.092
+
+OUTPUTS = (
+    ('logo.png', 512),
+    ('favicon.png', 64),
+    ('icon-192.png', 192),
+    ('icon-512.png', 512),
+)
 
 
-def ve(canh: int) -> Image.Image:
-    """Vẽ linh vật trên nền trong suốt, cạnh `canh` pixel."""
-    n = canh * SS
-    img = Image.new('RGBA', (n, n), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    cx = cy = n / 2
+def _box(cx: float, cy: float, rx: float, ry: float) -> list:
+    return [cx - rx, cy - ry, cx + rx, cy + ry]
 
-    def hop(r):
-        return [cx - r, cy - r, cx + r, cy + r]
 
-    # Viền vẽ bằng hai hình tròn lồng nhau chứ không dùng ImageDraw.ellipse(outline=...):
-    # nét outline của Pillow dày theo pixel nguyên nên ở cỡ nhỏ nó dày mỏng không đều.
-    d.ellipse(hop((VANH_R + VANH_DAY / 2) * n), fill=VANH)
-    d.ellipse(hop((VANH_R - VANH_DAY / 2) * n), fill=(0, 0, 0, 0))
-    d.ellipse(hop(THAN_R * n), fill=CAM)
+def render(size: int) -> Image.Image:
+    """Linh vật trên nền trong suốt, ảnh vuông cạnh `size` pixel."""
+    canvas_size = size * SUPERSAMPLE
+    canvas = Image.new('RGBA', (canvas_size, canvas_size), CLEAR)
+    pen = ImageDraw.Draw(canvas)
+    middle = canvas_size / 2
 
-    for dau in (-1, 1):
-        mx = cx + (MAT_LECH_X + dau * MAT_X) * n
-        my = cy + MAT_LECH_Y * n
-        d.ellipse([mx - MAT_RX * n, my - MAT_RY * n, mx + MAT_RX * n, my + MAT_RY * n], fill=MAT)
+    def disc(radius: float, color) -> None:
+        r = radius * canvas_size
+        pen.ellipse(_box(middle, middle, r, r), fill=color)
 
-    return img.resize((canh, canh), Image.LANCZOS)
+    # Viền là hai đĩa lồng nhau chứ không dùng outline= của Pillow: nét outline dày theo số
+    # pixel nguyên, ở cỡ nhỏ nó chỗ dày chỗ mỏng.
+    disc(RIM_RADIUS + RIM_WIDTH / 2, RIM_COLOR)
+    disc(RIM_RADIUS - RIM_WIDTH / 2, CLEAR)
+    disc(BODY_RADIUS, BODY_COLOR)
+
+    eye_y = middle + GAZE_Y * canvas_size
+    for side in (-1, 1):
+        eye_x = middle + (GAZE_X + side * EYE_HALF_GAP) * canvas_size
+        pen.ellipse(
+            _box(eye_x, eye_y, EYE_RADIUS_X * canvas_size, EYE_RADIUS_Y * canvas_size),
+            fill=EYE_COLOR,
+        )
+
+    return canvas.resize((size, size), Image.LANCZOS)
 
 
 def main() -> int:
-    for ten, canh in [
-        ('logo.png', 512),
-        ('favicon.png', 64),
-        ('icon-192.png', 192),
-        ('icon-512.png', 512),
-    ]:
-        p = OUT_DIR / ten
-        ve(canh).save(p)
-        print(f'  {p.relative_to(ROOT)}  {canh}x{canh}')
+    for filename, size in OUTPUTS:
+        target = OUT_DIR / filename
+        render(size).save(target)
+        print(f'  {target.relative_to(ROOT)}  {size}x{size}')
     return 0
 
 

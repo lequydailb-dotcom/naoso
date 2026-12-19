@@ -1,88 +1,100 @@
-/* Anh trong tin nhan phai phan giai theo brain CUA HOI THOAI, khong phai brain dang chon.
-
-       node tests/js/test_chat_anh_theo_brain.js
-
-   Boi canh (bao tu nguoi dung that): "anh hoac tai lieu trong khung chat quay di
-   quay lai la no mat khong hien thi nhu cu nua, no con gap tinh trang la no da gui anh va tai
-   lieu roi xong no xoa tren chat di".
-
-   Naota khong xoa anh. Duong dan anh trong tin nhan la TUONG DOI ("attachments/x.png"), khong
-   mang brain. Moi lan ve lai, bo render ghep no voi brain DANG CHON tren thanh cong cu. Mo lai
-   mot hoi thoai cu trong khi dang o brain khac -> URL tro sai cho -> 404 -> the <img> chay
-   onerror va bi THAY bang o xam, nen nhin nhu anh bi xoa.
-
-   Test nay khoa: co truyen brain thi phai dung brain do, khong truyen thi giu hanh vi cu, va
-   brain cua luot render truoc KHONG duoc ro ri sang luot sau. */
+/*
+ * Images in a message resolve against the brain OF THE CONVERSATION, not the brain picked now.
+ *
+ *   node tests/js/test_chat_anh_theo_brain.js
+ *
+ * A real user reported that images and documents in the chat vanished after switching away and
+ * back, as if the chat had deleted what it sent.
+ *
+ * Naota never deleted them. Image paths in a message are relative ("attachments/x.png") and carry
+ * no brain, and every render joined them to the brain selected in the toolbar. Reopening an old
+ * conversation while another brain was selected pointed the URL at the wrong place, the <img>
+ * hit onerror, and it was swapped for a grey box that looked like a deleted image.
+ *
+ * Pinned here: a given brain is used, no brain keeps the old behaviour, and the brain of one
+ * render never leaks into the next.
+ */
 const { mdToHtml } = require('../../dashboard/chat-render.js');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-}
-function has(h, s) {
-  return h.indexOf(s) !== -1;
-}
-function brainCua(html) {
-  const m = html.match(/brain=([^&"]*)/);
-  return m ? decodeURIComponent(m[1]) : null;
+const failures = [];
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failures.push(label);
 }
 
-global.currentBrainPath = () => 'brains/Brain Default';
+// The decoded brain= value of the first file URL in the HTML, or null.
+function brainIn(html) {
+  const found = /brain=([^&"]*)/.exec(html);
+  return found ? decodeURIComponent(found[1]) : null;
+}
 
-const ANH_MD = '![so do](attachments/naota-img-20260730-195818-65ea9f.png)';
-const ANH_WIKI = '![[attachments/naota-img-20260730-195818-65ea9f.png]]';
+const SELECTED_BRAIN = 'brains/Brain Default';
+const CHAT_BRAIN = 'brains/My Second Brain';
+global.currentBrainPath = () => SELECTED_BRAIN;
 
-// ---- 1. Khong truyen brain: giu nguyen hanh vi cu (tin moi trong brain dang chon) ----
-let h = mdToHtml(ANH_MD);
-check('khong truyen brain -> dung brain dang chon', brainCua(h) === 'brains/Brain Default');
-check('van ra the img nhu cu', has(h, '<img') && has(h, '/files/raw?'));
+const IMAGE_FILE = 'attachments/naota-img-20260730-195818-65ea9f.png';
+const MARKDOWN_IMAGE = `![so do](${IMAGE_FILE})`;
+const WIKILINK_IMAGE = `![[${IMAGE_FILE}]]`;
 
-// ---- 2. Truyen brain cua hoi thoai: phai dung brain DO ----
-h = mdToHtml(ANH_MD, 'brains/My Second Brain');
-check('truyen brain -> anh tro dung brain cua hoi thoai', brainCua(h) === 'brains/My Second Brain');
-check('duong dan tuong doi giu nguyen', has(h, 'naota-img-20260730-195818-65ea9f.png'));
+// 1. Without a brain argument nothing changes: a new message uses the selected brain.
+const noBrain = mdToHtml(MARKDOWN_IMAGE);
+check('no brain given -> the selected brain is used', brainIn(noBrain) === SELECTED_BRAIN);
+check('an img tag still comes out', noBrain.includes('<img') && noBrain.includes('/files/raw?'));
 
-// Anh kieu wikilink ![[...]] cung phai theo brain do, khong chi rieng cu phap markdown.
-h = mdToHtml(ANH_WIKI, 'brains/My Second Brain');
-check('anh wikilink cung theo brain cua hoi thoai', brainCua(h) === 'brains/My Second Brain');
+// 2. With the conversation's brain, that brain is used.
+const withBrain = mdToHtml(MARKDOWN_IMAGE, CHAT_BRAIN);
+check(
+  'brain given -> the image points at the conversation brain',
+  brainIn(withBrain) === CHAT_BRAIN,
+);
+check('the relative path is kept', withBrain.includes('naota-img-20260730-195818-65ea9f.png'));
+// Wikilink images ![[...]] follow the same brain, not only the markdown syntax.
+check(
+  'a wikilink image follows the conversation brain too',
+  brainIn(mdToHtml(WIKILINK_IMAGE, CHAT_BRAIN)) === CHAT_BRAIN,
+);
+// A document link is a relative path as well, so it follows the same brain.
+check(
+  'a document link follows the conversation brain too',
+  brainIn(mdToHtml('[Bao cao.pdf](exports/bao-cao.pdf)', CHAT_BRAIN)) === CHAT_BRAIN,
+);
 
-// Link tai lieu (khong phai anh) cung la duong dan tuong doi -> cung phai theo brain do.
-h = mdToHtml('[Bao cao.pdf](exports/bao-cao.pdf)', 'brains/My Second Brain');
-check('link tai lieu cung theo brain cua hoi thoai', brainCua(h) === 'brains/My Second Brain');
-
-// ---- 3. KHONG duoc ro ri sang luot render sau (bien module phai duoc tra lai) ----
-mdToHtml(ANH_MD, 'brains/My Second Brain');
-h = mdToHtml(ANH_MD);
-check('CANARY: luot sau khong dinh brain cua luot truoc', brainCua(h) === 'brains/Brain Default');
-
-// Ro ri con nguy hiem hon khi luot giua bi nem loi -> van phai tra lai bien.
+// 3. Nothing leaks into the next render: the module-level brain must be restored.
+mdToHtml(MARKDOWN_IMAGE, CHAT_BRAIN);
+check(
+  'CANARY: the next render does not keep the previous brain',
+  brainIn(mdToHtml(MARKDOWN_IMAGE)) === SELECTED_BRAIN,
+);
+// A render that throws half-way is the riskier case: it must restore the brain as well.
 try {
-  mdToHtml(null, 'brains/My Second Brain');
-} catch (e) {
-  /* ke */
+  mdToHtml(null, CHAT_BRAIN);
+} catch (ignored) {
+  // Only the state left behind matters here.
 }
-h = mdToHtml(ANH_MD);
 check(
-  'CANARY: luot loi giua chung cung khong lam ket brain',
-  brainCua(h) === 'brains/Brain Default',
+  'CANARY: a render that throws does not leave the brain stuck',
+  brainIn(mdToHtml(MARKDOWN_IMAGE)) === SELECTED_BRAIN,
 );
 
-// ---- 4. Brain rong / null = coi nhu khong truyen, khong duoc ghep "brain=" rong ----
-h = mdToHtml(ANH_MD, '');
-check('brain rong -> roi ve brain dang chon', brainCua(h) === 'brains/Brain Default');
-h = mdToHtml(ANH_MD, null);
-check('brain null -> roi ve brain dang chon', brainCua(h) === 'brains/Brain Default');
-
-// ---- 5. URL ngoai KHONG bi dinh brain (chi duong dan trong vault moi can) ----
-h = mdToHtml('![ngoai](https://example.com/a.png)', 'brains/My Second Brain');
+// 4. An empty or null brain counts as none; an empty "brain=" must never be produced.
 check(
-  'anh URL ngoai giu nguyen, khong nhet /files/raw',
-  has(h, 'src="https://example.com/a.png"') && !has(h, 'files/raw'),
+  'empty brain -> falls back to the selected brain',
+  brainIn(mdToHtml(MARKDOWN_IMAGE, '')) === SELECTED_BRAIN,
+);
+check(
+  'null brain -> falls back to the selected brain',
+  brainIn(mdToHtml(MARKDOWN_IMAGE, null)) === SELECTED_BRAIN,
 );
 
-if (fails.length) {
-  console.log('\nFAIL - test_chat_anh_theo_brain: ' + fails.length + ' loi: ' + fails.join(', '));
+// 5. Outside URLs get no brain; only vault paths need one.
+const outside = mdToHtml('![ngoai](https://example.com/a.png)', CHAT_BRAIN);
+check(
+  'an outside image URL is left alone, no /files/raw added',
+  outside.includes('src="https://example.com/a.png"') && !outside.includes('files/raw'),
+);
+
+if (failures.length) {
+  console.log(`\nFAIL - test_chat_anh_theo_brain: ${failures.length} loi: ${failures.join(', ')}`);
   process.exit(1);
 }
 console.log('\nOK - test_chat_anh_theo_brain: tat ca pass');

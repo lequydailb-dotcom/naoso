@@ -157,7 +157,7 @@ check(
 import re as _re  # noqa: E402
 
 _cat = (ROOT / 'dashboard' / 'voice-catalog.js').read_text(encoding='utf-8')
-_known = {k.lower(): g for k, g in _re.findall(r'"?([A-Za-z-]+)"?:\s*"([fmn])"', _cat)}
+_known = {k.lower(): g for k, g in _re.findall(r'["\']?([A-Za-z-]+)["\']?:\s*["\']([fmn])["\']', _cat)}
 _html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
 _edge = _re.findall(
     r'value="([^"]+Neural)"',

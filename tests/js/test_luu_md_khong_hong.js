@@ -1,9 +1,9 @@
-/* Mở một note .md ra sửa rồi bấm Lưu KHÔNG được làm hỏng file.
+/* Opening a .md note, editing it and pressing Save must not damage the file.
 
        node tests/js/test_luu_md_khong_hong.js
 
-   Lỗi thật đã gặp ("một số file kèm theo .md đang không đọc được"). File gửi
-   kèm mở ra thì đầu file là:
+   A real report: some attached .md files could no longer be read. Opened up, the top of
+   such a file looked like this:
 
        * * *
        status: active
@@ -11,117 +11,131 @@
        * * *
        ## 1\. Tóm tắt sản phẩm
 
-   Đó KHÔNG phải cách file được ghi ra. Đó là dấu vết của một vòng lưu qua trình sửa WYSIWYG:
+   Nobody wrote the file that way. It is what one save through the WYSIWYG editor leaves
+   behind, because saving goes markdown -> HTML (mdToHtml) -> markdown (turndown), and that
+   trip leaked in two places, both real data loss:
 
-     markdown --mdToHtml--> HTML --turndown--> markdown
+     1. The `---...---` frontmatter fell under the markdown "--- is a horizontal rule" rule,
+        so turndown wrote it back as `* * *`. From then on the file had no frontmatter:
+        type, status and created became loose lines of text that Naota, dataview and
+        Obsidian all failed to read.
+     2. Turndown escapes a leading "1." as "1\.". mdToHtml did not understand markdown
+        escapes, so the next render showed the backslash as text, and turndown escaped that
+        backslash again: "1\\.", then "1\\\.". Every edit added one more layer of dirt.
 
-   Hai chỗ rò trong vòng đó, cả hai đều là mất dữ liệu thật:
-
-     1. Frontmatter `---...---` rơi vào luật "--- = đường kẻ ngang" của markdown, nên turndown
-        ghi lại thành `* * *`. Từ giây đó file KHÔNG còn frontmatter: type, status, created đều
-        thành mấy dòng chữ rời, và Naota, dataview lẫn Obsidian đều đọc trượt.
-     2. Turndown thoát "1." đầu dòng thành "1\.", mà mdToHtml lại KHÔNG hiểu dấu thoát markdown
-        nên lần render sau nó là chữ thật, rồi turndown thoát tiếp chính dấu gạch đó: "1\\.",
-        "1\\\."... Mỗi lần mở ra sửa là file bẩn thêm một lớp - lỗi dồn, không tự khỏi.
-
-   File này khoá phần đo được không cần trình duyệt: mdToHtml phải TÁCH frontmatter ra khối
-   riêng giữ nguyên văn, phải GỠ dấu thoát, và console.js phải có luật turndown trả frontmatter
-   về đúng như cũ. (Vòng round-trip đầy đủ cần turndown - đã đo tay trong Chromium trước khi
-   chốt: sau 3 lần lưu liên tiếp nội dung đứng yên, không đổi thêm một ký tự.) */
+   What can be measured without a browser is pinned here: mdToHtml must lift the frontmatter
+   into its own block kept verbatim, must drop escape backslashes, and console.js must carry a
+   turndown rule that writes the frontmatter back unchanged. (The full round trip needs
+   turndown; it was measured by hand in Chromium before the fix landed: after three saves in
+   a row the content did not change by a single character.) */
 const fs = require('fs');
 const path = require('path');
 const { mdToHtml } = require('../../dashboard/chat-render.js');
 
-const ROOT = path.join(__dirname, '..', '..');
-const CONSOLE = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const STYLE = fs.readFileSync(path.join(ROOT, 'dashboard', 'style.css'), 'utf8');
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const consoleJs = fs.readFileSync(path.join(dashboardDir, 'console.js'), 'utf8');
+const styleCss = fs.readFileSync(path.join(dashboardDir, 'style.css'), 'utf8');
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
-const has = (h, s) => h.indexOf(s) !== -1;
+const failedNames = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedNames.push(label);
+}
+const contains = (haystack, needle) => haystack.indexOf(needle) !== -1;
 
-// ============================================================
-// 1. Frontmatter: khối riêng, giữ nguyên văn, không cho sửa
-// ============================================================
-const SRC = '---\nstatus: active\npriority: high\n---\n\n# Tiêu đề\n\nNội dung.\n';
-let h = mdToHtml(SRC);
+function frontmatterChecks() {
+  const frontmatter = '---\nstatus: active\npriority: high\n---\n';
+  const noteHtml = mdToHtml(frontmatter + '\n# Tiêu đề\n\nNội dung.\n');
 
-check('frontmatter thành khối riêng, không phải <hr>', has(h, 'class="nt-fm"'));
-check(
-  'CANARY: KHÔNG còn để frontmatter rơi vào luật đường kẻ ngang',
-  !has(h.slice(0, h.indexOf('Tiêu đề')), '<hr>'),
-);
-check('khối frontmatter khoá lại, không sửa nhầm được', has(h, 'contenteditable="false"'));
-check(
-  'giữ NGUYÊN VĂN khối gốc để lưu lại đúng từng ký tự',
-  (() => {
-    const m = /data-fm="([^"]*)"/.exec(h);
-    return !!m && decodeURIComponent(m[1]) === '---\nstatus: active\npriority: high\n---\n';
-  })(),
-);
-check('phần thân sau frontmatter vẫn render bình thường', has(h, '<h1>Tiêu đề</h1>'));
+  check(
+    'frontmatter thành một khối riêng chứ không phải <hr>',
+    contains(noteHtml, 'class="nt-fm"'),
+  );
+  check(
+    'CANARY: frontmatter không còn rơi vào luật đường kẻ ngang',
+    !contains(noteHtml.slice(0, noteHtml.indexOf('Tiêu đề')), '<hr>'),
+  );
+  check(
+    'khối frontmatter bị khoá, không sửa nhầm được',
+    contains(noteHtml, 'contenteditable="false"'),
+  );
+  const stored = /data-fm="([^"]*)"/.exec(noteHtml);
+  check(
+    'giữ nguyên văn khối gốc để lưu ra đúng từng ký tự',
+    !!stored && decodeURIComponent(stored[1]) === frontmatter,
+  );
+  check('phần thân sau frontmatter vẫn render như thường', contains(noteHtml, '<h1>Tiêu đề</h1>'));
 
-// `---` GIỮA bài vẫn là đường kẻ ngang như cũ - chỉ khối ở ĐẦU file mới là frontmatter.
-h = mdToHtml('Đoạn một.\n\n---\n\nĐoạn hai.');
-check('--- ở giữa bài vẫn là đường kẻ ngang', has(h, '<hr>') && !has(h, 'nt-fm'));
+  // Only a block at the very TOP of the file is frontmatter; `---` mid-document is still a rule.
+  const ruleHtml = mdToHtml('Đoạn một.\n\n---\n\nĐoạn hai.');
+  check(
+    '--- giữa bài vẫn là đường kẻ ngang',
+    contains(ruleHtml, '<hr>') && !contains(ruleHtml, 'nt-fm'),
+  );
 
-// Thiếu dấu đóng thì không phải frontmatter (vd đang stream dở)
-h = mdToHtml('---\nstatus: active\n');
-check('thiếu dấu đóng thì không nhận nhầm là frontmatter', !has(h, 'nt-fm'));
+  // No closing marker (a reply still streaming, say) means it is not frontmatter yet.
+  check(
+    'thiếu dấu đóng thì không coi là frontmatter',
+    !contains(mdToHtml('---\nstatus: active\n'), 'nt-fm'),
+  );
+}
 
-// ============================================================
-// 2. Dấu thoát markdown: gỡ ra, để vòng lưu đứng yên
-// ============================================================
-check(
-  "gỡ dấu thoát của turndown: '1\\.' hiện ra '1.'",
-  has(mdToHtml('## 1\\. Tóm tắt'), '<h2>1. Tóm tắt</h2>'),
-);
-check(
-  "gỡ dấu thoát: '\\*' hiện ra dấu sao chứ không phải in nghiêng",
-  has(mdToHtml('2 \\* 3 = 6'), '2 * 3 = 6'),
-);
-check(
-  "đoạn văn bắt đầu bằng '\\-' KHÔNG bị hiểu thành danh sách",
-  !has(mdToHtml('\\- không phải gạch đầu dòng'), '<li>'),
-);
-check(
-  'in đậm/nghiêng THẬT vẫn chạy (gỡ thoát phải chạy SAU)',
-  has(mdToHtml('**đậm** và *nghiêng*'), '<strong>đậm</strong>') &&
-    has(mdToHtml('**đậm** và *nghiêng*'), '<em>nghiêng</em>'),
-);
-check(
-  'CANARY: dấu gạch chéo trong code KHÔNG bị đụng tới',
-  has(mdToHtml('Chạy `find . -name \\*.md` nhé'), '\\*.md'),
-);
+function escapeChecks() {
+  const emphasis = '**đậm** và *nghiêng*';
+  check(
+    "bỏ dấu thoát của turndown: '1\\.' hiện thành '1.'",
+    contains(mdToHtml('## 1\\. Tóm tắt'), '<h2>1. Tóm tắt</h2>'),
+  );
+  check(
+    "bỏ dấu thoát: '\\*' hiện thành dấu sao, không thành chữ nghiêng",
+    contains(mdToHtml('2 \\* 3 = 6'), '2 * 3 = 6'),
+  );
+  check(
+    "đoạn văn mở đầu bằng '\\-' không bị coi là danh sách",
+    !contains(mdToHtml('\\- không phải gạch đầu dòng'), '<li>'),
+  );
+  check(
+    'in đậm và in nghiêng thật vẫn chạy (bỏ dấu thoát phải chạy sau)',
+    contains(mdToHtml(emphasis), '<strong>đậm</strong>') &&
+      contains(mdToHtml(emphasis), '<em>nghiêng</em>'),
+  );
+  check(
+    'CANARY: dấu gạch chéo bên trong code không bị đụng tới',
+    contains(mdToHtml('Chạy `find . -name \\*.md` nhé'), '\\*.md'),
+  );
+}
 
-// ============================================================
-// 3. Đường về: turndown phải trả lại frontmatter nguyên văn
-// ============================================================
-check(
-  'console.js có luật turndown cho frontmatter',
-  /addRule\(['"]jvfrontmatter['"]/.test(CONSOLE),
-);
-check(
-  'luật đó đọc lại data-fm chứ không dựng lại từ chữ hiển thị',
-  /jvfrontmatter[\s\S]{0,320}getAttribute\(['"]data-fm['"]\)/.test(CONSOLE),
-);
-check(
-  'luật đó nằm cùng chỗ với các luật round-trip khác (dataview, code)',
-  CONSOLE.search(/addRule\(['"]jvfrontmatter['"]/) >= 0 &&
-    CONSOLE.search(/addRule\(['"]jvfrontmatter['"]/) <
-      CONSOLE.search(/addRule\(['"]jvcodewrap['"]/),
-);
-check(
-  'có kiểu dáng cho khối frontmatter',
-  /\.nt-fm\b/.test(STYLE) && /\.nt-fm .nt-fm-body/.test(STYLE),
-);
+function saveRuleChecks() {
+  check(
+    'console.js có luật turndown cho frontmatter',
+    /addRule\(['"]jvfrontmatter['"]/.test(consoleJs),
+  );
+  check(
+    'luật đó lấy lại data-fm, không dựng lại từ chữ đang hiện',
+    /jvfrontmatter[\s\S]{0,320}getAttribute\(['"]data-fm['"]\)/.test(consoleJs),
+  );
+  check(
+    'luật đó đứng cùng nhóm với các luật khứ hồi khác (dataview, code)',
+    consoleJs.search(/addRule\(['"]jvfrontmatter['"]/) >= 0 &&
+      consoleJs.search(/addRule\(['"]jvfrontmatter['"]/) <
+        consoleJs.search(/addRule\(['"]jvcodewrap['"]/),
+  );
+  check(
+    'khối frontmatter có kiểu dáng riêng',
+    /\.nt-fm\b/.test(styleCss) && /\.nt-fm .nt-fm-body/.test(styleCss),
+  );
+}
+
+// 1. Frontmatter: its own block, verbatim, not editable.
+frontmatterChecks();
+// 2. Markdown escapes: dropped, so repeated saves stay still.
+escapeChecks();
+// 3. The way back: turndown must restore the frontmatter exactly.
+saveRuleChecks();
 
 console.log();
-if (fails.length) {
-  console.log(fails.length + ' test HỎNG: ' + fails.join(', '));
+if (failedNames.length) {
+  console.log(failedNames.length + ' test HỎNG: ' + failedNames.join(', '));
   process.exit(1);
 }
-console.log('OK - test_luu_md_khong_hong: tất cả pass');
+console.log('OK - test_luu_md_khong_hong: mọi mục đều qua');

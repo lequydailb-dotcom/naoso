@@ -1,9 +1,7 @@
-"""Owned proposal/one-repair workflow over actual native role and A staging rows."""
-
-from __future__ import annotations
+"""The owned proposal workflow, with at most one repair, over the real native role rows and the
+A staging rows."""
 
 import asyncio
-import json
 import time
 from contextlib import closing
 
@@ -17,472 +15,492 @@ from improvement_trial_records import _brain
 from improvement_trial_runner import _settled_call
 from improvement_role_workflow import RoleWorkflow
 
+_GENERATE = 'proposal_generate'
+_GENERATE_START = 'proposal_generate_start'
+_SEALED_QUERY = (
+    'SELECT 1 FROM improvement_experiment_selections' ' WHERE experiment_id=? AND brain_id=?'
+)
+_SLOTS_QUERY = (
+    'SELECT id,ordinal FROM improvement_skill_candidates'
+    ' WHERE experiment_id=? AND brain_id=? ORDER BY ordinal'
+)
+_TRACE_QUERY = (
+    'SELECT * FROM improvement_trial_observations'
+    ' WHERE trial_id=? AND brain_id=? AND attempt=? ORDER BY sequence'
+)
+_PUBLICATION_ROW = 'INSERT INTO improvement_proposal_publications VALUES(?,?,?,?,?,?)'
+_GENERATED_ROW = 'INSERT INTO improvement_generated_candidates VALUES(?,?,?,?,?,?,?)'
+_BUMP_GENERATION = (
+    'UPDATE improvement_experiments SET generation=generation+1,updated_at=?'
+    ' WHERE id=? AND brain_id=?'
+)
+# What a malformed generation output can raise while it is parsed.
+_UNPARSEABLE = (ValueError, TypeError, PermissionError, KeyError, UnicodeError, RecursionError)
+
+
+def _product_query(table: str) -> str:
+    return f'SELECT * FROM improvement_trial_{table} WHERE trial_id=? AND brain_id=? AND attempt=?'
+
+
+def _rows(db, query, args) -> list:
+    return [dict(found) for found in db.execute(query, args)]
+
+
+def _one(db, query, args):
+    found = db.execute(query, args).fetchone()
+    return None if found is None else dict(found)
+
+
+def _conflict(code: str):
+    raise IM.ConflictError(code)
+
+
+def _repair_request(data, product) -> dict:
+    """The input of the single structural repair of an invalid generation."""
+    parent = product['row']
+    return {
+        'version': 1,
+        'kind': 'authorized_structural_repair',
+        'authorized_input': data,
+        'candidate_limit': data['candidate_limit'],
+        'invalid_output': product['raw'],
+        'invalid_artifact_hash': product['report']['artifact']['hash'],
+        'validation_code': 'invalid_generation_structure',
+        'parent_operation_id': parent['id'],
+        'parent_result_id': product['record']['id'],
+    }
+
+
+def _operation_request(experiment, context, definition, kind, parent, input_hash) -> dict:
+    return {
+        'version': 1,
+        'experiment_id': experiment,
+        'context_id': context,
+        'definition_hash': definition,
+        'kind': kind,
+        'role': 'improver',
+        'purpose': 'improve_propose',
+        'candidate_id': None,
+        'parent_id': parent,
+        'input_hash': input_hash,
+    }
+
+
+def _scoped(brain, event_key, *more) -> str:
+    return IM._hash([brain, event_key, *more])
+
 
 class ProposalService(RoleWorkflow):
     _product_kinds = frozenset({'propose', 'repair'})
 
-    def __init__(self, execution, tasks):
-        super().__init__(execution, tasks)
+    def __init__(self, execution_service, task_runner):
+        super().__init__(execution_service, task_runner)
         self.inputs = ImproverInputs(self.plans)
 
     @staticmethod
-    def _start_key(brain, event_key):
-        return 'proposal-start-' + IM._hash([brain, event_key])
+    def _start_key(brain, key):
+        return 'proposal-start-' + _scoped(brain, key)
 
-    def _fence(self, connection, principal, state, generation, *, candidates=None):
-        """SQL-only final CAS after the last slow native/blob/source observation."""
-        self._open()
-        assert_installed(connection)
-        brain = _brain(principal)
-        value = state['prepared'][0]
-        row = self.plans.records._row(connection, brain, value['experiment_id'])
-        if (
+    # ---- Fences -----------------------------------------------------------------------------
+    def _experiment_fence(self, db, brain, value, generation):
+        records = self.plans.records
+        row = records._row(db, brain, value['experiment_id'])
+        moved = (
             row['phase'] != 'proposing'
             or row['generation'] != generation
             or row['definition_hash'] != IM._hash(value)
-        ):
-            raise IM.ConflictError('proposal_experiment_changed')
-        self.plans.records._bound_in(connection, brain, value, value['context_generation'])
-        self.inputs._holdout(connection, brain, value['case_set_id'])
-        if connection.execute(
-            'SELECT 1 FROM improvement_experiment_selections WHERE experiment_id=? AND brain_id=?',
-            (row['id'], brain),
-        ).fetchone():
-            raise IM.ConflictError('experiment_sealed')
-        current = self.inputs.preparation._completion_snapshot(
-            connection, brain, state['preparation']
         )
-        if current != (state['links'], state['attempts']):
-            raise IM.ConflictError('proposal_preparation_changed')
-        actual = [
-            dict(item)
-            for item in connection.execute(
-                'SELECT id,ordinal FROM improvement_skill_candidates '
-                'WHERE experiment_id=? AND brain_id=? ORDER BY ordinal',
-                (row['id'], brain),
-            )
-        ]
-        if actual != (state['candidates'] if candidates is None else candidates):
-            raise IM.ConflictError('proposal_slots_changed')
-        for ref, saved in zip(state['completion']['result_refs'], state['evidence']):
-            identity = (ref['trial_id'], brain, ref['attempt'])
-            trace = [
-                dict(item)
-                for item in connection.execute(
-                    'SELECT * FROM improvement_trial_observations '
-                    'WHERE trial_id=? AND brain_id=? AND attempt=? ORDER BY sequence',
-                    identity,
-                )
-            ]
-            if trace != saved['trace']:
-                raise IM.ConflictError('proposal_tuning_trace_changed')
-            for name in ('artifacts', 'receipts'):
-                item = connection.execute(
-                    'SELECT * FROM improvement_trial_'
-                    + name
-                    + ' WHERE trial_id=? AND brain_id=? AND attempt=?',
-                    identity,
-                ).fetchone()
-                if (dict(item) if item is not None else None) != saved[name]:
-                    raise IM.ConflictError('proposal_tuning_product_changed')
+        if moved:
+            _conflict('proposal_experiment_changed')
+        records._bound_in(db, brain, value, value['context_generation'])
+        self.inputs._holdout(db, brain, value['case_set_id'])
+        if db.execute(_SEALED_QUERY, (row['id'], brain)).fetchone():
+            _conflict('experiment_sealed')
+        return row
 
-    def _begin(self, principal, payload, event_key):
-        brain, identifier = _brain(principal), payload['experiment_id']
-        with closing(self.store._conn()) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'proposal_generate', payload)
-            if replay is not None:
-                return {'replay': replay}
-            old = self.assets._replay(
-                connection,
-                brain,
-                self._start_key(brain, event_key),
-                'proposal_generate_start',
-                payload,
-            )
-            if old is not None:
-                # Interrupted/historical request is not authority to resume work.
-                row = self.execution._row(connection, principal, old['operation_id'])
-                return {
-                    'replay': {
-                        **old,
-                        'status': 'operation_recorded',
-                        'operation_status': row['status'],
-                    }
-                }
-            assert_installed(connection)
-            state = self.inputs._snapshot(
-                connection, principal, identifier, payload['expected_generation']
-            )
-        built = self.inputs.build(
-            principal, identifier, expected_generation=payload['expected_generation']
-        )
+    def _evidence_fence(self, db, brain, state):
+        pairs = zip(state['completion']['result_refs'], state['evidence'])
+        for pointer, kept in pairs:
+            trial = (pointer['trial_id'], brain, pointer['attempt'])
+            if _rows(db, _TRACE_QUERY, trial) != kept['trace']:
+                _conflict('proposal_tuning_trace_changed')
+            for table in ('artifacts', 'receipts'):
+                if _one(db, _product_query(table), trial) != kept[table]:
+                    _conflict('proposal_tuning_product_changed')
+
+    def _fence(self, db, owner, state, generation, *, candidates=None):
+        """The last check, SQL only, made after the final slow native, blob or source read."""
         self._open()
+        assert_installed(db)
+        brain = _brain(owner)
+        row = self._experiment_fence(db, brain, state['prepared'][0], generation)
+        preparation = self.inputs.preparation._completion_snapshot(db, brain, state['preparation'])
+        if preparation != (state['links'], state['attempts']):
+            _conflict('proposal_preparation_changed')
+        wanted = state['candidates'] if candidates is None else candidates
+        if _rows(db, _SLOTS_QUERY, (row['id'], brain)) != wanted:
+            _conflict('proposal_slots_changed')
+        self._evidence_fence(db, brain, state)
+
+    def _inputs_unchanged(self, db, owner, payload, state, binding):
+        expected = payload['expected_generation']
+        fresh = self.inputs._snapshot(db, owner, payload['experiment_id'], expected)
+        if fresh != state:
+            _conflict('proposal_input_changed')
+        self.plans.host._snapshot_observe(owner, binding)
+        self._fence(db, owner, state, expected)
+
+    def _earlier(self, db, brain, event_key, payload):
+        """(finished replay, recorded start): the first found ends the lookup."""
+        done = self.assets._replay(db, brain, event_key, _GENERATE, payload)
+        if done is not None:
+            return done, None
+        start_key = self._start_key(brain, event_key)
+        return None, self.assets._replay(db, brain, start_key, _GENERATE_START, payload)
+
+    # ---- Starting ---------------------------------------------------------------------------
+    def _first_look(self, owner, payload, event_key):
+        """A replay to return as it is, or the input state to build the proposal from."""
+        brain = _brain(owner)
+        with closing(self.store._conn()) as db:
+            done, started = self._earlier(db, brain, event_key, payload)
+            if done is not None:
+                return {'replay': done}, None
+            if started is not None:
+                # A request that was interrupted, or is history, gives no authority to resume.
+                row = self.execution._row(db, owner, started['operation_id'])
+                recorded = {
+                    **started,
+                    'status': 'operation_recorded',
+                    'operation_status': row['status'],
+                }
+                return {'replay': recorded}, None
+            assert_installed(db)
+            state = self.inputs._snapshot(
+                db, owner, payload['experiment_id'], payload['expected_generation']
+            )
+            return None, state
+
+    def _admit_native(self, owner, payload, event_key, state, built):
         binding = state['prepared'][1]
 
-        def native_current(connection, joined):
-            for _ in range(2):
+        def native_current(db, joined):
+            for _pass in range(2):
                 self._open()
-                if (
-                    self.inputs._snapshot(
-                        connection, principal, identifier, payload['expected_generation']
-                    )
-                    != state
-                ):
-                    raise IM.ConflictError('proposal_input_changed')
-                self.plans.host._snapshot_observe(principal, binding)
-                self._fence(connection, principal, state, payload['expected_generation'])
+                self._inputs_unchanged(db, owner, payload, state, binding)
             return 'allow'
 
-        adapter = ClaudeOperationAdapter(binding['engine_config'])
-        adapter.bind_native_authority(
-            self.assets,
-            principal,
-            scope_hash=IM._hash(
-                {
-                    'version': 1,
-                    'kind': 'proposal_generation_admission',
-                    'brain_id': brain,
-                    'event_key_hash': IM._hash(event_key),
-                    'request_hash': IM._hash(payload),
-                    'authority_hash': IM._hash([state['prepared'][0], built['input_hash']]),
-                }
-            ),
-            current=native_current,
+        scope = {
+            'version': 1,
+            'kind': 'proposal_generation_admission',
+            'brain_id': _brain(owner),
+            'event_key_hash': IM._hash(event_key),
+            'request_hash': IM._hash(payload),
+            'authority_hash': IM._hash([state['prepared'][0], built['input_hash']]),
+        }
+        native = ClaudeOperationAdapter(binding['engine_config'])
+        native.bind_native_authority(
+            self.assets, owner, scope_hash=IM._hash(scope), current=native_current
         )
-        available = adapter.verify()
-        if type(available) is not dict or available.get('supported') is not True:
+        verdict = native.verify()
+        if type(verdict) is not dict or verdict.get('supported') is not True:
             raise ValueError('operation_native_unavailable')
-        self.plans.host._snapshot_observe(principal, binding)
-        with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'proposal_generate', payload)
-            if replay is not None:
-                return {'replay': replay}
-            old = self.assets._replay(
-                connection,
-                brain,
-                self._start_key(brain, event_key),
-                'proposal_generate_start',
-                payload,
+        self.plans.host._snapshot_observe(owner, binding)
+
+    def _record_start(self, owner, payload, event_key, state, built):
+        brain = _brain(owner)
+        expected = payload['expected_generation']
+        with self.store._Tx(self.store) as db:
+            done, started = self._earlier(db, brain, event_key, payload)
+            if done is not None:
+                return {'replay': done}
+            if started is not None:
+                return {'replay': {**started, 'status': 'operation_recorded'}}
+            self._inputs_unchanged(db, owner, payload, state, state['prepared'][1])
+            request = _operation_request(
+                payload['experiment_id'],
+                built['data']['context_id'],
+                built['data']['definition_hash'],
+                'propose',
+                None,
+                built['input_hash'],
             )
-            if old is not None:
-                return {'replay': {**old, 'status': 'operation_recorded'}}
-            if (
-                self.inputs._snapshot(
-                    connection, principal, identifier, payload['expected_generation']
-                )
-                != state
-            ):
-                raise IM.ConflictError('proposal_input_changed')
-            self.plans.host._snapshot_observe(principal, binding)
-            self._fence(connection, principal, state, payload['expected_generation'])
-            data = built['data']
-            request = {
-                'version': 1,
-                'experiment_id': identifier,
-                'context_id': data['context_id'],
-                'definition_hash': data['definition_hash'],
-                'kind': 'propose',
-                'role': 'improver',
-                'purpose': 'improve_propose',
-                'candidate_id': None,
-                'parent_id': None,
-                'input_hash': built['input_hash'],
-            }
-            row = self.execution.records._create_in(
-                connection,
-                principal,
+            operation = self.execution.records._create_in(
+                db,
+                owner,
                 request,
                 built['input_blob_hash'],
-                expected_generation=payload['expected_generation'],
-                event_key='proposal-operation-' + IM._hash([brain, event_key]),
-            )
-            generation = payload['expected_generation'] + 1
+                expected_generation=expected,
+                event_key='proposal-operation-' + _scoped(brain, event_key),
+            )['operation_id']
+            moved_to = expected + 1
             start = {
-                'experiment_id': identifier,
-                'operation_id': row['operation_id'],
+                'experiment_id': payload['experiment_id'],
+                'operation_id': operation,
                 'input_hash': built['input_hash'],
-                'generation': generation,
+                'generation': moved_to,
             }
             self.assets._event(
-                connection,
-                principal,
+                db,
+                owner,
                 self._start_key(brain, event_key),
-                'proposal_generate_start',
+                _GENERATE_START,
                 payload,
                 start,
             )
             return {
                 'state': state,
-                'data': data,
-                'operation_id': row['operation_id'],
-                'generation': generation,
+                'data': built['data'],
+                'operation_id': operation,
+                'generation': moved_to,
             }
+
+    def _begin(self, owner, payload, event_key):
+        replay, state = self._first_look(owner, payload, event_key)
+        if replay is not None:
+            return replay
+        built = self.inputs.build(
+            owner, payload['experiment_id'], expected_generation=payload['expected_generation']
+        )
+        self._open()
+        self._admit_native(owner, payload, event_key, state, built)
+        return self._record_start(owner, payload, event_key, state, built)
+
+    # ---- The one repair ---------------------------------------------------------------------
+    def _repair(self, owner, opened, product, event_key):
+        self._open()
+        state = opened['state']
+        brain, value = _brain(owner), state['prepared'][0]
+        repair = _repair_request(opened['data'], product)
+        stored = self.blobs.write(brain, input_bytes(repair))
+        self.plans.host._snapshot_observe(owner, state['prepared'][1])
+        parent = product['row']['id']
+        with self.store._Tx(self.store) as db:
+            self._product_fence(db, owner, product)
+            self._fence(db, owner, state, opened['generation'])
+            request = _operation_request(
+                value['experiment_id'],
+                value['context_id'],
+                IM._hash(value),
+                'repair',
+                parent,
+                stored,
+            )
+            operation = self.execution.records._create_in(
+                db,
+                owner,
+                request,
+                stored,
+                expected_generation=opened['generation'],
+                event_key='proposal-repair-' + _scoped(brain, event_key),
+            )['operation_id']
+            basis = {
+                'operation_id': operation,
+                'result_id': product['record']['id'],
+                'artifact_hash': repair['invalid_artifact_hash'],
+                'input_hash': stored,
+            }
+            self.assets._event(
+                db,
+                owner,
+                'proposal-repair-basis-' + _scoped(brain, event_key),
+                'proposal_repair_basis',
+                {'parent_id': parent},
+                basis,
+            )
+            return operation, opened['generation'] + 1
+
+    # ---- Endings ----------------------------------------------------------------------------
+    def _finish(self, db, owner, payload, event_key, result):
+        earlier = self.assets._replay(db, _brain(owner), event_key, _GENERATE, payload)
+        if earlier is None:
+            self.assets._event(db, owner, event_key, _GENERATE, payload, result)
+            return result
+        return earlier
+
+    def _outcome(self, owner, payload, event_key, identifier, status):
+        with self.store._Tx(self.store) as db:
+            if self.execution._row(db, owner, identifier)['status'] not in TERMINAL:
+                _conflict('proposal_operation_incomplete')
+            empty = {
+                'experiment_id': payload['experiment_id'],
+                'operation_id': identifier,
+                'status': status,
+                'candidates': [],
+            }
+            return self._finish(db, owner, payload, event_key, empty)
 
     @staticmethod
-    def _repair_input(data, product):
-        return {
-            'version': 1,
-            'kind': 'authorized_structural_repair',
-            'authorized_input': data,
-            'candidate_limit': data['candidate_limit'],
-            'invalid_output': product['raw'],
-            'invalid_artifact_hash': product['report']['artifact']['hash'],
-            'validation_code': 'invalid_generation_structure',
-            'parent_operation_id': product['row']['id'],
-            'parent_result_id': product['record']['id'],
-        }
-
-    def _repair(self, principal, begun, product, event_key):
-        self._open()
-        state, data = begun['state'], begun['data']
-        brain, value = _brain(principal), state['prepared'][0]
-        repair = self._repair_input(data, product)
-        blob = self.blobs.write(brain, input_bytes(repair))
-        self.plans.host._snapshot_observe(principal, state['prepared'][1])
-        with self.store._Tx(self.store) as connection:
-            self._product_fence(connection, principal, product)
-            self._fence(connection, principal, state, begun['generation'])
-            request = {
-                'version': 1,
-                'experiment_id': value['experiment_id'],
-                'context_id': value['context_id'],
-                'definition_hash': IM._hash(value),
-                'kind': 'repair',
-                'role': 'improver',
-                'purpose': 'improve_propose',
-                'candidate_id': None,
-                'parent_id': product['row']['id'],
-                'input_hash': blob,
-            }
-            row = self.execution.records._create_in(
-                connection,
-                principal,
-                request,
-                blob,
-                expected_generation=begun['generation'],
-                event_key='proposal-repair-' + IM._hash([brain, event_key]),
-            )
-            self.assets._event(
-                connection,
-                principal,
-                'proposal-repair-basis-' + IM._hash([brain, event_key]),
-                'proposal_repair_basis',
-                {'parent_id': product['row']['id']},
-                {
-                    'operation_id': row['operation_id'],
-                    'result_id': product['record']['id'],
-                    'artifact_hash': repair['invalid_artifact_hash'],
-                    'input_hash': blob,
-                },
-            )
-            return row['operation_id'], begun['generation'] + 1
-
-    def _finish(self, connection, principal, payload, event_key, result):
-        old = self.assets._replay(
-            connection, _brain(principal), event_key, 'proposal_generate', payload
+    def _expected_input(opened, product, basis):
+        """The input the product must have been made from, or a conflict."""
+        made = product['row']
+        if made['kind'] == 'propose' and basis is None:
+            if made['id'] != opened['operation_id']:
+                _conflict('proposal_input_changed')
+            return opened['data']
+        if made['kind'] != 'repair' or basis is None:
+            return _conflict('proposal_input_changed')
+        first = basis['row']
+        chained = (
+            first['kind'] == 'propose'
+            and first['id'] == opened['operation_id']
+            and made['parent_id'] == first['id']
+            and first['input_hash'] == IM._hash(opened['data'])
         )
-        if old is not None:
-            return old
-        self.assets._event(connection, principal, event_key, 'proposal_generate', payload, result)
-        return result
+        if not chained:
+            _conflict('proposal_input_changed')
+        return _repair_request(opened['data'], basis)
 
-    def _outcome(self, principal, payload, event_key, identifier, status):
-        with self.store._Tx(self.store) as connection:
-            row = self.execution._row(connection, principal, identifier)
-            if row['status'] not in TERMINAL:
-                raise IM.ConflictError('proposal_operation_incomplete')
-            return self._finish(
-                connection,
-                principal,
-                payload,
-                event_key,
-                {
-                    'experiment_id': payload['experiment_id'],
-                    'operation_id': identifier,
-                    'status': status,
-                    'candidates': [],
-                },
-            )
+    def _products_fence(self, db, owner, product, basis):
+        self._product_fence(db, owner, product)
+        if basis is not None:
+            self._product_fence(db, owner, basis)
 
-    def _publish(self, principal, payload, event_key, begun, product, batch, basis=None):
-        state, brain = begun['state'], _brain(principal)
-        if product['row']['kind'] == 'propose' and basis is None:
-            expected_input = begun['data']
-            if product['row']['id'] != begun['operation_id']:
-                raise IM.ConflictError('proposal_input_changed')
-        elif (
-            product['row']['kind'] == 'repair'
-            and basis is not None
-            and basis['row']['kind'] == 'propose'
-            and basis['row']['id'] == begun['operation_id']
-            and product['row']['parent_id'] == basis['row']['id']
-            and basis['row']['input_hash'] == IM._hash(begun['data'])
-        ):
-            expected_input = self._repair_input(begun['data'], basis)
-        else:
-            raise IM.ConflictError('proposal_input_changed')
-        if product['row']['input_hash'] != IM._hash(expected_input):
-            raise IM.ConflictError('proposal_input_changed')
-        self.plans.host._snapshot_observe(principal, state['prepared'][1])
-        observed, raw = self.plans.authoring.observe(principal, state['authoring']['target'])
-        with self.store._Tx(self.store) as connection:
-            old = self.assets._replay(connection, brain, event_key, 'proposal_generate', payload)
-            if old is not None:
-                return old
-            self._fence(connection, principal, state, begun['generation'])
-            self._product_fence(connection, principal, product)
-            if basis is not None:
-                self._product_fence(connection, principal, basis)
-            if self._product(connection, principal, product['row']['id']) != product:
-                raise IM.ConflictError('proposal_product_changed')
-            batch = parse_generation_output(product['raw'], begun['data'])
-            candidates = []
-            for index, patch in enumerate(batch.get('patches', []), 1):
-                candidates.append(
-                    self.plans.authoring._stage_in(
-                        connection,
-                        principal,
-                        payload['experiment_id'],
-                        patch,
-                        event_key='generated-candidate-' + IM._hash([brain, event_key, index]),
-                        state=state['authoring'],
-                        observed=observed,
-                        raw=raw,
-                    )
-                )
-            expected = state['candidates'] + [
-                {'id': item['candidate_id'], 'ordinal': item['ordinal']} for item in candidates
-            ]
-            self.plans.host._snapshot_observe(principal, state['prepared'][1])
-            self._fence(connection, principal, state, begun['generation'], candidates=expected)
-            self._product_fence(connection, principal, product)
-            if basis is not None:
-                self._product_fence(connection, principal, basis)
-            connection.execute(
-                'INSERT INTO improvement_proposal_publications VALUES(?,?,?,?,?,?)',
-                (
+    def _stage_all(self, db, owner, payload, event_key, state, batch, seen):
+        observed, raw = seen
+        brain = _brain(owner)
+        staged = []
+        for index, patch in enumerate(batch.get('patches', []), 1):
+            staged.append(
+                self.plans.authoring._stage_in(
+                    db,
+                    owner,
                     payload['experiment_id'],
-                    brain,
-                    product['row']['id'],
-                    product['record']['id'],
-                    IM._hash(batch),
-                    time.time(),
-                ),
-            )
-            for item in candidates:
-                connection.execute(
-                    'INSERT INTO improvement_generated_candidates VALUES(?,?,?,?,?,?,?)',
-                    (
-                        payload['experiment_id'],
-                        brain,
-                        item['ordinal'],
-                        item['candidate_id'],
-                        product['row']['id'],
-                        product['record']['id'],
-                        time.time(),
-                    ),
+                    patch,
+                    event_key='generated-candidate-' + _scoped(brain, event_key, index),
+                    state=state['authoring'],
+                    observed=observed,
+                    raw=raw,
                 )
-            connection.execute(
-                'UPDATE improvement_experiments SET generation=generation+1,updated_at=? WHERE id=? AND brain_id=?',
-                (time.time(), payload['experiment_id'], brain),
             )
-            return self._finish(
-                connection,
-                principal,
-                payload,
-                event_key,
-                {
-                    'experiment_id': payload['experiment_id'],
-                    'operation_id': product['row']['id'],
-                    'result_id': product['record']['id'],
-                    'status': 'proposals_staged' if candidates else 'not_a_target_defect',
-                    'candidates': candidates,
-                    'batch_hash': IM._hash(batch),
-                    'generation': begun['generation'] + 1,
-                    'native_verdict': product['report']['verdict'],
-                    'business_proof': False,
-                },
-            )
+        return staged
 
-    async def _generate(self, principal, payload, event_key):
-        begun = await _settled_call(self._begin, principal, payload, event_key)
-        if 'replay' in begun:
-            return begun['replay']
-        identifier, basis = begun['operation_id'], None
+    def _write_publication(self, db, experiment, brain, product, batch, staged):
+        made, record = product['row']['id'], product['record']['id']
+        db.execute(
+            _PUBLICATION_ROW, (experiment, brain, made, record, IM._hash(batch), time.time())
+        )
+        for item in staged:
+            values = (
+                experiment,
+                brain,
+                item['ordinal'],
+                item['candidate_id'],
+                made,
+                record,
+                time.time(),
+            )
+            db.execute(_GENERATED_ROW, values)
+        db.execute(_BUMP_GENERATION, (time.time(), experiment, brain))
+
+    def _publish(self, owner, payload, event_key, opened, product, batch, basis=None):
+        state, brain = opened['state'], _brain(owner)
+        wanted_input = self._expected_input(opened, product, basis)
+        if product['row']['input_hash'] != IM._hash(wanted_input):
+            _conflict('proposal_input_changed')
+        binding = state['prepared'][1]
+        self.plans.host._snapshot_observe(owner, binding)
+        seen = self.plans.authoring.observe(owner, state['authoring']['target'])
+        with self.store._Tx(self.store) as db:
+            earlier = self.assets._replay(db, brain, event_key, _GENERATE, payload)
+            if earlier is not None:
+                return earlier
+            self._fence(db, owner, state, opened['generation'])
+            self._products_fence(db, owner, product, basis)
+            if self._product(db, owner, product['row']['id']) != product:
+                _conflict('proposal_product_changed')
+            # Parsed again from the fenced product; the caller's parse is not trusted.
+            parsed = parse_generation_output(product['raw'], opened['data'])
+            staged = self._stage_all(db, owner, payload, event_key, state, parsed, seen)
+            slots = state['candidates'] + [
+                {'id': item['candidate_id'], 'ordinal': item['ordinal']} for item in staged
+            ]
+            self.plans.host._snapshot_observe(owner, binding)
+            self._fence(db, owner, state, opened['generation'], candidates=slots)
+            self._products_fence(db, owner, product, basis)
+            experiment = payload['experiment_id']
+            self._write_publication(db, experiment, brain, product, parsed, staged)
+            published = {
+                'experiment_id': experiment,
+                'operation_id': product['row']['id'],
+                'result_id': product['record']['id'],
+                'status': 'proposals_staged' if staged else 'not_a_target_defect',
+                'candidates': staged,
+                'batch_hash': IM._hash(parsed),
+                'generation': opened['generation'] + 1,
+                'native_verdict': product['report']['verdict'],
+                'business_proof': False,
+            }
+            return self._finish(db, owner, payload, event_key, published)
+
+    # ---- The run ----------------------------------------------------------------------------
+    async def _cancel_if_left(self, owner, identifier):
+        # A slow admission may have committed after the snapshot tasks.close took.
+        row = await asyncio.to_thread(self.execution.get, owner, identifier)
+        if row['status'] in TERMINAL:
+            return
+        await _settled_call(
+            self.execution.cancel,
+            owner,
+            identifier,
+            expected_generation=row['generation'],
+            event_key='proposal-close-' + IM._hash([_brain(owner), identifier]),
+        )
+
+    async def _run_native(self, owner, identifier, event_key, repair):
+        self._open()
+        await self.tasks.start(
+            owner,
+            identifier,
+            expected_generation=1,
+            event_key='proposal-native-' + _scoped(_brain(owner), event_key, repair),
+        )
+        result = await self.tasks.join(owner, identifier)
+        self._open()
+        return result['status'] == 'completed'
+
+    async def _generate(self, owner, payload, event_key):
+        opened = await _settled_call(self._begin, owner, payload, event_key)
+        if 'replay' in opened:
+            return opened['replay']
+        operation, invalid = opened['operation_id'], None
+
+        async def ending(status):
+            return await _settled_call(self._outcome, owner, payload, event_key, operation, status)
+
         try:
-            for repair in (False, True):
-                self._open()
-                await self.tasks.start(
-                    principal,
-                    identifier,
-                    expected_generation=1,
-                    event_key='proposal-native-' + IM._hash([_brain(principal), event_key, repair]),
-                )
-                result = await self.tasks.join(principal, identifier)
-                self._open()
-                if result['status'] != 'completed':
-                    return await _settled_call(
-                        self._outcome,
-                        principal,
-                        payload,
-                        event_key,
-                        identifier,
-                        'native_incomplete',
-                    )
-                product = await _settled_call(self._read_product, principal, identifier)
+            for second_try in (False, True):
+                if not await self._run_native(owner, operation, event_key, second_try):
+                    return await ending('native_incomplete')
+                product = await _settled_call(self._read_product, owner, operation)
                 try:
-                    batch = parse_generation_output(product['raw'], begun['data'])
-                except (
-                    ValueError,
-                    TypeError,
-                    PermissionError,
-                    KeyError,
-                    UnicodeError,
-                    RecursionError,
-                ):
-                    if repair:
-                        return await _settled_call(
-                            self._outcome,
-                            principal,
-                            payload,
-                            event_key,
-                            identifier,
-                            'invalid_output',
-                        )
-                    basis = product
-                    identifier, begun['generation'] = await _settled_call(
-                        self._repair, principal, begun, product, event_key
+                    parsed = parse_generation_output(product['raw'], opened['data'])
+                except _UNPARSEABLE:
+                    if second_try:
+                        return await ending('invalid_output')
+                    invalid = product
+                    operation, opened['generation'] = await _settled_call(
+                        self._repair, owner, opened, product, event_key
                     )
-                    continue
-                return await _settled_call(
-                    self._publish, principal, payload, event_key, begun, product, batch, basis
-                )
+                else:
+                    return await _settled_call(
+                        self._publish, owner, payload, event_key, opened, product, parsed, invalid
+                    )
         finally:
             if self._closed:
-                # A slow admission may have committed after tasks.close's snapshot.
-                row = await asyncio.to_thread(self.execution.get, principal, identifier)
-                if row['status'] not in TERMINAL:
-                    await _settled_call(
-                        self.execution.cancel,
-                        principal,
-                        identifier,
-                        expected_generation=row['generation'],
-                        event_key='proposal-close-' + IM._hash([_brain(principal), identifier]),
-                    )
+                await self._cancel_if_left(owner, operation)
 
     async def generate(self, principal, experiment_id, *, expected_generation, event_key):
         self._bind()
         self._open()
-        brain = _brain(principal)
+        _brain(principal)
         _identifier(experiment_id)
         _generation(expected_generation)
         if type(event_key) is not str or not 8 <= len(event_key) <= 160:
             raise ValueError('invalid_event_key')
         payload = {'experiment_id': experiment_id, 'expected_generation': expected_generation}
-        return await self._run_owned(
-            principal,
-            experiment_id,
-            event_key,
-            payload,
-            lambda: self._generate(principal, payload, event_key),
-        )
+
+        def factory():
+            return self._generate(principal, payload, event_key)
+
+        return await self._run_owned(principal, experiment_id, event_key, payload, factory)

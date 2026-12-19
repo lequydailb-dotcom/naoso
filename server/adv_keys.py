@@ -1,23 +1,24 @@
-"""Gateway lists for the two "bring your own address" cards.
+"""Gateway lists behind the two "bring your own address" model cards.
 
-Each card holds several gateways (a seller's address plus its key), used top to bottom:
+A card holds several gateways (a seller's base URL plus its key) and uses them in order:
 
-- "OpenAI Compatible" ('openai-compat') carries the advanced API keys. the advanced keys are their
-  own route, on the OpenAI format because almost every seller speaks it (NVIDIA Build, Kimi, OpenRouter clones,
-  LiteLLM) and it lists its models at {base}/models, so the owner picks a model instead of typing one.
-- "Claude Compatible" ('anthropic-compat'): Claude resellers and the "anthropic" endpoints of Kimi, MiniMax,
-  DeepSeek.
+- "OpenAI Compatible" ('openai-compat') is where the advanced API keys live. It speaks the OpenAI
+  format, which nearly every seller offers (NVIDIA Build, Kimi, OpenRouter clones, LiteLLM), and
+  lists models at {base}/models, so the owner picks a model rather than typing its name.
+- "Claude Compatible" ('anthropic-compat') covers Claude resellers and the "anthropic" endpoints
+  of Kimi, MiniMax and DeepSeek.
 
-How it fits the code that already runs these providers (engine, aux_engine, main._provider_key read
-`model.<prefix>_base/_key/_models`): the list lives in `model.<field>`, each gateway's key in the encrypted
-`model.account_keys` dict (same store as the other API cards, never sent to the browser), and the gateway in use is
-MIRRORED into those legacy fields. So every existing path keeps working unchanged and only ever sees one gateway:
-the active one.
+Fitting into the existing code: engine, aux_engine and main._provider_key read
+`model.<prefix>_base/_key/_models`. The list is saved in `model.<field>`, each gateway's key in
+the encrypted `model.account_keys` dict (the store the other API cards use, never sent to the
+browser), and the gateway in use is COPIED into those older fields. Every existing path keeps
+working and only ever sees one gateway, the active one.
 
-Rotation follows the other API cards (spec 6.4): a gateway that runs out of quota rests (model_routing.mark_rest) and
-the next enabled gateway that is not resting becomes active. A machine from before this change, with one gateway in
-the legacy fields and no list, reads that gateway as gateway 1.
+Rotation works like the other API cards (spec 6.4): a gateway out of quota rests
+(model_routing.mark_rest) and the next enabled gateway that is not resting takes over. A machine
+set up before lists existed, with one gateway in the older fields only, reads it as gateway 1.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -26,241 +27,316 @@ from urllib.parse import urlparse
 
 import model_routing
 
-OPENAI = "openai-compat"
-ANTHROPIC = "anthropic-compat"
-ADVANCED = OPENAI            # the card that carries the advanced API keys
+OPENAI = 'openai-compat'
+ANTHROPIC = 'anthropic-compat'
+ADVANCED = OPENAI  # the card carrying the advanced API keys
 PROVIDERS = (OPENAI, ANTHROPIC)
 
-# field: where the list is saved; legacy: prefix of the three mirrored fields; idp: prefix of a gateway id (and of its
-# key in model.account_keys). "adv_keys" stays the Anthropic list so gateways saved earlier keep working.
+# Per card: "field" stores the list, "legacy" prefixes the three copied fields, "idp" prefixes a
+# gateway id (and its key in model.account_keys), "legacy_id" names the gateway read from the
+# older fields. The Anthropic list keeps the field name "adv_keys" so saved gateways still load.
 _SPEC = {
-    OPENAI: {"field": "adv_keys_openai", "legacy": "openai_compat", "idp": "advo_", "legacy_id": "advo_main"},
-    ANTHROPIC: {"field": "adv_keys", "legacy": "anthropic_compat", "idp": "adv_", "legacy_id": "adv_main"},
+    OPENAI: dict(
+        field='adv_keys_openai', legacy='openai_compat', idp='advo_', legacy_id='advo_main'
+    ),
+    ANTHROPIC: dict(field='adv_keys', legacy='anthropic_compat', idp='adv_', legacy_id='adv_main'),
 }
-FIELDS = tuple(s["field"] for s in _SPEC.values())
+FIELDS = tuple(spec['field'] for spec in _SPEC.values())
+
+_CHAT_SUFFIX = '/chat/completions'
+_LEGACY_PARTS = ('_base', '_key', '_models')
 
 
-def field(prov: str) -> str:
-    return _SPEC[prov]["field"]
+def field(card: str) -> str:
+    return _SPEC[card]['field']
 
 
-def legacy_id(prov: str) -> str:
-    return _SPEC[prov]["legacy_id"]
+def legacy_id(card: str) -> str:
+    return _SPEC[card]['legacy_id']
 
 
-def norm_base(prov: str, base: str) -> str:
-    base = str(base or "").strip()
-    if prov == ANTHROPIC:
+def _legacy(card: str, part: str) -> str:
+    """Name of one copied field, e.g. "openai_compat_base"."""
+    return _SPEC[card]['legacy'] + part
+
+
+def norm_base(card: str, base: str) -> str:
+    text = str(base or '').strip()
+    if card == ANTHROPIC:
         import engine
-        return engine.normalize_anthropic_compat_base(base)
-    base = base.rstrip("/")
-    if base.endswith("/chat/completions"):   # people paste the chat URL instead of the base
-        base = base[: -len("/chat/completions")].rstrip("/")
-    return base
+
+        return engine.normalize_anthropic_compat_base(text)
+    text = text.rstrip('/')
+    # People often paste the chat URL instead of the base.
+    if text.endswith(_CHAT_SUFFIX):
+        text = text[: -len(_CHAT_SUFFIX)].rstrip('/')
+    return text
 
 
-def new_id(prov: str, seed: str = "") -> str:
-    return _SPEC[prov]["idp"] + hashlib.sha1(f"{seed}{time.time_ns()}".encode("utf-8")).hexdigest()[:10]
+def new_id(card: str, seed: str = '') -> str:
+    digest = hashlib.sha1(f'{seed}{time.time_ns()}'.encode('utf-8')).hexdigest()
+    return _SPEC[card]['idp'] + digest[:10]
 
 
-def host(base: str) -> str:
-    """The part of the address people recognise: "api.moonshot.ai"."""
+def host(address: str) -> str:
+    """The recognisable part of an address, such as "api.moonshot.ai"."""
     try:
-        return urlparse(base).netloc or base
+        return urlparse(address).netloc or address
     except Exception:
-        return base
+        return address
 
 
-def _clean_models(models) -> list:
-    out = []
-    for x in models or []:
-        x = str(x or "").strip()
-        if x and x not in out:
-            out.append(x)
-    return out
+def _unique_models(models) -> list:
+    kept = []
+    for name in models or []:
+        name = str(name or '').strip()
+        if name and name not in kept:
+            kept.append(name)
+    return kept
 
 
-def gateways(m: dict, prov: str) -> list:
-    """Gateways in order: [{id, label, base, key, models, enabled}]. Keys come from the encrypted store."""
-    m = m or {}
-    sp = _SPEC[prov]
-    keys = m.get("account_keys") or {}
-    lst = m.get(sp["field"])
-    if isinstance(lst, list) and lst:
-        out = []
-        for g in lst:
-            if not isinstance(g, dict) or not g.get("id") or not g.get("base"):
-                continue
-            out.append({"id": str(g["id"]), "label": str(g.get("label") or "") or host(str(g["base"])),
-                        "base": norm_base(prov, g["base"]), "key": str(keys.get(g["id"]) or ""),
-                        "models": _clean_models(g.get("models")), "enabled": g.get("enabled") is not False})
-        return out
-    base = norm_base(prov, m.get(sp["legacy"] + "_base") or "")
+def _from_saved(card: str, saved: dict, keys: dict) -> dict:
+    raw_base = str(saved['base'])
+    return {
+        'id': str(saved['id']),
+        'label': str(saved.get('label') or '') or host(raw_base),
+        'base': norm_base(card, saved['base']),
+        'key': str(keys.get(saved['id']) or ''),
+        'models': _unique_models(saved.get('models')),
+        'enabled': saved.get('enabled') is not False,
+    }
+
+
+def _from_legacy(card: str, cfg: dict) -> list:
+    """The single gateway of a machine from before lists existed, or []."""
+    base = norm_base(card, cfg.get(_legacy(card, '_base')) or '')
     if not base:
         return []
-    models = m.get(sp["legacy"] + "_models")
-    if prov == OPENAI and not models:
-        models = (m.get("catalog") or {}).get(OPENAI)   # the old OpenAI card kept its list in the catalog
-    return [{"id": sp["legacy_id"], "label": host(base), "base": base, "key": str(m.get(sp["legacy"] + "_key") or ""),
-             "models": _clean_models(models), "enabled": True}]
+    models = cfg.get(_legacy(card, '_models'))
+    if not models and card == OPENAI:
+        # The old OpenAI card kept its model list in the catalog.
+        models = (cfg.get('catalog') or {}).get(OPENAI)
+    gateway = {
+        'id': _SPEC[card]['legacy_id'],
+        'label': host(base),
+        'base': base,
+        'key': str(cfg.get(_legacy(card, '_key')) or ''),
+        'models': _unique_models(models),
+        'enabled': True,
+    }
+    return [gateway]
 
 
-def active(m: dict, prov: str, now: float = None):
-    """The gateway chat runs on now: the first enabled one that is not resting, else None."""
-    for g in gateways(m, prov):
-        if g["enabled"] and not model_routing.resting_until(prov, g["id"], now):
-            return g
-    return None
+def gateways(settings: dict, card: str) -> list:
+    """The card's gateways in order, [{id, label, base, key, models, enabled}], keys taken from
+    the encrypted store."""
+    cfg = settings or {}
+    saved = cfg.get(_SPEC[card]['field'])
+    if not (isinstance(saved, list) and saved):
+        return _from_legacy(card, cfg)
+    keys = cfg.get('account_keys') or {}
+    usable = [g for g in saved if isinstance(g, dict) and g.get('id') and g.get('base')]
+    return [_from_saved(card, g, keys) for g in usable]
 
 
-def _mirror(m: dict, prov: str, g) -> bool:
-    """Copy gateway `g` into the legacy fields every existing path reads. A card model the new gateway does not
-    list moves to that gateway's first model, so a switch between sellers (kimi-k2 vs MiniMax-M2) keeps working."""
-    if not g:
+def active(settings: dict, card: str, now: float = None):
+    """The gateway chat uses now: the first enabled one that is not resting, or None."""
+    return next(
+        (
+            g
+            for g in gateways(settings, card)
+            if g['enabled'] and not model_routing.resting_until(card, g['id'], now)
+        ),
+        None,
+    )
+
+
+def _clear_legacy(settings: dict, card: str) -> None:
+    settings[_legacy(card, '_base')] = ''
+    settings[_legacy(card, '_key')] = ''
+    settings[_legacy(card, '_models')] = []
+
+
+def _mirror(settings: dict, card: str, gateway) -> bool:
+    """Copy `gateway` into the older fields every existing path reads; True when the address
+    changed. A card model the new gateway does not offer becomes its first model, so switching
+    sellers (kimi-k2 against MiniMax-M2) keeps working."""
+    if not gateway:
         return False
-    lg = _SPEC[prov]["legacy"]
-    changed = (m.get(lg + "_base") or "") != g["base"]
-    m[lg + "_base"] = g["base"]
-    m[lg + "_key"] = g["key"]
-    m[lg + "_models"] = list(g["models"])
-    if g["models"]:
-        m.setdefault("catalog", {})[prov] = list(g["models"])
-        prof = model_routing.profile(m, prov)
-        if prof.get("model") and prof["model"] not in g["models"]:
-            model_routing.set_profile(m, prov, model=g["models"][0])
-    elif changed:
-        m.setdefault("catalog", {}).pop(prov, None)   # another seller: its list is fetched live again
-    return changed
+    base_field, key_field, models_field = (_legacy(card, part) for part in _LEGACY_PARTS)
+    offered = gateway['models']
+    moved = gateway['base'] != (settings.get(base_field) or '')
+    settings[base_field] = gateway['base']
+    settings[key_field] = gateway['key']
+    settings[models_field] = list(offered)
+    catalog = settings.setdefault('catalog', {}) if (offered or moved) else None
+    if offered:
+        catalog[card] = list(offered)
+        chosen = model_routing.profile(settings, card).get('model')
+        if chosen and chosen not in offered:
+            model_routing.set_profile(settings, card, model=offered[0])
+    elif moved:
+        # A different seller: its model list is fetched live again.
+        catalog.pop(card, None)
+    return moved
 
 
-def _store(m: dict, prov: str, lst: list) -> None:
-    sp = _SPEC[prov]
-    keys = m.setdefault("account_keys", {})
-    m[sp["field"]] = [{"id": g["id"], "label": g["label"], "base": g["base"], "models": g["models"],
-                       "enabled": g["enabled"]} for g in lst]
-    ids = {g["id"] for g in lst}
-    for g in lst:
-        if g.get("key"):
-            keys[g["id"]] = g["key"]
+def _store(settings: dict, card: str, listed: list) -> None:
+    """Save the list (keys apart, in the encrypted dict) and drop keys of removed gateways."""
+    spec = _SPEC[card]
+    keys = settings.setdefault('account_keys', {})
+    public = ('id', 'label', 'base', 'models', 'enabled')
+    settings[spec['field']] = [{name: g[name] for name in public} for g in listed]
+    for gateway in listed:
+        secret = gateway.get('key')
+        if secret:
+            keys[gateway['id']] = secret
         else:
-            keys.pop(g["id"], None)
-    for k in [k for k in keys if k.startswith(sp["idp"]) and k not in ids]:
-        keys.pop(k, None)
-    if not lst:   # the last gateway went: the mirrored copy goes too, or it would read back as gateway 1
-        for f in ("_base", "_key"):
-            m[sp["legacy"] + f] = ""
-        m[sp["legacy"] + "_models"] = []
+            keys.pop(gateway['id'], None)
+    present = {gateway['id'] for gateway in listed}
+    stale = [name for name in keys if name.startswith(spec['idp']) and name not in present]
+    for name in stale:
+        del keys[name]
+    if not listed:
+        # The last gateway is gone: its copy must go too, or it would read back as gateway 1.
+        _clear_legacy(settings, card)
 
 
-def sync(m: dict, prov: str) -> None:
-    """Mirror the active gateway (or the first enabled one when all rest); clear the legacy fields when none is left."""
-    lst = gateways(m, prov)
-    g = active(m, prov) or next((x for x in lst if x["enabled"]), None)
-    if g:
-        _mirror(m, prov, g)
-    elif not lst:
-        lg = _SPEC[prov]["legacy"]
-        m[lg + "_base"] = ""
-        m[lg + "_key"] = ""
-        m[lg + "_models"] = []
+def sync(settings: dict, card: str) -> None:
+    """Copy the active gateway (or the first enabled one while all rest) into the older fields;
+    empty them when the card has no gateway left."""
+    listed = gateways(settings, card)
+    chosen = active(settings, card) or next((g for g in listed if g['enabled']), None)
+    if chosen:
+        _mirror(settings, card, chosen)
+    elif not listed:
+        _clear_legacy(settings, card)
 
 
-def add(m: dict, prov: str, label: str, base: str, key: str, models=()) -> dict:
-    """Append a checked gateway; it becomes active when it is the first one that can run."""
-    lst = gateways(m, prov)
-    b = norm_base(prov, base)
-    g = {"id": new_id(prov, b), "label": str(label or "").strip() or host(b), "base": b,
-         "key": str(key or ""), "models": _clean_models(models), "enabled": True}
-    lst.append(g)
-    _store(m, prov, lst)
-    sync(m, prov)
-    return g
+def add(settings: dict, card: str, label: str, base: str, key: str, models=()) -> dict:
+    """Append a checked gateway; it becomes active if it is the first one able to run."""
+    listed = gateways(settings, card)
+    clean_base = norm_base(card, base)
+    gateway = {
+        'id': new_id(card, clean_base),
+        'label': str(label or '').strip() or host(clean_base),
+        'base': clean_base,
+        'key': str(key or ''),
+        'models': _unique_models(models),
+        'enabled': True,
+    }
+    _store(settings, card, listed + [gateway])
+    sync(settings, card)
+    return gateway
 
 
-def update(m: dict, prov: str, gid: str, label=None, base=None, key=None, models=None) -> bool:
-    lst = gateways(m, prov)
-    for g in lst:
-        if g["id"] == gid:
-            if label is not None:
-                g["label"] = str(label).strip() or g["label"]
-            if base is not None:
-                nb = norm_base(prov, base)
-                if nb != g["base"] and not key:
-                    g["key"] = ""   # a saved key belongs to its old address: never carry it to a new one
-                g["base"] = nb
-            if key:
-                g["key"] = str(key)
-            if models is not None:
-                g["models"] = _clean_models(models)
-            _store(m, prov, lst)
-            sync(m, prov)
-            return True
-    return False
-
-
-def save_list(m: dict, prov: str, items: list, removed=()) -> None:
-    """Order, on/off and names from the page. A gateway missing from `items` (a stale page) is kept unless it is
-    named in `removed`, the same rule as model_routing accounts."""
-    old = {g["id"]: g for g in gateways(m, prov)}
-    gone = set(removed or ())
-    lst = []
-    for it in items or []:
-        g = old.get(str((it or {}).get("id") or ""))
-        if not g or g["id"] in gone:
-            continue
-        g = dict(g)
-        if "enabled" in it:
-            g["enabled"] = it["enabled"] is not False
-        if it.get("label"):
-            g["label"] = str(it["label"]).strip() or g["label"]
-        lst.append(g)
-    seen = {g["id"] for g in lst}
-    lst += [g for gid, g in old.items() if gid not in seen and gid not in gone]
-    _store(m, prov, lst)
-    sync(m, prov)
-
-
-def forget(m: dict, prov: str) -> None:
-    """Disconnect: every gateway of the card goes, with its key."""
-    save_list(m, prov, [], removed=[g["id"] for g in gateways(m, prov)])
-    m[_SPEC[prov]["field"]] = []
-
-
-def _same_key(a: str, b: str) -> bool:
-    """A gateway with no key runs as "none" (an OpenAI-format server on the owner's own machine needs none)."""
-    return (a or "none") == (b or "none")
-
-
-def rest_and_rotate(m: dict, prov: str, key: str, seconds: float) -> bool:
-    """A chat turn on gateway `key` ran out of quota: that gateway rests and the next one becomes active.
-    True when another gateway took over (the caller saves the settings)."""
-    lst = gateways(m, prov)
-    cur_base = norm_base(prov, m.get(_SPEC[prov]["legacy"] + "_base"))
-    cur = next((g for g in lst if _same_key(g["key"], key) and g["base"] == cur_base), None) \
-        or next((g for g in lst if _same_key(g["key"], key)), None)
-    if not cur:
+def update(
+    settings: dict, card: str, gateway_id: str, label=None, base=None, key=None, models=None
+) -> bool:
+    listed = gateways(settings, card)
+    target = next((g for g in listed if g['id'] == gateway_id), None)
+    if target is None:
         return False
-    model_routing.mark_rest(prov, cur["id"], seconds=max(1.0, float(seconds or 0)))
-    nxt = active(m, prov)
-    if nxt and nxt["id"] != cur["id"]:
-        _mirror(m, prov, nxt)
-        return True
-    return False
+    if label is not None:
+        target['label'] = str(label).strip() or target['label']
+    if base is not None:
+        clean_base = norm_base(card, base)
+        if not key and clean_base != target['base']:
+            # A saved key belongs to its old address and never follows it to a new one.
+            target['key'] = ''
+        target['base'] = clean_base
+    if key:
+        target['key'] = str(key)
+    if models is not None:
+        target['models'] = _unique_models(models)
+    _store(settings, card, listed)
+    sync(settings, card)
+    return True
 
 
-def account_no(m: dict, prov: str, key: str):
-    """(number, label) of the gateway that holds `key`, or (0, "")."""
-    lst = gateways(m, prov)
-    i = next((n for n, g in enumerate(lst) if key and _same_key(g["key"], key)), None)
-    return (i + 1, lst[i]["label"]) if i is not None else (0, "")
+def save_list(settings: dict, card: str, items: list, removed=()) -> None:
+    """Apply order, on/off and names from the page. A gateway the page left out (a stale page)
+    stays unless `removed` names it, the rule model_routing uses for accounts."""
+    known = {g['id']: g for g in gateways(settings, card)}
+    dropped = set(removed or ())
+    ordered = []
+    for item in items or []:
+        current = known.get(str((item or {}).get('id') or ''))
+        if not current or current['id'] in dropped:
+            continue
+        edited = dict(current)
+        if 'enabled' in item:
+            edited['enabled'] = item['enabled'] is not False
+        if item.get('label'):
+            edited['label'] = str(item['label']).strip() or edited['label']
+        ordered.append(edited)
+    placed = {g['id'] for g in ordered}
+    ordered.extend(
+        g
+        for gateway_id, g in known.items()
+        if gateway_id not in placed and gateway_id not in dropped
+    )
+    _store(settings, card, ordered)
+    sync(settings, card)
 
 
-def view(m: dict, prov: str, now: float = None) -> list:
-    """What the Models page draws: no key, only its last 4 characters."""
-    out = []
-    for g in gateways(m, prov):
-        out.append({"id": g["id"], "label": g["label"], "host": host(g["base"]), "base": g["base"],
-                    "key": ("••••" + g["key"][-4:]) if g["key"] and g["key"] != "none" else "",
-                    "models": g["models"], "enabled": g["enabled"],
-                    "resting_until": model_routing.resting_until(prov, g["id"], now)})
-    return out
+def forget(settings: dict, card: str) -> None:
+    """Disconnect the card: every gateway goes, with its key."""
+    every_id = [g['id'] for g in gateways(settings, card)]
+    save_list(settings, card, [], removed=every_id)
+    settings[_SPEC[card]['field']] = []
+
+
+def _same_key(held: str, wanted: str) -> bool:
+    """A gateway without a key runs as "none" (an OpenAI-format server on the owner's own
+    machine needs none)."""
+    return (held or 'none') == (wanted or 'none')
+
+
+def rest_and_rotate(settings: dict, card: str, key: str, seconds: float) -> bool:
+    """A chat turn on the gateway holding `key` ran out of quota: rest it and let the next one
+    take over. True when another gateway did (the caller then saves the settings)."""
+    listed = gateways(settings, card)
+    in_use = norm_base(card, settings.get(_legacy(card, '_base')))
+    holders = [g for g in listed if _same_key(g['key'], key)]
+    spent = next((g for g in holders if g['base'] == in_use), None)
+    if spent is None and holders:
+        spent = holders[0]
+    if spent is None:
+        return False
+    model_routing.mark_rest(card, spent['id'], seconds=max(1.0, float(seconds or 0)))
+    successor = active(settings, card)
+    if not successor or successor['id'] == spent['id']:
+        return False
+    _mirror(settings, card, successor)
+    return True
+
+
+def account_no(settings: dict, card: str, key: str):
+    """(position from 1, label) of the gateway holding `key`, or (0, "")."""
+    if key:
+        for position, g in enumerate(gateways(settings, card), start=1):
+            if _same_key(g['key'], key):
+                return position, g['label']
+    return 0, ''
+
+
+def _masked(key: str) -> str:
+    return '••••' + key[-4:] if key and key != 'none' else ''
+
+
+def view(settings: dict, card: str, now: float = None) -> list:
+    """Rows for the Models page: the key reduced to its last 4 characters."""
+    return [
+        {
+            'id': g['id'],
+            'label': g['label'],
+            'host': host(g['base']),
+            'base': g['base'],
+            'key': _masked(g['key']),
+            'models': g['models'],
+            'enabled': g['enabled'],
+            'resting_until': model_routing.resting_until(card, g['id'], now),
+        }
+        for g in gateways(settings, card)
+    ]

@@ -1,70 +1,79 @@
-/* Ô chat NỞ THEO CHỮ như claude.ai: gõ dài / xuống dòng là ô
-   nhập cao lên cho thấy toàn bộ văn bản, không phải cuộn trong một ô 3 dòng.
-
-   Lỗi gốc: app.js đã autosize theo scrollHeight từ lâu, nhưng CSS .voice-input ghim
-   max-height:90px nên trên desktop autosize bị chặn cứng ở ~3 dòng dù JS tính đúng -
-   nhìn như "không nở". Phải canh CẢ HAI tầng cùng lúc.
-
-       node tests/js/test_o_chat_no_theo_chu.js
-*/
+/*
+ * The chat box GROWS WITH ITS TEXT, as on claude.ai: a long message or extra lines make the input
+ * taller so the whole text shows, instead of scrolling inside a three-line box.
+ *
+ *   node tests/js/test_o_chat_no_theo_chu.js
+ *
+ * The root cause: app.js had sized the box from scrollHeight for a long time, but the CSS rule
+ * for .voice-input pinned max-height:90px, so on desktop the growth stopped hard at about three
+ * lines although the JS computed the right height. Both layers have to be checked together.
+ */
 const fs = require('fs');
 const path = require('path');
 
-const root = path.join(__dirname, '..', '..');
-const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
-const css = read('dashboard/style.css');
-const app = read('dashboard/app.js');
-const html = read('dashboard/index.html');
+const ROOT = path.join(__dirname, '..', '..');
+const projectFile = (relative) => fs.readFileSync(path.join(ROOT, relative), 'utf8');
+const stylesheet = projectFile('dashboard/style.css');
+const appSource = projectFile('dashboard/app.js');
+const indexHtml = projectFile('dashboard/index.html');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failures = [];
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failures.push(label);
 }
 
-// Bóc đúng khối .voice-input GỐC (desktop) - khối mobile trong media query là khối khác.
-const base = (css.match(/\n\.voice-input \{[^}]*\}/) || [''])[0];
-check('tìm thấy khối .voice-input gốc', !!base);
+// The ?v= number index.html loads an asset with (0 when absent).
+function assetVersion(pattern) {
+  const found = indexHtml.match(pattern);
+  return Number((found && found[1]) || 0);
+}
+
+// CSS layer. Only the BASE (desktop) .voice-input block counts; the phone block inside a media
+// query is a different rule.
+const baseInputRule = (stylesheet.match(/\n\.voice-input \{[^}]*\}/) || [''])[0];
+check('the base .voice-input block was found', Boolean(baseInputRule));
 check(
-  'CSS gốc không còn ghim max-height:90px chặn autosize',
-  base.indexOf('max-height: 90px') === -1,
+  'the base rule no longer pins max-height:90px against the autosize',
+  !baseInputRule.includes('max-height: 90px'),
 );
 check(
-  'CSS gốc chỉ giữ lưới đỡ theo màn hình (max-height 45vh)',
-  base.indexOf('max-height: 45vh') !== -1,
+  'the base rule keeps only a screen-relative safety cap (max-height 45vh)',
+  baseInputRule.includes('max-height: 45vh'),
 );
-// The card is a one-row grid now; "end" keeps the buttons on the last line exactly as flex-end did.
+// The card is a one-row grid now; "end" keeps the buttons on the last line just as flex-end did.
 check(
-  'hàng nhập neo nút ở đáy khi ô cao lên (align-items: end)',
-  /\.hud-voice \{[^}]*align-items: (flex-)?end/s.test(css),
+  'the input row keeps its buttons at the bottom as the box grows (align-items: end)',
+  /\.hud-voice \{[^}]*align-items: (flex-)?end/s.test(stylesheet),
 );
 
-// JS: trần nở theo ngữ cảnh - trang Trò chuyện 40% màn hình, màn chính 200px.
-check('autosize vẫn theo scrollHeight', app.indexOf('chatInput.scrollHeight') !== -1);
+// JS layer. The ceiling depends on where the box is: 40% of the screen on the Chat page,
+// 200px on the main screen.
+check('the autosize still follows scrollHeight', appSource.includes('chatInput.scrollHeight'));
 check(
-  'trang Trò chuyện nở tới 40% màn hình (đo lúc gõ)',
-  app.indexOf('Math.round(window.innerHeight * 0.4)') !== -1,
-);
-check('màn chính trần 200px (không còn 90px)', /innerHeight \* 0\.4\)\s*:\s*200;/.test(app));
-check(
-  'gửi xong ô nhập xẹp về một dòng (reset height)',
-  app.indexOf("chatInput.style.height = 'auto'") !== -1,
+  'on the Chat page the box grows up to 40% of the screen, measured while typing',
+  appSource.includes('Math.round(window.innerHeight * 0.4)'),
 );
 check(
-  'ô nhập là textarea rows=1 (xẹp được về một dòng)',
-  /<textarea id="chatInput"[^>]*rows="1"/.test(html),
+  'the main screen ceiling is 200px, not 90px',
+  /innerHeight \* 0\.4\)\s*:\s*200;/.test(appSource),
+);
+check(
+  'after sending, the box shrinks back to one line (height reset)',
+  appSource.includes("chatInput.style.height = 'auto'"),
+);
+check(
+  'the input is a rows=1 textarea so it can shrink to one line',
+  /<textarea id="chatInput"[^>]*rows="1"/.test(indexHtml),
 );
 
-// cache-bust
-check('app.js đã bump ?v= (>= 93)', Number((html.match(/app\.js\?v=(\d+)/) || [])[1] || 0) >= 93);
-check(
-  'style.css đã bump ?v= (>= 67)',
-  Number((html.match(/style\.css\?v=(\d+)/) || [])[1] || 0) >= 67,
-);
+// Cache busting.
+check('app.js carries a bumped ?v= (93 or more)', assetVersion(/app\.js\?v=(\d+)/) >= 93);
+check('style.css carries a bumped ?v= (67 or more)', assetVersion(/style\.css\?v=(\d+)/) >= 67);
 
 console.log();
-if (fails.length) {
-  console.log('THAT BAI ' + fails.length + ': ' + fails.join(', '));
+if (failures.length) {
+  console.log(`THAT BAI ${failures.length}: ${failures.join(', ')}`);
   process.exit(1);
 }
 console.log('OK - test_o_chat_no_theo_chu: tat ca pass');

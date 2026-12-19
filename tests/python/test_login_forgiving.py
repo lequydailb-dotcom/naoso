@@ -1,31 +1,26 @@
-"""Signing in must not fail on things the owner cannot see: letter case in
-the username and stray spaces around the password.
+"""Sign-in must not fail over things the owner cannot see: username letter case and stray
+whitespace around the password.
 
     python tests/run.py login_forgiving      (no network)
 
-Past bug (on Hostinger): "I type the right password and still cannot get
-in", after resetting the password twice. Two invisible causes were
-possible in the code:
+Reported on Hostinger as "the password is right and I still cannot get in", after two password
+resets. The code had two invisible ways to cause it:
 
-1. The username was compared case-sensitively. An account created as
-   "Phong" on the setup screen could not sign in as "phong", and a phone
-   keyboard capitalises the first letter on its own. Usernames are not
-   secrets, so case must not matter.
-2. Passwords were hashed exactly as typed. Phone keyboards add a
-   trailing space after an autocompleted word, and a value pasted into
-   the Hostinger Environment box can carry one too. The owner never sees
-   that space, so it must not decide whether they get in.
+1. Usernames were compared case-sensitively, so an account made as "Phong" on the setup screen
+   refused "phong", and phone keyboards capitalise the first letter by themselves. A username is
+   not a secret, so case should not count.
+2. Passwords were hashed exactly as typed. Autocomplete leaves a trailing space after a word,
+   and a value pasted into Hostinger's Environment box can carry one as well. The owner never
+   sees that space, so it must not decide whether they get in.
 
-Contract:
-- usernames match ignoring case and surrounding spaces;
-- every place that STORES a password (setup screen, password
-  change, NAOTA_ADMIN_PASSWORD)
-  stores it without surrounding whitespace;
-- signing in accepts the password as typed, or without its
-  surrounding whitespace, so an
-  older hash stored with a space still works when typed exactly;
-- a wrong password is still wrong, and an all-space password
-  never matches."""
+What is pinned:
+- usernames match regardless of case and surrounding spaces;
+- every place that SAVES a password (setup screen, password change, NAOTA_ADMIN_PASSWORD) saves
+  it trimmed;
+- sign-in accepts the password as typed or trimmed, so an older hash saved with a space keeps
+  working when typed exactly;
+- a wrong password stays wrong, and a password made only of spaces never matches.
+"""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -33,177 +28,209 @@ import os
 import tempfile
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-login-')
+# Run as a public server like a customer's VPS; this also lets TestClient's host past the
+# DNS-rebinding guard.
 os.environ['NAOTA_REQUIRE_LOGIN'] = '1'
 os.environ.pop('NAOTA_ADMIN_PASSWORD', None)
 os.environ.pop('NAOTA_ADMIN_USER', None)
 
 import config as c  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def verify(label, predicate):
-    print(('ok   ' if predicate else 'FAIL ') + label)
-    if not predicate:
-        _fails.append(label)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-def store(username, password, unparsed=False):
-    """Write an account straight into settings. raw=True keeps the password
-    exactly as given, to stand for a hash written by an older version."""
-    conf = c.read_settings()
-    pw = password if unparsed else c.clean_password(password)
-    h, salt = c.hash_password(pw)
-    conf['auth'] = {'username': username, 'password_hash': h, 'salt': salt}
-    c.write_settings(conf)
+def store(username, password, raw=False):
+    """Put an account straight into settings.
+
+    With raw=True the password is hashed untouched, which mimics a hash an older build wrote.
+    """
+    to_hash = password if raw else c.clean_password(password)
+    password_hash, salt = c.hash_password(to_hash)
+    settings = c.read_settings()
+    settings['auth'] = {'username': username, 'password_hash': password_hash, 'salt': salt}
+    c.write_settings(settings)
 
 
-# == 1. Username: case and surrounding spaces do not matter ==
+def drop_account():
+    """Forget the account; ordinary saves never remove it, so this needs clear_account=True."""
+    settings = c.read_settings()
+    settings.pop('auth', None)
+    c.write_settings(settings, clear_account=True)
+
+
+def stored_as(password):
+    """True when the saved hash is exactly the hash of `password`."""
+    auth = c.read_settings()['auth']
+    return c.hash_password(password, auth['salt'])[0] == auth['password_hash']
+
+
+def set_admin_env(username, password):
+    os.environ['NAOTA_ADMIN_PASSWORD'] = password
+    os.environ['NAOTA_ADMIN_USER'] = username
+
+
+def clear_admin_env():
+    os.environ.pop('NAOTA_ADMIN_PASSWORD', None)
+    os.environ.pop('NAOTA_ADMIN_USER', None)
+
+
+# --- 1. Usernames ignore case and surrounding spaces --------------------------------------
 store('Phong', 'dung-mat-khau-1')
-conf = c.read_settings()
-verify('username: exact match', c.username_matches('Phong', conf))
-verify('username: lower case typed on a phone', c.username_matches('phong', conf))
-verify('username: auto-capitalised / upper case', c.username_matches('PHONG', conf))
-verify('username: surrounding spaces', c.username_matches('  phong ', conf))
-verify('username: a different name still fails', not c.username_matches('phong2', conf))
-verify('username: empty never matches', not c.username_matches('', conf))
+settings = c.read_settings()
+USERNAME_CASES = [
+    ('username: exact match', 'Phong', True),
+    ('username: lower case typed on a phone', 'phong', True),
+    ('username: auto-capitalised / upper case', 'PHONG', True),
+    ('username: surrounding spaces', '  phong ', True),
+    ('username: a different name still fails', 'phong2', False),
+    ('username: empty never matches', '', False),
+]
+for label, typed, expected in USERNAME_CASES:
+    check(label, bool(c.username_matches(typed, settings)) is expected)
 
-# == 2. Password: surrounding whitespace typed by the keyboard does not matter ==
-verify('password: exact', c.verify_password('dung-mat-khau-1', conf))
-verify('password: trailing space from autocomplete', c.verify_password('dung-mat-khau-1 ', conf))
-verify('password: leading space', c.verify_password(' dung-mat-khau-1', conf))
-verify('password: wrong is still wrong', not c.verify_password('sai-mat-khau-1', conf))
-verify('password: inner characters still matter', not c.verify_password('dung-mat-khau-2', conf))
-verify('password: all spaces never match', not c.verify_password('     ', conf))
-verify('password: empty never matches', not c.verify_password('', conf))
+# --- 2. Passwords ignore whitespace the keyboard added around them ------------------------
+PASSWORD_CASES = [
+    ('password: exact', 'dung-mat-khau-1', True),
+    ('password: trailing space from autocomplete', 'dung-mat-khau-1 ', True),
+    ('password: leading space', ' dung-mat-khau-1', True),
+    ('password: wrong is still wrong', 'sai-mat-khau-1', False),
+    ('password: inner characters still matter', 'dung-mat-khau-2', False),
+    ('password: all spaces never match', '     ', False),
+    ('password: empty never matches', '', False),
+]
+for label, typed, expected in PASSWORD_CASES:
+    check(label, bool(c.verify_password(typed, settings)) is expected)
 
-# == 3. An older hash stored WITH a space still works when typed exactly ==
-store('admin', 'co-dau-cach-cu ', unparsed=True)
-conf = c.read_settings()
-verify(
+# --- 3. A legacy hash saved WITH a trailing space still works when typed exactly ----------
+store('admin', 'co-dau-cach-cu ', raw=True)
+check(
     'legacy hash with a trailing space: typed exactly still works',
-    c.verify_password('co-dau-cach-cu ', conf),
+    c.verify_password('co-dau-cach-cu ', c.read_settings()),
 )
 
-# == 4. NAOTA_ADMIN_PASSWORD with stray whitespace (pasted into Hostinger) ==
-# Clearing the account takes clear_account=True: an ordinary save never drops the owner's password.
-conf = c.read_settings()
-conf.pop('auth', None)
-c.write_settings(conf, clear_account=True)
-os.environ['NAOTA_ADMIN_PASSWORD'] = '  mat-khau-hostinger \n'
-os.environ['NAOTA_ADMIN_USER'] = ' admin '
-verify('env with whitespace: admin created', c.provision_admin_from_env() == 'created')
-conf = c.read_settings()
-verify(
+# --- 4. NAOTA_ADMIN_PASSWORD pasted with stray whitespace (Hostinger) ---------------------
+drop_account()
+set_admin_env(' admin ', '  mat-khau-hostinger \n')
+check('env with whitespace: admin created', c.provision_admin_from_env() == 'created')
+settings = c.read_settings()
+check(
     'env with whitespace: signs in with the clean password',
-    c.username_matches('Admin', conf) and c.verify_password('mat-khau-hostinger', conf),
+    c.username_matches('Admin', settings) and c.verify_password('mat-khau-hostinger', settings),
 )
-verify('env with whitespace: same env next boot is a no-op', not c.provision_admin_from_env())
+check('env with whitespace: same env next boot is a no-op', not c.provision_admin_from_env())
 
-# An older version applied the env value WITH its whitespace. After this
-# update the clean value must be applied once, so the owner can sign in
-# without typing the invisible space.
-h, salt = c.hash_password('mat-khau-cu-co-cach ')
-m_salt = 'abc'
-conf = c.read_settings()
-conf['auth'] = {
-    'username': 'admin',
-    'password_hash': h,
-    'salt': salt,
+# An older build applied the env value together with its whitespace. After this update the
+# trimmed value has to be applied once so the owner can sign in without the hidden space.
+LEGACY_ENV_PASSWORD = 'mat-khau-cu-co-cach '
+marker_salt = 'abc'
+legacy_hash, legacy_salt = c.hash_password(LEGACY_ENV_PASSWORD)
+settings = c.read_settings()
+settings['auth'] = {
     'env_applied': {
+        'hash': c.hash_password(LEGACY_ENV_PASSWORD, marker_salt)[0],
+        'salt': marker_salt,
         'username': 'admin',
-        'salt': m_salt,
-        'hash': c.hash_password('mat-khau-cu-co-cach ', m_salt)[0],
     },
+    'password_hash': legacy_hash,
+    'salt': legacy_salt,
+    'username': 'admin',
 }
-c.write_settings(conf)
-os.environ['NAOTA_ADMIN_PASSWORD'] = 'mat-khau-cu-co-cach '
-os.environ['NAOTA_ADMIN_USER'] = 'admin'
+c.write_settings(settings)
+set_admin_env('admin', LEGACY_ENV_PASSWORD)
 c.provision_admin_from_env()
-conf = c.read_settings()
-verify(
+check(
     'old env applied with a trailing space: clean value now signs in',
-    c.verify_password('mat-khau-cu-co-cach', conf),
+    c.verify_password('mat-khau-cu-co-cach', c.read_settings()),
 )
-verify('and the next boot does not reset again', not c.provision_admin_from_env())
-os.environ.pop('NAOTA_ADMIN_PASSWORD', None)
-os.environ.pop('NAOTA_ADMIN_USER', None)
+check('and the next boot does not reset again', not c.provision_admin_from_env())
+clear_admin_env()
 
-# == 5. The real endpoints ==
+# --- 5. Through the real HTTP endpoints ---------------------------------------------------
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-conf = c.read_settings()
-conf.pop('auth', None)
-c.write_settings(conf, clear_account=True)
-c.release_owner()
-cl = TestClient(main.app)
-r = cl.post('/auth/setup', data={'username': 'Phong', 'password': 'mat-khau-moi-1 '})
-verify(
-    f'setup screen: account created ({r.status_code})', r.status_code == 200 and r.json().get('ok')
-)
-conf = c.read_settings()
-verify(
-    'setup screen: password stored without the trailing space',
-    c.hash_password('mat-khau-moi-1', conf['auth']['salt'])[0] == conf['auth']['password_hash'],
-)
 
-cl2 = TestClient(main.app)
-r = cl2.post('/auth/login', data={'username': 'phong', 'password': 'mat-khau-moi-1'})
-verify(
-    f'login: lower-case username + clean password ({r.status_code})',
-    r.status_code == 200 and r.json().get('ok'),
+def response_ok(response):
+    return response.status_code == 200 and response.json().get('ok')
+
+
+def login_error(response):
+    return response.json().get('error') or ''
+
+
+def wrong_password_attempt():
+    return TestClient(main.app).post(
+        '/auth/login', data={'username': 'Phong', 'password': 'mat-khau-sai-1'}
+    )
+
+
+# Fresh install: no account and no owner, so the setup form accepts this non-local client.
+drop_account()
+c.release_owner()
+response = TestClient(main.app).post(
+    '/auth/setup', data={'username': 'Phong', 'password': 'mat-khau-moi-1 '}
 )
-verify(
+check(f'setup screen: account created ({response.status_code})', response_ok(response))
+check('setup screen: password stored without the trailing space', stored_as('mat-khau-moi-1'))
+
+browser = TestClient(main.app)
+response = browser.post('/auth/login', data={'username': 'phong', 'password': 'mat-khau-moi-1'})
+check(
+    f'login: lower-case username + clean password ({response.status_code})',
+    response_ok(response),
+)
+check(
     'login: session cookie set',
-    bool(r.cookies.get('naota_session') or cl2.cookies.get('naota_session')),
+    bool(response.cookies.get('naota_session') or browser.cookies.get('naota_session')),
 )
-verify(
-    'login: /auth/status then says signed in', cl2.get('/auth/status').json().get('authed') is True
+check(
+    'login: /auth/status then says signed in',
+    browser.get('/auth/status').json().get('authed') is True,
 )
 
 main._LOGIN_FAILS.clear()
-r = TestClient(main.app).post(
-    '/auth/login', data={'username': 'Phong', 'password': 'mat-khau-sai-1'}
-)
-verify(f'login: wrong password still 401 ({r.status_code})', r.status_code == 401)
-verify(
+response = wrong_password_attempt()
+check(f'login: wrong password still 401 ({response.status_code})', response.status_code == 401)
+check(
     'login: an account made on the setup screen gets no env hint (noise on a home PC)',
-    'NAOTA_ADMIN_USER' not in (r.json().get('error') or ''),
+    'NAOTA_ADMIN_USER' not in login_error(response),
 )
+
+# Mark the account as env-provisioned: now the error should point at NAOTA_ADMIN_USER.
 main._LOGIN_FAILS.clear()
-conf = c.read_settings()
-conf['auth']['env_applied'] = {'username': 'admin', 'salt': 's', 'hash': 'h'}
-c.write_settings(conf)
-r = TestClient(main.app).post(
-    '/auth/login', data={'username': 'Phong', 'password': 'mat-khau-sai-1'}
-)
-verify(
+settings = c.read_settings()
+settings['auth']['env_applied'] = {'username': 'admin', 'salt': 's', 'hash': 'h'}
+c.write_settings(settings)
+response = wrong_password_attempt()
+check(
     "login: an env-provisioned account's error names NAOTA_ADMIN_USER (reset renames to admin)",
-    r.status_code == 401 and 'NAOTA_ADMIN_USER' in (r.json().get('error') or ''),
+    response.status_code == 401 and 'NAOTA_ADMIN_USER' in login_error(response),
 )
-conf['auth'].pop('env_applied')
-c.write_settings(conf)
+settings['auth'].pop('env_applied')
+c.write_settings(settings)
 main._LOGIN_FAILS.clear()
 
-r = cl2.post(
-    '/auth/password', data={'current_password': 'mat-khau-moi-1 ', 'password': '  doi-lan-hai-2  '}
+response = browser.post(
+    '/auth/password',
+    data={'current_password': 'mat-khau-moi-1 ', 'password': '  doi-lan-hai-2  '},
 )
-verify(f'password change: accepted ({r.status_code})', r.status_code == 200 and r.json().get('ok'))
-conf = c.read_settings()
-verify(
-    'password change: stored without surrounding spaces',
-    c.hash_password('doi-lan-hai-2', conf['auth']['salt'])[0] == conf['auth']['password_hash'],
-)
+check(f'password change: accepted ({response.status_code})', response_ok(response))
+check('password change: stored without surrounding spaces', stored_as('doi-lan-hai-2'))
 
-conf = c.read_settings()
-conf.pop('auth', None)
-c.write_settings(conf, clear_account=True)
+drop_account()
 c.release_owner()
-r = TestClient(main.app).post('/auth/setup', data={'username': 'x', 'password': '        '})
-verify(f'setup: an all-space password is refused ({r.status_code})', r.status_code == 400)
-verify('setup: and nothing was stored', not c.auth_enabled())
+response = TestClient(main.app).post('/auth/setup', data={'username': 'x', 'password': '        '})
+check(
+    f'setup: an all-space password is refused ({response.status_code})', response.status_code == 400
+)
+check('setup: and nothing was stored', not c.auth_enabled())
 
-if _fails:
-    raise SystemExit(f'\nFAIL - test_login_forgiving: {len(_fails)}')
+if failures:
+    raise SystemExit(f'\nFAIL - test_login_forgiving: {len(failures)}')
 print('\nOK - test_login_forgiving')

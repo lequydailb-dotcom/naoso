@@ -1,10 +1,12 @@
-// The dashboard starts on the brain the owner picked, even when the brain list cannot be loaded at once.
+// On load the dashboard must open the brain the owner chose, even if the brain list is not
+// available yet.
 //
-// Seen in use: create team A, update Naota, team A is gone from the Teams page (Naota Core still knows it);
-// create team B, update again, team B is gone and team A is back. The page had opened while the server restarted
-// after the update: app.js could not select the saved brain (its option only comes with GET /brains), fell back to
-// Brain Default, and brains-ui.js never retried the failed /brains, so the whole visit (Teams page included) ran on
-// the other brain and team B was created there.
+// How it showed up: make team A, update Naota, and team A vanished from the Teams page (Naota
+// Core still knew it). Make team B, update again, and B vanished while A came back. Each time the
+// page loaded while the server was restarting after the update. app.js could not select the
+// saved brain because its <option> only arrives with GET /brains, so it settled on Brain Default;
+// brains-ui.js never retried the failed /brains, and the rest of the visit, Teams page included,
+// ran on the wrong brain. That is where team B got created.
 //
 // Run: node tests/js/test_brain_restore_on_boot.mjs
 import fs from 'node:fs';
@@ -12,22 +14,25 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const read = (f) => fs.readFileSync(path.join(__dirname, '../../dashboard', f), 'utf8');
-const BRAINS_UI = read('brains-ui.js');
-const APP = read('app.js');
-const TEAMS = read('teams.js');
+const here = path.dirname(fileURLToPath(import.meta.url));
+const dashboardFile = (name) => fs.readFileSync(path.join(here, '../../dashboard', name), 'utf8');
+const brainsUiJs = dashboardFile('brains-ui.js');
+const appJs = dashboardFile('app.js');
+const teamsJs = dashboardFile('teams.js');
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
-const realTimeout = setTimeout;
-const settle = (ms = 30) => new Promise((r) => realTimeout(r, ms));
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
+const nativeSetTimeout = setTimeout;
+const pause = (ms = 30) => new Promise((done) => nativeSetTimeout(done, ms));
 
-// ---- Minimal DOM: <select> with options and an optional optgroup ----
-class Opt {
+// ---- A tiny <select>: options, fragments, and only the selectors the code really uses ----
+const isFragment = (node) => node instanceof StubFragment;
+const nodesOf = (node) => (isFragment(node) ? node._kids : [node]);
+
+class StubOption {
   constructor(value = '', text = '') {
     this.value = value;
     this.textContent = text;
@@ -35,269 +40,289 @@ class Opt {
     this._parent = null;
   }
   remove() {
-    const a = this._parent?._kids;
-    if (a) {
-      const i = a.indexOf(this);
-      if (i >= 0) a.splice(i, 1);
-    }
+    const siblings = this._parent && this._parent._kids;
+    const at = siblings ? siblings.indexOf(this) : -1;
+    if (at >= 0) siblings.splice(at, 1);
     this._parent = null;
   }
 }
-class Frag {
+
+class StubFragment {
   constructor() {
     this._kids = [];
   }
-  appendChild(o) {
-    this._kids.push(o);
-    return o;
+  appendChild(option) {
+    this._kids.push(option);
+    return option;
   }
 }
-class Select {
+
+const SELECTOR_TESTS = {
+  'option[data-brain]': (opt) => opt.dataset.brain !== undefined,
+  'option[data-custom]': (opt) => opt.dataset.custom !== undefined,
+  'option[value="brain"]': (opt) => opt.value === 'brain',
+  'optgroup': () => false,
+};
+
+class StubSelect {
   constructor() {
     this._kids = [];
     this._value = 'brain';
     this.changes = [];
   }
-  _match(o, sel) {
-    if (sel === 'option[data-brain]') return o.dataset.brain !== undefined;
-    if (sel === 'option[data-custom]') return o.dataset.custom !== undefined;
-    if (sel === 'option[value="brain"]') return o.value === 'brain';
-    if (sel === 'optgroup') return false;
-    throw new Error('selector not mocked: ' + sel);
+  // Unknown selectors only throw once an option is actually tested, so an empty list never does.
+  _matcher(selector) {
+    return (opt) => {
+      const test = SELECTOR_TESTS[selector];
+      if (!test) throw new Error('selector not mocked: ' + selector);
+      return test(opt);
+    };
   }
-  querySelectorAll(sel) {
-    return this._kids.filter((o) => this._match(o, sel));
+  querySelectorAll(selector) {
+    return this._kids.filter(this._matcher(selector));
   }
-  querySelector(sel) {
-    return this._kids.find((o) => this._match(o, sel)) || null;
+  querySelector(selector) {
+    return this._kids.find(this._matcher(selector)) || null;
+  }
+  _adopt(node, position) {
+    const incoming = nodesOf(node);
+    for (const option of incoming) option._parent = this;
+    this._kids.splice(position, 0, ...incoming);
+    if (isFragment(node)) node._kids = [];
+    return node;
   }
   appendChild(node) {
-    const kids = node instanceof Frag ? node._kids : [node];
-    for (const k of kids) {
-      k._parent = this;
-      this._kids.push(k);
-    }
-    if (node instanceof Frag) node._kids = [];
-    return node;
+    return this._adopt(node, this._kids.length);
   }
-  insertBefore(node, ref) {
-    const kids = node instanceof Frag ? node._kids : [node];
-    let idx = ref ? this._kids.indexOf(ref) : -1;
-    if (idx < 0) idx = this._kids.length;
-    for (const k of kids) k._parent = this;
-    this._kids.splice(idx, 0, ...kids);
-    if (node instanceof Frag) node._kids = [];
-    return node;
+  insertBefore(node, before) {
+    const at = before ? this._kids.indexOf(before) : -1;
+    return this._adopt(node, at < 0 ? this._kids.length : at);
   }
   get options() {
     return this._kids;
   }
   get selectedIndex() {
-    return this._kids.findIndex((o) => o.value === this._value);
+    return this._kids.findIndex((opt) => opt.value === this._value);
   }
   get value() {
     return this._value;
   }
-  set value(v) {
-    this._value = v;
+  set value(next) {
+    this._value = next;
   }
-  dispatchEvent(e) {
+  dispatchEvent() {
     this.changes.push(this._value);
     return true;
   }
 }
 
-const DIR = '/brains';
-const REAL = [
-  { name: 'Brain Default', path: DIR + '/Brain Default', notes: 3, is_default: true },
-  { name: 'Shop', path: DIR + '/Shop', notes: 40 },
+const BRAINS_DIR = '/brains';
+const SHOP_VALUE = 'path:' + BRAINS_DIR + '/Shop';
+const SERVER_BRAINS = [
+  { name: 'Brain Default', path: BRAINS_DIR + '/Brain Default', notes: 3, is_default: true },
+  { name: 'Shop', path: BRAINS_DIR + '/Shop', notes: 40 },
 ];
 
-function loadGraphSourceSource() {
-  const start = APP.indexOf('(function loadGraphSource() {');
-  if (start < 0) throw new Error('loadGraphSource not found in app.js');
-  const end = APP.indexOf('})();', start);
-  return APP.slice(start, end + 5);
+function storageOver(saved) {
+  return {
+    getItem: (key) => (key in saved ? saved[key] : null),
+    setItem: (key, value) => {
+      saved[key] = String(value);
+    },
+  };
 }
 
-// Runs app.js's startup restore of the brain picker against `store`, like a fresh page load.
-function bootApp(store) {
-  const sel = new Select();
-  sel.appendChild(new Opt('brain', 'Brain Default'));
-  const ctx = {
-    graphSource: sel,
-    localStorage: {
-      getItem: (k) => (k in store ? store[k] : null),
-      setItem: (k, v) => {
-        store[k] = String(v);
-      },
-    },
-    document: { createElement: () => new Opt() },
+// The self-running block in app.js that restores the brain picker at startup.
+function restoreBlockOfApp() {
+  const from = appJs.indexOf('(function loadGraphSource() {');
+  if (from < 0) throw new Error('loadGraphSource not found in app.js');
+  const to = appJs.indexOf('})();', from);
+  return appJs.slice(from, to + 5);
+}
+
+// Runs that restore block over `saved` storage, exactly as a fresh page load would.
+function startApp(saved) {
+  const picker = new StubSelect();
+  picker.appendChild(new StubOption('brain', 'Brain Default'));
+  const sandbox = {
+    graphSource: picker,
+    localStorage: storageOver(saved),
+    document: { createElement: () => new StubOption() },
     prevBrainPath: 'brain',
   };
-  ctx.currentBrainPath = () => (sel.value.startsWith('path:') ? sel.value.slice(5) : 'brain');
-  vm.createContext(ctx);
-  vm.runInContext(loadGraphSourceSource(), ctx);
-  return { sel, ctx };
+  sandbox.currentBrainPath = () =>
+    picker.value.startsWith('path:') ? picker.value.slice(5) : 'brain';
+  vm.createContext(sandbox);
+  vm.runInContext(restoreBlockOfApp(), sandbox);
+  return { picker, sandbox };
 }
 
-// Loads brains-ui.js on `sel` with `fetchBrains` answering GET /brains. Retries run at once (no real 2-30 s waits).
-function bootBrainsUi(sel, store, fetchBrains) {
+// Loads brains-ui.js against `picker`; `answerBrains` plays GET /brains. Retry timers fire after
+// 1 ms instead of the real 2 to 30 seconds.
+function startBrainsUi(picker, saved, answerBrains) {
   global.document = {
-    getElementById: (id) => (id === 'graphSource' ? sel : { addEventListener() {} }),
-    createElement: () => new Opt(),
-    createDocumentFragment: () => new Frag(),
+    getElementById: (id) => (id === 'graphSource' ? picker : { addEventListener() {} }),
+    createElement: () => new StubOption(),
+    createDocumentFragment: () => new StubFragment(),
   };
-  global.localStorage = {
-    getItem: (k) => (k in store ? store[k] : null),
-    setItem: (k, v) => {
-      store[k] = String(v);
-    },
-  };
+  global.localStorage = storageOver(saved);
   global.window = {};
   global.Event = class {
-    constructor(t) {
-      this.type = t;
+    constructor(type) {
+      this.type = type;
     }
   };
-  global.setTimeout = (fn) => realTimeout(fn, 1);
-  global.clearTimeout = (t) => clearTimeout(t);
+  global.setTimeout = (callback) => nativeSetTimeout(callback, 1);
+  global.clearTimeout = (handle) => clearTimeout(handle);
   global.fetch = async (url) => {
-    if (url === '/brains') return fetchBrains();
-    throw new Error('fetch not mocked: ' + url);
+    if (url !== '/brains') throw new Error('fetch not mocked: ' + url);
+    return answerBrains();
   };
-  eval(BRAINS_UI);
+  eval(brainsUiJs);
 }
 
-const ok = (brains) => ({ ok: true, status: 200, json: async () => ({ brains }) });
-const badGateway = () => ({
-  ok: false,
-  status: 502,
-  json: async () => {
-    throw new SyntaxError('HTML error page');
-  },
-});
+const brainsReply = (brains) => ({ ok: true, status: 200, json: async () => ({ brains }) });
+// What a proxy returns while the server is down: a 502 HTML page that is not JSON.
+function gatewayDown() {
+  return {
+    ok: false,
+    status: 502,
+    json: async () => {
+      throw new SyntaxError('HTML error page');
+    },
+  };
+}
+const hasProvisional = (picker) => picker.options.some((opt) => opt.dataset.pending);
 
-// ---- 1. app.js selects the saved brain at once, before /brains answers ----
+// ---- 1. app.js picks the saved brain straight away, before /brains replies ----
 {
-  const store = { 'naota.graphSource': 'path:' + DIR + '/Shop' };
-  const { sel, ctx } = bootApp(store);
-  const pending = sel.options.find((o) => o.dataset.pending);
+  const saved = { 'naota.graphSource': SHOP_VALUE };
+  const { picker, sandbox } = startApp(saved);
+  const provisional = picker.options.find((opt) => opt.dataset.pending);
   check(
     'app.js: the saved brain is selected at startup, not Brain Default',
-    sel.value === 'path:' + DIR + '/Shop',
+    picker.value === SHOP_VALUE,
   );
   check(
     'app.js: under a provisional option named after its folder',
-    !!pending &&
-      pending.dataset.brain === '1' &&
-      pending.textContent === 'Shop' &&
-      pending.dataset.brainName === 'Shop',
+    !!provisional &&
+      provisional.dataset.brain === '1' &&
+      provisional.textContent === 'Shop' &&
+      provisional.dataset.brainName === 'Shop',
   );
-  check('app.js: the chat starts from the brain really in use', ctx.prevBrainPath === DIR + '/Shop');
+  check(
+    'app.js: the chat starts from the brain really in use',
+    sandbox.prevBrainPath === BRAINS_DIR + '/Shop',
+  );
   check(
     'app.js: nothing is written back to the saved choice',
-    store['naota.graphSource'] === 'path:' + DIR + '/Shop',
+    saved['naota.graphSource'] === SHOP_VALUE,
   );
 }
 {
-  const { sel, ctx } = bootApp({ 'naota.graphSource': 'brain' });
+  const { picker, sandbox } = startApp({ 'naota.graphSource': 'brain' });
   check(
     'app.js: a saved Brain Default stays Brain Default, no extra option',
-    sel.value === 'brain' && sel.options.length === 1 && ctx.prevBrainPath === 'brain',
+    picker.value === 'brain' && picker.options.length === 1 && sandbox.prevBrainPath === 'brain',
   );
 }
 {
-  const { sel } = bootApp({});
+  const { picker } = startApp({});
   check(
     'app.js: nothing saved means Brain Default',
-    sel.value === 'brain' && sel.options.length === 1,
+    picker.value === 'brain' && picker.options.length === 1,
   );
 }
 
-// ---- 2. /brains fails while the server restarts, then answers: the saved brain is kept the whole time ----
+// ---- 2. /brains fails during the restart and then answers; the saved brain holds throughout ----
 {
-  const store = { 'naota.graphSource': 'path:' + DIR + '/Shop' };
-  const { sel } = bootApp(store);
-  let calls = 0;
-  bootBrainsUi(sel, store, async () => {
-    calls += 1;
-    if (calls === 1) return badGateway();
-    if (calls === 2) throw new TypeError('Failed to fetch');
-    return ok(REAL);
+  const saved = { 'naota.graphSource': SHOP_VALUE };
+  const { picker } = startApp(saved);
+  // First a 502 page, then a dropped connection, then the real list.
+  const attempts = [
+    () => gatewayDown(),
+    () => {
+      throw new TypeError('Failed to fetch');
+    },
+  ];
+  let requestCount = 0;
+  startBrainsUi(picker, saved, async () => {
+    const attempt = attempts[requestCount];
+    requestCount += 1;
+    return attempt ? attempt() : brainsReply(SERVER_BRAINS);
   });
-  await settle(5);
+  await pause(5);
   check(
     'brains-ui: the brain stays the saved one while /brains fails',
-    sel.value === 'path:' + DIR + '/Shop',
+    picker.value === SHOP_VALUE,
   );
-  await settle(60);
-  const real = sel.options.find((o) => o.value === 'path:' + DIR + '/Shop');
-  check('brains-ui: a failed first load is tried again until the list arrives', calls === 3);
+  await pause(60);
+  const shopOption = picker.options.find((opt) => opt.value === SHOP_VALUE);
+  check('brains-ui: a failed first load is tried again until the list arrives', requestCount === 3);
   check(
     'brains-ui: the provisional option is replaced by the real one',
-    !sel.options.some((o) => o.dataset.pending) && !!real && real.textContent.includes('40'),
+    !hasProvisional(picker) && !!shopOption && shopOption.textContent.includes('40'),
   );
-  check('brains-ui: the saved brain is still selected', sel.value === 'path:' + DIR + '/Shop');
+  check('brains-ui: the saved brain is still selected', picker.value === SHOP_VALUE);
   check(
     'brains-ui: no brain switch is announced (same brain, no page redraw)',
-    sel.changes.length === 0,
+    picker.changes.length === 0,
   );
-  check(
-    'brains-ui: the saved choice is untouched',
-    store['naota.graphSource'] === 'path:' + DIR + '/Shop',
-  );
+  check('brains-ui: the saved choice is untouched', saved['naota.graphSource'] === SHOP_VALUE);
 }
 
-// ---- 3. The saved brain no longer exists: Brain Default, announced once ----
+// ---- 3. The saved brain was deleted: fall back to Brain Default and say so once ----
 {
-  const store = { 'naota.graphSource': 'path:' + DIR + '/Deleted' };
-  const { sel } = bootApp(store);
-  bootBrainsUi(sel, store, async () => ok(REAL));
-  await settle(40);
-  check('brains-ui: a saved brain that is gone falls back to Brain Default', sel.value === 'brain');
+  const saved = { 'naota.graphSource': 'path:' + BRAINS_DIR + '/Deleted' };
+  const { picker } = startApp(saved);
+  startBrainsUi(picker, saved, async () => brainsReply(SERVER_BRAINS));
+  await pause(40);
+  check(
+    'brains-ui: a saved brain that is gone falls back to Brain Default',
+    picker.value === 'brain',
+  );
   check(
     'brains-ui: every page is told (one change event)',
-    sel.changes.length === 1 && sel.changes[0] === 'brain',
+    picker.changes.length === 1 && picker.changes[0] === 'brain',
   );
-  check('brains-ui: the stale choice is forgotten', store['naota.graphSource'] === 'brain');
-  check('brains-ui: no provisional option is left', !sel.options.some((o) => o.dataset.pending));
+  check('brains-ui: the stale choice is forgotten', saved['naota.graphSource'] === 'brain');
+  check('brains-ui: no provisional option is left', !hasProvisional(picker));
 }
 
-// ---- 4. A later redraw of the list (rename, reload) is not a brain switch ----
+// ---- 4. Redrawing the list later (rename, reload) does not count as switching brains ----
 {
-  const store = { 'naota.graphSource': 'path:' + DIR + '/Shop' };
-  const { sel } = bootApp(store);
-  bootBrainsUi(sel, store, async () => ok(REAL));
-  await settle(40);
-  sel.changes.length = 0;
+  const saved = { 'naota.graphSource': SHOP_VALUE };
+  const { picker } = startApp(saved);
+  startBrainsUi(picker, saved, async () => brainsReply(SERVER_BRAINS));
+  await pause(40);
+  picker.changes.length = 0;
   await global.window.NaotaBrains.reload();
   check(
     'brains-ui: reloading the list keeps the selection and fires nothing',
-    sel.value === 'path:' + DIR + '/Shop' && sel.changes.length === 0,
+    picker.value === SHOP_VALUE && picker.changes.length === 0,
   );
 }
 
-// ---- 5. Teams page: a late list for an earlier draw or another brain is dropped ----
+// ---- 5. Teams page: a list that arrives late, for an older draw or another brain, is dropped ----
 {
-  const start = TEAMS.indexOf('function fetchTeams(appendRows) {');
-  const body = TEAMS.slice(start, TEAMS.indexOf('\n\t}\n', start));
+  const from = teamsJs.indexOf('function fetchTeams(appendRows) {');
+  const fetchTeamsBody = teamsJs.slice(from, teamsJs.indexOf('\n\t}\n', from));
+  const staleGuard = 'if (state !== stateAtCall || currentBrain() !== brainKey) return;';
   check(
     'teams.js: fetchTeams remembers which draw and brain asked',
-    /var stateAtCall = state,\s*brainKey = currentBrain\(\);/.test(body),
+    /var stateAtCall = state,\s*brainKey = currentBrain\(\);/.test(fetchTeamsBody),
   );
   check(
     'teams.js: fetchTeams ignores an answer for another draw or brain',
-    body.includes('if (state !== stateAtCall || currentBrain() !== brainKey) return;') &&
-      body.indexOf('if (state !== stateAtCall || currentBrain() !== brainKey) return;') <
-        body.indexOf('state.teams ='),
+    fetchTeamsBody.includes(staleGuard) &&
+      fetchTeamsBody.indexOf(staleGuard) < fetchTeamsBody.indexOf('state.teams ='),
   );
 }
 
-global.setTimeout = realTimeout;
+global.setTimeout = nativeSetTimeout;
 console.log();
-if (fails.length) {
-  console.log(`${fails.length} FAIL: ${fails.join(', ')}`);
+if (failed.length) {
+  console.log(`${failed.length} FAIL: ${failed.join(', ')}`);
   process.exit(1);
 }
 console.log('ALL PASS');

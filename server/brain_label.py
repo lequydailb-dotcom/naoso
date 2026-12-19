@@ -1,91 +1,102 @@
-"""The display name of a brain, kept apart from its folder.
+"""Tên hiển thị của một bộ não, tách riêng khỏi thư mục của nó.
 
-Why this exists. A brain is addressed everywhere by its FOLDER: "brain" means `<BRAINS_DIR>/Brain Default`, any other
-brain is `path:<absolute folder>`. That address is stored in the browser, in chat bots, reminders, loops, Kanban tasks,
-sessions, the git backup (tombstones, mirror paths) and in links Naota writes into notes and chats
-(`/brains/<folder>/wiki/x.md`). Renaming the folder would quietly cut all of them, which is why the dashboard never
-offered it, and why Brain Default could not be renamed at all.
+Mọi nơi gọi bộ não theo THƯ MỤC: "brain" là `<BRAINS_DIR>/Brain Default`, bộ não khác là
+`path:<thư mục tuyệt đối>`. Địa chỉ đó nằm trong trình duyệt, chatbot, lời nhắc, vòng lặp, việc
+Kanban, phiên chat, bản sao lưu git (bia mộ, đường dẫn gương) và trong các link Naota ghi vào note
+và chat (`/brains/<thư mục>/wiki/x.md`). Đổi tên thư mục sẽ âm thầm cắt đứt tất cả, nên dashboard
+chưa bao giờ cho đổi, và Brain Default thì không đổi tên được.
 
-So a rename only changes a LABEL. The folder, and every address and link built on it, stays exactly as it was. The
-label lives inside the brain (`Naota/brain.json`), so the git backup carries it to every machine that shares the brain,
-and a brain copied to another install keeps its name.
-"""
+Vì thế đổi tên chỉ đổi một NHÃN. Thư mục và mọi địa chỉ, link dựa trên nó giữ nguyên. Nhãn nằm
+ngay trong bộ não (`Naota/brain.json`), nên sao lưu git mang nó tới mọi máy dùng chung bộ não, và
+bộ não chép sang bản cài khác vẫn giữ tên."""
+
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
-from typing import Optional
 
 MAX_LEN = 60
-FILE = Path("Naota") / "brain.json"
+FILE = Path('Naota') / 'brain.json'
 
 
-def _file(root) -> Path:
-    return Path(root) / FILE
+def _label_file(root) -> Path:
+    return Path(root, FILE)
+
+
+def _folder_name(root) -> str:
+    return Path(str(root)).name
+
+
+def _load(path: Path) -> dict:
+    """Nội dung brain.json dạng dict; thiếu file, hỏng JSON hay không phải object thì {}."""
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def clean(label) -> str:
-    """One line, no control characters, at most MAX_LEN characters."""
-    s = " ".join(str(label or "").split())
-    s = "".join(ch for ch in s if ch.isprintable())
-    return s[:MAX_LEN].strip()
+    """Một dòng, bỏ ký tự điều khiển, dài tối đa MAX_LEN ký tự."""
+    single_line = ' '.join(str(label or '').split())
+    printable = ''.join(filter(str.isprintable, single_line))
+    return printable[:MAX_LEN].strip()
 
 
 def read(root) -> str:
-    """The label set for this brain, or "" when none is set (the folder name is then the name)."""
-    try:
-        d = json.loads(_file(root).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    return clean(d.get("name")) if isinstance(d, dict) else ""
+    """Nhãn đặt cho bộ não này, hoặc "" khi chưa đặt (lúc đó tên thư mục là tên)."""
+    return clean(_load(_label_file(root)).get('name'))
 
 
 def display(root) -> str:
-    """What to call the brain: its label, or its folder name."""
-    return read(root) or Path(str(root)).name
+    """Tên để gọi bộ não: nhãn của nó, không có thì tên thư mục."""
+    return read(root) or _folder_name(root)
+
+
+def _save(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_name(path.name + '.tmp')
+    staging.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    os.replace(staging, path)
 
 
 def write(root, label) -> str:
-    """Set the label (an empty label, or one equal to the folder name, clears it). Returns the name now shown.
-    Other keys already in the file are kept, so a later setting stored there is not lost by a rename."""
-    p = _file(root)
-    name = clean(label)
-    try:
-        d = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(d, dict):
-            d = {}
-    except (OSError, ValueError):
-        d = {}
-    if not name or name == Path(str(root)).name:
-        d.pop("name", None)
+    """Đặt nhãn rồi trả về tên đang hiện. Nhãn rỗng hoặc trùng tên thư mục thì xoá nhãn.
+
+    Các khoá khác đã có trong file được giữ, để thiết lập nào lưu sau này ở đó không mất vì đổi tên."""
+    path = _label_file(root)
+    wanted = clean(label)
+    data = _load(path)
+    if wanted and wanted != _folder_name(root):
+        data['name'] = wanted
     else:
-        d["name"] = name
-    if d:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, p)
-    elif p.exists():
-        p.unlink()
+        data.pop('name', None)
+    if data:
+        _save(path, data)
+    elif path.exists():
+        path.unlink()
     return display(root)
 
 
-def taken_by(brains_dir, label, except_root=None) -> Optional[str]:
-    """The folder of another brain already shown under this name (case-insensitive), or None. Two brains with the same
-    name in the picker would be told apart only by guessing."""
-    want = clean(label).casefold()
-    if not want:
+def _sibling_brains(brains_dir, except_root):
+    """Các thư mục bộ não trong `brains_dir`, bỏ thư mục ẩn và bỏ `except_root`."""
+    excluded = Path(str(except_root)).resolve() if except_root else None
+    for entry in Path(brains_dir).iterdir():
+        if entry.is_dir() and not entry.name.startswith('.'):
+            if excluded is None or entry.resolve() != excluded:
+                yield entry
+
+
+def taken_by(brains_dir, label, except_root=None) -> str | None:
+    """Thư mục của bộ não khác đang hiện dưới tên này (không phân biệt hoa thường), hoặc None.
+
+    Hai bộ não cùng tên trong ô chọn thì chỉ còn cách đoán mới phân biệt được."""
+    target = clean(label).casefold()
+    if not target:
         return None
-    skip = Path(str(except_root)).resolve() if except_root else None
     try:
-        for p in Path(brains_dir).iterdir():
-            if not p.is_dir() or p.name.startswith("."):
-                continue
-            if skip is not None and p.resolve() == skip:
-                continue
-            if display(p).casefold() == want:
-                return p.name
+        siblings = _sibling_brains(brains_dir, except_root)
+        return next((entry.name for entry in siblings if display(entry).casefold() == target), None)
     except OSError:
-        pass
-    return None
+        return None

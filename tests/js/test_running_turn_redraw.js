@@ -1,9 +1,10 @@
-/* A running turn is drawn again when the socket comes back.
+/* After the socket reconnects, a turn that is still running is shown again.
 
-   Bug: on a phone, switching to another app closes the dashboard socket. The "connection lost" note takes the chat's
-   activity chip, and when `hello` arrives showOffline(false) removes that chip, the running turn's included. Frames sent
-   while away never arrive, so the chat showed no sign of life until the answer landed and looked stopped, although
-   the turn kept running on the server. repaintRunningTurn() puts the chip back and shows the text the server has so far.
+   Why: switching apps on a phone drops the dashboard socket. The "connection lost" notice
+   borrows the chat's activity chip, and when `hello` comes back showOffline(false) clears that
+   chip, taking the running turn's chip with it. Frames sent while the page was away are gone,
+   so the chat looked frozen until the final answer arrived even though the server never
+   stopped. repaintRunningTurn() restores the chip and paints whatever text the server holds.
 
    node tests/js/test_running_turn_redraw.js
 */
@@ -13,123 +14,152 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const appJs = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'app.js'), 'utf8');
+const appSource = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'app.js'), 'utf8');
 
-function fn(name) {
-  const start = appJs.indexOf('\nfunction ' + name + '(');
-  assert.ok(start >= 0, 'missing ' + name);
-  const end = appJs.indexOf('\n}\n', start);
-  return appJs.slice(start, end + 2);
+// Cuts one top-level `function name(...) {...}` out of app.js.
+function topLevelFunction(name) {
+  const from = appSource.indexOf('\nfunction ' + name + '(');
+  assert.ok(from >= 0, 'missing ' + name);
+  const to = appSource.indexOf('\n}\n', from);
+  return appSource.slice(from, to + 2);
 }
 
-// Minimal DOM: a bubble element whose inner `.bubble` keeps its HTML, attached until the chat is cleared.
-function makeCtx(turnState, opts = {}) {
-  const shown = [],
-    appended = [];
-  const ctx = {
-    activeSid: 's1',
-    turns: { s1: turnState },
-    activityNode: opts.chip ? { id: 'chip' } : null,
-    window: { t: (k) => 'T(' + k + ')' },
-    Icons: { msg: (icon, text) => icon + ':' + text },
-    followActive: () => !!opts.voiceFollow,
-    markdownToHtml: (md) => '<p>' + md + '</p>',
-    makeStreamBubble() {
-      const inner = { innerHTML: '' };
-      const b = { isConnected: true, dataset: { anhV: '1' }, querySelector: () => inner, inner };
-      ctx.created = (ctx.created || 0) + 1;
-      return b;
-    },
-    showActivity(html) {
-      shown.push(html);
-      ctx.activityNode = { id: 'chip' };
-    },
-    appendToChat(el) {
-      appended.push(el);
-    },
-    stickToBottom() {},
-  };
-  vm.createContext(ctx);
-  vm.runInContext(fn('repaintRunningTurn'), ctx);
-  return { ctx, shown, appended };
+// A bubble as the chat builds it: a `.bubble` child that holds the HTML.
+function fakeBubble(html, { connected = true, dataset = {} } = {}) {
+  const body = { innerHTML: html };
+  return { isConnected: connected, dataset, querySelector: () => body, body };
 }
 
-// 1. Running, nothing written yet, chip gone: the "thinking" chip comes back, no empty bubble.
-{
-  const { ctx, shown } = makeCtx({ text: '', bubble: null, running: true });
-  ctx.repaintRunningTurn();
-  assert.deepEqual(shown, ['T(app.act_thinking)']);
-  assert.equal(ctx.created || 0, 0, 'no bubble for a turn that has written nothing');
-}
-
-// 2. Running with text the page never received (frames lost while away): a bubble shows the server's text.
-{
-  const t = { text: 'Doan 1. Doan 2.', bubble: null, running: true };
-  const { ctx, shown } = makeCtx(t);
-  ctx.repaintRunningTurn();
-  assert.equal(ctx.created, 1);
-  assert.equal(t.bubble.inner.innerHTML, '<p>Doan 1. Doan 2.</p>');
-  assert.equal(t.bubble.dataset.md, 'Doan 1. Doan 2.');
-  assert.deepEqual(shown, ['pen-line:T(app.act_writing)']);
-}
-
-// 3. The bubble is still on screen: reuse it and fill in the full text, keep a chip that is already there.
-{
-  const inner = { innerHTML: '<p>Doan 1.</p>' };
-  const bubble = { isConnected: true, dataset: { anhV: '9' }, querySelector: () => inner };
-  const t = { text: 'Doan 1. Doan 2.', bubble, running: true };
-  const { ctx, shown, appended } = makeCtx(t, { chip: true });
-  ctx.repaintRunningTurn();
-  assert.equal(ctx.created || 0, 0, 'an attached bubble is reused');
-  assert.equal(inner.innerHTML, '<p>Doan 1. Doan 2.</p>');
-  assert.deepEqual(shown, [], 'an existing chip (a tool step) is not overwritten');
-  assert.deepEqual(appended, [{ id: 'chip' }], 'the chip moves back under the bubble');
-}
-
-// 4. A bubble removed from the page (the chat was redrawn) is replaced, not written into while detached.
-{
-  const t = {
-    text: 'abc',
-    bubble: { isConnected: false, dataset: {}, querySelector: () => ({}) },
-    running: true,
-  };
-  const { ctx } = makeCtx(t);
-  ctx.repaintRunningTurn();
-  assert.equal(ctx.created, 1);
-  assert.equal(t.bubble.isConnected, true);
-}
-
-// 5. Voice reading along: the text follows the speaker, so the bubble HTML is left alone.
-{
-  const inner = { innerHTML: '<p>da doc</p>' };
-  const t = {
-    text: 'da doc va chua doc',
-    bubble: { isConnected: true, dataset: {}, querySelector: () => inner },
-    running: true,
-  };
-  const { ctx } = makeCtx(t, { voiceFollow: true });
-  ctx.repaintRunningTurn();
-  assert.equal(inner.innerHTML, '<p>da doc</p>');
-  assert.equal(t.bubble.dataset.md, 'da doc va chua doc');
-}
-
-// 6. Nothing running in the open chat: nothing is drawn.
-{
-  for (const t of [undefined, { text: 'x', bubble: null, running: false }]) {
-    const { ctx, shown } = makeCtx(t);
-    ctx.repaintRunningTurn();
-    assert.deepEqual(shown, []);
-    assert.equal(ctx.created || 0, 0);
+// Runs one case. A failing assert is rethrown with the case's expectation in front, so the
+// error says which situation broke.
+function scenario(expectation, run) {
+  try {
+    run();
+  } catch (err) {
+    err.message = expectation + ': ' + err.message;
+    throw err;
   }
 }
 
-// 7. `hello` redraws AFTER showOffline(false), which removes the shared chip.
-{
-  const i = appJs.indexOf("if (pkt.type === 'hello') {");
-  const hello = appJs.slice(i, appJs.indexOf('flushOffline();', i));
-  const a = hello.indexOf('showOffline(false);'),
-    b = hello.indexOf('repaintRunningTurn();');
-  assert.ok(a > 0 && b > a, 'hello must call repaintRunningTurn() after showOffline(false)');
+// Loads repaintRunningTurn into a sandbox around one turn of session s1.
+//   withChip: an activity chip is already on screen.
+//   following: the voice reader is following the text aloud.
+function sandboxFor(turn, { withChip = false, following = false } = {}) {
+  const chipsShown = [];
+  const appendedNodes = [];
+  const sandbox = {
+    activeSid: 's1',
+    turns: { s1: turn },
+    activityNode: withChip ? { id: 'chip' } : null,
+    window: { t: (key) => 'T(' + key + ')' },
+    Icons: { msg: (icon, text) => icon + ':' + text },
+    followActive: () => following,
+    markdownToHtml: (md) => '<p>' + md + '</p>',
+    bubblesMade: 0,
+    makeStreamBubble() {
+      sandbox.bubblesMade++;
+      return fakeBubble('', { dataset: { anhV: '1' } });
+    },
+    showActivity(html) {
+      chipsShown.push(html);
+      sandbox.activityNode = { id: 'chip' };
+    },
+    appendToChat(node) {
+      appendedNodes.push(node);
+    },
+    stickToBottom() {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(topLevelFunction('repaintRunningTurn'), sandbox);
+  return { sandbox, chipsShown, appendedNodes };
 }
 
-console.log('OK - running turn redrawn after reconnect');
+scenario(
+  'Running but silent so far, chip lost: only the "thinking" chip returns, no empty bubble',
+  () => {
+    const { sandbox, chipsShown } = sandboxFor({ text: '', bubble: null, running: true });
+    sandbox.repaintRunningTurn();
+    assert.deepEqual(chipsShown, ['T(app.act_thinking)']);
+    assert.equal(sandbox.bubblesMade, 0, 'no bubble for a turn that has written nothing');
+  },
+);
+
+scenario("Running with text this page never got: a fresh bubble shows the server's copy", () => {
+  const turn = { text: 'Doan 1. Doan 2.', bubble: null, running: true };
+  const { sandbox, chipsShown } = sandboxFor(turn);
+  sandbox.repaintRunningTurn();
+  assert.equal(sandbox.bubblesMade, 1);
+  assert.equal(turn.bubble.body.innerHTML, '<p>Doan 1. Doan 2.</p>');
+  assert.equal(turn.bubble.dataset.md, 'Doan 1. Doan 2.');
+  assert.deepEqual(chipsShown, ['pen-line:T(app.act_writing)']);
+});
+
+scenario(
+  'Bubble still attached: fill it with the full text; a chip already showing stays as it is',
+  () => {
+    const bubble = fakeBubble('<p>Doan 1.</p>', { dataset: { anhV: '9' } });
+    const turn = { text: 'Doan 1. Doan 2.', bubble, running: true };
+    const { sandbox, chipsShown, appendedNodes } = sandboxFor(turn, { withChip: true });
+    sandbox.repaintRunningTurn();
+    assert.equal(sandbox.bubblesMade, 0, 'an attached bubble is reused');
+    assert.equal(bubble.body.innerHTML, '<p>Doan 1. Doan 2.</p>');
+    assert.deepEqual(chipsShown, [], 'an existing chip (a tool step) is not overwritten');
+    assert.deepEqual(appendedNodes, [{ id: 'chip' }], 'the chip moves back under the bubble');
+  },
+);
+
+scenario(
+  'Bubble detached by a chat redraw: build a new one rather than write into the orphan',
+  () => {
+    const orphan = { isConnected: false, dataset: {}, querySelector: () => ({}) };
+    const turn = { text: 'abc', bubble: orphan, running: true };
+    const { sandbox } = sandboxFor(turn);
+    sandbox.repaintRunningTurn();
+    assert.equal(sandbox.bubblesMade, 1);
+    assert.equal(turn.bubble.isConnected, true);
+  },
+);
+
+scenario(
+  'Voice is reading along: the visible text tracks the speaker, so only the markdown updates',
+  () => {
+    const bubble = fakeBubble('<p>da doc</p>');
+    const turn = { text: 'da doc va chua doc', bubble, running: true };
+    const { sandbox } = sandboxFor(turn, { following: true });
+    sandbox.repaintRunningTurn();
+    assert.equal(bubble.body.innerHTML, '<p>da doc</p>');
+    assert.equal(turn.bubble.dataset.md, 'da doc va chua doc');
+  },
+);
+
+scenario(
+  'No running turn in the open chat (none at all, or one already finished): draw nothing',
+  () => {
+    const idleTurns = [undefined, { text: 'x', bubble: null, running: false }];
+    for (const turn of idleTurns) {
+      const { sandbox, chipsShown } = sandboxFor(turn);
+      sandbox.repaintRunningTurn();
+      assert.deepEqual(chipsShown, []);
+      assert.equal(sandbox.bubblesMade, 0);
+    }
+  },
+);
+
+scenario(
+  'The `hello` handler must redraw only AFTER showOffline(false) has cleared the shared chip',
+  () => {
+    const helloStart = appSource.indexOf("if (pkt.type === 'hello') {");
+    const helloBody = appSource.slice(
+      helloStart,
+      appSource.indexOf('flushOffline();', helloStart),
+    );
+    const clearAt = helloBody.indexOf('showOffline(false);');
+    const redrawAt = helloBody.indexOf('repaintRunningTurn();');
+    assert.ok(
+      clearAt > 0 && redrawAt > clearAt,
+      'hello must call repaintRunningTurn() after showOffline(false)',
+    );
+  },
+);
+
+console.log('OK - running turn is redrawn after a reconnect');

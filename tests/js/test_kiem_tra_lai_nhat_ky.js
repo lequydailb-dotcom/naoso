@@ -1,113 +1,107 @@
-/* Nút "Kiểm tra lại" ở trang Cập nhật phải làm mới CẢ danh sách phiên bản.
-
-       node tests/js/test_kiem_tra_lai_nhat_ky.js
-
-   Lỗi đã gặp: "trên bản update anh chưa thấy bản 28 check lại giúp anh".
-
-   Kiểm rồi: main ĐÚNG (VERSION X.Y.Z, CHANGELOG có mục X.Y.Z trên cùng), GitHub raw cũng
-   đã trả X.Y.Z. Lỗi nằm ở trang.
-
-   Trang Cập nhật có HAI phần đọc hai đường khác nhau:
-     - Khung trên (phiên bản + nút Cập nhật ngay) gọi /version, có cache no-store, bấm
-       "Kiểm tra lại" là nạp lại.
-     - Danh sách phiên bản bên dưới gọi /changelog, và nó chỉ được nạp ĐÚNG MỘT LẦN lúc mở
-       trang. Nút "Kiểm tra lại" trước đây chỉ gọi loadVersion, không đụng gì tới danh sách.
-
-   Nên bấm bao nhiêu lần cũng không thấy bản mới hiện ra, phải rời trang rồi quay lại hoặc F5.
-   Không lỗi nào hiện ra, và khung trên thì vẫn báo "có bản mới" đàng hoàng - nên nhìn như là
-   dữ liệu sai chứ không phải nút hỏng.
-
-   Cộng thêm một chỗ nữa cùng loại: lời gọi /changelog là lời gọi DUY NHẤT ở trang này quên
-   cache:"no-store", tức là chỗ duy nhất có thể ăn bản cũ trong bộ nhớ đệm trình duyệt.
-
-   ĐÃ ĐO TRÊN TRANG THẬT, server thật (uvicorn + dashboard thật, chặn /changelog để dựng đúng
-   tình huống "lúc mở chưa có X.Y.Z, bấm nút sau khi nó đã lên"):
-     - code MỚI: bấm nút -> danh sách hiện vX.Y.Z, /changelog được gọi 2 lần.
-     - code CŨ:  bấm nút -> danh sách vẫn chỉ v0.27.2, /changelog gọi đúng 1 lần.
-   CI chỉ có node nên file này khoá phần hợp đồng đọc được từ mã nguồn. */
+// Trang Cập nhật: bấm "Kiểm tra lại" phải nạp lại cả khung phiên bản lẫn danh sách bên dưới.
+//
+// Chạy: node tests/js/test_kiem_tra_lai_nhat_ky.js
+//
+// Chuyện đã xảy ra: anh báo "bản 28 chưa thấy trên trang cập nhật". Nhánh main và GitHub raw
+// đều đã có bản mới, nên lỗi nằm ở phía trang chứ không phải dữ liệu.
+//
+// Trang có hai nguồn đọc riêng. Khung trên cùng (số phiên bản, nút Cập nhật ngay) lấy từ
+// /version và được nạp lại mỗi lần bấm nút. Danh sách phiên bản lấy từ /changelog nhưng chỉ
+// nạp một lần khi mở trang, vì nút cũ chỉ gọi loadVersion. Kết quả: khung trên báo có bản mới,
+// danh sách thì đứng yên, nhìn như dữ liệu sai chứ không ai nghĩ là nút hỏng.
+// Thêm nữa, /changelog là chỗ duy nhất trên trang quên cache "no-store", nên còn có thể lấy
+// bản cũ từ bộ nhớ đệm của trình duyệt.
+//
+// Bản sửa đã được thử trên server thật (chặn /changelog để lúc mở chưa có bản mới, rồi bấm nút
+// sau khi bản mới lên): mã mới gọi /changelog hai lần và hiện bản mới, mã cũ chỉ gọi một lần.
+// CI chỉ có node, nên ở đây ta khoá những điều đó bằng cách đọc thẳng mã nguồn console.js.
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const CON = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
+const repoRoot = path.join(__dirname, '..', '..');
+const consoleSource = fs.readFileSync(path.join(repoRoot, 'dashboard', 'console.js'), 'utf8');
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
+const failedLabels = [];
 
-// ============================================================
-// 1. Nút phải nạp lại CẢ HAI phần
-// ============================================================
-check('có hàm nạp riêng cho danh sách phiên bản', /async function napTimeline\(\)/.test(CON));
-check(
-  'CANARY: hàm đó được truyền vào bộ máy nút bấm',
-  /wireUpdateManager\(el, napTimeline\)/.test(CON),
-);
-// the names the code gives the "Kiểm tra lại" button and the list-reload argument of wireUpdateManager
-const NUT = (CON.match(/const (\w+) = q\(['"]updVerCheck['"]\)/) || [])[1] || '?';
-const NAP = (CON.match(/function wireUpdateManager\(\w+, (\w+)\)/) || [])[1] || '?';
-check(
-  "CANARY: bấm 'Kiểm tra lại' gọi CẢ loadVersion LẪN nạp danh sách",
-  new RegExp(
-    NUT +
-      '\\.onclick = async \\(\\) => \\{[\\s\\S]{0,700}await loadVersion\\(\\);[\\s\\S]{0,200}await ' +
-      NAP +
-      '\\(\\);',
-  ).test(CON),
-);
-// Server giữ bản GitHub 10 phút, nên nút phải dọn cache trang VÀ gửi refresh=1 -
-// thiếu một trong hai là bấm nút lại ra đúng dữ liệu cũ, tức lỗi cũ quay lại y nguyên.
-check(
-  'CANARY: nút dọn cache trang trước khi nạp lại',
-  new RegExp(NUT + '\\.onclick = async \\(\\) => \\{[\\s\\S]{0,400}_clReset\\(\\);').test(CON),
-);
-check('CANARY: nút ép server bỏ cache GitHub (refresh)', /_clFetchPage\(0, true\)/.test(CON));
-// Bản cũ gán thẳng loadVersion vào onclick - đó chính là cả cái lỗi.
-check(
-  'CANARY: không còn gán thẳng loadVersion vào nút',
-  !new RegExp(NUT + '\\.onclick = loadVersion;').test(CON),
-);
+function expectTrue(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedLabels.push(label);
+}
 
-// ============================================================
-// 2. Không được ăn bản cũ trong bộ nhớ đệm
-// ============================================================
-// Mọi lời gọi khác ở trang này đều đã no-store; sót một chỗ là chỗ đó thành nguồn dữ liệu cũ,
-// mà lại đúng chỗ hiển thị danh sách phiên bản.
-// Danh sách đi qua _clFetchPage (gọi THEO TRANG, dùng chung một lời gọi cho cả
-// khung trên lẫn danh sách) - no-store phải nằm ở đó.
-check(
-  'CANARY: /changelog nạp với cache no-store',
-  /const (\w+) =\s*`\/changelog\?[^]{0,200}?fetch\(\1, \{ cache: ['"]no-store['"] \}\)/.test(CON) ||
-    /fetch\(['"]\/changelog['"], \{ cache: ['"]no-store['"] \}\)/.test(CON),
-);
-check('CANARY: không còn lời gọi /changelog trần', !/fetch\(['"]\/changelog['"]\)/.test(CON));
-// Lấy cả 680 bản cho một trang vẽ 20 dòng là 923 KB mỗi lần - xem chú thích ở _clFetchPage.
-check(
-  'CANARY: danh sách lấy THEO TRANG, không lấy cả kho',
-  /\/changelog\?offset=\$\{\w+\}&limit=\$\{CL_PAGE_SIZE\}/.test(CON),
-);
-// Khung trên và danh sách cùng cần những bản mới nhất; gọi mạng hai lần là trả tiền hai lần.
-check(
-  "CANARY: khung 'có gì mới' dùng chung trang 0 với danh sách",
-  /const loadChanges = async \(\) => \{[\s\S]{0,500}_clFetchPage\(0\)/.test(CON),
-);
-check(
-  '/version vẫn giữ no-store như cũ',
-  /fetch\(['"]\/version['"], \{ cache: ['"]no-store['"] \}\)/.test(CON),
+function sourceHas(pattern) {
+  return pattern.test(consoleSource);
+}
+
+// Tên mà mã đặt cho nút 'Kiểm tra lại' và cho tham số nạp lại danh sách của wireUpdateManager.
+const checkButtonName = (consoleSource.match(/const (\w+) = q\(['"]updVerCheck['"]\)/) || [])[1] || '?';
+const reloadArgName =
+  (consoleSource.match(/function wireUpdateManager\(\w+, (\w+)\)/) || [])[1] || '?';
+const onCheckClick = (body) =>
+  new RegExp(checkButtonName + '\\.onclick = async \\(\\) => \\{' + body);
+
+// Phần 1: nút phải nạp lại cả hai nơi.
+// Server giữ bản lấy từ GitHub trong 10 phút, nên nút vừa phải xoá bộ nhớ của trang vừa phải
+// xin server bỏ cache (refresh). Thiếu một trong hai thì bấm vẫn ra dữ liệu cũ.
+const buttonReloadsBoth = [
+  ['danh sách phiên bản có hàm nạp riêng', /async function napTimeline\(\)/],
+  [
+    'CANARY: hàm nạp danh sách được giao cho phần điều khiển nút',
+    /wireUpdateManager\(el, napTimeline\)/,
+  ],
+  [
+    "CANARY: 'Kiểm tra lại' chạy loadVersion rồi mới nạp lại danh sách",
+    onCheckClick(
+      '[\\s\\S]{0,700}await loadVersion\\(\\);[\\s\\S]{0,200}await ' + reloadArgName + '\\(\\);',
+    ),
+  ],
+  [
+    'CANARY: nút xoá bộ nhớ của trang trước khi nạp',
+    onCheckClick('[\\s\\S]{0,400}_clReset\\(\\);'),
+  ],
+  ['CANARY: nút xin server bỏ cache GitHub', /_clFetchPage\(0, true\)/],
+];
+
+for (const [label, pattern] of buttonReloadsBoth) expectTrue(label, sourceHas(pattern));
+
+// Gán thẳng loadVersion vào onclick chính là lỗi gốc, không được quay lại.
+expectTrue(
+  'CANARY: nút không còn trỏ thẳng vào loadVersion',
+  !sourceHas(new RegExp(checkButtonName + '\\.onclick = loadVersion;')),
 );
 
-// ============================================================
-// 3. Đổi trang giữa chừng thì đừng vẽ đè
-// ============================================================
-// napTimeline chạy bất đồng bộ; người dùng bấm nút rồi đi trang khác là kết quả về muộn và vẽ
-// đè lên trang mới. Bộ đếm _renderGen có sẵn để chặn - phải giữ nó trong hàm mới.
-check('CANARY: vẫn kiểm _renderGen trước khi vẽ', /myGen !== _renderGen/.test(CON));
+// Phần 2: không lấy bản cũ từ bộ nhớ đệm trình duyệt.
+// Danh sách và khung "có gì mới" cùng đi qua _clFetchPage (lấy từng trang một), nên no-store
+// phải nằm ở đó. Cách gọi thẳng "/changelog" vẫn được chấp nhận nếu có no-store.
+expectTrue(
+  'CANARY: /changelog luôn đi kèm cache no-store',
+  sourceHas(/const (\w+) =\s*`\/changelog\?[^]{0,200}?fetch\(\1, \{ cache: ['"]no-store['"] \}\)/) ||
+    sourceHas(/fetch\(['"]\/changelog['"], \{ cache: ['"]no-store['"] \}\)/),
+);
+expectTrue(
+  'CANARY: không còn chỗ gọi /changelog thiếu tuỳ chọn',
+  !sourceHas(/fetch\(['"]\/changelog['"]\)/),
+);
+
+// Lấy hết khoảng 680 bản để vẽ 20 dòng là gần 1 MB mỗi lần, nên phải lấy theo trang.
+// Khung trên cũng cần đúng những bản mới nhất, dùng chung trang 0 để khỏi gọi mạng hai lần.
+const cacheAndPaging = [
+  ['CANARY: danh sách lấy từng trang', /\/changelog\?offset=\$\{\w+\}&limit=\$\{CL_PAGE_SIZE\}/],
+  [
+    "CANARY: khung 'có gì mới' dùng lại trang 0 của danh sách",
+    /const loadChanges = async \(\) => \{[\s\S]{0,500}_clFetchPage\(0\)/,
+  ],
+  ['/version vẫn giữ cache no-store', /fetch\(['"]\/version['"], \{ cache: ['"]no-store['"] \}\)/],
+];
+
+for (const [label, pattern] of cacheAndPaging) expectTrue(label, sourceHas(pattern));
+
+// Phần 3: napTimeline chạy bất đồng bộ. Người dùng bấm nút rồi chuyển trang thì kết quả về
+// muộn sẽ vẽ đè lên trang mới, trừ khi hàm vẫn so bộ đếm _renderGen trước khi vẽ.
+expectTrue('CANARY: so _renderGen trước khi vẽ', sourceHas(/myGen !== _renderGen/));
 
 console.log('');
-if (fails.length) {
-  console.log('THẤT BẠI ' + fails.length + ': ' + fails.join(', '));
+if (failedLabels.length) {
+  console.log('THẤT BẠI ' + failedLabels.length + ': ' + failedLabels.join(', '));
   process.exit(1);
 }
 console.log('OK - test_kiem_tra_lai_nhat_ky: tất cả pass');

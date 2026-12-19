@@ -336,9 +336,10 @@ const BOX = require(path.join(root, 'dashboard', 'text-size-box.js'));
 const BOXSRC = read('dashboard/text-size-box.js');
 check(
   'a press changes the level, and the change (or a late dictionary) redraws the box',
-  /TS\.set\(b\.getAttribute\("data-text-size"\)\)/.test(BOXSRC) &&
-    /addEventListener\("naota-text-size-change"/.test(BOXSRC) &&
-    /addEventListener\("naota:i18n"/.test(BOXSRC),
+  /sizes\.set\(button\.getAttribute\(['"]data-text-size['"]\)\)/.test(BOXSRC) &&
+    /addEventListener\(['"]naota-text-size-change['"], redraw\)/.test(BOXSRC) &&
+    /addEventListener\(['"]naota:i18n['"], redraw\)/.test(BOXSRC) &&
+    /const redraw = \(\) => render\(/.test(BOXSRC),
 );
 
 console.log();

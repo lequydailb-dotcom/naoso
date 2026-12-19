@@ -1,110 +1,126 @@
-/* Bỏ nút loa (bật/tắt giọng Naota) - trước ở thanh tiêu đề, nay cả trên thanh nhập.
+/* The speaker button (Naota voice on/off) is gone: first from the header, now from the input bar too.
 
        node tests/js/test_bo_nut_loa_header.js
 
-   Cùng MỘT công tắc giọng mà có tới ba chỗ bấm - nút loa ở header, nút loa trên
-   thanh nhập chat, và công tắc trong Cài đặt nhanh. Bỏ nút header để lấy chỗ cho hòm thư.
-   Đã chốt "không cần nút bật tắt loa nữa, chỉ cần mic, bật mic là bật loa".
-   Nút thanh nhập (#ttsToggleBar) bỏ nốt; app.js gọi window.NaotaTts.set() theo mic.
-   Công tắc trong Cài đặt nhanh (#qsTts) bỏ nốt vì trùng nút mic: bấm mic
-   là gọi Naota (bật loa), cúp máy là tắt. quick-settings.js vẫn phải chịu được khi thiếu nó.
+   One voice switch had three places to press it: a speaker in the header, a speaker on the
+   chat input bar and a toggle in Quick settings. The header one went to make room for the
+   inbox. The decision was "no speaker toggle any more, the mic is enough: mic on means voice on".
+   So the input-bar button (#ttsToggleBar) is gone too and app.js calls window.NaotaTts.set()
+   from the mic. The Quick settings toggle (#qsTts) duplicated the mic and was removed as well:
+   pressing the mic calls Naota (voice on), hanging up turns it off. quick-settings.js must
+   still cope when that element is missing.
 
-   Bẫy của việc gỡ một element: app.js giữ nó ở một `const` cấp module rồi gọi thẳng
-   `ttsToggle.addEventListener(...)` KHÔNG có chốt null. Gỡ nút mà quên dòng đó thì
-   getElementById trả null -> TypeError ngay lúc nạp -> app.js CHẾT TỪ GIỮA FILE, tức là
-   mất luôn chat, giọng nói, badge model... chứ không phải chỉ mất một cái nút. Nên test
-   này soi cả ba nơi từng cầm id đó: app.js, quick-settings.js, mobile-chat.js. */
+   The trap in removing an element: app.js kept it in a module-level `const` and called
+   `ttsToggle.addEventListener(...)` with NO null guard. Drop the button but keep that line and
+   getElementById returns null, a TypeError fires during load and app.js dies halfway through.
+   That takes chat, voice and the model badge with it, not just one button. So this test looks
+   at all three files that used to hold that id: app.js, quick-settings.js and mobile-chat.js. */
 const fs = require('fs');
 const path = require('path');
 
-const root = path.join(__dirname, '..', '..');
-const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
-const html = read('dashboard/index.html');
-const app = read('dashboard/app.js');
-const qs = read('dashboard/quick-settings.js');
-const mob = read('dashboard/mobile-chat.js');
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepoFile = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
 
-let fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const indexHtml = readRepoFile('dashboard/index.html');
+const appJs = readRepoFile('dashboard/app.js');
+const quickSettingsJs = readRepoFile('dashboard/quick-settings.js');
+const mobileChatJs = readRepoFile('dashboard/mobile-chat.js');
+const voiceJs = readRepoFile('dashboard/voice.js');
+
+const failedLabels = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failedLabels.push(label);
 }
 
-// ---- 1. Nút header biến mất, nút trên thanh nhập ở lại ----
-check('thanh tiêu đề KHÔNG còn nút loa', html.indexOf('id="ttsToggle"') === -1);
-check(
-  'nút loa trên THANH NHẬP cũng KHÔNG còn (loa đi theo mic)',
-  html.indexOf('id="ttsToggleBar"') === -1,
-);
-check(
-  'công tắc giọng trong Cài đặt nhanh đã bỏ (trùng nút mic)',
-  html.indexOf('id="qsTts"') === -1,
-);
+// --- 1. None of the three voice controls is left in the page markup ---
+const removedIds = [
+  ['the header has no speaker button', 'id="ttsToggle"'],
+  ['the INPUT BAR speaker is gone too (voice follows the mic)', 'id="ttsToggleBar"'],
+  ['the Quick settings voice toggle is gone (it duplicated the mic)', 'id="qsTts"'],
+];
+for (const [label, attribute] of removedIds) {
+  check(label, indexHtml.indexOf(attribute) === -1);
+}
 
-// ---- 2. CANARY: không file JS nào còn cầm id đã gỡ ----
-// Đây là chốt thật. `ttsToggle.addEventListener` trên một null là TypeError, và app.js
-// không có try/catch quanh đó nên nửa cuối file không bao giờ chạy.
-const cam = (src) => (src.match(/getElementById\(\s*["']ttsToggle["']\s*\)/g) || []).length;
-check('app.js không còn tra cứu #ttsToggle', cam(app) === 0, cam(app));
-check('quick-settings.js không còn tra cứu #ttsToggle', cam(qs) === 0, cam(qs));
-check('mobile-chat.js không còn mang #ttsToggle sang rail màn hẹp', cam(mob) === 0, cam(mob));
+// --- 2. CANARY: no script still looks up the removed id ---
+// This is the real guard. `ttsToggle.addEventListener` on null throws a TypeError, and with no
+// try/catch around it the second half of app.js would never run.
+const countLookups = (source) =>
+  (source.match(/getElementById\(\s*["']ttsToggle["']\s*\)/g) || []).length;
+const lookupSites = [
+  ['app.js no longer looks up #ttsToggle', appJs],
+  ['quick-settings.js no longer looks up #ttsToggle', quickSettingsJs],
+  ['mobile-chat.js no longer carries #ttsToggle into the narrow rail', mobileChatJs],
+];
+for (const [label, source] of lookupSites) {
+  const found = countLookups(source);
+  check(label, found === 0, found);
+}
 check(
-  'CANARY: app.js không còn gọi thẳng ttsToggle.<gì đó> (null là chết cả file)',
-  !/(^|[^.\w])ttsToggle\s*\./m.test(app),
+  'CANARY: app.js never touches ttsToggle.<anything> (null would kill the whole file)',
+  !/(^|[^.\w])ttsToggle\s*\./m.test(appJs),
 );
-check('app.js không còn khai const ttsToggle', !/const\s+ttsToggle\s*=/.test(app));
+check('app.js declares no const ttsToggle', !/const\s+ttsToggle\s*=/.test(appJs));
 
-// ---- 3. Công tắc còn lại phải chạy đủ: mic điều khiển được, nhớ được, đồng bộ Cài đặt nhanh ----
+// --- 3. The one control left works fully: driven by the mic, Quick settings in sync ---
 check(
-  'quick-settings KHÔNG còn tra cứu #ttsToggleBar (nút đã gỡ, tra cứu là null)',
-  !/\$\("ttsToggleBar"\)/.test(qs),
+  'quick-settings does not look up #ttsToggleBar (removed, the lookup would be null)',
+  !/['"]ttsToggleBar['"]/.test(quickSettingsJs),
 );
 check(
-  'mobile-chat.js không còn nhắc tới #ttsToggleBar như một nút thật',
-  !/getElementById\(\s*["']ttsToggleBar["']\s*\)/.test(mob),
+  'mobile-chat.js no longer treats #ttsToggleBar as a real button',
+  !/getElementById\(\s*["']ttsToggleBar["']\s*\)/.test(mobileChatJs),
 );
 check(
-  'quick-settings phơi window.NaotaTts.set cho mic gọi',
-  /window\.NaotaTts = \{ set: applyState/.test(qs),
+  'quick-settings exposes window.NaotaTts.set for the mic',
+  /window\.NaotaTts = \{ set: setSpeech/.test(quickSettingsJs),
 );
-// Loa KHÔNG còn nhớ qua reload nữa. Mỗi lần nạp trang bắt đầu TẮT, và chỉ thao tác bật
-// MIC mới bật đọc. Test cũ soi chuỗi "naota.ttsEnabled" nên vẫn xanh nhờ một hàm persist() đã
-// chết - đúng kiểu xanh giả: nó canh một lời hứa mà sản phẩm không còn giữ.
-check('mỗi lần nạp trang loa bắt đầu TẮT', /var enabled = false;/.test(qs));
+// Voice is no longer remembered across reloads: every page load starts OFF and only turning
+// the MIC on starts reading aloud. An older test looked for the "naota.ttsEnabled" string and
+// stayed green thanks to a dead persist() function, a false pass guarding a promise the
+// product had already dropped.
+check('voice starts OFF on every page load', /let speaking = false;/.test(quickSettingsJs));
 check(
-  'không còn đọc/ghi lựa chọn cũ trong localStorage',
-  qs.indexOf('naota.ttsEnabled') === -1 && !/localStorage\.(get|set)Item/.test(qs),
-);
-check(
-  'chỉ MIC bật được loa (công tắc Cài đặt nhanh phải hỏi handsFreeActive)',
-  /qs\.checked && micDangBat\(\)/.test(qs) && /handsFreeActive/.test(qs),
+  'the old choice is neither read nor written in localStorage',
+  quickSettingsJs.indexOf('naota.ttsEnabled') === -1 &&
+    !/localStorage\.(get|set)Item/.test(quickSettingsJs),
 );
 check(
-  'voice.js cũng không còn ghi lựa chọn qua reload',
-  read('dashboard/voice.js').indexOf('naota.ttsEnabled') === -1,
+  'only the MIC turns voice on (the toggle must ask handsFreeActive)',
+  /toggle\.checked && micIsOn\(\)/.test(quickSettingsJs) && /handsFreeActive/.test(quickSettingsJs),
 );
 check(
-  'CANARY: quick-settings chịu được khi không còn #qsTts (tra cứu null thì thôi, không chết)',
-  /var qs = \$\("qsTts"\); if \(!qs\) return;/.test(qs) &&
-    /var qs = \$\("qsTts"\); if \(qs\)/.test(qs),
+  'voice.js does not persist the choice across reloads either',
+  voiceJs.indexOf('naota.ttsEnabled') === -1,
 );
-check('app.js bật loa theo mic', /window\.NaotaTts\.set\(talkMode\)/.test(app));
+check(
+  'CANARY: quick-settings copes without #qsTts (a null lookup just stops, no crash)',
+  /const toggle = byId\('qsTts'\);\s*if \(!toggle\) return;/.test(quickSettingsJs) &&
+    /const toggle = byId\('qsTts'\);\s*if \(toggle\)/.test(quickSettingsJs),
+);
+check('app.js switches voice with the mic', /window\.NaotaTts\.set\(talkMode\)/.test(appJs));
 
-// ---- 4. cache-bust: sửa file nào thì bump file đó, không thì trình duyệt xài bản cũ ----
-const v = (f) =>
-  Number(
-    (html.match(new RegExp(f.replace(/\./g, '\\.').replace('-', '\\-') + '\\?v=(\\d+)')) ||
-      [])[1] || 0,
-  );
-check('app.js đã bump ?v= (>= 94)', v('app.js') >= 94, v('app.js'));
-check('quick-settings.js đã bump ?v= (>= 6)', v('quick-settings.js') >= 6, v('quick-settings.js'));
-check('mobile-chat.js đã bump ?v= (>= 6)', v('mobile-chat.js') >= 6, v('mobile-chat.js'));
+// --- 4. Cache busting: an edited file needs a bumped ?v=, or browsers keep the old copy ---
+function cacheVersion(fileName) {
+  const escaped = fileName.replace(/\./g, '\\.').replace('-', '\\-');
+  const hit = indexHtml.match(new RegExp(escaped + '\\?v=(\\d+)')) || [];
+  return Number(hit[1] || 0);
+}
+const minimumVersions = [
+  ['app.js', 94],
+  ['quick-settings.js', 6],
+  ['mobile-chat.js', 6],
+];
+for (const [fileName, minimum] of minimumVersions) {
+  const version = cacheVersion(fileName);
+  check(fileName + ' has a bumped ?v= (>= ' + minimum + ')', version >= minimum, version);
+}
 
 console.log();
-if (fails.length) {
-  console.log('THAT BAI ' + fails.length + ': ' + fails.join(', '));
+if (failedLabels.length) {
+  console.log('FAILED ' + failedLabels.length + ': ' + failedLabels.join(', '));
   process.exit(1);
 }
-console.log('OK - test_bo_nut_loa_header: tat ca pass');
+console.log('OK - test_bo_nut_loa_header: everything holds');

@@ -1,100 +1,113 @@
-/* Test wkResolve - bo tim file dich cho wikilink [[..]] (chat-render.js). Chay tay / CI:
-       node dashboard/test_wikilink.js
-   KHONG can trinh duyet lan server: stub global.fetch gia lap /files/list + /files/search. */
+/* wkResolve (chat-render.js): finds the file a [[wikilink]] points to. Run by hand or in CI:
+       node tests/js/test_wikilink.js
+   Needs no browser and no server: a fake global.fetch answers /files/list and /files/search. */
 'use strict';
 
-// ---- stub fetch TRUOC khi require (chat-render chi goi fetch luc click, nhung cho chac) ----
 const HOME = 'My Second Brain';
-let FILES = []; // danh sach file gia lap trong vault: path tinh theo TRAN (co tien to HOME)
+// Files in the pretend vault, as full paths that start with the HOME folder.
+let vaultFiles = [];
+
+const jsonReply = (body) => Promise.resolve({ ok: true, json: () => Promise.resolve(body) });
+const baseName = (filePath) => filePath.split('/').pop();
+
+// Same idea as the real server's _fold_accents: match file NAMES ignoring Vietnamese accents.
+const foldAccents = (text) =>
+  String(text)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[đĐ]/g, 'd')
+    .toLowerCase();
+
+function searchVault(url) {
+  const rawQuery = (/[?&]q=([^&]*)/.exec(url) || [])[1] || '';
+  const query = decodeURIComponent(rawQuery).toLowerCase();
+  const matches = vaultFiles.filter((filePath) => {
+    const name = baseName(filePath);
+    return (
+      name.toLowerCase().indexOf(query) >= 0 || foldAccents(name).indexOf(foldAccents(query)) >= 0
+    );
+  });
+  const items = matches.map((filePath) => {
+    const name = baseName(filePath);
+    const dot = name.lastIndexOf('.');
+    const ext = dot >= 0 ? name.slice(dot).toLowerCase() : '';
+    return { path: filePath, name, ext, snippet: '', line: 0, match: 'name' };
+  });
+  return jsonReply({ items, q: query });
+}
+
+// Installed BEFORE the require below. chat-render only fetches on click, but better safe.
 global.fetch = (url) => {
-  const u = String(url);
-  const ok = (body) => Promise.resolve({ ok: true, json: () => Promise.resolve(body) });
-  if (u.indexOf('/files/list') === 0) return ok({ home: HOME, items: [] });
-  if (u.indexOf('/files/search') === 0) {
-    // giong server that (_fold_accents): khop TEN khong phan biet dau tieng Viet
-    const fold = (s) =>
-      String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[đĐ]/g, 'd').toLowerCase();
-    const q = decodeURIComponent((/[?&]q=([^&]*)/.exec(u) || [])[1] || '').toLowerCase();
-    const items = FILES.filter((p) => {
-      const name = p.split('/').pop();
-      return name.toLowerCase().indexOf(q) >= 0 || fold(name).indexOf(fold(q)) >= 0;
-    }).map((p) => {
-      const name = p.split('/').pop();
-      const i = name.lastIndexOf('.');
-      return {
-        path: p,
-        name,
-        ext: i >= 0 ? name.slice(i).toLowerCase() : '',
-        snippet: '',
-        line: 0,
-        match: 'name',
-      };
-    });
-    return ok({ items, q });
-  }
+  const address = String(url);
+  if (address.indexOf('/files/list') === 0) return jsonReply({ home: HOME, items: [] });
+  if (address.indexOf('/files/search') === 0) return searchVault(address);
   return Promise.resolve({ ok: false, json: () => Promise.resolve({}) });
 };
 
 const { wkResolve } = require('../../dashboard/chat-render.js');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failedLabels = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedLabels.push(label);
+}
+
+async function resolveIn(files, target) {
+  vaultFiles = files;
+  return wkResolve(target);
 }
 
 (async () => {
-  // ---- 1. Wikilink co thu muc, khong duoi .md -> khop DUOI duong dan (kieu Obsidian) ----
-  FILES = [
-    HOME + '/07 - Wiki/business/Danh Muc Du An Dang Lam - Nguyen Van A.md',
-    HOME + '/06 - Sources/khac.md',
-  ];
-  let hit = await wkResolve('business/Danh Muc Du An Dang Lam - Nguyen Van A');
-  check('duoi path: tim thay', !!hit);
-  check('duoi path: dung file', hit && hit.ceil === FILES[0]);
+  // A link with folders and no .md matches the END of the path, as Obsidian does.
+  const projectNote = HOME + '/07 - Wiki/business/Danh Muc Du An Dang Lam - Nguyen Van A.md';
+  let found = await resolveIn(
+    [projectNote, HOME + '/06 - Sources/khac.md'],
+    'business/Danh Muc Du An Dang Lam - Nguyen Van A',
+  );
+  check('path suffix: something is found', !!found);
+  check('path suffix: it is the right file', found && found.ceil === projectNote);
   check(
-    'duoi path: rel bo tien to home',
-    hit && hit.rel === '07 - Wiki/business/Danh Muc Du An Dang Lam - Nguyen Van A.md',
+    'path suffix: rel drops the home prefix',
+    found && found.rel === '07 - Wiki/business/Danh Muc Du An Dang Lam - Nguyen Van A.md',
   );
 
-  // ---- 2. Chi TEN note (khong thu muc), file nam sau trong cay ----
-  FILES = [HOME + '/07 - Wiki/_entities/Chi Hoa - Khach Mau Quang Cao.md'];
-  hit = await wkResolve('Chi Hoa - Khach Mau Quang Cao');
-  check('ten note: tim thay o thu muc sau', !!hit && hit.rel.indexOf('_entities/') >= 0);
+  // Just the note NAME, with the file buried deep in the tree.
+  found = await resolveIn(
+    [HOME + '/07 - Wiki/_entities/Chi Hoa - Khach Mau Quang Cao.md'],
+    'Chi Hoa - Khach Mau Quang Cao',
+  );
+  check('bare note name: found in a deep folder', !!found && found.rel.indexOf('_entities/') >= 0);
 
-  // ---- 3. Khong phan biet HOA thuong + dau tieng Viet ----
-  FILES = [HOME + '/07 - Wiki/Chị Hoa - Khách Mẫu.md'];
-  hit = await wkResolve('chi hoa - khach mau');
-  check('khong dau: van khop ten co dau', !!hit);
+  // Case and Vietnamese accents are both ignored.
+  found = await resolveIn([HOME + '/07 - Wiki/Chị Hoa - Khách Mẫu.md'], 'chi hoa - khach mau');
+  check('unaccented link still matches an accented name', !!found);
 
-  // ---- 4. Ten note co DAU CHAM (N.bk) khong bi tuong nham la duoi file ----
-  FILES = [HOME + '/07 - Wiki/business/Job Ads N.bk - TK1 Cong Ty Mau.md'];
-  hit = await wkResolve('business/Job Ads N.bk - TK1 Cong Ty Mau');
-  check('ten co dau cham: van tim thay', !!hit);
+  // A dot inside the note name (N.bk) must not be mistaken for a file extension.
+  found = await resolveIn(
+    [HOME + '/07 - Wiki/business/Job Ads N.bk - TK1 Cong Ty Mau.md'],
+    'business/Job Ads N.bk - TK1 Cong Ty Mau',
+  );
+  check('name containing a dot: still found', !!found);
 
-  // ---- 5. Uu tien .md khi trung ten voi file khac duoi ----
-  FILES = [HOME + '/notes/abc.txt', HOME + '/notes/abc.md'];
-  hit = await wkResolve('abc');
-  check('uu tien .md', !!hit && hit.ext === '.md');
+  // When two files share a name, the .md one wins.
+  found = await resolveIn([HOME + '/notes/abc.txt', HOME + '/notes/abc.md'], 'abc');
+  check('.md is preferred', !!found && found.ext === '.md');
 
-  // ---- 6. Target co duoi that (anh) -> mo dung file anh ----
-  FILES = [HOME + '/attachments/nuoc-mam.jpg'];
-  hit = await wkResolve('attachments/nuoc-mam.jpg');
-  check('duoi that: tim thay file anh', !!hit && hit.ext === '.jpg');
+  // A target with a real extension (an image) opens that very file.
+  found = await resolveIn([HOME + '/attachments/nuoc-mam.jpg'], 'attachments/nuoc-mam.jpg');
+  check('real extension: the image is found', !!found && found.ext === '.jpg');
 
-  // ---- 7. Khong co file -> null (va khong no) ----
-  FILES = [];
-  hit = await wkResolve('khong ton tai dau nhe');
-  check('khong thay: tra null', hit === null || hit === undefined || !hit);
+  // No such file gives nothing back, and does not throw.
+  found = await resolveIn([], 'khong ton tai dau nhe');
+  check('missing file: returns null', found === null || found === undefined || !found);
 
-  // ---- 8. [[note#heading]] -> bo phan heading khi tim ----
-  FILES = [HOME + '/07 - Wiki/ghi chu.md'];
-  hit = await wkResolve('ghi chu#Muc 2');
-  check('co #heading: van tim thay note', !!hit && hit.name === 'ghi chu.md');
+  // [[note#heading]] ignores the heading part while searching.
+  found = await resolveIn([HOME + '/07 - Wiki/ghi chu.md'], 'ghi chu#Muc 2');
+  check('with #heading: the note is still found', !!found && found.name === 'ghi chu.md');
 
-  if (fails.length) {
-    console.log('\nFAIL - ' + fails.length + ' test: ' + fails.join(', '));
+  if (failedLabels.length) {
+    console.log('\nFAIL - ' + failedLabels.length + ' test: ' + failedLabels.join(', '));
     process.exit(1);
   }
-  console.log('\nOK - test_wikilink: tat ca pass');
+  console.log('\nOK - test_wikilink: everything holds');
 })();

@@ -1,306 +1,770 @@
-"""Typed preparation and native role ownership in the existing resonance DB.
+"""SQLite tables and guards for trial preparation and native role operations.
 
-These rows are history/ownership, never native readiness or activation authority.
+The rows kept here record history and who owns a role run. They never decide on
+their own that a native role is ready or may be activated.
 """
+
+import importlib
+import re
 
 TERMINAL = ('completed', 'failed', 'interrupted', 'cancelled', 'not_run')
 STATUSES = ('pending', 'reserved', 'prepared', 'running', *TERMINAL)
-_STATUSES = ','.join("'" + value + "'" for value in STATUSES)
-_TERMINAL = ','.join("'" + value + "'" for value in TERMINAL)
-_RETRYABLE_PREVIOUS = (
-    "((p.status='not_run' AND p.failure_reason='capacity_unavailable' AND p.engine_at IS NULL "
-    "AND pc.engine_at IS NULL AND pc.status='refunded') OR "
-    "(p.status='interrupted' AND p.failure_reason='native_transient_error' AND p.engine_at IS NOT NULL "
-    "AND pc.engine_at=p.engine_at AND pc.status='interrupted' AND EXISTS "
-    '(SELECT 1 FROM improvement_operation_observations ob WHERE ob.operation_id=p.operation_id '
-    "AND ob.brain_id=p.brain_id AND ob.attempt=p.attempt AND ob.kind='engine_event' AND ob.late=0)))"
+
+
+def _quoted(words):
+    return ','.join(f"'{word}'" for word in words)
+
+
+_STATUS_LIST = _quoted(STATUSES)
+_TERMINAL_LIST = _quoted(TERMINAL)
+
+_EXPERIMENTS = 'improvement_experiments'
+_CONTEXTS = 'improvement_trial_contexts'
+_CANDIDATES = 'improvement_skill_candidates'
+_OPERATIONS = 'improvement_operations'
+_ATTEMPTS = 'improvement_operation_attempts'
+_RESULTS = 'improvement_operation_results'
+_CREATED = 'created_at REAL NOT NULL'
+_UPDATED = 'updated_at REAL NOT NULL'
+_ATTEMPT_KEY = 'operation_id,brain_id,attempt'
+
+
+def _all(*terms):
+    return ' AND '.join(terms)
+
+
+def _any(*terms):
+    return ' OR '.join(terms)
+
+
+def _probe(source, *terms):
+    """A correlated subquery body: (SELECT 1 FROM source WHERE a AND b ...)."""
+    return f'(SELECT 1 FROM {source} WHERE {_all(*terms)})'
+
+
+def _json_is(document, path, value):
+    return f"json_extract({document},'$.{path}')={value}"
+
+
+def _changed(*columns):
+    return _any(*(f'NEW.{column} IS NOT OLD.{column}' for column in columns))
+
+
+def _required(*columns, kind='TEXT'):
+    return [f'{column} {kind} NOT NULL' for column in columns]
+
+
+def _checked(column, rule, kind='INTEGER'):
+    return f'{column} {kind} NOT NULL CHECK({rule})'
+
+
+def _unique(*columns):
+    return f'UNIQUE({",".join(columns)})'
+
+
+def _key(*columns):
+    return f'PRIMARY KEY({",".join(columns)})'
+
+
+def _foreign(own, table, theirs):
+    return f'FOREIGN KEY({own}) REFERENCES {table}({theirs})'
+
+
+def _ref(column, table):
+    """Foreign key scoped to the same brain, pointing at table(id,brain_id)."""
+    return _foreign(f'{column},brain_id', table, 'id,brain_id')
+
+
+def _table(name, *parts):
+    return f'CREATE TABLE {name}({",".join(parts)})'
+
+
+def _guard(name, event, table, error, condition=None):
+    when = f' WHEN {condition}' if condition else ''
+    return f"CREATE TRIGGER {name} BEFORE {event} ON {table}{when} BEGIN SELECT RAISE(ABORT,'{error}'); END"
+
+
+# A first attempt may be retried only after a refunded capacity miss, or after a
+# transient native error that left at least one on-time engine event behind.
+_SECOND_TRY_ALLOWED = (
+    '('
+    + _any(
+        '('
+        + _all(
+            "p.status='not_run'",
+            "p.failure_reason='capacity_unavailable'",
+            'p.engine_at IS NULL',
+            'pc.engine_at IS NULL',
+            "pc.status='refunded'",
+        )
+        + ')',
+        '('
+        + _all(
+            "p.status='interrupted'",
+            "p.failure_reason='native_transient_error'",
+            'p.engine_at IS NOT NULL',
+            'pc.engine_at=p.engine_at',
+            "pc.status='interrupted'",
+            'EXISTS '
+            + _probe(
+                'improvement_operation_observations ob',
+                'ob.operation_id=p.operation_id',
+                'ob.brain_id=p.brain_id',
+                'ob.attempt=p.attempt',
+                "ob.kind='engine_event'",
+                'ob.late=0',
+            ),
+        )
+        + ')',
+    )
+    + ')'
+)
+
+_PREPARATIONS_TABLE = _table(
+    'improvement_preparations',
+    'id TEXT PRIMARY KEY',
+    *_required(
+        'brain_id',
+        'experiment_id',
+        'context_id',
+        'definition_hash',
+        'schedule_hash',
+        'schedule_blob_hash',
+    ),
+    _checked('cell_count', 'cell_count BETWEEN 1 AND 2000'),
+    _CREATED,
+    _unique('id', 'brain_id'),
+    _unique('experiment_id', 'brain_id'),
+    _ref('experiment_id', _EXPERIMENTS),
+    _ref('context_id', _CONTEXTS),
+)
+
+_TRIAL_LINKS_TABLE = _table(
+    'improvement_preparation_trial_links',
+    *_required('preparation_id', 'brain_id', 'experiment_id'),
+    _checked('cell_position', 'cell_position BETWEEN 0 AND 1999'),
+    *_required('trial_id', 'request_hash', 'case_id'),
+    _checked('repeat', 'repeat IN (1,2)'),
+    _CREATED,
+    _key('preparation_id', 'brain_id', 'cell_position'),
+    _unique('trial_id', 'brain_id'),
+    _ref('preparation_id', 'improvement_preparations'),
+    _ref('experiment_id', _EXPERIMENTS),
+    _ref('trial_id', 'improvement_trials'),
+)
+
+_PROPOSER_SHAPE = _all(
+    "kind IN ('propose','repair')",
+    "role='improver'",
+    "purpose='improve_propose'",
+    'candidate_id IS NULL',
+)
+_REVIEWER_SHAPE = _all(
+    "kind='semantic'",
+    "role='semantic_reviewer'",
+    "purpose='improve_evaluate'",
+    'candidate_id IS NOT NULL',
+)
+
+_OPERATIONS_TABLE = _table(
+    _OPERATIONS,
+    'id TEXT PRIMARY KEY',
+    *_required('brain_id', 'experiment_id', 'context_id'),
+    _checked('kind', "kind IN ('propose','repair','semantic')", kind='TEXT'),
+    *_required('role', 'purpose'),
+    'candidate_id TEXT',
+    'parent_id TEXT',
+    *_required('request_hash', 'request_json', 'input_hash', 'input_blob_hash'),
+    _checked('status', f'status IN ({_STATUS_LIST})', kind='TEXT'),
+    _checked('generation', 'generation>0'),
+    _checked('attempt', 'attempt BETWEEN 0 AND 2'),
+    _CREATED,
+    _UPDATED,
+    _unique('id', 'brain_id'),
+    'CHECK(input_hash=input_blob_hash)',
+    f'CHECK(({_PROPOSER_SHAPE}) OR ({_REVIEWER_SHAPE}))',
+    "CHECK((kind='repair' AND parent_id IS NOT NULL) OR (kind!='repair' AND parent_id IS NULL))",
+    _ref('experiment_id', _EXPERIMENTS),
+    _ref('context_id', _CONTEXTS),
+    _ref('candidate_id', _CANDIDATES),
+    _ref('parent_id', _OPERATIONS),
+)
+
+# One proposer and one repair per experiment, one semantic review per candidate.
+_SINGLETON_INDEXES = tuple(
+    f'CREATE UNIQUE INDEX improvement_one_{label} ON {_OPERATIONS}({scope},brain_id) '
+    f"WHERE kind='{kind}'"
+    for label, scope, kind in (
+        ('proposer', 'experiment_id', 'propose'),
+        ('repair', 'experiment_id', 'repair'),
+        ('semantic', 'candidate_id', 'semantic'),
+    )
+)
+
+_ATTEMPTS_TABLE = _table(
+    _ATTEMPTS,
+    *_required('operation_id', 'brain_id'),
+    _checked('attempt', 'attempt IN (1,2)'),
+    _checked('status', f'status IN ({_STATUS_LIST})', kind='TEXT'),
+    'call_id INTEGER NOT NULL UNIQUE',
+    'lease_token TEXT',
+    'lease_until REAL',
+    'writer_hash TEXT',
+    'engine_at REAL',
+    'materialization_hash TEXT',
+    'workspace_json TEXT',
+    'result_json TEXT',
+    'failure_reason TEXT',
+    _CREATED,
+    _UPDATED,
+    _key('operation_id', 'brain_id', 'attempt'),
+    _foreign('operation_id,brain_id', _OPERATIONS, 'id,brain_id'),
+    _foreign('call_id', 'agent_calls', 'id'),
+)
+
+_OBSERVATIONS_TABLE = _table(
+    'improvement_operation_observations',
+    *_required('operation_id', 'brain_id'),
+    'attempt INTEGER NOT NULL',
+    _checked('sequence', 'sequence>0'),
+    *_required('kind', 'payload_hash', 'blob_hashes_json'),
+    _checked('late', 'late IN (0,1)'),
+    _CREATED,
+    _key('operation_id', 'brain_id', 'attempt', 'sequence'),
+    _foreign(_ATTEMPT_KEY, _ATTEMPTS, _ATTEMPT_KEY),
+)
+
+_RESULTS_TABLE = _table(
+    _RESULTS,
+    'id TEXT PRIMARY KEY',
+    *_required('operation_id', 'brain_id'),
+    'attempt INTEGER NOT NULL',
+    *_required('result_hash', 'blob_hash'),
+    _CREATED,
+    _unique('id', 'brain_id'),
+    _unique('operation_id', 'attempt', 'result_hash'),
+    _foreign(_ATTEMPT_KEY, _ATTEMPTS, _ATTEMPT_KEY),
+)
+
+_PUBLICATIONS_TABLE = _table(
+    'improvement_proposal_publications',
+    *_required('experiment_id', 'brain_id', 'operation_id', 'result_id', 'batch_hash'),
+    _CREATED,
+    _key('experiment_id', 'brain_id'),
+    _ref('experiment_id', _EXPERIMENTS),
+    _ref('operation_id', _OPERATIONS),
+    _ref('result_id', _RESULTS),
+)
+
+_GENERATED_TABLE = _table(
+    'improvement_generated_candidates',
+    *_required('experiment_id', 'brain_id'),
+    _checked('ordinal', 'ordinal IN (1,2)'),
+    *_required('candidate_id', 'operation_id', 'result_id'),
+    _CREATED,
+    _key('experiment_id', 'brain_id', 'ordinal'),
+    _unique('candidate_id', 'brain_id'),
+    _foreign(
+        'experiment_id,brain_id', 'improvement_proposal_publications', 'experiment_id,brain_id'
+    ),
+    _ref('candidate_id', _CANDIDATES),
+    _ref('operation_id', _OPERATIONS),
+    _ref('result_id', _RESULTS),
+)
+
+_RECEIPTS_TABLE = _table(
+    'improvement_semantic_receipts',
+    'id TEXT PRIMARY KEY',
+    *_required(
+        'brain_id',
+        'experiment_id',
+        'candidate_id',
+        'operation_id',
+        'result_id',
+        'binding_hash',
+        'binding_blob_hash',
+        'assessment_hash',
+        'blob_hash',
+    ),
+    _CREATED,
+    _unique('id', 'brain_id'),
+    _unique('operation_id', 'result_id', 'candidate_id'),
+    _ref('experiment_id', _EXPERIMENTS),
+    _ref('candidate_id', _CANDIDATES),
+    _ref('operation_id', _OPERATIONS),
+    _ref('result_id', _RESULTS),
+)
+
+_PREPARATION_GUARD = _guard(
+    'improvement_preparation_scope',
+    'INSERT',
+    'improvement_preparations',
+    'preparation_scope_mismatch',
+    'NOT EXISTS '
+    + _probe(
+        f'{_EXPERIMENTS} e',
+        'e.id=NEW.experiment_id',
+        'e.brain_id=NEW.brain_id',
+        'e.context_id=NEW.context_id',
+        'e.definition_hash=NEW.definition_hash',
+        "e.phase='proposed'",
+    ),
+)
+
+# Every linked baseline trial must carry a request that names this exact
+# preparation cell; each pair is (json path inside the request, expected value).
+_TRIAL_REQUEST_PINS = (
+    ('version', '3'),
+    ('variant', "'baseline'"),
+    ('case_id', 'NEW.case_id'),
+    ('repeat', 'NEW.repeat'),
+    ('pins.experiment_id', 'NEW.experiment_id'),
+    ('preparation.preparation_id', 'p.id'),
+    ('preparation.context_id', 'p.context_id'),
+    ('preparation.definition_hash', 'p.definition_hash'),
+    ('preparation.schedule_hash', 'p.schedule_hash'),
+    ('preparation.cell_position', 'NEW.cell_position'),
+)
+
+_TRIAL_LINK_GUARD = _guard(
+    'improvement_preparation_trial_scope',
+    'INSERT',
+    'improvement_preparation_trial_links',
+    'preparation_trial_scope_mismatch',
+    'NOT EXISTS '
+    + _probe(
+        'improvement_preparations p JOIN improvement_trials t ON '
+        + _all('t.id=NEW.trial_id', 't.brain_id=p.brain_id')
+        + f' JOIN {_EXPERIMENTS} e ON '
+        + _all('e.id=p.experiment_id', 'e.brain_id=p.brain_id'),
+        'p.id=NEW.preparation_id',
+        'p.brain_id=NEW.brain_id',
+        'p.experiment_id=NEW.experiment_id',
+        "e.phase='preparing'",
+        'NEW.cell_position<p.cell_count',
+        't.request_hash=NEW.request_hash',
+        *(_json_is('t.request_json', path, value) for path, value in _TRIAL_REQUEST_PINS),
+    ),
+)
+
+_ARM_FENCE_GUARD = _guard(
+    'improvement_preparation_arm_fence',
+    'INSERT',
+    'improvement_experiment_arms',
+    'preparation_incomplete',
+    'EXISTS '
+    + _probe(
+        f'{_EXPERIMENTS} e JOIN improvement_preparations p ON '
+        + _all('p.experiment_id=e.id', 'p.brain_id=e.brain_id'),
+        'e.id=NEW.experiment_id',
+        'e.brain_id=NEW.brain_id',
+        "e.phase='preparing'",
+    ),
+)
+
+_PHASE_FITS_KIND = (
+    "((NEW.kind IN ('propose','repair') AND e.phase='proposing') OR "
+    "(NEW.kind='semantic' AND e.phase IN ('proposing','probing','comparing')))"
+)
+
+_OPERATION_GUARD = _guard(
+    'improvement_operation_scope',
+    'INSERT',
+    _OPERATIONS,
+    'operation_scope_mismatch',
+    _any(
+        "NEW.status!='pending'",
+        'NEW.generation!=1',
+        'NEW.attempt!=0',
+        'NOT EXISTS '
+        + _probe(
+            f'{_EXPERIMENTS} e',
+            'e.id=NEW.experiment_id',
+            'e.brain_id=NEW.brain_id',
+            'e.context_id=NEW.context_id',
+            "e.definition_hash=json_extract(NEW.request_json,'$.definition_hash')",
+            _PHASE_FITS_KIND,
+        ),
+        "(NEW.kind='repair' AND NOT EXISTS"
+        + _probe(
+            f'{_OPERATIONS} p',
+            'p.id=NEW.parent_id',
+            'p.brain_id=NEW.brain_id',
+            'p.experiment_id=NEW.experiment_id',
+            "p.kind='propose'",
+        )
+        + ')',
+        "(NEW.kind='semantic' AND NOT EXISTS"
+        + _probe(
+            f'{_CANDIDATES} c',
+            'c.id=NEW.candidate_id',
+            'c.brain_id=NEW.brain_id',
+            'c.experiment_id=NEW.experiment_id',
+            'c.context_id=NEW.context_id',
+        )
+        + ')',
+    ),
+)
+
+# A finished operation stays finished, except that a not_run or interrupted one may
+# start its second attempt or be cancelled by a recorded owner cancel event.
+_OWNER_CANCEL_EVENT = 'EXISTS ' + _probe(
+    'improvement_events ev',
+    'ev.brain_id=OLD.brain_id',
+    "ev.operation='operation_owner_cancel'",
+    _json_is('ev.result_json', 'operation_id', 'OLD.id'),
+    _json_is('ev.result_json', 'status', "'cancelled'"),
+    _json_is('ev.result_json', 'generation', 'NEW.generation'),
+)
+_TERMINAL_ESCAPE = (
+    f'(OLD.status IN ({_TERMINAL_LIST}) AND NOT ('
+    + _all(
+        "OLD.status IN ('not_run','interrupted')",
+        '(('
+        + _all('OLD.attempt=1', "NEW.status='reserved'", 'NEW.attempt=2')
+        + ') OR ('
+        + _all("NEW.status='cancelled'", 'NEW.attempt=OLD.attempt', _OWNER_CANCEL_EVENT)
+        + '))',
+    )
+    + '))'
+)
+
+_SAME_ATTEMPT = 'NEW.attempt=OLD.attempt'
+_FIRST_RESERVE = (
+    '('
+    + _all(
+        "OLD.status='pending'",
+        "NEW.status='reserved'",
+        'NEW.attempt=1',
+        'EXISTS '
+        + _probe(
+            f'{_ATTEMPTS} a',
+            'a.operation_id=OLD.id',
+            'a.brain_id=OLD.brain_id',
+            'a.attempt=1',
+        ),
+    )
+    + ')'
+)
+_SECOND_RESERVE = (
+    '('
+    + _all(
+        "OLD.status IN ('not_run','interrupted')",
+        'OLD.attempt=1',
+        "NEW.status='reserved'",
+        'NEW.attempt=2',
+        'EXISTS '
+        + _probe(
+            f'{_ATTEMPTS} a JOIN {_ATTEMPTS} p ON '
+            + _all('p.operation_id=a.operation_id', 'p.brain_id=a.brain_id', 'p.attempt=1')
+            + ' JOIN agent_calls pc ON pc.id=p.call_id JOIN agent_calls nc ON nc.id=a.call_id',
+            'a.operation_id=OLD.id',
+            'a.brain_id=OLD.brain_id',
+            'a.attempt=2',
+            "a.status='reserved'",
+            'p.status=OLD.status',
+            "nc.status='reserved'",
+            'nc.engine_at IS NULL',
+            _SECOND_TRY_ALLOWED,
+        ),
+    )
+    + ')'
+)
+_COMPLETION = (
+    '('
+    + _all(
+        "NEW.status='completed'",
+        "OLD.status='running'",
+        _SAME_ATTEMPT,
+        'EXISTS '
+        + _probe(
+            f'{_ATTEMPTS} a JOIN agent_calls c ON c.id=a.call_id',
+            'a.operation_id=OLD.id',
+            'a.brain_id=OLD.brain_id',
+            'a.attempt=OLD.attempt',
+            "a.status='completed'",
+            'a.engine_at IS NOT NULL',
+            'c.engine_at=a.engine_at',
+            "c.status='ok'",
+        ),
+    )
+    + ')'
+)
+_ALLOWED_MOVES = (
+    'NOT ('
+    + _any(
+        f'(NEW.status=OLD.status AND {_SAME_ATTEMPT})',
+        _FIRST_RESERVE,
+        _SECOND_RESERVE,
+        f"(OLD.status='reserved' AND NEW.status='prepared' AND {_SAME_ATTEMPT})",
+        f"(OLD.status='prepared' AND NEW.status='running' AND {_SAME_ATTEMPT})",
+        f"(NEW.status IN ('cancelled','not_run','interrupted','failed') AND {_SAME_ATTEMPT})",
+        _COMPLETION,
+    )
+    + ')'
+)
+
+_OPERATION_UPDATE_GUARD = _guard(
+    'improvement_operation_update',
+    'UPDATE',
+    _OPERATIONS,
+    'immutable_operation_identity_or_state',
+    _any(
+        _changed(
+            'id',
+            'brain_id',
+            'experiment_id',
+            'context_id',
+            'kind',
+            'role',
+            'purpose',
+            'candidate_id',
+            'parent_id',
+            'request_hash',
+            'request_json',
+            'input_hash',
+            'input_blob_hash',
+            'created_at',
+        ),
+        'NEW.generation!=OLD.generation+1',
+        _TERMINAL_ESCAPE,
+        _ALLOWED_MOVES,
+    ),
+)
+
+_ATTEMPT_GUARD = _guard(
+    'improvement_operation_attempt_scope',
+    'INSERT',
+    _ATTEMPTS,
+    'operation_call_scope_mismatch',
+    _any(
+        "NEW.status!='reserved'",
+        'NEW.engine_at IS NOT NULL',
+        'NOT EXISTS '
+        + _probe(
+            f'{_OPERATIONS} o JOIN agent_calls c ON c.id=NEW.call_id',
+            'o.id=NEW.operation_id',
+            'o.brain_id=NEW.brain_id',
+            'NEW.attempt=o.attempt+1',
+            '(('
+            + _all("o.status='pending'", 'o.attempt=0', 'NEW.attempt=1')
+            + ') OR ('
+            + _all(
+                "o.status IN ('not_run','interrupted')",
+                'o.attempt=1',
+                'NEW.attempt=2',
+                'EXISTS '
+                + _probe(
+                    f'{_ATTEMPTS} p JOIN agent_calls pc ON pc.id=p.call_id',
+                    'p.operation_id=o.id',
+                    'p.brain_id=o.brain_id',
+                    'p.attempt=1',
+                    'p.status=o.status',
+                    _SECOND_TRY_ALLOWED,
+                ),
+            )
+            + '))',
+            'c.brain_id=o.brain_id',
+            'c.purpose=o.purpose',
+            "c.context_ref='improvement:'||o.experiment_id",
+            "c.mirror_ref='improvement_operation:'||o.id",
+            "c.reason_ref='improvement_operation:'||o.id||':attempt:'||NEW.attempt",
+            'c.attempt=NEW.attempt',
+            "c.status='reserved'",
+            'c.engine_at IS NULL',
+        ),
+    ),
+)
+
+_ATTEMPT_UPDATE_GUARD = _guard(
+    'improvement_operation_attempt_update',
+    'UPDATE',
+    _ATTEMPTS,
+    'immutable_operation_attempt_identity',
+    _any(
+        _changed('operation_id', 'brain_id', 'attempt', 'call_id', 'created_at'),
+        f'OLD.status IN ({_TERMINAL_LIST})',
+        '(OLD.engine_at IS NOT NULL AND NEW.engine_at IS NOT OLD.engine_at)',
+        '(NEW.engine_at IS NOT NULL AND NOT EXISTS '
+        + _probe(
+            'agent_calls c',
+            'c.id=OLD.call_id',
+            'c.engine_at=NEW.engine_at',
+            "c.status IN ('running','ok','error','interrupted')",
+        )
+        + ')',
+    ),
+)
+
+_RESULT_JOIN = f'{_OPERATIONS} o JOIN {_RESULTS} r ON r.operation_id=o.id AND r.brain_id=o.brain_id'
+_OWN_OPERATION = (
+    'o.id=NEW.operation_id',
+    'o.brain_id=NEW.brain_id',
+    'o.experiment_id=NEW.experiment_id',
+)
+
+_PUBLICATION_GUARD = _guard(
+    'improvement_proposal_publication_scope',
+    'INSERT',
+    'improvement_proposal_publications',
+    'proposal_publication_scope_mismatch',
+    'NOT EXISTS '
+    + _probe(
+        _RESULT_JOIN,
+        *_OWN_OPERATION,
+        "o.kind IN ('propose','repair')",
+        "o.status='completed'",
+        'r.id=NEW.result_id',
+        'r.attempt=o.attempt',
+    ),
+)
+
+_GENERATED_GUARD = _guard(
+    'improvement_generated_candidate_scope',
+    'INSERT',
+    'improvement_generated_candidates',
+    'generated_candidate_scope_mismatch',
+    'NOT EXISTS '
+    + _probe(
+        f'improvement_proposal_publications p JOIN {_CANDIDATES} c ON '
+        + _all('c.experiment_id=p.experiment_id', 'c.brain_id=p.brain_id'),
+        'p.experiment_id=NEW.experiment_id',
+        'p.brain_id=NEW.brain_id',
+        'p.operation_id=NEW.operation_id',
+        'p.result_id=NEW.result_id',
+        'c.id=NEW.candidate_id',
+        'c.ordinal=NEW.ordinal',
+    ),
+)
+
+_RECEIPT_GUARD = _guard(
+    'improvement_semantic_receipt_scope',
+    'INSERT',
+    'improvement_semantic_receipts',
+    'semantic_receipt_scope_mismatch',
+    'NOT EXISTS '
+    + _probe(
+        _RESULT_JOIN,
+        *_OWN_OPERATION,
+        "o.kind='semantic'",
+        "o.status='completed'",
+        'o.candidate_id=NEW.candidate_id',
+        'r.id=NEW.result_id',
+        'r.attempt=o.attempt',
+    ),
 )
 
 SCHEMA = (
-    'CREATE TABLE improvement_preparations('
-    'id TEXT PRIMARY KEY,brain_id TEXT NOT NULL,experiment_id TEXT NOT NULL,context_id TEXT NOT NULL,'
-    'definition_hash TEXT NOT NULL,schedule_hash TEXT NOT NULL,schedule_blob_hash TEXT NOT NULL,'
-    'cell_count INTEGER NOT NULL CHECK(cell_count BETWEEN 1 AND 2000),created_at REAL NOT NULL,'
-    'UNIQUE(id,brain_id),UNIQUE(experiment_id,brain_id),'
-    'FOREIGN KEY(experiment_id,brain_id) REFERENCES improvement_experiments(id,brain_id),'
-    'FOREIGN KEY(context_id,brain_id) REFERENCES improvement_trial_contexts(id,brain_id))',
-    'CREATE TABLE improvement_preparation_trial_links('
-    'preparation_id TEXT NOT NULL,brain_id TEXT NOT NULL,experiment_id TEXT NOT NULL,'
-    'cell_position INTEGER NOT NULL CHECK(cell_position BETWEEN 0 AND 1999),trial_id TEXT NOT NULL,'
-    'request_hash TEXT NOT NULL,case_id TEXT NOT NULL,repeat INTEGER NOT NULL CHECK(repeat IN (1,2)),created_at REAL NOT NULL,'
-    'PRIMARY KEY(preparation_id,brain_id,cell_position),UNIQUE(trial_id,brain_id),'
-    'FOREIGN KEY(preparation_id,brain_id) REFERENCES improvement_preparations(id,brain_id),'
-    'FOREIGN KEY(experiment_id,brain_id) REFERENCES improvement_experiments(id,brain_id),'
-    'FOREIGN KEY(trial_id,brain_id) REFERENCES improvement_trials(id,brain_id))',
-    'CREATE TABLE improvement_operations('
-    'id TEXT PRIMARY KEY,brain_id TEXT NOT NULL,experiment_id TEXT NOT NULL,context_id TEXT NOT NULL,'
-    "kind TEXT NOT NULL CHECK(kind IN ('propose','repair','semantic')),role TEXT NOT NULL,purpose TEXT NOT NULL,"
-    'candidate_id TEXT,parent_id TEXT,request_hash TEXT NOT NULL,request_json TEXT NOT NULL,'
-    'input_hash TEXT NOT NULL,input_blob_hash TEXT NOT NULL,'
-    f'status TEXT NOT NULL CHECK(status IN ({_STATUSES})),generation INTEGER NOT NULL CHECK(generation>0),'
-    'attempt INTEGER NOT NULL CHECK(attempt BETWEEN 0 AND 2),created_at REAL NOT NULL,updated_at REAL NOT NULL,'
-    'UNIQUE(id,brain_id),CHECK(input_hash=input_blob_hash),'
-    "CHECK((kind IN ('propose','repair') AND role='improver' AND purpose='improve_propose' AND candidate_id IS NULL) "
-    "OR (kind='semantic' AND role='semantic_reviewer' AND purpose='improve_evaluate' AND candidate_id IS NOT NULL)),"
-    "CHECK((kind='repair' AND parent_id IS NOT NULL) OR (kind!='repair' AND parent_id IS NULL)),"
-    'FOREIGN KEY(experiment_id,brain_id) REFERENCES improvement_experiments(id,brain_id),'
-    'FOREIGN KEY(context_id,brain_id) REFERENCES improvement_trial_contexts(id,brain_id),'
-    'FOREIGN KEY(candidate_id,brain_id) REFERENCES improvement_skill_candidates(id,brain_id),'
-    'FOREIGN KEY(parent_id,brain_id) REFERENCES improvement_operations(id,brain_id))',
-    "CREATE UNIQUE INDEX improvement_one_proposer ON improvement_operations(experiment_id,brain_id) WHERE kind='propose'",
-    "CREATE UNIQUE INDEX improvement_one_repair ON improvement_operations(experiment_id,brain_id) WHERE kind='repair'",
-    "CREATE UNIQUE INDEX improvement_one_semantic ON improvement_operations(candidate_id,brain_id) WHERE kind='semantic'",
-    'CREATE INDEX improvement_operations_experiment ON improvement_operations(brain_id,experiment_id,id)',
-    'CREATE TABLE improvement_operation_attempts('
-    'operation_id TEXT NOT NULL,brain_id TEXT NOT NULL,attempt INTEGER NOT NULL CHECK(attempt IN (1,2)),'
-    f'status TEXT NOT NULL CHECK(status IN ({_STATUSES})),call_id INTEGER NOT NULL UNIQUE,'
-    'lease_token TEXT,lease_until REAL,writer_hash TEXT,engine_at REAL,materialization_hash TEXT,workspace_json TEXT,'
-    'result_json TEXT,failure_reason TEXT,created_at REAL NOT NULL,updated_at REAL NOT NULL,'
-    'PRIMARY KEY(operation_id,brain_id,attempt),'
-    'FOREIGN KEY(operation_id,brain_id) REFERENCES improvement_operations(id,brain_id),'
-    'FOREIGN KEY(call_id) REFERENCES agent_calls(id))',
-    'CREATE TABLE improvement_operation_observations('
-    'operation_id TEXT NOT NULL,brain_id TEXT NOT NULL,attempt INTEGER NOT NULL,sequence INTEGER NOT NULL CHECK(sequence>0),'
-    'kind TEXT NOT NULL,payload_hash TEXT NOT NULL,blob_hashes_json TEXT NOT NULL,'
-    'late INTEGER NOT NULL CHECK(late IN (0,1)),created_at REAL NOT NULL,'
-    'PRIMARY KEY(operation_id,brain_id,attempt,sequence),'
-    'FOREIGN KEY(operation_id,brain_id,attempt) REFERENCES improvement_operation_attempts(operation_id,brain_id,attempt))',
-    'CREATE TABLE improvement_operation_results('
-    'id TEXT PRIMARY KEY,operation_id TEXT NOT NULL,brain_id TEXT NOT NULL,attempt INTEGER NOT NULL,'
-    'result_hash TEXT NOT NULL,blob_hash TEXT NOT NULL,created_at REAL NOT NULL,'
-    'UNIQUE(id,brain_id),UNIQUE(operation_id,attempt,result_hash),'
-    'FOREIGN KEY(operation_id,brain_id,attempt) REFERENCES improvement_operation_attempts(operation_id,brain_id,attempt))',
-    'CREATE TABLE improvement_proposal_publications('
-    'experiment_id TEXT NOT NULL,brain_id TEXT NOT NULL,operation_id TEXT NOT NULL,result_id TEXT NOT NULL,'
-    'batch_hash TEXT NOT NULL,created_at REAL NOT NULL,PRIMARY KEY(experiment_id,brain_id),'
-    'FOREIGN KEY(experiment_id,brain_id) REFERENCES improvement_experiments(id,brain_id),'
-    'FOREIGN KEY(operation_id,brain_id) REFERENCES improvement_operations(id,brain_id),'
-    'FOREIGN KEY(result_id,brain_id) REFERENCES improvement_operation_results(id,brain_id))',
-    'CREATE TABLE improvement_generated_candidates('
-    'experiment_id TEXT NOT NULL,brain_id TEXT NOT NULL,ordinal INTEGER NOT NULL CHECK(ordinal IN (1,2)),'
-    'candidate_id TEXT NOT NULL,operation_id TEXT NOT NULL,result_id TEXT NOT NULL,created_at REAL NOT NULL,'
-    'PRIMARY KEY(experiment_id,brain_id,ordinal),UNIQUE(candidate_id,brain_id),'
-    'FOREIGN KEY(experiment_id,brain_id) REFERENCES improvement_proposal_publications(experiment_id,brain_id),'
-    'FOREIGN KEY(candidate_id,brain_id) REFERENCES improvement_skill_candidates(id,brain_id),'
-    'FOREIGN KEY(operation_id,brain_id) REFERENCES improvement_operations(id,brain_id),'
-    'FOREIGN KEY(result_id,brain_id) REFERENCES improvement_operation_results(id,brain_id))',
-    'CREATE TABLE improvement_semantic_receipts('
-    'id TEXT PRIMARY KEY,brain_id TEXT NOT NULL,experiment_id TEXT NOT NULL,candidate_id TEXT NOT NULL,'
-    'operation_id TEXT NOT NULL,result_id TEXT NOT NULL,binding_hash TEXT NOT NULL,binding_blob_hash TEXT NOT NULL,'
-    'assessment_hash TEXT NOT NULL,blob_hash TEXT NOT NULL,created_at REAL NOT NULL,'
-    'UNIQUE(id,brain_id),UNIQUE(operation_id,result_id,candidate_id),'
-    'FOREIGN KEY(experiment_id,brain_id) REFERENCES improvement_experiments(id,brain_id),'
-    'FOREIGN KEY(candidate_id,brain_id) REFERENCES improvement_skill_candidates(id,brain_id),'
-    'FOREIGN KEY(operation_id,brain_id) REFERENCES improvement_operations(id,brain_id),'
-    'FOREIGN KEY(result_id,brain_id) REFERENCES improvement_operation_results(id,brain_id))',
-    'CREATE TRIGGER improvement_preparation_scope BEFORE INSERT ON improvement_preparations WHEN NOT EXISTS '
-    '(SELECT 1 FROM improvement_experiments e WHERE e.id=NEW.experiment_id AND e.brain_id=NEW.brain_id '
-    "AND e.context_id=NEW.context_id AND e.definition_hash=NEW.definition_hash AND e.phase='proposed') "
-    "BEGIN SELECT RAISE(ABORT,'preparation_scope_mismatch'); END",
-    'CREATE TRIGGER improvement_preparation_trial_scope BEFORE INSERT ON improvement_preparation_trial_links WHEN NOT EXISTS '
-    '(SELECT 1 FROM improvement_preparations p JOIN improvement_trials t ON t.id=NEW.trial_id AND t.brain_id=p.brain_id '
-    'JOIN improvement_experiments e ON e.id=p.experiment_id AND e.brain_id=p.brain_id '
-    'WHERE p.id=NEW.preparation_id AND p.brain_id=NEW.brain_id AND p.experiment_id=NEW.experiment_id '
-    "AND e.phase='preparing' AND NEW.cell_position<p.cell_count AND t.request_hash=NEW.request_hash "
-    "AND json_extract(t.request_json,'$.version')=3 AND json_extract(t.request_json,'$.variant')='baseline' "
-    "AND json_extract(t.request_json,'$.case_id')=NEW.case_id AND json_extract(t.request_json,'$.repeat')=NEW.repeat "
-    "AND json_extract(t.request_json,'$.pins.experiment_id')=NEW.experiment_id "
-    "AND json_extract(t.request_json,'$.preparation.preparation_id')=p.id "
-    "AND json_extract(t.request_json,'$.preparation.context_id')=p.context_id "
-    "AND json_extract(t.request_json,'$.preparation.definition_hash')=p.definition_hash "
-    "AND json_extract(t.request_json,'$.preparation.schedule_hash')=p.schedule_hash "
-    "AND json_extract(t.request_json,'$.preparation.cell_position')=NEW.cell_position) "
-    "BEGIN SELECT RAISE(ABORT,'preparation_trial_scope_mismatch'); END",
-    'CREATE TRIGGER improvement_preparation_arm_fence BEFORE INSERT ON improvement_experiment_arms WHEN EXISTS '
-    '(SELECT 1 FROM improvement_experiments e JOIN improvement_preparations p ON p.experiment_id=e.id AND p.brain_id=e.brain_id '
-    "WHERE e.id=NEW.experiment_id AND e.brain_id=NEW.brain_id AND e.phase='preparing') "
-    "BEGIN SELECT RAISE(ABORT,'preparation_incomplete'); END",
-    'CREATE TRIGGER improvement_operation_scope BEFORE INSERT ON improvement_operations WHEN '
-    "NEW.status!='pending' OR NEW.generation!=1 OR NEW.attempt!=0 OR NOT EXISTS "
-    '(SELECT 1 FROM improvement_experiments e WHERE e.id=NEW.experiment_id AND e.brain_id=NEW.brain_id '
-    "AND e.context_id=NEW.context_id AND e.definition_hash=json_extract(NEW.request_json,'$.definition_hash') "
-    "AND ((NEW.kind IN ('propose','repair') AND e.phase='proposing') "
-    "OR (NEW.kind='semantic' AND e.phase IN ('proposing','probing','comparing')))) "
-    "OR (NEW.kind='repair' AND NOT EXISTS(SELECT 1 FROM improvement_operations p WHERE p.id=NEW.parent_id "
-    "AND p.brain_id=NEW.brain_id AND p.experiment_id=NEW.experiment_id AND p.kind='propose')) "
-    "OR (NEW.kind='semantic' AND NOT EXISTS(SELECT 1 FROM improvement_skill_candidates c WHERE c.id=NEW.candidate_id "
-    'AND c.brain_id=NEW.brain_id AND c.experiment_id=NEW.experiment_id AND c.context_id=NEW.context_id)) '
-    "BEGIN SELECT RAISE(ABORT,'operation_scope_mismatch'); END",
-    'CREATE TRIGGER improvement_operation_update BEFORE UPDATE ON improvement_operations WHEN '
-    'NEW.id IS NOT OLD.id OR NEW.brain_id IS NOT OLD.brain_id OR NEW.experiment_id IS NOT OLD.experiment_id '
-    'OR NEW.context_id IS NOT OLD.context_id OR NEW.kind IS NOT OLD.kind OR NEW.role IS NOT OLD.role '
-    'OR NEW.purpose IS NOT OLD.purpose OR NEW.candidate_id IS NOT OLD.candidate_id OR NEW.parent_id IS NOT OLD.parent_id '
-    'OR NEW.request_hash IS NOT OLD.request_hash OR NEW.request_json IS NOT OLD.request_json '
-    'OR NEW.input_hash IS NOT OLD.input_hash OR NEW.input_blob_hash IS NOT OLD.input_blob_hash '
-    'OR NEW.created_at IS NOT OLD.created_at OR NEW.generation!=OLD.generation+1 '
-    f"OR (OLD.status IN ({_TERMINAL}) AND NOT (OLD.status IN ('not_run','interrupted') AND "
-    "((OLD.attempt=1 AND NEW.status='reserved' AND NEW.attempt=2) OR (NEW.status='cancelled' AND NEW.attempt=OLD.attempt AND EXISTS "
-    "(SELECT 1 FROM improvement_events ev WHERE ev.brain_id=OLD.brain_id AND ev.operation='operation_owner_cancel' "
-    "AND json_extract(ev.result_json,'$.operation_id')=OLD.id AND json_extract(ev.result_json,'$.status')='cancelled' "
-    "AND json_extract(ev.result_json,'$.generation')=NEW.generation))))) "
-    'OR NOT ((NEW.status=OLD.status AND NEW.attempt=OLD.attempt) '
-    "OR (OLD.status='pending' AND NEW.status='reserved' AND NEW.attempt=1 AND EXISTS "
-    '(SELECT 1 FROM improvement_operation_attempts a WHERE a.operation_id=OLD.id AND a.brain_id=OLD.brain_id AND a.attempt=1)) '
-    "OR (OLD.status IN ('not_run','interrupted') AND OLD.attempt=1 AND NEW.status='reserved' AND NEW.attempt=2 AND EXISTS "
-    '(SELECT 1 FROM improvement_operation_attempts a JOIN improvement_operation_attempts p '
-    'ON p.operation_id=a.operation_id AND p.brain_id=a.brain_id AND p.attempt=1 '
-    'JOIN agent_calls pc ON pc.id=p.call_id JOIN agent_calls nc ON nc.id=a.call_id '
-    "WHERE a.operation_id=OLD.id AND a.brain_id=OLD.brain_id AND a.attempt=2 AND a.status='reserved' "
-    f"AND p.status=OLD.status AND nc.status='reserved' AND nc.engine_at IS NULL AND {_RETRYABLE_PREVIOUS})) "
-    "OR (OLD.status='reserved' AND NEW.status='prepared' AND NEW.attempt=OLD.attempt) "
-    "OR (OLD.status='prepared' AND NEW.status='running' AND NEW.attempt=OLD.attempt) "
-    "OR (NEW.status IN ('cancelled','not_run','interrupted','failed') AND NEW.attempt=OLD.attempt) "
-    "OR (NEW.status='completed' AND OLD.status='running' AND NEW.attempt=OLD.attempt AND EXISTS "
-    '(SELECT 1 FROM improvement_operation_attempts a JOIN agent_calls c ON c.id=a.call_id '
-    'WHERE a.operation_id=OLD.id AND a.brain_id=OLD.brain_id AND a.attempt=OLD.attempt '
-    "AND a.status='completed' AND a.engine_at IS NOT NULL AND c.engine_at=a.engine_at AND c.status='ok'))) "
-    "BEGIN SELECT RAISE(ABORT,'immutable_operation_identity_or_state'); END",
-    'CREATE TRIGGER improvement_operation_delete BEFORE DELETE ON improvement_operations '
-    "BEGIN SELECT RAISE(ABORT,'immutable_operation_history'); END",
-    'CREATE TRIGGER improvement_operation_attempt_scope BEFORE INSERT ON improvement_operation_attempts WHEN '
-    "NEW.status!='reserved' OR NEW.engine_at IS NOT NULL OR NOT EXISTS "
-    '(SELECT 1 FROM improvement_operations o JOIN agent_calls c ON c.id=NEW.call_id '
-    'WHERE o.id=NEW.operation_id AND o.brain_id=NEW.brain_id AND NEW.attempt=o.attempt+1 '
-    "AND ((o.status='pending' AND o.attempt=0 AND NEW.attempt=1) OR "
-    "(o.status IN ('not_run','interrupted') AND o.attempt=1 AND NEW.attempt=2 AND EXISTS "
-    '(SELECT 1 FROM improvement_operation_attempts p JOIN agent_calls pc ON pc.id=p.call_id '
-    'WHERE p.operation_id=o.id AND p.brain_id=o.brain_id AND p.attempt=1 AND p.status=o.status '
-    f'AND {_RETRYABLE_PREVIOUS}))) AND c.brain_id=o.brain_id AND c.purpose=o.purpose '
-    "AND c.context_ref='improvement:'||o.experiment_id AND c.mirror_ref='improvement_operation:'||o.id "
-    "AND c.reason_ref='improvement_operation:'||o.id||':attempt:'||NEW.attempt "
-    "AND c.attempt=NEW.attempt AND c.status='reserved' AND c.engine_at IS NULL) "
-    "BEGIN SELECT RAISE(ABORT,'operation_call_scope_mismatch'); END",
-    'CREATE TRIGGER improvement_operation_attempt_update BEFORE UPDATE ON improvement_operation_attempts WHEN '
-    'NEW.operation_id IS NOT OLD.operation_id OR NEW.brain_id IS NOT OLD.brain_id OR NEW.attempt IS NOT OLD.attempt '
-    'OR NEW.call_id IS NOT OLD.call_id OR NEW.created_at IS NOT OLD.created_at '
-    f'OR OLD.status IN ({_TERMINAL}) '
-    'OR (OLD.engine_at IS NOT NULL AND NEW.engine_at IS NOT OLD.engine_at) '
-    'OR (NEW.engine_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM agent_calls c WHERE c.id=OLD.call_id '
-    "AND c.engine_at=NEW.engine_at AND c.status IN ('running','ok','error','interrupted'))) "
-    "BEGIN SELECT RAISE(ABORT,'immutable_operation_attempt_identity'); END",
-    'CREATE TRIGGER improvement_operation_attempt_delete BEFORE DELETE ON improvement_operation_attempts '
-    "BEGIN SELECT RAISE(ABORT,'immutable_operation_attempt_history'); END",
-    'CREATE TRIGGER improvement_proposal_publication_scope BEFORE INSERT ON improvement_proposal_publications WHEN NOT EXISTS '
-    '(SELECT 1 FROM improvement_operations o JOIN improvement_operation_results r ON r.operation_id=o.id AND r.brain_id=o.brain_id '
-    'WHERE o.id=NEW.operation_id AND o.brain_id=NEW.brain_id AND o.experiment_id=NEW.experiment_id '
-    "AND o.kind IN ('propose','repair') AND o.status='completed' AND r.id=NEW.result_id AND r.attempt=o.attempt) "
-    "BEGIN SELECT RAISE(ABORT,'proposal_publication_scope_mismatch'); END",
-    'CREATE TRIGGER improvement_generated_candidate_scope BEFORE INSERT ON improvement_generated_candidates WHEN NOT EXISTS '
-    '(SELECT 1 FROM improvement_proposal_publications p JOIN improvement_skill_candidates c '
-    'ON c.experiment_id=p.experiment_id AND c.brain_id=p.brain_id WHERE p.experiment_id=NEW.experiment_id '
-    'AND p.brain_id=NEW.brain_id AND p.operation_id=NEW.operation_id AND p.result_id=NEW.result_id '
-    'AND c.id=NEW.candidate_id AND c.ordinal=NEW.ordinal) '
-    "BEGIN SELECT RAISE(ABORT,'generated_candidate_scope_mismatch'); END",
-    'CREATE TRIGGER improvement_semantic_receipt_scope BEFORE INSERT ON improvement_semantic_receipts WHEN NOT EXISTS '
-    '(SELECT 1 FROM improvement_operations o JOIN improvement_operation_results r ON r.operation_id=o.id AND r.brain_id=o.brain_id '
-    'WHERE o.id=NEW.operation_id AND o.brain_id=NEW.brain_id AND o.experiment_id=NEW.experiment_id '
-    "AND o.kind='semantic' AND o.status='completed' AND o.candidate_id=NEW.candidate_id "
-    'AND r.id=NEW.result_id AND r.attempt=o.attempt) '
-    "BEGIN SELECT RAISE(ABORT,'semantic_receipt_scope_mismatch'); END",
+    _PREPARATIONS_TABLE,
+    _TRIAL_LINKS_TABLE,
+    _OPERATIONS_TABLE,
+    *_SINGLETON_INDEXES,
+    f'CREATE INDEX improvement_operations_experiment ON {_OPERATIONS}(brain_id,experiment_id,id)',
+    _ATTEMPTS_TABLE,
+    _OBSERVATIONS_TABLE,
+    _RESULTS_TABLE,
+    _PUBLICATIONS_TABLE,
+    _GENERATED_TABLE,
+    _RECEIPTS_TABLE,
+    _PREPARATION_GUARD,
+    _TRIAL_LINK_GUARD,
+    _ARM_FENCE_GUARD,
+    _OPERATION_GUARD,
+    _OPERATION_UPDATE_GUARD,
+    _guard('improvement_operation_delete', 'DELETE', _OPERATIONS, 'immutable_operation_history'),
+    _ATTEMPT_GUARD,
+    _ATTEMPT_UPDATE_GUARD,
+    _guard(
+        'improvement_operation_attempt_delete',
+        'DELETE',
+        _ATTEMPTS,
+        'immutable_operation_attempt_history',
+    ),
+    _PUBLICATION_GUARD,
+    _GENERATED_GUARD,
+    _RECEIPT_GUARD,
 )
 
 IMMUTABLE = (
     'improvement_preparations',
     'improvement_preparation_trial_links',
     'improvement_operation_observations',
-    'improvement_operation_results',
+    _RESULTS,
     'improvement_proposal_publications',
     'improvement_generated_candidates',
     'improvement_semantic_receipts',
 )
 
+# Schema versions 10 and up layer these checks on top of the recipe view check,
+# each from the version that introduced it.
+_LATER_LAYERS = (
+    (11, 'improvement_activation_schema'),
+    (12, 'improvement_canary_schema'),
+    (13, 'improvement_routing_schema'),
+    (14, 'improvement_agent_schema'),
+    (15, 'improvement_bundle_schema'),
+    (16, 'improvement_team_schema'),
+    (17, 'improvement_library_schema'),
+)
+_OBJECT_NAME = re.compile(r'CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) ([a-z_][a-z_0-9]*)')
+
+
+def _squash(sql):
+    return ' '.join(sql.split()).rstrip(';')
+
+
+def _expected_statements():
+    frozen = [
+        _guard(
+            f'{table}_{event.lower()}',
+            event,
+            table,
+            'immutable_improvement_history',
+        )
+        for table in IMMUTABLE
+        for event in ('UPDATE', 'DELETE')
+    ]
+    return [*SCHEMA, *frozen]
+
+
+def _check_composed(connection, version, conflict):
+    from improvement_compose_schema import assert_roles_installed
+
+    try:
+        assert_roles_installed(connection)
+        if version == 9:
+            importlib.import_module('improvement_recipe_schema').assert_installed(connection)
+        elif version in range(10, 18):
+            importlib.import_module('improvement_recipe_view_schema').assert_installed(connection)
+            for since, module in _LATER_LAYERS:
+                if version >= since:
+                    importlib.import_module(module).assert_installed(connection)
+    except conflict as exc:
+        raise conflict('operation_schema_changed') from exc
+
 
 def assert_installed(connection):
-    """Same-number draft schemas are readable, but are not current role authority.
+    """Refuse to start role work when the DB guards differ from what this code expects.
 
-    Schema6 has not shipped; its prototype guards changed during implementation.
-    Refuse missing/older guards before new work without rewriting history or
-    blocking cancellation, policy-off and settlement. No cached ready verdict.
+    Older drafts that shared a schema number can still be read, but their guards
+    no longer give authority over roles. The check never rewrites history, never
+    blocks cancel, policy-off or settlement, and never caches a passing result.
     """
-    import re
     from improvement_store import ConflictError, SchemaError, SCHEMA_VERSION
 
-    version = connection.execute('SELECT version FROM improvement_schema WHERE id=1').fetchone()
-    if not version or version[0] not in (
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        SCHEMA_VERSION,
-    ):
+    row = connection.execute('SELECT version FROM improvement_schema WHERE id=1').fetchone()
+    if not row or row[0] not in (*range(1, 17), SCHEMA_VERSION):
         raise SchemaError('unsupported_improvement_schema')
-    if version[0] in (8, 9, 10, 11, 12, 13, 14, 15, 16, 17):
-        from improvement_compose_schema import assert_roles_installed as assert_compose
-
-        try:
-            assert_compose(connection)
-            if version[0] == 9:
-                from improvement_recipe_schema import assert_installed as assert_recipes
-
-                assert_recipes(connection)
-            elif version[0] in (10, 11, 12, 13, 14, 15, 16, 17):
-                from improvement_recipe_view_schema import assert_installed as assert_recipe_views
-
-                assert_recipe_views(connection)
-                if version[0] >= 11:
-                    from improvement_activation_schema import assert_installed as assert_activations
-
-                    assert_activations(connection)
-                if version[0] >= 12:
-                    from improvement_canary_schema import assert_installed as assert_canaries
-
-                    assert_canaries(connection)
-                if version[0] >= 13:
-                    from improvement_routing_schema import assert_installed as assert_routing
-
-                    assert_routing(connection)
-                if version[0] >= 14:
-                    from improvement_agent_schema import assert_installed as assert_agents
-
-                    assert_agents(connection)
-                if version[0] >= 15:
-                    from improvement_bundle_schema import assert_installed as assert_bundles
-
-                    assert_bundles(connection)
-                if version[0] >= 16:
-                    from improvement_team_schema import assert_installed as assert_team
-
-                    assert_team(connection)
-                if version[0] >= 17:
-                    from improvement_library_schema import assert_installed as assert_library
-
-                    assert_library(connection)
-        except ConflictError as exc:
-            raise ConflictError('operation_schema_changed') from exc
+    version = row[0]
+    if version in range(8, 18):
+        _check_composed(connection, version, ConflictError)
         return
-    statements = list(SCHEMA)
-    statements.extend(
-        f'CREATE TRIGGER {table}_{action.lower()} BEFORE {action} ON {table} '
-        "BEGIN SELECT RAISE(ABORT,'immutable_improvement_history'); END"
-        for table in IMMUTABLE
-        for action in ('UPDATE', 'DELETE')
-    )
-    installed = {
-        row['name']: ' '.join((row['sql'] or '').split()).rstrip(';')
-        for row in connection.execute(
+    stored = {
+        entry['name']: _squash(entry['sql'] or '')
+        for entry in connection.execute(
             "SELECT name,sql FROM sqlite_master WHERE name LIKE 'improvement_%'"
         )
     }
-    for statement in statements:
-        name = re.match(
-            r'CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) ([a-z_][a-z_0-9]*)', statement
-        )[1]
-        if installed.get(name) != ' '.join(statement.split()).rstrip(';'):
+    for statement in _expected_statements():
+        if stored.get(_OBJECT_NAME.match(statement)[1]) != _squash(statement):
             raise ConflictError('operation_schema_changed')

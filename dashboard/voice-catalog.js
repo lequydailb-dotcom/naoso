@@ -1,77 +1,106 @@
-// voice-catalog.js - nam hay nữ của từng giọng Naota có thể nói.
+// voice-catalog.js: mỗi giọng Naota nói được là nam hay nữ.
 //
-// Lỗi đã gặp: cài đặt là nữ nhưng khi nói là giọng nam, lưu thế nào cũng không đổi được.
-// Hai nguyên nhân, cả hai đều ở cách thẻ Giọng nói trình bày:
-//   1. Gọi qua ChatGPT Live hay Live qua API thì cuộc gọi nói bằng giọng RIÊNG của nhà cung cấp (juniper,
-//      spruce, Puck, cedar...). Danh sách đó hiện tên trần, không ai biết giọng nào nam giọng nào nữ, còn
-//      dòng có chữ "Nữ" (Hoài My, Emma) lại là giọng ĐỌC câu trả lời, nằm ở ô khác. Chọn Hoài My xong gọi
-//      vẫn nghe giọng nam của cuộc gọi.
+// Lỗi từng gặp: cài là giọng nữ mà lúc nói lại ra giọng nam, lưu kiểu gì cũng không đổi. Có hai
+// nguyên nhân, đều nằm ở cách thẻ Giọng nói trình bày:
+//   1. Gọi qua ChatGPT Live hay Live qua API thì cuộc gọi dùng giọng RIÊNG của nhà cung cấp (juniper,
+//      spruce, Puck, cedar...). Danh sách đó chỉ hiện tên trơn, không ai biết giọng nào nam giọng nào
+//      nữ; còn dòng có chữ "Nữ" (Hoài My, Emma) lại là giọng ĐỌC câu trả lời, ở một ô khác. Chọn Hoài
+//      My xong bấm gọi vẫn nghe giọng nam của cuộc gọi.
 //   2. Giọng Edge chỉ lưu trong trình duyệt đang mở; máy khác (điện thoại) vẫn giữ giọng cũ.
-// File này lo phần 1: mỗi giọng một nhãn nam/nữ để danh sách tự nói, và hàm so hai ô để thẻ cảnh báo khi
-// giọng gọi và giọng đọc khác giới. Thuần, chạy được dưới node (tests/js/test_voice_catalog.js).
+// File này lo phần 1: gắn nhãn nam/nữ cho từng giọng để danh sách tự nói rõ, và một hàm so hai ô để
+// thẻ cảnh báo khi giọng gọi và giọng đọc khác giới. Thuần, chạy được trong node
+// (tests/js/test_giong_va_nut_luu.js).
 //
-// Nam/nữ theo mô tả công khai của nhà cung cấp. Giọng không rõ (ElevenLabs, giọng tự nhân bản) là "n":
-// không gắn nhãn, không cảnh báo.
-(function () {
-  "use strict";
+// Nam/nữ lấy theo mô tả công khai của nhà cung cấp. Giọng không rõ (ElevenLabs, giọng tự nhân bản)
+// là "n": không gắn nhãn, không cảnh báo.
+(() => {
+	'use strict';
 
-  var GIOI = {
-    // ChatGPT Live (realtime v3 trên gói ChatGPT)
-    juniper: "f", maple: "f", sol: "f", vale: "f",
-    arbor: "m", breeze: "m", cove: "m", ember: "m", spruce: "m",
-    // Gemini Live
-    aoede: "f", kore: "f", leda: "f", zephyr: "f",
-    puck: "m", charon: "m", fenrir: "m", orus: "m",
-    // OpenAI (Realtime và đọc chữ)
-    marin: "f", coral: "f", sage: "f", shimmer: "f", nova: "f",
-    cedar: "m", ash: "m", ballad: "m", echo: "m", verse: "m", fable: "m", onyx: "m",
-    alloy: "n",
-    // Edge (giọng đọc mặc định, miễn phí)
-    "en-us-emmamultilingualneural": "f", "vi-vn-hoaimyneural": "f", "en-us-avamultilingualneural": "f",
-    "vi-vn-namminhneural": "m", "en-us-andrewmultilingualneural": "m", "en-us-brianmultilingualneural": "m",
-    "en-au-williammultilingualneural": "m",
-    // "Tự động theo thứ tiếng" chọn Hoài My, Emma hoặc giọng bản xứ, và mọi giọng bản xứ trong voice-lang.js là nữ.
-    auto: "f",
-  };
+	const GENDER_OF = {
+		// ChatGPT Live (realtime v3 trên gói ChatGPT)
+		juniper: 'f',
+		maple: 'f',
+		sol: 'f',
+		vale: 'f',
+		arbor: 'm',
+		breeze: 'm',
+		cove: 'm',
+		ember: 'm',
+		spruce: 'm',
+		// Gemini Live
+		aoede: 'f',
+		kore: 'f',
+		leda: 'f',
+		zephyr: 'f',
+		puck: 'm',
+		charon: 'm',
+		fenrir: 'm',
+		orus: 'm',
+		// OpenAI (Realtime và đọc chữ)
+		marin: 'f',
+		coral: 'f',
+		sage: 'f',
+		shimmer: 'f',
+		nova: 'f',
+		cedar: 'm',
+		ash: 'm',
+		ballad: 'm',
+		echo: 'm',
+		verse: 'm',
+		fable: 'm',
+		onyx: 'm',
+		alloy: 'n',
+		// Edge (giọng đọc mặc định, miễn phí)
+		'en-us-emmamultilingualneural': 'f',
+		'vi-vn-hoaimyneural': 'f',
+		'en-us-avamultilingualneural': 'f',
+		'vi-vn-namminhneural': 'm',
+		'en-us-andrewmultilingualneural': 'm',
+		'en-us-brianmultilingualneural': 'm',
+		'en-au-williammultilingualneural': 'm',
+		// "Tự động theo thứ tiếng" chọn Hoài My, Emma hay giọng bản xứ, mà giọng bản xứ nào trong
+		// voice-lang.js cũng là nữ.
+		auto: 'f',
+	};
 
-  // Giá trị trong ô chọn mang tiền tố nhà cung cấp ("edge:...", "openai:..."); bỏ đi để tra.
-  function khoa(giong) {
-    var s = String(giong == null ? "" : giong).trim().toLowerCase();
-    var i = s.indexOf(":");
-    return i >= 0 ? s.slice(i + 1) : s;
-  }
+	// Giá trị trong ô chọn có tiền tố nhà cung cấp ("edge:...", "openai:..."); bỏ tiền tố rồi mới tra.
+	function lookupKey(voice) {
+		const text = String(voice == null ? '' : voice)
+			.trim()
+			.toLowerCase();
+		const colon = text.indexOf(':');
+		return colon < 0 ? text : text.slice(colon + 1);
+	}
 
-  // "f" | "m" | "n"
-  function gioiCua(giong) { return GIOI[khoa(giong)] || "n"; }
+	// Trả "f", "m" hoặc "n".
+	const gioiCua = (voice) => GENDER_OF[lookupKey(voice)] || 'n';
 
-  // Tên để hiện: "juniper" -> "Juniper". Giọng Edge đã có nhãn riêng trong từ điển nên không qua đây.
-  function tenDep(giong) {
-    var s = String(giong == null ? "" : giong);
-    return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
-  }
+	// Tên để hiện: "juniper" thành "Juniper". Giọng Edge có nhãn riêng trong từ điển nên không qua đây.
+	function tenDep(voice) {
+		const text = String(voice == null ? '' : voice);
+		return text && text[0].toUpperCase() + text.slice(1);
+	}
 
-  // Xếp danh sách giọng thành nhóm nữ, nam, còn lại; giữ thứ tự gốc trong mỗi nhóm.
-  function nhomTheoGioi(ds) {
-    var out = { f: [], m: [], n: [] };
-    (ds || []).forEach(function (g) { out[gioiCua(g)].push(g); });
-    return out;
-  }
+	// Chia danh sách giọng thành nhóm nữ, nam, còn lại; trong mỗi nhóm giữ nguyên thứ tự gốc.
+	function nhomTheoGioi(voices) {
+		const groups = { f: [], m: [], n: [] };
+		for (const voice of voices || []) groups[gioiCua(voice)].push(voice);
+		return groups;
+	}
 
-  // Giọng gọi và giọng đọc khác giới (cả hai đều biết rõ nam/nữ): {goi, doc} hoặc null.
-  function lechGioi(giongGoi, giongDoc) {
-    var a = gioiCua(giongGoi), b = gioiCua(giongDoc);
-    if (a === "n" || b === "n" || a === b) return null;
-    return { goi: a, doc: b };
-  }
+	// Giọng gọi và giọng đọc khác giới (cả hai đều biết rõ là nam hay nữ): {goi, doc}, không thì null.
+	function lechGioi(giongGoi, giongDoc) {
+		const call = gioiCua(giongGoi);
+		const read = gioiCua(giongDoc);
+		const known = call !== 'n' && read !== 'n';
+		return known && call !== read ? { goi: call, doc: read } : null;
+	}
 
-  // Giọng đầu tiên trong danh sách có đúng giới `gioi`, hoặc "" khi không có.
-  function giongCungGioi(ds, gioi) {
-    var hit = (ds || []).filter(function (g) { return gioiCua(g) === gioi; })[0];
-    return hit || "";
-  }
+	// Giọng đầu tiên trong danh sách đúng giới `gioi`, hoặc "" khi không có.
+	const giongCungGioi = (voices, gioi) =>
+		(voices || []).find((voice) => gioiCua(voice) === gioi) || '';
 
-  var api = { gioiCua: gioiCua, tenDep: tenDep, nhomTheoGioi: nhomTheoGioi, lechGioi: lechGioi,
-              giongCungGioi: giongCungGioi };
-  if (typeof window !== "undefined") window.NaotaVoiceCatalog = api;
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+	const api = { gioiCua, tenDep, nhomTheoGioi, lechGioi, giongCungGioi };
+	if (typeof window !== 'undefined') window.NaotaVoiceCatalog = api;
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

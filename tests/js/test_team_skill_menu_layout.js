@@ -1,63 +1,70 @@
-// Owner, 17/11/2026: the "/" skill list of a team chat overlapped. The suggestion box (.tm-sug) is a flex column with a
-// max height, so with eight skills its rows shrank below their text and each row ran into the next; a long skill name
-// also wrapped onto its description. Rows must keep their height and the name and description stay one line each.
-//
-//     node tests/js/test_team_skill_menu_layout.js
+/*
+ * The "/" skill list of a team chat must not overlap (reported by the owner on 17/11/2026).
+ *
+ *   node tests/js/test_team_skill_menu_layout.js
+ *
+ * The suggestion box (.tm-sug) is a flex column with a maximum height. With eight skills its rows
+ * shrank below their text and ran into each other, and a long skill name wrapped onto its
+ * description. Rows keep their height; name and description stay one line each.
+ */
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const ROOT = path.join(__dirname, '..', '..');
-const css = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.css'), 'utf8');
 
-let fails = 0;
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails++;
+const consoleCss = fs.readFileSync(
+  path.join(__dirname, '..', '..', 'dashboard', 'console.css'),
+  'utf8',
+);
+
+let failureCount = 0;
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failureCount++;
 }
 
-// Every rule body for a selector (exact selector inside a selector list), joined.
-function rules(sel) {
-  const out = [];
-  const re = /([^{}]+)\{([^}]*)\}/g;
-  let m;
-  while ((m = re.exec(css)) !== null) {
-    const sels = m[1]
+// All declarations of rules whose selector list contains exactly `selector`, joined with ';'.
+function declarationsFor(selector) {
+  const bodies = [];
+  for (const [, selectorList, body] of consoleCss.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+    const selectors = selectorList
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .split(',')
-      .map(function (s) {
-        return s.trim();
-      });
-    if (sels.indexOf(sel) >= 0) out.push(m[2]);
+      .map((part) => part.trim());
+    if (selectors.includes(selector)) bodies.push(body);
   }
-  return out.join(';');
+  return bodies.join(';');
 }
 
+// True when `text` shows one-line-with-ellipsis truncation (`withHidden` also needs overflow).
+const truncatesOnOneLine = (text, withHidden) =>
+  /white-space:\s*nowrap/.test(text) &&
+  /text-overflow:\s*ellipsis/.test(text) &&
+  (!withHidden || /overflow:\s*hidden/.test(text));
+
+const box = declarationsFor('.tm-sug');
 check(
-  'the box is a column with a max height that scrolls',
-  /flex-direction:\s*column/.test(rules('.tm-sug')) &&
-    /max-height/.test(rules('.tm-sug')) &&
-    /overflow-y:\s*auto/.test(rules('.tm-sug')),
+  'the box is a scrolling column with a maximum height',
+  /flex-direction:\s*column/.test(box) && /max-height/.test(box) && /overflow-y:\s*auto/.test(box),
 );
 check(
   'a suggestion row never shrinks below its text (flex: none)',
-  /flex:\s*none/.test(rules('.tm-sug-item')),
+  /flex:\s*none/.test(declarationsFor('.tm-sug-item')),
 );
-const name = rules('.tm-sug-skill .tm-sug-name');
 check(
   'a long skill name stays on one line, cut with ...',
-  /white-space:\s*nowrap/.test(name) &&
-    /text-overflow:\s*ellipsis/.test(name) &&
-    /overflow:\s*hidden/.test(name),
+  truncatesOnOneLine(declarationsFor('.tm-sug-skill .tm-sug-name'), true),
 );
-const role = rules('.tm-sug-skill .tm-sug-role');
 check(
   'the skill description stays on one line, cut with ...',
-  /white-space:\s*nowrap/.test(role) && /text-overflow:\s*ellipsis/.test(role),
+  truncatesOnOneLine(declarationsFor('.tm-sug-skill .tm-sug-role'), false),
 );
-check('the text column can shrink so the ... shows', /min-width:\s*0/.test(rules('.tm-sug-text')));
+check(
+  'the text column may shrink so the ... can show',
+  /min-width:\s*0/.test(declarationsFor('.tm-sug-text')),
+);
 
-if (fails) {
-  console.log(fails + ' FAIL');
+if (failureCount) {
+  console.log(`${failureCount} FAIL`);
   process.exit(1);
 }
 console.log('all ok');

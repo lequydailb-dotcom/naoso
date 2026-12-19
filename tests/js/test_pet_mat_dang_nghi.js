@@ -1,195 +1,229 @@
-/* Linh vật lúc ĐANG NGHĨ: hai con mắt phải ĐẢO giữa dáng liếc và hai gạch ngang.
+/* The mascot while THINKING: its eyes must alternate between a sideways glance and two flat
+   dashes.
 
        node tests/js/test_pet_mat_dang_nghi.js
 
-   Vì sao cần một test CHẠY THẬT chứ không dò mã nguồn như test_linh_vat.js: chuyện này nằm
-   trong vòng vẽ requestAnimationFrame, và vòng đó có ba cái chốt có thể giết nó trong im lặng -
-   prefers-reduced-motion, tab bị ẩn, và trạng thái khác "thinking". Dò chữ trong mã thì cả ba
-   ca hỏng đó vẫn xanh. Ở đây dựng một bộ DOM giả tối thiểu, tự quay đồng hồ và tự gọi từng
-   khung hình, rồi xem cái gì thật sự được vẽ ra.
+   Why this test runs the real animation instead of grepping source like test_linh_vat.js: the
+   behaviour lives inside the requestAnimationFrame loop, and that loop has three exits that can
+   silently stop it (prefers-reduced-motion, a hidden tab, and any state other than "thinking").
+   A source grep stays green in all three broken cases. So we build the smallest fake DOM that
+   pet.js accepts, drive the clock and every frame by hand, and look at what actually gets drawn.
 
-   (Trong trình duyệt của phiên Claude không quan sát được: khung xem bị ẩn nên document.hidden
-   luôn true, requestAnimationFrame không chạy. Nên đường kiểm duy nhất là ở đây.)
+   The Claude session browser cannot show this either: its viewport is hidden, so
+   document.hidden is always true and requestAnimationFrame never fires. This file is the only
+   place it can be checked.
 
-   KHÔNG dùng ký tự em dash. */
-const fs = require('fs');
+   No em dash characters anywhere. */
 const path = require('path');
-const root = path.join(__dirname, '..', '..');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const REPO = path.join(__dirname, '..', '..');
+
+const failures = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failures.push(label);
 }
 
-// ---- Bộ DOM giả tối thiểu -------------------------------------------------------------
-// Chỉ đủ cho pet.js dựng khung và chạy vòng vẽ. Mỗi nút giữ innerHTML để cuối cùng đọc ra
-// được HAI CON MẮT đang là hình gì.
-function nutGia() {
-  const n = {
+// ---- Fake DOM --------------------------------------------------------------------------
+// Just enough for pet.js to build its frame and run the draw loop. Each node keeps its
+// innerHTML so that at any moment we can read back which shape the EYES are drawn in.
+function makeNode() {
+  const node = {
     innerHTML: '',
     hidden: false,
     dataset: {},
     childElementCount: 1,
     style: { setProperty() {}, removeProperty() {} },
-    classList: { add() {}, remove() {}, contains: () => false, toggle() {} },
-    setAttribute() {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
     getAttribute: () => null,
+    setAttribute() {},
     addEventListener() {},
     appendChild() {},
-    getBoundingClientRect: () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 56, height: 56 }),
-    querySelectorAll: () => [],
     focus() {},
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 56, height: 56 }),
   };
-  n.querySelector = () => n;
-  return n;
+  node.querySelector = () => node;
+  return node;
 }
 
-const nut = {
-  '.pet-body': nutGia(),
-  '.pet-menu': nutGia(),
-  '.pet-rig': nutGia(),
-  '.pet-ring': nutGia(),
-  '.pet-face': nutGia(),
-  '.pet-eyes': nutGia(),
-  svg: nutGia(),
-};
-const goc = nutGia();
-goc.querySelector = (sel) => nut[sel] || null;
+const partSelectors = [
+  '.pet-body',
+  '.pet-menu',
+  '.pet-rig',
+  '.pet-ring',
+  '.pet-face',
+  '.pet-eyes',
+  'svg',
+];
+const parts = Object.fromEntries(partSelectors.map((selector) => [selector, makeNode()]));
+const petRoot = makeNode();
+petRoot.querySelector = (selector) => parts[selector] || null;
 
-let dongHo = 1000; // đồng hồ giả, ms
-let khungCho = null; // callback rAF đang chờ
-// MỘT đối tượng media query duy nhất, bật tắt được giữa chừng. pet.js giữ tham chiếu tới nó
-// từ lúc init và đọc `.matches` mỗi khung hình, nên thay cả hàm matchMedia sau đó thì không
-// ăn thua - bản đầu của test này thay hàm và tưởng đã tắt hiệu ứng, hoá ra chưa tắt gì cả.
-const mqGiam = { matches: false, addEventListener() {}, addListener() {} };
+let clockMs = 1000; // fake clock in milliseconds
+let pendingFrame = null; // the rAF callback waiting to run
+// ONE media query object that the test flips mid-run. pet.js keeps a reference to it from
+// init and reads `.matches` every frame, so replacing window.matchMedia later would change
+// nothing: an earlier version of this test did exactly that and only believed motion was off.
+const reducedMotion = { matches: false, addEventListener() {}, addListener() {} };
+
+function scheduleFrame(callback) {
+  pendingFrame = callback;
+  return 1;
+}
+function cancelFrame() {
+  pendingFrame = null;
+}
 
 global.window = {
-  t: (k, d) => d || k,
+  t: (key, fallback) => fallback || key,
   ic: () => '',
   innerWidth: 1280,
   innerHeight: 900,
-  matchMedia: () => mqGiam,
+  matchMedia: () => reducedMotion,
   addEventListener() {},
   dispatchEvent() {},
-  requestAnimationFrame: (fn) => {
-    khungCho = fn;
-    return 1;
-  },
-  cancelAnimationFrame: () => {
-    khungCho = null;
-  },
+  requestAnimationFrame: scheduleFrame,
+  cancelAnimationFrame: cancelFrame,
 };
 global.document = {
   readyState: 'complete',
   hidden: false,
-  createElement: () => goc,
-  getElementById: () => null,
-  addEventListener() {},
   body: { appendChild() {} },
+  createElement: () => petRoot,
+  getElementById: () => null,
   querySelectorAll: () => [],
+  addEventListener() {},
 };
+global.requestAnimationFrame = scheduleFrame;
+global.cancelAnimationFrame = cancelFrame;
+global.performance = { now: () => clockMs };
 global.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
-global.performance = { now: () => dongHo };
-global.requestAnimationFrame = window.requestAnimationFrame;
-global.cancelAnimationFrame = window.cancelAnimationFrame;
-global.fetch = () => new Promise(() => {}); // không bao giờ trả lời: giữ nguyên cfg mặc định
+// Never answers, so pet.js keeps its default config.
+global.fetch = () => new Promise(() => {});
 global.CustomEvent = function () {};
 global.FormData = function () {
   this.append = function () {};
 };
 
-require(path.join(root, 'dashboard', 'pet.js'));
-const P = window.NaotaPet;
-check('pet.js nạp được với DOM giả', !!P && typeof P.setState === 'function');
+require(path.join(REPO, 'dashboard', 'pet.js'));
+const pet = window.NaotaPet;
+check('pet.js loads against the fake DOM', !!pet && typeof pet.setState === 'function');
 
-// Dáng mắt ĐANG VẼ. Ba dáng phân biệt được bằng chính hình của chúng, và phải phân biệt được:
-// cú CHỚP MẮT cũng là một vệt ngang, nên nếu dáng nghĩ vẽ y hệt dáng chớp thì test không tài
-// nào biết mắt đang lim dim nghĩ hay chỉ vừa chớp một cái (xem EYES trong pet.js).
-function dangMat() {
-  const h = nut['.pet-eyes'].innerHTML;
-  if (h.indexOf('ellipse') >= 0) return 'liec';
-  if (h.indexOf('M-7 -1 H7') >= 0) return 'gach'; // hai gạch ngang lúc nghĩ
-  if (h.indexOf('M-9 0 H9') >= 0) return 'chop'; // đang chớp mắt
-  return 'khac';
+// The eye shape currently drawn. The shapes must be told apart by their own geometry, because
+// a BLINK is also a horizontal line: if the thinking pose drew the same path as a blink, there
+// would be no way to tell a squinting thinker from a single blink (see EYES in pet.js).
+const EYE_SHAPES = [
+  ['ellipse', 'glance'],
+  ['M-7 -1 H7', 'dashes'], // two flat dashes while thinking
+  ['M-9 0 H9', 'blink'], // mid-blink
+];
+function eyeShape() {
+  const markup = parts['.pet-eyes'].innerHTML;
+  const hit = EYE_SHAPES.find(([marker]) => markup.indexOf(marker) >= 0);
+  return hit ? hit[1] : 'other';
 }
 
-// Quay đồng hồ và gọi từng khung hình, trả về dáng mắt đang vẽ sau mỗi bước.
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Advance the clock and run frames one by one, recording the eye shape after each step.
+// Blink frames are dropped from the result: blinks come at their own regular pace and say
+// nothing about whether the eyes alternate.
 //
-// PHẢI nhường lại vòng lặp sự kiện giữa hai khung (await setTimeout 0): cú chớp mắt của pet
-// hẹn setTimeout 130ms để mở mắt lại, mà một vòng for đồng bộ thì không bao giờ cho cái hẹn đó
-// chạy - cờ `dangChop` kẹt ở true, apDungTrangThai thôi không vẽ nữa và mắt đứng hình ở dáng
-// nhắm. Bản đầu của test này quên mất, và nó "bắt" ra hai lỗi không hề có thật.
-async function quay(soBuoc, buocMs) {
-  const ra = [];
-  for (let i = 0; i < soBuoc; i++) {
-    dongHo += buocMs;
-    const fn = khungCho;
-    khungCho = null;
-    if (fn) fn(dongHo);
-    await new Promise((r) => setTimeout(r, 0));
-    // Đang chớp mắt thì ĐỢI THẬT cho cú chớp xong rồi mới đọc. Đồng hồ ở đây là đồ giả (mỗi
-    // khung nhảy 200ms) trong khi cú chớp hẹn bằng setTimeout THẬT 130ms, nên nếu đọc ngay
-    // thì một cú chớp trải ra cả chục khung giả và nuốt mất dáng mắt đang muốn đo.
-    if (dangMat() === 'chop') await new Promise((r) => setTimeout(r, 160));
-    ra.push(dangMat());
+// The event loop MUST get a turn between frames (sleep 0): a blink schedules a real 130ms
+// setTimeout to open the eyes again, and a purely synchronous loop never lets it run, so the
+// blinking flag sticks, the state painter stops drawing and the eyes freeze shut. The first
+// version of this test forgot that and "caught" two bugs that did not exist.
+async function runFrames(count, stepMs) {
+  const shapes = [];
+  for (let frame = 0; frame < count; frame++) {
+    clockMs += stepMs;
+    const callback = pendingFrame;
+    pendingFrame = null;
+    if (callback) callback(clockMs);
+    await sleep(0);
+    // Mid-blink, wait for the REAL blink timer before reading. The fake clock jumps 200ms a
+    // frame while the blink uses a real 130ms timeout, so reading straight away would let one
+    // blink smear across a dozen fake frames and hide the shape being measured.
+    if (eyeShape() === 'blink') await sleep(160);
+    shapes.push(eyeShape());
   }
-  return ra;
+  return shapes.filter((shape) => shape !== 'blink');
+}
+
+const countOf = (shapes, wanted) => shapes.filter((shape) => shape === wanted).length;
+const distinct = (shapes) => new Set(shapes).size;
+
+function switchCount(shapes) {
+  let switches = 0;
+  for (let i = 1; i < shapes.length; i++) if (shapes[i] !== shapes[i - 1]) switches++;
+  return switches;
+}
+
+// Length (in frames) of the shortest run of one shape that ended before the sequence did.
+function shortestClosedRun(shapes) {
+  let current = 1;
+  let shortest = 99;
+  for (let i = 1; i < shapes.length; i++) {
+    if (shapes[i] === shapes[i - 1]) {
+      current++;
+    } else {
+      shortest = Math.min(shortest, current);
+      current = 1;
+    }
+  }
+  return shortest;
 }
 
 (async () => {
-  // ---- 1. Đang nghĩ: phải thấy CẢ HAI dáng ----------------------------------------------
-  P.setState('thinking');
-  // Bỏ các khung ĐANG CHỚP MẮT ra khỏi phép đo: chớp là chuyện khác, xen vào đều đặn, và nó
-  // không nói gì về chuyện mắt có đảo dáng hay không.
-  const chuoi = (await quay(90, 200)).filter((x) => x !== 'chop');
-  const soLiec = chuoi.filter((x) => x === 'liec').length;
-  const soGach = chuoi.filter((x) => x === 'gach').length;
-  check('lúc nghĩ có lúc mắt liếc (dáng lục trí nhớ)', soLiec > 0);
-  check('lúc nghĩ có lúc mắt thành HAI GẠCH NGANG', soGach > 0);
-  // Đảo qua đảo lại chứ không phải đổi một lần rồi thôi.
-  let doi = 0;
-  for (let i = 1; i < chuoi.length; i++) if (chuoi[i] !== chuoi[i - 1]) doi++;
-  check('đảo qua lại nhiều lần trong 18 giây (' + doi + ' lần)', doi >= 4);
-  // ...nhưng không đảo như đèn nháy: mỗi dáng phải giữ được hơn một giây.
-  let dai = 1,
-    ngan = 99;
-  for (let i = 1; i < chuoi.length; i++) {
-    if (chuoi[i] === chuoi[i - 1]) dai++;
-    else {
-      ngan = Math.min(ngan, dai);
-      dai = 1;
-    }
-  }
-  check('mỗi dáng giữ trên một giây, không nháy (' + ngan * 0.2 + 's)', ngan * 200 >= 1000);
-
-  // ---- 2. Trạng thái KHÁC thì mắt đứng yên ----------------------------------------------
-  P.setState('idle');
-  const idle = (await quay(40, 200)).filter((x) => x !== 'chop');
-  check('lúc rảnh mắt KHÔNG đảo (chỉ có dáng của idle)', new Set(idle).size === 1);
-  P.setState('speaking');
-  const noi = (await quay(40, 200)).filter((x) => x !== 'chop');
-  check('lúc trả lời mắt cũng đứng yên', new Set(noi).size === 1);
-
-  // ---- 3. Vào lại trạng thái nghĩ thì bắt đầu từ dáng liếc, không nháy ngay --------------
-  P.setState('thinking');
-  const dauTien = (await quay(3, 200)).filter((x) => x !== 'chop'); // 600ms đầu
+  // ---- 1. Thinking: BOTH shapes must show up ---------------------------------------------
+  pet.setState('thinking');
+  const thinking = await runFrames(90, 200);
   check(
-    'vừa vào trạng thái nghĩ thì còn ở dáng liếc, chưa đổi ngay',
-    dauTien.every((x) => x === 'liec'),
+    'while thinking the eyes sometimes glance (searching memory)',
+    countOf(thinking, 'glance') > 0,
+  );
+  check(
+    'while thinking the eyes sometimes become TWO FLAT DASHES',
+    countOf(thinking, 'dashes') > 0,
+  );
+  // It keeps alternating, not one change and done.
+  const switches = switchCount(thinking);
+  check('alternates several times over 18 seconds (' + switches + ' switches)', switches >= 4);
+  // ...but not like a strobe: each shape holds for more than a second.
+  const shortest = shortestClosedRun(thinking);
+  check(
+    'each shape holds longer than a second, no flicker (' + shortest * 0.2 + 's)',
+    shortest * 200 >= 1000,
   );
 
-  // ---- 4. Tắt hiệu ứng (prefers-reduced-motion) thì không đảo gì cả ----------------------
-  // Vòng vẽ thoát sớm ở nhánh đó, nên mắt phải đứng nguyên - đây chính là ca mà dò mã nguồn
-  // không bao giờ bắt được.
-  mqGiam.matches = true;
-  P.setState('thinking');
-  const tatHieuUng = (await quay(40, 200)).filter((x) => x !== 'chop');
-  check('tắt hiệu ứng thì mắt đứng yên, không đảo', new Set(tatHieuUng).size === 1);
+  // ---- 2. Any OTHER state keeps the eyes still -------------------------------------------
+  pet.setState('idle');
+  check(
+    'idle eyes do NOT alternate (only the idle shape)',
+    distinct(await runFrames(40, 200)) === 1,
+  );
+  pet.setState('speaking');
+  check('eyes also hold still while answering', distinct(await runFrames(40, 200)) === 1);
 
-  if (fails.length) {
-    console.log('\nFAIL:', fails.length, fails);
+  // ---- 3. Entering thinking again starts on the glance, no instant flip ------------------
+  pet.setState('thinking');
+  const firstMoments = await runFrames(3, 200); // the first 600ms
+  check(
+    'right after entering thinking the eyes still glance, no immediate switch',
+    firstMoments.every((shape) => shape === 'glance'),
+  );
+
+  // ---- 4. Reduced motion (prefers-reduced-motion) means no alternating at all ------------
+  // The draw loop returns early on that branch, so the eyes must stay put. This is exactly the
+  // case a source grep could never catch.
+  reducedMotion.matches = true;
+  pet.setState('thinking');
+  check('with motion reduced the eyes hold still', distinct(await runFrames(40, 200)) === 1);
+
+  if (failures.length) {
+    console.log('\nFAIL:', failures.length, failures);
     process.exit(1);
   }
-  console.log('\nOK - mắt linh vật lúc đang nghĩ');
+  console.log('\nOK - mascot eyes while thinking');
 })();

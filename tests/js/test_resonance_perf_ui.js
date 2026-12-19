@@ -1,155 +1,186 @@
-// Resonance: thẻ mục tiêu không bão request, không vẽ lại bậc hai (audit tốc độ).
+// Thẻ mục tiêu Resonance: không dội request lên máy chủ, không vẽ lại theo bình phương số thẻ.
 //
 //     python tests/run.py --js resonance_perf_ui -v
 //
-// Chạy NGUYÊN module dashboard/chat-resonance.js trong vm với DOM và fetch giả có bộ đếm (không đo thời gian trình
-// duyệt). Trước bản sửa: 50 thẻ cùng một mục tiêu phát 50 GET và 2.500 lần gán innerHTML khi vẽ.
+// Nạp cả file dashboard/chat-resonance.js vào vm, cho DOM và fetch giả biết đếm, rồi đếm số
+// request và số lần gán innerHTML (không đo thời gian thật). Trước khi sửa, 50 thẻ của cùng một
+// mục tiêu gửi 50 GET và gán innerHTML 2.500 lần.
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const SRC = fs.readFileSync(
+
+const resonanceJs = fs.readFileSync(
   path.join(__dirname, '..', '..', 'dashboard', 'chat-resonance.js'),
   'utf8',
 );
 
-let fails = 0;
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') +
-      name +
-      (cond || extra === undefined ? '' : '  ' + JSON.stringify(extra)),
-  );
-  if (!cond) fails++;
+let failCount = 0;
+function check(label, passed, detail) {
+  const extra = passed || detail === undefined ? '' : '  ' + JSON.stringify(detail);
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + extra);
+  if (!passed) failCount++;
 }
 
-function world(goals) {
-  const st = { requests: [], writes: 0, els: [], brain: '/brain-a', resolvers: [] };
-  function mkEl() {
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+// Dựng một trang giả có chat-resonance.js chạy bên trong. `goalsById` là dữ liệu máy chủ giả
+// trả về cho GET /goals/<id>. Request không tự xong: phải gọi flush() thì mới trả lời.
+function makePage(goalsById) {
+  const page = { requests: [], writes: 0, els: [], brain: '/brain-a' };
+  const pendingReplies = [];
+
+  function createElement() {
+    let html = '';
     return {
       attrs: {},
       classList: { toggle() {} },
-      setAttribute(k, v) {
-        this.attrs[k] = v;
+      setAttribute(name, value) {
+        this.attrs[name] = value;
       },
-      getAttribute(k) {
-        return this.attrs[k];
+      getAttribute(name) {
+        return this.attrs[name];
       },
-      set innerHTML(v) {
-        st.writes++;
-        this._html = v;
+      set innerHTML(value) {
+        page.writes++;
+        html = value;
       },
       get innerHTML() {
-        return this._html || '';
+        return html || '';
       },
     };
   }
+
   const document = {
     readyState: 'loading',
     addEventListener() {},
-    querySelectorAll(sel) {
-      const m = /data-goal="([^"]+)"/.exec(sel);
-      return st.els.filter((e) => !m || e.attrs['data-goal'] === m[1]);
+    querySelectorAll(selector) {
+      const goalFilter = /data-goal="([^"]+)"/.exec(selector);
+      return page.els.filter((el) => !goalFilter || el.attrs['data-goal'] === goalFilter[1]);
     },
-    createElement: mkEl,
+    createElement,
   };
-  const ctx = {
+
+  function fetch(url) {
+    page.requests.push(url);
+    const goalId = decodeURIComponent(/\/goals\/([^?]+)/.exec(url)[1]);
+    const body = { goal: goalsById[goalId] };
+    return new Promise((resolve) => {
+      pendingReplies.push(() => resolve({ status: 200, json: () => Promise.resolve(body) }));
+    });
+  }
+
+  const sandbox = {
     document,
-    window: { t: (k) => k, currentBrainPath: () => st.brain },
-    fetch(url) {
-      st.requests.push(url);
-      const id = decodeURIComponent(/\/goals\/([^?]+)/.exec(url)[1]);
-      return new Promise((res) =>
-        st.resolvers.push(() =>
-          res({ status: 200, json: () => Promise.resolve({ goal: goals[id] }) }),
-        ),
-      );
-    },
+    window: { t: (key) => key, currentBrainPath: () => page.brain },
+    fetch,
   };
-  vm.createContext(ctx);
-  vm.runInContext(SRC, ctx);
-  st.api = ctx.window.NaotaResonance;
-  st.add = (gid) =>
-    st.api.ve({ querySelector: () => null, appendChild: (e) => st.els.push(e) }, { goal_id: gid });
-  st.flush = async () => {
-    const rs = st.resolvers.splice(0);
-    rs.forEach((f) => f());
-    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  vm.createContext(sandbox);
+  vm.runInContext(resonanceJs, sandbox);
+  const resonance = sandbox.window.NaotaResonance;
+
+  const chatColumn = { querySelector: () => null, appendChild: (el) => page.els.push(el) };
+  page.addCard = (goalId) => resonance.ve(chatColumn, { goal_id: goalId });
+  page.flush = async () => {
+    for (const reply of pendingReplies.splice(0)) reply();
+    for (let round = 0; round < 5; round++) await settle();
   };
-  return st;
+  return page;
 }
 
-const G = (id, rev) => ({
-  goal_id: id,
-  status: 'active',
-  revision: rev || 1,
-  criteria: [],
-  understanding: 'Mục tiêu ' + id,
-});
+function goal(id, revision) {
+  return {
+    goal_id: id,
+    status: 'active',
+    revision: revision || 1,
+    criteria: [],
+    understanding: 'Mục tiêu ' + id,
+  };
+}
 
-(async function () {
-  // 50 thẻ cùng một mục tiêu nạp đồng thời (mở lại hội thoại có nhiều tin báo).
-  const w = world({ g1: G('g1') });
-  for (let i = 0; i < 50; i++) w.add('g1');
-  const loading = w.writes;
-  await w.flush();
-  check('50 thẻ cùng mục tiêu: đúng MỘT GET', w.requests.length === 1, w.requests.length);
+// Mở lại hội thoại có nhiều tin báo: 50 thẻ cùng một mục tiêu nạp một lúc.
+async function checkManyCardsOneGoal() {
+  const page = makePage({ g1: goal('g1') });
+  for (let n = 0; n < 50; n++) page.addCard('g1');
+  const writesWhileLoading = page.writes;
+  await page.flush();
+  const drawsAfterReply = page.writes - writesWhileLoading;
+  check('50 thẻ một mục tiêu: chỉ một GET', page.requests.length === 1, page.requests.length);
   check(
-    '50 thẻ: số lần vẽ tuyến tính (50 lần khi có kết quả, không phải 2.500)',
-    w.writes - loading === 50,
-    w.writes - loading,
+    '50 thẻ: số lần vẽ tăng tuyến tính (50 lần khi có kết quả, không phải 2.500)',
+    drawsAfterReply === 50,
+    drawsAfterReply,
   );
-  const full = w.els.filter((e) => !/see_latest/.test(e.innerHTML));
-  check('chỉ thẻ CUỐI vẽ đầy đủ, các thẻ trước gọn', full.length === 1 && full[0] === w.els[49]);
+  const fullCards = page.els.filter((el) => !/see_latest/.test(el.innerHTML));
+  check(
+    'chỉ thẻ cuối cùng vẽ đầy đủ, các thẻ trước ở dạng gọn',
+    fullCards.length === 1 && fullCards[0] === page.els[49],
+  );
+}
 
-  // Hai mục tiêu khác nhau: mỗi mục tiêu một GET, không lẫn.
-  const w2 = world({ a: G('a'), b: G('b') });
-  for (let i = 0; i < 10; i++) {
-    w2.add('a');
-    w2.add('b');
+// Hai mục tiêu xen kẽ: mỗi mục tiêu một GET, thẻ nào cũng nhận đúng mục tiêu của mình.
+async function checkTwoGoals() {
+  const page = makePage({ a: goal('a'), b: goal('b') });
+  for (let n = 0; n < 10; n++) {
+    page.addCard('a');
+    page.addCard('b');
   }
-  await w2.flush();
+  await page.flush();
+  const eachCardRight = page.els.every(
+    (el) => el._goal && el._goal.goal_id === el.attrs['data-goal'],
+  );
   check(
-    'hai mục tiêu: hai GET, mỗi thẻ mang đúng mục tiêu của nó',
-    w2.requests.length === 2 &&
-      w2.els.every((e) => e._goal && e._goal.goal_id === e.attrs['data-goal']),
+    'hai mục tiêu: hai GET, thẻ nào cũng mang đúng mục tiêu',
+    page.requests.length === 2 && eachCardRight,
+  );
+}
+
+// Đổi brain lúc request còn đang chờ: kết quả của brain cũ phải bị bỏ.
+async function checkBrainSwitch() {
+  const page = makePage({ g1: goal('g1') });
+  page.addCard('g1');
+  const writesBefore = page.writes;
+  page.brain = '/brain-b';
+  await page.flush();
+  check(
+    'đổi brain giữa chừng: không vẽ kết quả của brain cũ',
+    page.writes === writesBefore && !page.els[0]._goal,
+  );
+  check(
+    'request ghi đúng brain tại lúc gửi',
+    page.requests[0].indexOf(encodeURIComponent('/brain-a')) > 0,
+  );
+  page.addCard('g1');
+  check(
+    'thẻ thêm sau khi đổi brain gửi request mới cho brain mới, không bám request cũ',
+    page.requests.length === 2 && page.requests[1].indexOf(encodeURIComponent('/brain-b')) > 0,
+  );
+}
+
+// Request đã xong thì thôi; tin báo mới tới thì thẻ mới phải hỏi lại, không lấy bộ nhớ đệm.
+async function checkNoStaleReuse() {
+  const page = makePage({ g1: goal('g1', 1) });
+  page.addCard('g1');
+  await page.flush();
+  page.addCard('g1');
+  check('thẻ mới không dùng lại request đã xong mà đọc trạng thái mới', page.requests.length === 2);
+}
+
+async function main() {
+  await checkManyCardsOneGoal();
+  await checkTwoGoals();
+  await checkBrainSwitch();
+  await checkNoStaleReuse();
+  check(
+    'bấm nút xong luôn đọc lại trạng thái mới, không bám vào request đang chạy',
+    /load\(el, true\)/.test(resonanceJs) && /if \(cur && !fresh\)/.test(resonanceJs),
   );
 
-  // Đổi brain khi request còn chạy: kết quả thuộc brain cũ bị bỏ, không vẽ.
-  const w3 = world({ g1: G('g1') });
-  w3.add('g1');
-  const before = w3.writes;
-  w3.brain = '/brain-b';
-  await w3.flush();
-  check(
-    'đổi brain giữa chừng: kết quả brain cũ không được vẽ',
-    w3.writes === before && !w3.els[0]._goal,
-  );
-  check(
-    'request mang đúng brain lúc phát',
-    w3.requests[0].indexOf(encodeURIComponent('/brain-a')) > 0,
-  );
-  w3.add('g1');
-  check(
-    'sau khi đổi brain: thẻ mới phát request MỚI theo brain mới, không ghép vào request cũ',
-    w3.requests.length === 2 && w3.requests[1].indexOf(encodeURIComponent('/brain-b')) > 0,
-  );
-
-  // Sau một request đã xong, thẻ mới (tin báo mới tới) phát request mới: đọc trạng thái mới, không dùng bộ nhớ đệm.
-  const w4 = world({ g1: G('g1', 1) });
-  w4.add('g1');
-  await w4.flush();
-  w4.add('g1');
-  check('request đã xong không bị dùng lại: thẻ mới đọc trạng thái mới', w4.requests.length === 2);
-
-  check(
-    'sau thao tác (bấm nút) luôn đọc lại trạng thái MỚI, không ghép vào request đang chạy',
-    /load\(el, true\)/.test(SRC) && /if \(cur && !fresh\)/.test(SRC),
-  );
-
-  if (fails) {
-    console.log('\n' + fails + ' FAIL');
+  if (failCount) {
+    console.log('\n' + failCount + ' FAIL');
     process.exit(1);
   }
   console.log('\nOK');
-})();
+}
+
+main();

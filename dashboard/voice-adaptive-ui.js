@@ -1,97 +1,228 @@
-/* Adapter to the app. DOM work lives here; decisions remain in the pure controller. */
-(function(root) {
-  'use strict';
-  root.NaotaAdaptiveUI = function(d) {
-    const controller = new root.NaotaVoiceAdaptive.Controller();
-    // Nhịp hội thoại thích nghi đã GỠ khỏi giao diện (spec mục 5): luôn 'off', kể cả máy
-    // từng lưu 'natural' trong localStorage. Code điều khiển còn lại chỉ để gỡ hẳn ở PR riêng.
-    let mode='off', prefix='', lastState='', active=false;
-    const configured=()=>mode!=='off' && d.browserMode();
-    const enabled=()=>configured() && mode==='natural' && d.capable();
-    const running=()=>enabled() && d.handsFree();
-    const liveDraft=()=>['DRAFT','HOLD','READY'].includes(controller.state);
-    function paint() {
-      if(!running() && controller.state!=='SAVED_DRAFT') return;
-      if(controller.text && controller.state!=='COMMITTED') d.draft(controller.text);
-      const el=document.getElementById('adaptiveDraftControls');
-      if(!el) return;
-      el.hidden=!controller.text || controller.state==='COMMITTED';
-      el.querySelector('[data-status]').textContent=root.t('app.adaptive_'+(controller.state==='SAVED_DRAFT'?'saved':controller.state==='READY'?'ready':controller.state==='HOLD'?'hold':'listen'));
-      el.querySelector('[data-resume]').hidden=controller.state!=='SAVED_DRAFT';
-      el.querySelector('[data-resume]').disabled=controller.text.length>=4000;
-      if(lastState!==controller.state) { lastState=controller.state; d.state(liveDraft()); }
-    }
-    function actions(list, manual=false) {
-      list.forEach(a=>{
-        if(mode==='observe') return;
-        if(a.type==='commit') {
-          if(!manual && !d.accept(a.text)) { actions(controller.save('attention_expired',true)); return; }
-          const text=a.text; prefix='';
-          // d.commit: đưa bản ghi cho tai nghe lại rồi mới gửi; thiếu thì gửi chữ nháp.
-          if(d.commit) { d.state(false); d.commit(text); } else { d.cancelCapture(); d.state(false); d.send(text); }
-        } else if(a.type==='cancel') {
-          d.stop(); d.cancelCapture(); prefix=''; controller.reset(); d.draft('');
-        } else if(a.type==='save_draft') {
-          d.cancelCapture(); d.expireAttention(); d.state(false);
-        }
-      });
-      paint();
-    }
-    function input(text) {
-      if(!configured()) return false;
-      if(!text) return running();
-      if(controller.state==='SAVED_DRAFT') return running(); // wake is accepted only on final
-      const full=prefix?root.NaotaVoice.ghepDuoiTam(prefix,text):text;
-      if(running() && full!==controller.text) d.interrupt();
-      actions(controller.update(full,{learn:!document.hidden && d.connected() && !d.speaking()}));
-      return running();
-    }
-    function save(reason) { if(running()) actions(controller.save(reason)); }
-    function cancel(preserve=true) {
-      if(preserve && controller.text && controller.state!=='COMMITTED' && d.preserve) d.preserve(controller.text);
-      active=false; prefix=''; controller.reset(); d.managed(false);
-      const el=document.getElementById('adaptiveDraftControls'); if(el) el.hidden=true;
-    }
-    function resume() {
-      if(controller.state!=='SAVED_DRAFT') return;
-      prefix=controller.text;
-      actions(controller.resume());
-      if(controller.state!=='SAVED_DRAFT') { d.openAttention(); d.listen(); }
-    }
-    const box=document.createElement('div'); box.id='adaptiveDraftControls'; box.className='adaptive-draft-controls'; box.hidden=true;
-    const status=document.createElement('span'); status.dataset.status=''; status.setAttribute('role','status'); box.appendChild(status);
-    [['send',()=>actions(controller.submit(),true)],['resume',resume],['discard',()=>{d.cancelCapture();cancel(false);d.draft('');}]].forEach(([key,fn])=>{
-      const b=document.createElement('button'); b.type='button'; b.dataset[key]=''; b.className='js-btn'; b.textContent=root.t('app.adaptive_'+key); b.onclick=fn; box.appendChild(b);
-    });
-    document.getElementById('chatArea').after(box);
-    controller.pace='balanced';
-    document.addEventListener('visibilitychange',()=>{if(document.hidden)save('hidden');});
-    setInterval(()=>{
-      if(mode==='observe' && d.handsFree() && d.browserMode()) { controller.tick(); return; }
-      const on=running(); d.managed(on);
-      if(!on) {active=false;return;}
-      if(document.hidden) {save('hidden');return;}
-      if(!active) {active=true;controller.resetLearning();}
-      if(liveDraft()) {d.keepAttention(); actions(controller.tick());}
-      paint();
-    },100);
-    return {input,save,cancel,resume,running,enabled,controller,
-      blocked:()=>running()&&controller.state==='SAVED_DRAFT',
-      holding:()=>running()&&liveDraft(),
-      manual:text=>{
-        if(mode==='observe'){controller.reset();return false;}
-        if(!running())return false;
-        if(controller.state==='SAVED_DRAFT') {
-          if(/^(?:naota|nauta)(?:\s|[,!?]|$)/i.test(text.trim())) {
-            const addition=text.trim().replace(/^(?:naota|nauta)(?:\s+ơi)?[\s,!?]*/i,'');
-            resume();
-            if(addition) input(addition);
-          }
-          return true;
-        }
-        input(text);actions(controller.submit(),true);return true;
-      },
-      start:()=>{d.managed(running());if(running())paint();},
-      canListen:()=>!document.hidden};
-  };
+/* voice-adaptive-ui.js: wires the adaptive voice controller into the app (window.NaotaAdaptiveUI).
+   The DOM work happens here; every decision stays in the pure controller (voice-adaptive.js).
+
+   The adaptive conversation pace was REMOVED from the interface (spec section 5): the mode is
+   always 'off', even on a machine that once stored 'natural' in localStorage. The remaining
+   control code only waits for its own PR to be deleted for good. */
+((host) => {
+	'use strict';
+
+	const DRAFT_STATES = ['DRAFT', 'HOLD', 'READY'];
+	const MAX_RESUMABLE = 4000; // characters; a longer saved draft cannot be resumed
+	const TICK_MS = 100;
+	const WAKE_RE = /^(?:naota|nauta)(?:\s|[,!?]|$)/i;
+	const WAKE_PREFIX_RE = /^(?:naota|nauta)(?:\s+ơi)?[\s,!?]*/i;
+	const BOX_ID = 'adaptiveDraftControls';
+
+	host.NaotaAdaptiveUI = function (deps) {
+		const controller = new host.NaotaVoiceAdaptive.Controller();
+		const mode = 'off';
+		let carried = ''; // text of a resumed draft that new speech is appended to
+		let paintedState = '';
+		let warmedUp = false;
+
+		const configured = () => mode !== 'off' && deps.browserMode();
+		const enabled = () => configured() && mode === 'natural' && deps.capable();
+		const running = () => enabled() && deps.handsFree();
+		const draftLive = () => DRAFT_STATES.includes(controller.state);
+		const observing = () => mode === 'observe';
+
+		function statusKey(state) {
+			if (state === 'SAVED_DRAFT') return 'saved';
+			if (state === 'READY') return 'ready';
+			if (state === 'HOLD') return 'hold';
+			return 'listen';
+		}
+
+		function repaint() {
+			const state = controller.state;
+			if (!running() && state !== 'SAVED_DRAFT') return;
+			if (controller.text && state !== 'COMMITTED') deps.draft(controller.text);
+			const panel = document.getElementById(BOX_ID);
+			if (!panel) return;
+			panel.hidden = !controller.text || state === 'COMMITTED';
+			panel.querySelector('[data-status]').textContent = host.t('app.adaptive_' + statusKey(state));
+			const resumeButton = panel.querySelector('[data-resume]');
+			resumeButton.hidden = state !== 'SAVED_DRAFT';
+			resumeButton.disabled = controller.text.length >= MAX_RESUMABLE;
+			if (paintedState === state) return;
+			paintedState = state;
+			deps.state(draftLive());
+		}
+
+		function commit(action, manual) {
+			if (!manual && !deps.accept(action.text)) {
+				apply(controller.save('attention_expired', true));
+				return;
+			}
+			carried = '';
+			// deps.commit hands the recording to the ear for a second listen before sending;
+			// without it the draft text goes out as is.
+			if (deps.commit) {
+				deps.state(false);
+				deps.commit(action.text);
+				return;
+			}
+			deps.cancelCapture();
+			deps.state(false);
+			deps.send(action.text);
+		}
+
+		function discardDraft() {
+			deps.stop();
+			deps.cancelCapture();
+			carried = '';
+			controller.reset();
+			deps.draft('');
+		}
+
+		function apply(steps, manual = false) {
+			for (const step of steps) {
+				if (observing()) continue;
+				if (step.type === 'commit') commit(step, manual);
+				else if (step.type === 'cancel') discardDraft();
+				else if (step.type === 'save_draft') {
+					deps.cancelCapture();
+					deps.expireAttention();
+					deps.state(false);
+				}
+			}
+			repaint();
+		}
+
+		function hear(text) {
+			if (!configured()) return false;
+			// A saved draft only wakes on the final transcript.
+			if (!text || controller.state === 'SAVED_DRAFT') return running();
+			const joined = carried ? host.NaotaVoice.ghepDuoiTam(carried, text) : text;
+			if (running() && joined !== controller.text) deps.interrupt();
+			const learn = !document.hidden && deps.connected() && !deps.speaking();
+			apply(controller.update(joined, { learn }));
+			return running();
+		}
+
+		function save(reason) {
+			if (running()) apply(controller.save(reason));
+		}
+
+		function hidePanel() {
+			const panel = document.getElementById(BOX_ID);
+			if (panel) panel.hidden = true;
+		}
+
+		function cancel(preserve = true) {
+			const unsent = controller.text && controller.state !== 'COMMITTED';
+			if (preserve && unsent && deps.preserve) deps.preserve(controller.text);
+			warmedUp = false;
+			carried = '';
+			controller.reset();
+			deps.managed(false);
+			hidePanel();
+		}
+
+		function resumeDraft() {
+			if (controller.state !== 'SAVED_DRAFT') return;
+			carried = controller.text;
+			apply(controller.resume());
+			if (controller.state === 'SAVED_DRAFT') return;
+			deps.openAttention();
+			deps.listen();
+		}
+
+		function buildPanel() {
+			const panel = document.createElement('div');
+			Object.assign(panel, { id: BOX_ID, className: 'adaptive-draft-controls', hidden: true });
+			const status = document.createElement('span');
+			status.dataset.status = '';
+			status.setAttribute('role', 'status');
+			panel.appendChild(status);
+			const buttons = {
+				send: () => apply(controller.submit(), true),
+				resume: resumeDraft,
+				discard: () => {
+					deps.cancelCapture();
+					cancel(false);
+					deps.draft('');
+				},
+			};
+			for (const [key, onClick] of Object.entries(buttons)) {
+				const button = document.createElement('button');
+				button.type = 'button';
+				button.dataset[key] = '';
+				button.className = 'js-btn';
+				button.textContent = host.t('app.adaptive_' + key);
+				button.onclick = onClick;
+				panel.appendChild(button);
+			}
+			return panel;
+		}
+
+		function tick() {
+			if (observing() && deps.handsFree() && deps.browserMode()) {
+				controller.tick();
+				return;
+			}
+			const on = running();
+			deps.managed(on);
+			if (!on) {
+				warmedUp = false;
+				return;
+			}
+			if (document.hidden) return save('hidden');
+			if (!warmedUp) {
+				warmedUp = true;
+				controller.resetLearning();
+			}
+			if (draftLive()) {
+				deps.keepAttention();
+				apply(controller.tick());
+			}
+			repaint();
+		}
+
+		function manual(text) {
+			if (observing()) {
+				controller.reset();
+				return false;
+			}
+			if (!running()) return false;
+			if (controller.state !== 'SAVED_DRAFT') {
+				hear(text);
+				apply(controller.submit(), true);
+				return true;
+			}
+			const spoken = text.trim();
+			if (WAKE_RE.test(spoken)) {
+				const rest = spoken.replace(WAKE_PREFIX_RE, '');
+				resumeDraft();
+				if (rest) hear(rest);
+			}
+			return true;
+		}
+
+		document.getElementById('chatArea').after(buildPanel());
+		controller.pace = 'balanced';
+		document.addEventListener('visibilitychange', () => {
+			if (document.hidden) save('hidden');
+		});
+		setInterval(tick, TICK_MS);
+
+		return {
+			input: hear,
+			save,
+			cancel,
+			resume: resumeDraft,
+			running,
+			enabled,
+			controller,
+			blocked: () => running() && controller.state === 'SAVED_DRAFT',
+			holding: () => running() && draftLive(),
+			manual,
+			start: () => {
+				deps.managed(running());
+				if (running()) repaint();
+			},
+			canListen: () => !document.hidden,
+		};
+	};
 })(window);

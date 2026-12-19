@@ -1,89 +1,96 @@
-"""Files the server itself rewrites inside a brain, so a team step is not blamed for them.
+"""Những file chính server ghi lại bên trong bộ não, để bước team không bị đổ lỗi vì chúng.
 
-A gated team step fingerprints the files of its folders that run or configure code (team_gate.protect_snapshot) and
-stops for the owner when one changed. Naota rewrites some of those files on its own: the engine setup puts the hub entry
-into `<brain>/.agents/mcp_config.json` (Antigravity) and `<brain>/.grok/config.toml` (Grok), and another member of the
-same team can start that setup in the middle of the step. Those writes are not the step's.
+Bước team có cổng kiểm sẽ lấy dấu các file chạy hay cấu hình mã trong thư mục của nó
+(team_gate.protect_snapshot) và dừng lại chờ chủ khi một file đổi. Có những file Naota tự ghi: phần
+cài engine đặt mục hub vào `<brain>/.agents/mcp_config.json` (Antigravity) và `<brain>/.grok/config.toml`
+(Grok), và một thành viên khác của cùng team có thể khởi động việc cài đó giữa chừng bước. Lần ghi
+đó không phải của bước.
 
-Every such write goes through `server_write(path)`. It records the file's signature before and after, as a link
-after -> before. `settled(path, before, now)` follows the links back from the current signature and answers whether
-only server writes happened since `before`. A change by anyone else breaks the chain: the server's later rewrite links
-back to that foreign signature, never to the snapshot, so the step is still stopped. The writers merge the existing
-file (they keep entries they did not add), so this matters: an entry an agent slipped in survives the rewrite and must
-still be reported.
-"""
+Mọi lần ghi như vậy đi qua `server_write(path)`, nơi ghi chữ ký file trước và sau thành một mắt xích
+sau -> trước. `settled(path, before, now)` lần ngược các mắt xích từ chữ ký hiện tại và trả lời từ
+`before` tới giờ có phải chỉ server ghi hay không. Ai khác sửa thì chuỗi đứt: lần ghi sau của server
+nối ngược về chữ ký lạ đó chứ không về ảnh chụp, nên bước vẫn bị dừng. Điều này quan trọng vì các
+hàm ghi gộp vào file sẵn có (giữ mục chúng không thêm): mục một agent lén chèn vào vẫn sống sót qua
+lần ghi lại và vẫn phải được báo."""
 
 from __future__ import annotations
 
 import contextlib
 import os
 import threading
-from typing import Optional
 
 MAX_PATHS = 500
 MAX_LINKS = 32
 
-_LOCK = threading.Lock()
-_LINKS: dict = {}  # normalized path -> {after signature: before signature}
+_GUARD = threading.Lock()
+# đường dẫn đã chuẩn hoá -> {chữ ký sau: chữ ký trước}; thứ tự chèn là thứ tự cũ tới mới.
+_LINKS: dict = {}
 
 
 def _key(path) -> str:
+    raw = str(path)
     try:
-        return os.path.normcase(os.path.realpath(str(path)))
+        return os.path.normcase(os.path.realpath(raw))
     except Exception:  # noqa: BLE001
-        return str(path)
+        return raw
 
 
-def signature(path) -> Optional[tuple]:
-    """(size, mtime_ns), the same shape team_gate.protect_snapshot keeps; None when the file is missing."""
+def signature(path) -> tuple | None:
+    """(size, mtime_ns), đúng dạng team_gate.protect_snapshot giữ; None khi file không có."""
     try:
-        st = os.stat(str(path))
+        info = os.stat(str(path))
     except OSError:
         return None
-    return (st.st_size, st.st_mtime_ns)
+    return info.st_size, info.st_mtime_ns
 
 
-def record(path, before: Optional[tuple], after: Optional[tuple]) -> None:
-    if before == after:
-        return
-    k = _key(path)
-    with _LOCK:
-        links = _LINKS.pop(k, None) or {}
-        links[after] = before
-        while len(links) > MAX_LINKS:
-            links.pop(next(iter(links)))
-        _LINKS[k] = links  # re-inserted last, so the oldest path is dropped first below
-        while len(_LINKS) > MAX_PATHS:
-            _LINKS.pop(next(iter(_LINKS)))
+def _drop_oldest(table: dict, keep: int) -> None:
+    while len(table) > keep:
+        del table[next(iter(table))]
+
+
+def record(path, before: tuple | None, after: tuple | None) -> None:
+    if before != after:
+        key = _key(path)
+        with _GUARD:
+            chain = _LINKS.pop(key, None) or {}
+            chain[after] = before
+            _drop_oldest(chain, MAX_LINKS)
+            # Chèn lại ở cuối, nên đường dẫn lâu không đụng tới bị bỏ trước.
+            _LINKS[key] = chain
+            _drop_oldest(_LINKS, MAX_PATHS)
 
 
 @contextlib.contextmanager
 def server_write(path):
-    """Wrap one write (or delete) of `path` by the server itself."""
-    before = signature(path)
+    """Bọc một lần server tự ghi (hay xoá) `path`."""
+    start = signature(path)
     try:
         yield
     finally:
-        record(path, before, signature(path))
+        record(path, start, signature(path))
 
 
-def settled(path, before: Optional[tuple], now: Optional[tuple]) -> bool:
-    """True when `now` is reached from `before` through server writes only."""
-    if now == before:
+def _walk_back(chain: dict, start):
+    """Các chữ ký trước đó, lần ngược từ `start` theo mắt xích; dừng khi hết hoặc gặp vòng."""
+    visited = set()
+    step = start
+    while step in chain and step not in visited:
+        visited.add(step)
+        step = chain[step]
+        yield step
+
+
+def settled(path, before: tuple | None, now: tuple | None) -> bool:
+    """True khi đi từ `before` tới `now` chỉ qua các lần server ghi."""
+    if before == now:
         return True
-    with _LOCK:
-        links = dict(_LINKS.get(_key(path)) or {})
-    seen = set()
-    cur = now
-    while cur in links and cur not in seen:
-        seen.add(cur)
-        cur = links[cur]
-        if cur == before:
-            return True
-    return False
+    with _GUARD:
+        chain = dict(_LINKS.get(_key(path)) or {})
+    return any(earlier == before for earlier in _walk_back(chain, now))
 
 
 def clear() -> None:
-    """Tests only."""
-    with _LOCK:
+    """Chỉ dùng trong test."""
+    with _GUARD:
         _LINKS.clear()

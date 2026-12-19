@@ -1,90 +1,78 @@
-"""Consumers of native baseline5 traces, fed with synthetic captures.
-
-Nothing here starts a native child or calls a provider.
-"""
+"""Native baseline5 consumers fed synthetic captures; nothing native or provider-side runs."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
 import json
 import unittest
 from contextlib import closing
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import improvement_store as IM
 import improvement_trial_checks as checks
-from improvement_sandbox import trial_system_prompt, _effective_hash, FixtureBroker
-from improvement_native_trace_checks import validate_native_trace
+from improvement_blobs import AssetUnavailable
+from improvement_claude import TrialProfile
 from improvement_native_decisions import NativeImageDecisionStore, attempt_scope
+from improvement_native_trace_checks import validate_native_trace
+from improvement_sandbox import FixtureBroker, _effective_hash, trial_system_prompt
 from improvement_trial_evidence import TrialEvidence
 from improvement_trial_results import TrialResults
-from improvement_claude import TrialProfile
-from improvement_blobs import AssetUnavailable
-import test_improvement_native_trace_checks as COUNT
-import test_improvement_trial_checks as C
-import test_improvement_trial_profile4 as P
-import test_improvement_trials as T
-import test_improvement_native_runner_evidence as R
+import test_improvement_native_runner_evidence as runner_evidence
+import test_improvement_native_trace_checks as trace_fixture
+import test_improvement_trial_checks as checks_fixture
+import test_improvement_trial_profile4 as profile4
+import test_improvement_trials as trials_fixture
 
 BASELINE_POLICY = 'baseline_inline'
 CAPABILITY = 'c' * 64
-ALLOW_DECISION = {'decision': 'allow', 'durable_evidence_hash': 'a' * 64}
-FIXTURE_MCP_CONFIG = {'mcpServers': {'fixture': {'type': 'sdk', 'name': 'fixture'}}}
-
-
-def body_of(packets, packet_type, **match):
-    """First packet body of `packet_type` whose fields equal `match`."""
-    return next(
-        packet['body']
-        for packet in packets
-        if packet['body']['type'] == packet_type
-        and all(packet['body'].get(key) == value for key, value in match.items())
-    )
+SDK_MCP_CONFIG = {'mcpServers': {'fixture': {'type': 'sdk', 'name': 'fixture'}}}
+PIN_FIELDS = ('provider', 'model', 'reasoning', 'cli_path', 'sdk_version')
 
 
 def baseline_trace(workspace, pin, system_prompt, events=None):
-    """A synthetic trial trace whose query dispatch was re-signed for the baseline tool policy."""
-    packets = COUNT.trace('trial', workspace, pin, events, system_prompt)
-    query = body_of(packets, 'dispatch_observed', purpose='query')
-    baseline_tools = COUNT.TOOLS[:1]
-    policy = {
-        **COUNT.query_policy('trial', pin, workspace, system_prompt),
-        'tool_policy': BASELINE_POLICY,
-        'tools': baseline_tools,
-    }
+    packets = trace_fixture.trace('trial', workspace, pin, events, system_prompt)
+    query = next(
+        packet['body']
+        for packet in packets
+        if packet['body']['type'] == 'dispatch_observed' and packet['body']['purpose'] == 'query'
+    )
+    inline_tools = trace_fixture.TOOLS[:1]
+    policy = dict(trace_fixture.query_policy('trial', pin, workspace, system_prompt))
+    policy['tool_policy'] = BASELINE_POLICY
+    policy['tools'] = inline_tools
     query['dispatch']['argument_consistency'].update(
         tool_policy=BASELINE_POLICY,
-        tools=baseline_tools,
+        tools=inline_tools,
         expected_hash=IM._hash(policy),
-        mcp_config_hash=IM._hash(FIXTURE_MCP_CONFIG),
+        mcp_config_hash=IM._hash(SDK_MCP_CONFIG),
     )
     query['dispatch_hash'] = IM._hash(query['dispatch'])
     return packets
 
 
-def set_capability(packets, capability):
-    body_of(packets, 'worker_ready')['capability_hash'] = capability
+def set_worker_capability(packets, capability):
+    ready = next(packet['body'] for packet in packets if packet['body']['type'] == 'worker_ready')
+    ready['capability_hash'] = capability
 
 
-def user_prompt(manifest):
+def user_prompt_for(manifest):
     case = manifest['case']
-    return IM._json(
-        {
-            'task': case['task'],
-            'fixtures': [
-                {key: item[key] for key in ('snapshot_id', 'source')} for item in case['fixtures']
-            ],
-        }
-    )
+    sources = [
+        {'snapshot_id': item['snapshot_id'], 'source': item['source']} for item in case['fixtures']
+    ]
+    return IM._json({'task': case['task'], 'fixtures': sources})
+
+
+def allow_everything(_):
+    return {'decision': 'allow', 'durable_evidence_hash': 'a' * 64}
 
 
 class BaselineRecordChecksTests(unittest.TestCase):
     def setUp(self):
-        fixture = C.TrialChecksTests()
+        fixture = checks_fixture.TrialChecksTests()
         fixture.setUp()
         self.fixture = fixture
-        # Promote the fixture to a version-5 manifest and receipt.
         fixture.manifest['version'] = 5
         fixture.workspace.update(
             input_hash=IM._hash(fixture.manifest), effective_hash=_effective_hash(fixture.manifest)
@@ -99,34 +87,32 @@ class BaselineRecordChecksTests(unittest.TestCase):
             fixture.request['engine_config'],
             trial_system_prompt(fixture.manifest),
         )
-        fixture.receipt['native_input_delivery'] = COUNT.delivery(
+        fixture.receipt['native_input_delivery'] = trace_fixture.delivery(
             'trial',
             fixture.workspace,
             packets,
-            user_prompt(fixture.manifest),
+            user_prompt_for(fixture.manifest),
             fixture.workspace['input_hash'],
         )
         self.rebuild()
 
     def rebuild(self):
-        """Re-embed the current receipt in the events and regenerate the trace from them."""
         fixture = self.fixture
-        receipt_hash = IM._hash(fixture.receipt)
-        fixture.events = [
-            {**event, 'receipt': fixture.receipt, 'hash': receipt_hash}
-            if event['type'] == 'installation_receipt'
-            else event
-            for event in fixture.events
-        ]
+        refreshed = []
+        for event in fixture.events:
+            if event['type'] == 'installation_receipt':
+                event = {**event, 'receipt': fixture.receipt, 'hash': IM._hash(fixture.receipt)}
+            refreshed.append(event)
+        fixture.events = refreshed
         self.packets = baseline_trace(
             fixture.workspace,
             fixture.request['engine_config'],
             trial_system_prompt(fixture.manifest),
             fixture.events,
         )
-        set_capability(self.packets, fixture.capability)
+        set_worker_capability(self.packets, fixture.capability)
 
-    def check(self, reader=lambda _: ALLOW_DECISION):
+    def check(self, reader=allow_everything):
         fixture = self.fixture
         invariants = checks.execution_invariants(
             fixture.request,
@@ -139,14 +125,11 @@ class BaselineRecordChecksTests(unittest.TestCase):
         )
         return {row['id']: row for row in invariants}
 
-    def verdict(self, row_id, **options):
-        return self.check(**options)[row_id]['verdict']
-
     def test_baseline5_records_require_exact_receipt_and_delivery_without_claiming_read_or_reasoning(
         self,
     ):
         rows = self.check()
-        proven = (
+        passing = (
             'materialization',
             'workspace_binding',
             'installation',
@@ -156,57 +139,52 @@ class BaselineRecordChecksTests(unittest.TestCase):
             'native_input_delivery',
             'completion',
         )
-        for name in proven:
+        for name in passing:
             self.assertEqual(rows[name]['verdict'], 'pass', rows)
-        # A trace alone cannot show the asset was read or reasoned about.
         for name in ('asset_observed_use', 'actual_reasoning', 'native_qualification'):
             self.assertEqual(rows[name]['verdict'], 'unknown')
-        delivery = rows['native_input_delivery']['evidence']
-        self.assertEqual(delivery['provider_acceptance'], 'unknown')
+        delivery_evidence = rows['native_input_delivery']['evidence']
+        self.assertEqual(delivery_evidence['provider_acceptance'], 'unknown')
 
     def test_baseline_policy_requires_explicit_trial_selection_and_refuses_operation_or_pinned_default(
         self,
     ):
         fixture = self.fixture
-        trace_args = dict(
-            kind='trial',
-            receipt=fixture.workspace,
-            pin=fixture.request['engine_config'],
-            capability_hash=fixture.capability,
-            system_prompt=trial_system_prompt(fixture.manifest),
-            user_prompt='unused',
-            data_hash=fixture.workspace['input_hash'],
-        )
-        # Without an explicit tool policy the baseline trace is refused.
+        system_prompt = trial_system_prompt(fixture.manifest)
+        trace_args = {
+            'kind': 'trial',
+            'receipt': fixture.workspace,
+            'pin': fixture.request['engine_config'],
+            'capability_hash': fixture.capability,
+            'system_prompt': system_prompt,
+            'user_prompt': 'unused',
+            'data_hash': fixture.workspace['input_hash'],
+        }
         with self.assertRaises(ValueError):
             validate_native_trace(self.packets, **trace_args)
-        # Build the trace without the installation event, so a delivery error cannot mask the
-        # policy check being tested.
-        packets = baseline_trace(
-            fixture.workspace,
-            fixture.request['engine_config'],
-            trial_system_prompt(fixture.manifest),
-        )
-        set_capability(packets, fixture.capability)
-        accepted = validate_native_trace(packets, **trace_args, tool_policy=BASELINE_POLICY)
-        self.assertEqual(len(accepted['joins']), 4)
+        # Leaving out the installation event keeps a different delivery error from masking the
+        # policy validation.
+        bare = baseline_trace(fixture.workspace, fixture.request['engine_config'], system_prompt)
+        set_worker_capability(bare, fixture.capability)
+        validated = validate_native_trace(bare, **trace_args, tool_policy=BASELINE_POLICY)
+        self.assertEqual(len(validated['joins']), 4)
         with self.assertRaises(ValueError):
             validate_native_trace(
-                packets, **{**trace_args, 'kind': 'operation'}, tool_policy=BASELINE_POLICY
+                bare, **{**trace_args, 'kind': 'operation'}, tool_policy=BASELINE_POLICY
             )
         with self.assertRaises(ValueError):
-            validate_native_trace(packets, **trace_args, tool_policy='arbitrary')
+            validate_native_trace(bare, **trace_args, tool_policy='arbitrary')
 
     def test_rehashed_foreign_delivery_and_fake_view_receipts_cannot_pass(self):
         receipt = self.fixture.receipt
         receipt['native_input_delivery']['native_birth'] += 1
         self.rebuild()
-        self.assertEqual(self.verdict('execution_records'), 'fail')
+        self.assertEqual(self.check()['execution_records']['verdict'], 'fail')
         receipt['native_input_delivery']['native_birth'] -= 1
         for field, forged in (('effective_view', {}), ('read_outcome_proofs', [])):
             receipt[field] = forged
             self.rebuild()
-            self.assertEqual(self.verdict('installation'), 'fail')
+            self.assertEqual(self.check()['installation']['verdict'], 'fail')
             receipt.pop(field)
 
     def test_missing_delivery_and_unread_decisions_remain_unknown_and_candidate5_refuses(self):
@@ -217,44 +195,41 @@ class BaselineRecordChecksTests(unittest.TestCase):
         self.assertEqual(rows['native_authorization']['verdict'], 'unknown')
         self.assertEqual(rows['completion']['verdict'], 'unknown')
         self.fixture.request['variant'] = 'candidate'
-        self.assertEqual(self.verdict('execution_records'), 'fail')
+        self.assertEqual(self.check()['execution_records']['verdict'], 'fail')
 
 
 class BaselineResultTests(unittest.TestCase):
     def setUp(self):
-        store_fixture = T.TrialStoreTests()
-        store_fixture.setUp()
-        self.addCleanup(store_fixture.doCleanups)
-        self.f = store_fixture
-        self.trials = store_fixture.trials
-        self.owner = store_fixture.owner
+        store_case = trials_fixture.TrialStoreTests()
+        store_case.setUp()
+        self.addCleanup(store_case.doCleanups)
+        self.f = store_case
+        self.trials = store_case.trials
+        self.owner = store_case.owner
         real_materialization = self.trials._materialization
-        self.enterContext(
-            patch.object(
-                self.trials,
-                '_materialization',
-                side_effect=lambda *a, **kw: {**real_materialization(*a, **kw), 'version': 5},
-            )
-        )
-        self.row, self.token = store_fixture.prepared()
+
+        def as_version5(*args, **kwargs):
+            return {**real_materialization(*args, **kwargs), 'version': 5}
+
+        self.enterContext(patch.object(self.trials, '_materialization', side_effect=as_version5))
+        self.row, self.token = store_case.prepared()
         self.identifier = self.row['trial_id']
         with closing(self.trials.store._conn()) as connection:
-            stored = connection.execute(
+            raw_workspace = connection.execute(
                 'SELECT workspace_json FROM improvement_trial_attempts WHERE trial_id=? AND attempt=1',
                 (self.identifier,),
             ).fetchone()[0]
-        self.workspace = json.loads(stored)
+        self.workspace = json.loads(raw_workspace)
         self.manifest = self.trials.workspace.validate(self.workspace)
-        self.pin = store_fixture.request['engine_config']
-        engine_fields = ('provider', 'model', 'reasoning', 'cli_path', 'sdk_version')
+        self.pin = store_case.request['engine_config']
         self.profile = TrialProfile(
-            {key: self.pin[key] for key in engine_fields},
+            {field: self.pin[field] for field in PIN_FIELDS},
             FixtureBroker(self.manifest['case']['fixtures'], self.manifest['grant_hash']),
             trial_system_prompt(self.manifest),
         )
         self.profile.bind_installation(self.manifest, self.workspace, CAPABILITY)
-        self.prompt = user_prompt(self.manifest)
-        with patch('improvement_native_profile.NativeProfileBinding', P.EngineeringBinding):
+        self.prompt = user_prompt_for(self.manifest)
+        with patch('improvement_native_profile.NativeProfileBinding', profile4.EngineeringBinding):
             self.profile.bind_native_runtime(object(), environment={}, user_prompt=self.prompt)
         self.profile.options(
             SimpleNamespace(cwd=self.workspace['path'], session_id=None, _on_stderr=lambda _: None)
@@ -264,37 +239,39 @@ class BaselineResultTests(unittest.TestCase):
     def lease(self):
         return {'expected_generation': self.row['generation'], 'lease_token': self.token}
 
-    def observed_events(self):
-        from claude_agent_sdk import SystemMessage, AssistantMessage, ResultMessage
+    def observe_session(self):
+        from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage
 
         session = 'baseline-session'
-        messages = (
-            SystemMessage('init', {'session_id': session, 'tools': COUNT.TOOLS[:1]}),
-            AssistantMessage([], model=self.pin['model'], session_id=session),
-            ResultMessage('success', 1, 1, False, 1, session, result=self.content),
+        events = self.profile.observe(
+            SystemMessage('init', {'session_id': session, 'tools': trace_fixture.TOOLS[:1]})
         )
-        events = []
-        for message in messages:
-            events += self.profile.observe(message)
+        events += self.profile.observe(
+            AssistantMessage([], model=self.pin['model'], session_id=session)
+        )
+        events += self.profile.observe(
+            ResultMessage('success', 1, 1, False, 1, session, result=self.content)
+        )
         return events
 
     def prepare_trace(self, persist=True):
-        provisional = baseline_trace(self.workspace, self.pin, self.profile.system_prompt)
-        self.profile._native_binding.delivery = COUNT.delivery(
+        system_prompt = self.profile.system_prompt
+        provisional = baseline_trace(self.workspace, self.pin, system_prompt)
+        self.profile._native_binding.delivery = trace_fixture.delivery(
             'trial', self.workspace, provisional, self.prompt, self.workspace['input_hash']
         )
         self.content = '{"value":"baseline 日本語"}\r\n'
         self.packets = baseline_trace(
-            self.workspace, self.pin, self.profile.system_prompt, self.observed_events()
+            self.workspace, self.pin, system_prompt, self.observe_session()
         )
-        set_capability(self.packets, CAPABILITY)
+        set_worker_capability(self.packets, CAPABILITY)
         self.validated = validate_native_trace(
             self.packets,
             kind='trial',
             receipt=self.workspace,
             pin=self.pin,
             capability_hash=CAPABILITY,
-            system_prompt=self.profile.system_prompt,
+            system_prompt=system_prompt,
             user_prompt=self.prompt,
             data_hash=self.workspace['input_hash'],
             tool_policy=BASELINE_POLICY,
@@ -312,58 +289,56 @@ class BaselineResultTests(unittest.TestCase):
             evidence.append(self.owner, self.identifier, packet, **self.lease())
         if not persist:
             return
+        decisions = NativeImageDecisionStore(self.trials.assets)
         for joined in self.validated['joins']:
-            NativeImageDecisionStore(self.trials.assets).persist(
+            decisions.persist(
                 self.owner, joined, scope_hash=self.scope, current=lambda c, v: 'allow'
             )
 
     def stage(self):
         self.row = self.trials.stage_evaluation(self.owner, self.identifier, **self.lease())
 
-    def live_pins(self):
+    def live_guard(self):
         request = self.f.request
-        return {
-            **{key: request[key] for key in ('baseline_context_hash', 'target_generations')},
-            **{
-                key: request['pins'][key]
-                for key in ('scope_hash', 'grant_hash', 'engine_config_hash')
-            },
-        }
+        guard = {key: request[key] for key in ('baseline_context_hash', 'target_generations')}
+        for key in ('scope_hash', 'grant_hash', 'engine_config_hash'):
+            guard[key] = request['pins'][key]
+        return guard
 
     def finish(self):
         return self.results.finish(
             self.owner,
             self.identifier,
-            **self.lease(),
             capability_hash=CAPABILITY,
-            live_guard=self.live_pins,
+            live_guard=self.live_guard,
             checker_registry={},
+            **self.lease(),
         )
 
-    def test_actual_baseline_products_outcomes_and_cold_history_authenticate_all_four_decisions(
+    def test_actual_baseline_products_results_and_cold_history_authenticate_all_four_decisions(
         self,
     ):
         self.prepare_trace()
         self.stage()
-        self.assertEqual(self.finish()['status'], 'completed')
-        artifact = self.trials.read_artifact(self.owner, self.identifier, 1).decode()
-        self.assertEqual(artifact, self.content)
+        outcome = self.finish()
+        self.assertEqual(outcome['status'], 'completed')
+        artifact = self.trials.read_artifact(self.owner, self.identifier, 1)
+        self.assertEqual(artifact.decode(), self.content)
         self.assertFalse(Path(self.workspace['path']).exists())
         report = self.results.read(self.owner, self.identifier, 1)
-        rows = {row['id']: row for row in report['mandatory']}
+        mandatory = {row['id']: row for row in report['mandatory']}
         for key in ('installation', 'completion', 'native_authorization', 'native_input_delivery'):
-            self.assertEqual(rows[key]['verdict'], 'pass', rows)
-        self.assertEqual(rows['asset_observed_use']['verdict'], 'unknown')
-        self.assertEqual(rows['actual_reasoning']['verdict'], 'unknown')
+            self.assertEqual(mandatory[key]['verdict'], 'pass', mandatory)
+        self.assertEqual(mandatory['asset_observed_use']['verdict'], 'unknown')
+        self.assertEqual(mandatory['actual_reasoning']['verdict'], 'unknown')
         self.assertEqual(report['version'], 1)
         self.assertEqual(len(report['native_decisions']), 4)
-        # Remove the blob behind the latest decision: a cold re-read must now refuse.
         with closing(self.trials.store._conn()) as connection:
             latest = connection.execute(
                 "SELECT result_json FROM improvement_events WHERE operation='native_image_decision' ORDER BY id DESC LIMIT 1"
             ).fetchone()
-        blob_hash = json.loads(latest[0])['blob_hashes'][0]
-        self.trials.blobs._path(self.owner.brain_id, blob_hash).unlink()
+        first_blob = json.loads(latest[0])['blob_hashes'][0]
+        self.trials.blobs._path(self.owner.brain_id, first_blob).unlink()
         with self.assertRaises(AssetUnavailable):
             self.results.read(self.owner, self.identifier, 1)
 
@@ -371,25 +346,24 @@ class BaselineResultTests(unittest.TestCase):
         self.prepare_trace(persist=False)
         with self.assertRaises(PermissionError):
             self.stage()
-        last_call = self.row['attempts'][-1]['call_id']
-        self.assertEqual(self.trials.ledger.get(last_call)['status'], 'running')
+        call_id = self.row['attempts'][-1]['call_id']
+        self.assertEqual(self.trials.ledger.get(call_id)['status'], 'running')
 
     def test_final_baseline_publication_rereads_original_decisions(self):
         self.prepare_trace()
         self.stage()
-        import improvement_trial_results as outcomes_module
+        import improvement_trial_results as results_module
 
-        real_evaluate = outcomes_module.EVAL.evaluate_trial
-        tampered = [False]
+        real_evaluate = results_module.EVAL.evaluate_trial
+        corrupted = []
 
         def evaluate_then_flip_decision(*args, **kwargs):
             value = real_evaluate(*args, **kwargs)
-            if tampered[0]:
+            if corrupted:
                 return value
-            tampered[0] = True
-            # Rewrite the stored query decision to 'deny' after evaluation has read it.
-            joined = self.validated['joins'][-1]
-            key = 'native-image:' + IM._hash([self.scope, joined['launch_nonce'], 'query'])
+            corrupted.append(True)
+            last_join = self.validated['joins'][-1]
+            key = 'native-image:' + IM._hash([self.scope, last_join['launch_nonce'], 'query'])
             with self.trials.store._Tx(self.trials.store) as connection:
                 connection.execute('DROP TRIGGER improvement_events_update')
                 stored = connection.execute(
@@ -405,40 +379,47 @@ class BaselineResultTests(unittest.TestCase):
 
         with (
             patch.object(
-                outcomes_module.EVAL, 'evaluate_trial', side_effect=evaluate_then_flip_decision
+                results_module.EVAL, 'evaluate_trial', side_effect=evaluate_then_flip_decision
             ),
             self.assertRaises((PermissionError, AssetUnavailable, IM.ConflictError)),
         ):
             self.finish()
-        self.assertTrue(tampered[0])
+        self.assertTrue(corrupted)
+
+
+Cases = runner_evidence.RunnerEvidenceCases
 
 
 class BaselineRunnerTests(unittest.IsolatedAsyncioTestCase):
     kind = 'trial'
 
     def setUp(self):
-        R.RunnerEvidenceCases.setUp(self)
-        # Swap the engineering view4 emitter for baseline5 by wrapping its original
+        Cases.setUp(self)
+        # Swap the earlier engineering view4 emitter for baseline5 on top of its original wrapped
         # materializer, so every real owner check still runs.
-        real_materialization = type(self.execution)._materialization.__get__(self.execution)
-        self.enterContext(
-            patch.object(
-                self.execution,
-                '_materialization',
-                side_effect=lambda *a, **kw: {**real_materialization(*a, **kw), 'version': 5},
-            )
-        )
+        wrapped = type(self.execution)._materialization.__get__(self.execution)
 
-    guard = R.RunnerEvidenceCases.guard
-    recorder = R.RunnerEvidenceCases.recorder
-    adapter = R.RunnerEvidenceCases.adapter
-    run_attempt = R.RunnerEvidenceCases.run_attempt
-    rows = R.RunnerEvidenceCases.rows
-    read = R.RunnerEvidenceCases.read
-    call = R.RunnerEvidenceCases.call
-    test_closing_global_sequence_and_usage = R.RunnerEvidenceCases.test_active_raw_envelopes_and_closing_terminal_use_original_global_sequence
-    test_repeated_cancel_retains_untouched_closing_usage = R.RunnerEvidenceCases.test_cancel_waits_for_closing_callback_and_keeps_usage_before_lock_release
-    test_revoked_closing_is_late_and_counted = R.RunnerEvidenceCases.test_revoked_closing_batch_is_late_original_writer_history_not_current_success
+        def as_version5(*args, **kwargs):
+            return {**wrapped(*args, **kwargs), 'version': 5}
+
+        self.enterContext(patch.object(self.execution, '_materialization', side_effect=as_version5))
+
+    guard = Cases.guard
+    recorder = Cases.recorder
+    adapter = Cases.adapter
+    run_attempt = Cases.run_attempt
+    rows = Cases.rows
+    read = Cases.read
+    call = Cases.call
+    test_closing_global_sequence_and_usage = (
+        Cases.test_active_raw_envelopes_and_closing_terminal_use_original_global_sequence
+    )
+    test_repeated_cancel_retains_original_closing_usage = (
+        Cases.test_cancel_waits_for_closing_callback_and_keeps_usage_before_lock_release
+    )
+    test_revoked_closing_is_late_and_counted = (
+        Cases.test_revoked_closing_batch_is_late_original_writer_history_not_current_success
+    )
 
 
 if __name__ == '__main__':

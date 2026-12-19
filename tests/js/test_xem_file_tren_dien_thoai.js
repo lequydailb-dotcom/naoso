@@ -1,118 +1,141 @@
-/* Mở file .txt / .md trên ĐIỆN THOẠI thì phải thoát ra được.
+/* Opening a .txt or .md file on a PHONE must always leave a way back out.
 
        node tests/js/test_xem_file_tren_dien_thoai.js
 
-   Lỗi đã gặp: trên điện thoại, khi mở file.txt trong khung chat hoặc khung .md thì không bấm được nút tắt, không có cách nào quay lại màn hình cũ.
+   The bug: on a phone, a file opened from the chat or the .md viewer had no reachable close
+   button, and nothing returned to the previous screen.
 
-   NGUYÊN NHÂN, đo từ chính mã nguồn - ba thứ cộng lại thành một cái bẫy:
+   Reading the source showed three causes stacking into one trap:
 
-     1. Vừa mở file là `ta.focus()` chạy ngay. Trên điện thoại, focus = BÀN PHÍM ẢO bật lên
-        chiếm gần nửa màn, và trình duyệt tự cuộn ô soạn vào giữa. Thẻ modal thì được căn giữa
-        theo `max-height:88vh` của màn hình ĐẦY ĐỦ, nên đầu thẻ (chỗ có nút Đóng) bị đẩy lên
-        ngoài vùng nhìn thấy.
-     2. Hai đường thoát còn lại đều không dùng được ở đó: phím Esc thì điện thoại không có, còn
-        bấm nền mờ chỉ nghe `mousedown` - iOS không phải lúc nào cũng sinh sự kiện đó cho một
-        thẻ <div> trơn.
-     3. Nút Back của điện thoại không đóng modal mà thoát luôn khỏi app, vì không ai chèn bước
-        lịch sử nào.
+     1. The editor called `ta.focus()` the moment it opened. On a phone that pops the on-screen
+        keyboard over half the display and the browser scrolls the textarea into the middle.
+        The modal card was centred against the FULL screen height (`max-height:88vh`), so its
+        top edge, where Close lives, was pushed out of view.
+     2. The other exits did not work there either: phones have no Esc key, and the backdrop
+        only listened for `mousedown`, which iOS does not reliably fire on a plain <div>.
+     3. The phone's Back button left the app instead of closing the modal, because no history
+        entry had been pushed.
 
-   Trên máy tính không ai thấy: màn rộng nên nút Đóng luôn nằm đó, và Esc luôn sẵn.
+   Desktop never showed it: the wide screen keeps Close in view and Esc is always there.
 
-   CI chỉ có node nên file này khoá phần hợp đồng đọc được từ mã nguồn. */
+   CI only has node, so this file pins the parts of the contract visible in the source. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const FE = fs.readFileSync(path.join(ROOT, 'dashboard', 'file-editor.js'), 'utf8');
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const editorSource = fs.readFileSync(path.join(dashboardDir, 'file-editor.js'), 'utf8');
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
+const failedLabels = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedLabels.push(label);
+}
 
-// ============================================================
-// 1. Không tự đặt con tro vào ô soạn trên màn cảm ứng
-// ============================================================
-// Đây là gốc rễ: không có bàn phím bật lên thì thẻ vừa màn hình và nút Đóng luôn nhìn thấy.
-check('CANARY: có cửa ải kiểm màn cảm ứng trước khi focus', /function\s+focusNeuDuocPhep/.test(FE));
-check(
-  'cửa ải đó nhận diện bằng pointer:coarse (không đoán theo user-agent)',
-  /pointer:\s*coarse/.test(FE),
-);
-check(
-  'CANARY: trình sửa file thường KHÔNG còn focus thẳng khi vừa mở',
-  !/setTimeout\(function \(\) \{ try \{ ta\.focus\(\); \} catch \(e\) \{\} \}, 30\);/.test(FE),
-);
-check(
-  'trình sửa .md cũng đi qua cùng cửa ải',
-  /setMode\(['"]wys['"]\);\s*focusNeuDuocPhep\(wys\)/.test(FE),
-);
-// Người dùng TỰ bấm sang chế độ soạn thì focus là đúng ý họ - đừng chặn nhầm cái đó.
-check(
-  'bấm tay sang chế độ soạn thì vẫn focus như cũ',
-  /bWys\.onclick = function \(\) \{\s*setMode\(['"]wys['"]\);\s*focusQuietly\(wys\);/.test(FE) &&
-    /function focusQuietly\(target\) \{[\s\S]{0,80}target\.focus\(\)/.test(FE),
-);
+// Each entry: [label, predicate]. Run in order so the printed report reads top to bottom.
+function runGroup(entries) {
+  for (const [label, predicate] of entries) check(label, predicate());
+}
 
-// ============================================================
-// 2. Màn hẹp: toàn màn hình, nút Đóng không bao giờ trôi khỏi tầm tay
-// ============================================================
-const mq = (FE.match(/@media\(max-width:700px\)\{[\s\S]{0,1200}?\n\s*['"]\}['"]/) || [''])[0];
-check('có khối CSS riêng cho màn hẹp', mq.length > 0);
-// thẻ cao theo khung nền (fixed inset:0, giãn theo align-items:stretch) thay vì 100dvh,
-// vì khung nền nay chừa VÙNG AN TOÀN của iPhone mở từ màn hình chính (thanh trạng thái trong
-// suốt từng đè lên đầu thẻ, che nút Đóng). 100dvh cộng phần chừa đó là thẻ tràn xuống dưới.
-check(
-  'CANARY: thẻ chiếm trọn chiều cao khung (giãn theo nền), không phải 88vh căn giữa',
-  /\.jvfe-card\{[^"']*height:auto;align-self:stretch;max-height:none/.test(mq) &&
-    /align-items:stretch/.test(mq),
-);
-check(
-  'nền chỉ chừa đúng vùng an toàn để thẻ dán vào bốn cạnh',
-  /\.jvfe-modal\{padding:env\(safe-area-inset-top,0px\) env\(safe-area-inset-right,0px\) env\(safe-area-inset-bottom,0px\) env\(safe-area-inset-left,0px\)/.test(
-    mq,
-  ),
-);
-check(
-  'trình sửa phóng to (màn hẹp luôn phóng to) chừa vùng an toàn của iPhone',
-  /\.note-editor\.ne-full \{[^}]*padding: env\(safe-area-inset-top, 0px\)/.test(
-    fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'style.css'), 'utf8'),
-  ),
-);
-check('đầu thẻ dính ở trên khi thân cuộn', /position:sticky/.test(mq));
-check('nút biểu tượng đủ to cho ngón tay (>=40px)', /\.jvfe-btn\.icon\{width:40px/.test(mq));
+// --- Part 1: do not drop the caret into the textarea on a touch screen ---------------------
+// This is the root fix: with no keyboard popping up the card fits and Close stays visible.
+// A user who taps over to the edit mode themselves does want focus, so that path stays.
+runGroup([
+  [
+    'CANARY: a touch-screen gate runs before any focus',
+    () => /function\s+focusNeuDuocPhep/.test(editorSource),
+  ],
+  [
+    'the gate detects touch via pointer:coarse, not the user agent',
+    () => /pointer:\s*coarse/.test(editorSource),
+  ],
+  [
+    'CANARY: the plain-file editor no longer focuses straight on open',
+    () =>
+      !/setTimeout\(function \(\) \{ try \{ ta\.focus\(\); \} catch \(e\) \{\} \}, 30\);/.test(
+        editorSource,
+      ),
+  ],
+  [
+    'the .md editor passes through the same gate',
+    () => /setMode\(['"]wys['"]\);\s*focusNeuDuocPhep\(wys\)/.test(editorSource),
+  ],
+  [
+    'tapping into edit mode by hand still focuses',
+    () =>
+      /bWys\.onclick = function \(\) \{\s*setMode\(['"]wys['"]\);\s*focusQuietly\(wys\);/.test(
+        editorSource,
+      ) && /function focusQuietly\(target\) \{[\s\S]{0,80}target\.focus\(\)/.test(editorSource),
+  ],
+]);
 
-// Lớp khoá cuộn nền được gán từ lâu mà CHƯA BAO GIỜ có luật CSS - trang sau lưng vẫn cuộn được.
-check(
-  'CANARY: body.jvfe-open có luật khoá cuộn thật',
-  /body\.jvfe-open\{overflow:hidden\}/.test(FE),
-);
+// --- Part 2: narrow screens go full screen and Close never drifts out of reach -------------
+const narrowCss = (editorSource.match(/@media\(max-width:700px\)\{[\s\S]{0,1200}?\n\s*['"]\}['"]/) || [
+  '',
+])[0];
+const styleCss = fs.readFileSync(path.join(dashboardDir, 'style.css'), 'utf8');
+// The card stretches with the fixed backdrop (inset:0, align-items:stretch) instead of using
+// 100dvh. The backdrop now pads for the iPhone safe area when launched from the home screen
+// (the see-through status bar used to cover the card's top and its Close button); 100dvh plus
+// that padding would make the card overflow at the bottom.
+runGroup([
+  ['there is a dedicated narrow-screen CSS block', () => narrowCss.length > 0],
+  [
+    'CANARY: card fills the backdrop height instead of a centred 88vh',
+    () =>
+      /\.jvfe-card\{[^"']*height:auto;align-self:stretch;max-height:none/.test(narrowCss) &&
+      /align-items:stretch/.test(narrowCss),
+  ],
+  [
+    'backdrop pads exactly the safe area so the card meets all four edges',
+    () =>
+      /\.jvfe-modal\{padding:env\(safe-area-inset-top,0px\) env\(safe-area-inset-right,0px\) env\(safe-area-inset-bottom,0px\) env\(safe-area-inset-left,0px\)/.test(
+        narrowCss,
+      ),
+  ],
+  [
+    'the maximised note editor (always maximised when narrow) pads the iPhone safe area',
+    () => /\.note-editor\.ne-full \{[^}]*padding: env\(safe-area-inset-top, 0px\)/.test(styleCss),
+  ],
+  ['card header sticks to the top while the body scrolls', () => /position:sticky/.test(narrowCss)],
+  ['icon buttons are finger sized (>=40px)', () => /\.jvfe-btn\.icon\{width:40px/.test(narrowCss)],
+  // The scroll-lock class was being added for ages with no CSS rule behind it, so the page
+  // behind the modal kept scrolling.
+  [
+    'CANARY: body.jvfe-open really locks scrolling',
+    () => /body\.jvfe-open\{overflow:hidden\}/.test(editorSource),
+  ],
+]);
 
-// ============================================================
-// 3. Ba đường thoát, không phải một
-// ============================================================
-check(
-  'CANARY: nút Back của điện thoại đóng trình sửa',
-  /addEventListener\(['"]popstate['"]/.test(FE),
-);
-check('mở file thì chèn một bước lịch sử để Back có chỗ lui', /history\.pushState/.test(FE));
-check(
-  'đóng bằng nút X thì nhả luôn bước đó (không để Back rỗng một nhịp)',
-  /history\.back\(\)/.test(FE),
-);
-check(
-  'bấm nền mờ nghe cả click, không chỉ mousedown (iOS)',
-  /modal\.addEventListener\(['"]click['"]/.test(FE),
-);
-check('phím Esc vẫn còn cho máy tính', /ev\.key === ['"]Escape['"]/.test(FE));
-check('nút Đóng vẫn có trong mọi kiểu file', (FE.match(/closeBtn\(\)/g) || []).length >= 5);
+// --- Part 3: three ways out, not one -------------------------------------------------------
+runGroup([
+  [
+    'CANARY: the phone Back button closes the editor',
+    () => /addEventListener\(['"]popstate['"]/.test(editorSource),
+  ],
+  ['opening pushes a history step for Back to pop', () => /history\.pushState/.test(editorSource)],
+  [
+    'closing with X releases that step so Back is never a dead press',
+    () => /history\.back\(\)/.test(editorSource),
+  ],
+  [
+    'the backdrop listens for click too, not only mousedown (iOS)',
+    () => /modal\.addEventListener\(['"]click['"]/.test(editorSource),
+  ],
+  ['Esc still works on desktop', () => /ev\.key === ['"]Escape['"]/.test(editorSource)],
+  [
+    'every file kind still renders a Close button',
+    () => (editorSource.match(/closeBtn\(\)/g) || []).length >= 5,
+  ],
+]);
 
 console.log('');
-if (fails.length) {
+if (failedLabels.length) {
   console.log(
-    'FAIL - test_xem_file_tren_dien_thoai: ' + fails.length + ' lỗi: ' + fails.join(', '),
+    'FAIL - test_xem_file_tren_dien_thoai: ' +
+      failedLabels.length +
+      ' broken: ' +
+      failedLabels.join(', '),
   );
   process.exit(1);
 }
-console.log('OK - test_xem_file_tren_dien_thoai: tất cả pass');
+console.log('OK - test_xem_file_tren_dien_thoai: everything holds');

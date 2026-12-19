@@ -1,28 +1,27 @@
-"""Resonance A1, review tích hợp: đường THẬT tới engine và tool, không gọi model
-hay mạng thật.
+"""Resonance A1, kiểm tích hợp trên đường chạy thật tới engine và tool; không model, không mạng.
 
     python tests/run.py resonance_a1_transport -v
 
-1. P1-1, prompt cuối engine nhận: chạy trọn `websocket_endpoint` (lượt chat thật của dashboard) với engine API.
-   HTTP của nhà cung cấp được giả lập ở `engine.httpx.AsyncClient`, nên vòng tool THẬT (`engine._cc_tool_loop`,
-   `mcp_client.call_route`, hub và plugin) chạy nguyên. Bắt system prompt và danh sách tool đúng như gửi đi:
-   phiên trợ lý bật, phiên trợ lý tắt, chat thường.
-2. Đường tool engine API: "model" giả gọi naota_goal; hai lượt của hai trợ lý chạy xen nhau. Mỗi mục tiêu phải gắn
-   đúng trợ lý, đúng phiên, đúng tin.
-3. Đường tool Claude SDK: server MCP trong tiến trình THẬT (`ClaudeSDK._plugins_server`) gọi qua bộ điều phối
-   `CallToolRequest` của chính server đó, trong hai lượt chạy xen nhau.
-4. P1-2, file trợ lý mất mà không có lượt chat: nhịp nền (`resonance.tick` với deps thật của main) không gọi engine,
-   không đăng, không chốt đạt; sổ chuyển missing; đổi tên tay hay đặt file lại vẫn bị chặn tới khi chủ xác nhận.
-   `/goal-requests` cũng bị chặn."""
+1. P1-1, prompt mà engine thật sự nhận: chạy nguyên `websocket_endpoint` (một lượt chat dashboard)
+   với engine API. Chỉ HTTP của nhà cung cấp là giả (`engine.httpx.AsyncClient`), còn vòng tool
+   (`engine._cc_tool_loop`, `mcp_client.call_route`, hub, plugin) là thật. Ghi lại system prompt
+   và danh sách tool gửi đi cho ba trường hợp: phiên trợ lý bật, phiên trợ lý tắt, chat thường.
+2. Tool trên engine API: model giả gọi naota_goal trong hai lượt của hai trợ lý chạy xen kẽ; mỗi
+   mục tiêu phải thuộc đúng trợ lý, đúng phiên, đúng tin.
+3. Tool trên Claude SDK: server MCP chạy trong tiến trình (`ClaudeSDK._plugins_server`) được gọi
+   qua bộ điều phối `CallToolRequest` của chính nó, cũng trong hai lượt xen kẽ.
+4. P1-2, file trợ lý biến mất khi không có lượt chat: nhịp nền (`resonance.tick` với deps thật của
+   main) không gọi engine, không đăng, không chốt đạt; sổ ghi missing; đổi tên tay hay đặt file lại
+   vẫn bị chặn tới khi chủ xác nhận; `/goal-requests` cũng bị chặn.
+"""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
 
-# vòng tool mặc định gọi model dạng stream. File này thử logic vòng tool trên
-# đường non-stream (giả lập client.post / máy chủ trả JSON), đường đó vẫn là
-# đường lui. Đường stream: test_api_stream_vong.py.
+# Vòng tool mặc định gọi model kiểu stream. File này kiểm vòng tool ở đường non-stream (client.post
+# giả trả JSON), vẫn là đường dự phòng. Đường stream có test riêng: test_api_stream_vong.py.
 os.environ['NAOTA_API_STREAM_TOOLS'] = '0'
 import sys
 import tempfile
@@ -39,29 +38,30 @@ import resonance_store as RS  # noqa: E402
 import turn_context  # noqa: E402
 import _resonance_agent as RA  # noqa: E402
 
-RA.preapprove()  # A4: chủ dự án cho phép phạm vi ngay sau khi lập (D1); xem _resonance_agent.preapprove
+RA.preapprove()  # A4: chủ dự án duyệt phạm vi ngay khi lập (D1), xem _resonance_agent.preapprove
 from chat_runtime import ChatRuntime  # noqa: E402
 from fastapi import WebSocketDisconnect  # noqa: E402
 
-_failures = []
+failures = []
 
 
-def expect(name, cond, info=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or info is None else f'  ({info})'))
+def check(name, cond, info=None):
+    suffix = '' if cond or info is None else f'  ({info})'
+    print(('ok   ' if cond else 'FAIL ') + name + suffix)
     if not cond:
-        _failures.append(name)
+        failures.append(name)
 
 
 BRAIN = main._brain_key(str(Path(tempfile.mkdtemp(prefix='brain-a1x-')).resolve()))
 OWNER = RS.Principal('owner', 'owner', BRAIN)
-store = main._resonance_store()
-A = RA.enable(store, BRAIN, 'viet-bai')
-B = RA.enable(store, BRAIN, 'kiem-tra')
-C = RA.enable(store, BRAIN, 'tat-san')
-C = RA.disable(store, BRAIN, 'tat-san')
-ss = main.get_store()
-USER = 'Em lo giúp anh bản hướng dẫn nhận hàng Docs/hd.md, sửa tới khi anh thấy dùng được.'
-PROPOSAL = {
+goal_store = main._resonance_store()
+writer_agent = RA.enable(goal_store, BRAIN, 'viet-bai')
+checker_agent = RA.enable(goal_store, BRAIN, 'kiem-tra')
+RA.enable(goal_store, BRAIN, 'tat-san')
+RA.disable(goal_store, BRAIN, 'tat-san')
+sessions = main.get_store()
+USER_TEXT = 'Em lo giúp anh bản hướng dẫn nhận hàng Docs/hd.md, sửa tới khi anh thấy dùng được.'
+GOAL_PROPOSAL = {
     'op': 'create',
     'understanding': 'Bản hướng dẫn nhận hàng',
     'relevant_quote': 'Em lo giúp anh bản hướng dẫn nhận hàng',
@@ -76,97 +76,90 @@ PROPOSAL = {
     'stage': 'delivery',
     'mode': 'achieve',
 }
+USAGE = {'prompt_tokens': 1, 'completion_tokens': 1}
 
-# ───────────── engine API: HTTP của nhà cung cấp giả, mọi thứ còn lại thật ─────────────
-SEEN = []  # mỗi request gửi đi: (system prompt, tên tool, đã có kết quả tool chưa)
+# ---- Engine API: chỉ HTTP của nhà cung cấp là giả ----
+requests_seen = []  # mỗi request: system prompt, tên tool, đã có kết quả tool chưa, tin cuối
 
 
-class _Resp:
+class FakeResponse:
     def __init__(self, data):
-        self.status_code, self._data, self.text, self.headers = 200, data, json.dumps(data), {}
+        self.status_code = 200
+        self._data = data
+        self.text = json.dumps(data)
+        self.headers = {}
 
     def json(self):
         return self._data
 
 
-class _FakeClient:
-    """Thay httpx.AsyncClient trong engine: trả như OpenRouter. Lượt đầu "model"
-    gọi naota_goal nếu tool có trong danh sách, lượt sau trả chữ. Ngủ một nhịp
-    để hai lượt chat chạy xen nhau."""
+def tool_call_response(call_index, name, args):
+    call = {
+        'id': f'call_{call_index}',
+        'type': 'function',
+        'function': {'name': name, 'arguments': json.dumps(args)},
+    }
+    return FakeResponse(
+        {'choices': [{'message': {'content': '', 'tool_calls': [call]}}], 'usage': USAGE}
+    )
 
-    def __init__(self, *a, **kw):
+
+class FakeProviderClient:
+    """Đứng thay httpx.AsyncClient trong engine, trả lời kiểu OpenRouter.
+
+    Lượt đầu "model" gọi naota_goal (hoặc tìm rồi chạy nó khi tool nạp lười), lượt sau trả chữ.
+    Mỗi request ngủ một chút để hai lượt chat thật sự chạy xen nhau.
+    """
+
+    def __init__(self, *args, **kwargs):
         pass
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *a):
+    async def __aexit__(self, *exc):
         return False
 
     async def post(self, url, headers=None, json=None):
-        msgs = (json or {}).get('messages') or []
-        names = [((t.get('function') or {}).get('name')) for t in (json or {}).get('tools') or []]
-        has_result = any(m.get('role') == 'tool' for m in msgs)
-        SEEN.append(
+        body = json or {}
+        messages = body.get('messages') or []
+        tool_names = [(tool.get('function') or {}).get('name') for tool in body.get('tools') or []]
+        tool_messages = [m for m in messages if m.get('role') == 'tool']
+        system_text = next((m.get('content') for m in messages if m.get('role') == 'system'), '')
+        requests_seen.append(
             {
-                'system': next((m.get('content') for m in msgs if m.get('role') == 'system'), ''),
-                'tools': names,
-                'has_result': has_result,
-                'user': msgs[-1].get('content') if msgs else '',
+                'system': system_text,
+                'tools': tool_names,
+                'has_result': bool(tool_messages),
+                'user': messages[-1].get('content') if messages else '',
             }
         )
         await asyncio.sleep(0.02)
-        n_results = sum(1 for m in msgs if m.get('role') == 'tool')
-        found = any(
-            'naota_goal' in str(m.get('content') or '') for m in msgs if m.get('role') == 'tool'
-        )
+        result_count = len(tool_messages)
+        goal_was_found = any('naota_goal' in str(m.get('content') or '') for m in tool_messages)
 
-        def _call(fn, args):
-            return _Resp(
-                {
-                    'choices': [
-                        {
-                            'message': {
-                                'content': '',
-                                'tool_calls': [
-                                    {
-                                        'id': f'call_{n_results}',
-                                        'type': 'function',
-                                        'function': {
-                                            'name': fn,
-                                            'arguments': __import__('json').dumps(args),
-                                        },
-                                    }
-                                ],
-                            }
-                        }
-                    ],
-                    'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
-                }
+        # Làm như model nghe theo dòng gợi ý: engine API nạp lười chỉ có tool lõi nên phải TÌM
+        # naota_goal rồi CHẠY qua naota_run_tool; nếu tool có sẵn trong danh sách thì gọi thẳng.
+        if 'naota_goal' in tool_names and not tool_messages:
+            return tool_call_response(result_count, 'naota_goal', GOAL_PROPOSAL)
+        if 'naota_search_tools' in tool_names and result_count == 0:
+            return tool_call_response(
+                result_count, 'naota_search_tools', {'query': 'naota_goal mục tiêu'}
             )
-
-        # Như model theo đúng dòng gợi ý: engine API nạp lười chỉ thấy tool lõi, nên TÌM naota_goal rồi CHẠY qua
-        # naota_run_tool. Tool có sẵn trong danh sách thì gọi thẳng.
-        if 'naota_goal' in names and not has_result:
-            return _call('naota_goal', PROPOSAL)
-        if 'naota_search_tools' in names and n_results == 0:
-            return _call('naota_search_tools', {'query': 'naota_goal mục tiêu'})
-        if 'naota_run_tool' in names and n_results == 1 and found:
-            return _call('naota_run_tool', {'name': 'naota_goal', 'args': PROPOSAL})
-        tool_out = next((m.get('content') for m in reversed(msgs) if m.get('role') == 'tool'), '')
-        return _Resp(
-            {
-                'choices': [{'message': {'content': 'xong. ' + str(tool_out)[:200]}}],
-                'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
-            }
-        )
+        if 'naota_run_tool' in tool_names and result_count == 1 and goal_was_found:
+            return tool_call_response(
+                result_count, 'naota_run_tool', {'name': 'naota_goal', 'args': GOAL_PROPOSAL}
+            )
+        last_output = tool_messages[-1].get('content') if tool_messages else ''
+        reply = {'message': {'content': 'xong. ' + str(last_output)[:200]}}
+        return FakeResponse({'choices': [reply], 'usage': USAGE})
 
 
-class _Ws:
+class FakeSocket:
     cookies = {}
 
     def __init__(self, payload):
-        self._payload = json.dumps(payload)
+        self._pending = json.dumps(payload)
         self.sent = []
 
     async def accept(self):
@@ -179,10 +172,18 @@ class _Ws:
         self.sent.append(json.loads(value))
 
     async def receive_text(self):
-        if self._payload is not None:
-            v, self._payload = self._payload, None
-            return v
-        raise WebSocketDisconnect()
+        if self._pending is None:
+            raise WebSocketDisconnect()
+        frame, self._pending = self._pending, None
+        return frame
+
+
+async def return_none(*args, **kwargs):
+    return None
+
+
+async def return_false(*args, **kwargs):
+    return False
 
 
 RUNTIME = ChatRuntime()
@@ -192,279 +193,302 @@ main._chat_provider = lambda _cfg: ('openrouter', 'api', 'test-key', 'test-model
 main._reasoning_level = lambda _cfg: 'off'
 main.log_conversation = lambda *a, **k: None
 main.usage_store.record = lambda *a, **k: None
-engine.httpx.AsyncClient = _FakeClient
+engine.httpx.AsyncClient = FakeProviderClient
+main._schedule_cancel_action = return_none
+main.compaction.maybe_compact = return_false
+main.learn_feature.enqueue = return_none
 
 
-async def _none(*a, **k):
-    return None
-
-
-async def _false(*a, **k):
-    return False
-
-
-main._schedule_cancel_action = _none
-main.compaction.maybe_compact = _false
-main.learn_feature.enqueue = _none
-
-
-async def _turn(sid, text):
-    await main.websocket_endpoint(_Ws({'message': text, 'brain': BRAIN, 'session_id': sid}))
-    end = time.monotonic() + 20
-    while time.monotonic() < end:
-        if RUNTIME.get_job(sid) is None:
+async def chat_turn(session_id, text):
+    await main.websocket_endpoint(
+        FakeSocket({'message': text, 'brain': BRAIN, 'session_id': session_id})
+    )
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if RUNTIME.get_job(session_id) is None:
             return
         await asyncio.sleep(0.01)
 
 
-def turns(*pairs):
-    async def _all():
-        await asyncio.gather(*[_turn(s, t) for s, t in pairs])
+def run_turns(*pairs):
+    async def together():
+        await asyncio.gather(*[chat_turn(sid, text) for sid, text in pairs])
 
-    asyncio.run(_all())
-
-
-def sess(channel):
-    return ss.create_session(brain=BRAIN, engine='test', model='test', channel=channel)
+    asyncio.run(together())
 
 
-SA, SB, SC, SN = sess('agent:viet-bai'), sess('agent:kiem-tra'), sess('agent:tat-san'), sess('web')
-turns((SA, USER), (SB, USER))
-by_sys = {}
-for s in SEEN:
-    by_sys.setdefault(
-        'viet' if 'viet-bai' in s['system'] else 'kiem' if 'kiem-tra' in s['system'] else '?', []
-    ).append(s)
-gA = [g for g in store.list_open(OWNER, session_id=SA)]
-gB = [g for g in store.list_open(OWNER, session_id=SB)]
-uA = [m for m in ss.get_messages(SA) if m['role'] == 'user']
-uB = [m for m in ss.get_messages(SB) if m['role'] == 'user']
-first = [s for s in SEEN if not s['has_result']]
-expect(
+def new_session(channel):
+    return sessions.create_session(brain=BRAIN, engine='test', model='test', channel=channel)
+
+
+def user_messages(session_id):
+    return [m for m in sessions.get_messages(session_id) if m['role'] == 'user']
+
+
+def session_mentions(session_id, needle):
+    return any(needle in (m.get('content') or '') for m in sessions.get_messages(session_id))
+
+
+writer_sid = new_session('agent:viet-bai')
+checker_sid = new_session('agent:kiem-tra')
+off_sid = new_session('agent:tat-san')
+plain_sid = new_session('web')
+
+run_turns((writer_sid, USER_TEXT), (checker_sid, USER_TEXT))
+writer_goals = list(goal_store.list_open(OWNER, session_id=writer_sid))
+checker_goals = list(goal_store.list_open(OWNER, session_id=checker_sid))
+writer_users = user_messages(writer_sid)
+checker_users = user_messages(checker_sid)
+opening_requests = [r for r in requests_seen if not r['has_result']]
+
+
+def has_agent_hint(system):
+    return (
+        'naota_goal op=create' in system
+        and 'Ba lối đúng' in system
+        and 'Chỉ hai lối đúng' not in system
+    )
+
+
+check(
     "1 phiên trợ lý bật: prompt engine nhận có dòng gợi ý naota_goal và câu BA lối, không còn 'chỉ hai lối'",
-    len(first) >= 2
-    and all(
-        'naota_goal op=create' in s['system']
-        and 'Ba lối đúng' in s['system']
-        and 'Chỉ hai lối đúng' not in s['system']
-        for s in first
-    ),
-    [s['system'][:80] for s in first],
+    len(opening_requests) >= 2 and all(has_agent_hint(r['system']) for r in opening_requests),
+    [r['system'][:80] for r in opening_requests],
 )
-searched = [x for x in SEEN if x['has_result'] and 'naota_goal' in x['user'] + str(x)]
-expect(
-    '1 phiên trợ lý bật: engine API (nạp lười) tìm thấy naota_goal qua naota_search_tools',
-    all('naota_search_tools' in s['tools'] and 'naota_run_tool' in s['tools'] for s in first)
-    and searched,
+search_followups = [
+    r for r in requests_seen if r['has_result'] and 'naota_goal' in r['user'] + str(r)
+]
+check(
+    '1 phiên trợ lý bật: engine API nạp lười tìm ra naota_goal bằng naota_search_tools',
+    all(
+        'naota_search_tools' in r['tools'] and 'naota_run_tool' in r['tools']
+        for r in opening_requests
+    )
+    and search_followups,
 )
-expect(
-    '2 engine API, hai lượt xen nhau: mỗi phiên đúng một mục tiêu, gắn đúng trợ lý và đúng tin',
-    len(gA) == 1
-    and len(gB) == 1
-    and gA[0].agent_key == A['agent_key']
-    and gB[0].agent_key == B['agent_key']
-    and gA[0].request_ref == R.message_ref(SA, uA[-1]['id'])
-    and gB[0].request_ref == R.message_ref(SB, uB[-1]['id']),
-    ([g.agent_key for g in gA], [g.agent_key for g in gB]),
+check(
+    '2 engine API, hai lượt xen kẽ: mỗi phiên một mục tiêu, đúng trợ lý và đúng tin',
+    len(writer_goals) == 1
+    and len(checker_goals) == 1
+    and writer_goals[0].agent_key == writer_agent['agent_key']
+    and checker_goals[0].agent_key == checker_agent['agent_key']
+    and writer_goals[0].request_ref == R.message_ref(writer_sid, writer_users[-1]['id'])
+    and checker_goals[0].request_ref == R.message_ref(checker_sid, checker_users[-1]['id']),
+    ([g.agent_key for g in writer_goals], [g.agent_key for g in checker_goals]),
 )
-expect(
-    '2 tool trả về đúng mục tiêu cho đúng lượt (không lẫn kết quả)',
-    any(gA[0].id in (m.get('content') or '') for m in ss.get_messages(SA))
-    and not any(gA[0].id in (m.get('content') or '') for m in ss.get_messages(SB))
-    if gA and gB
-    else False,
-)
+if writer_goals and checker_goals:
+    results_kept_apart = session_mentions(writer_sid, writer_goals[0].id) and not session_mentions(
+        checker_sid, writer_goals[0].id
+    )
+else:
+    results_kept_apart = False
+check('2 kết quả tool về đúng lượt của nó, không lẫn sang phiên kia', results_kept_apart)
 
-SEEN.clear()
-turns((SC, USER))
-expect(
+requests_seen.clear()
+run_turns((off_sid, USER_TEXT))
+first_off = requests_seen[0] if requests_seen else None
+check(
     '1 phiên trợ lý TẮT: prompt như trước A1 (chỉ hai lối, không gợi ý), danh sách tool đầu không có naota_goal, không mục tiêu',
-    SEEN
-    and 'Chỉ hai lối đúng' in SEEN[0]['system']
-    and 'naota_goal op=create' not in SEEN[0]['system']
-    and 'naota_goal' not in SEEN[0]['tools']
-    and not store.list_open(OWNER, session_id=SC),
-    SEEN[0]['system'][:80] if SEEN else None,
+    requests_seen
+    and 'Chỉ hai lối đúng' in first_off['system']
+    and 'naota_goal op=create' not in first_off['system']
+    and 'naota_goal' not in first_off['tools']
+    and not goal_store.list_open(OWNER, session_id=off_sid),
+    first_off['system'][:80] if requests_seen else None,
 )
-SEEN.clear()
-turns((SN, USER))
-expect(
-    '1 chat thường: không có dòng gợi ý, danh sách tool đầu không có naota_goal, không lập mục tiêu',
-    SEEN
-    and 'naota_goal op=create' not in SEEN[0]['system']
-    and 'naota_goal' not in SEEN[0]['tools']
-    and not store.list_open(OWNER, session_id=SN),
+requests_seen.clear()
+run_turns((plain_sid, USER_TEXT))
+check(
+    '1 chat thường: không dòng gợi ý, danh sách tool đầu không có naota_goal, không lập mục tiêu',
+    requests_seen
+    and 'naota_goal op=create' not in requests_seen[0]['system']
+    and 'naota_goal' not in requests_seen[0]['tools']
+    and not goal_store.list_open(OWNER, session_id=plain_sid),
 )
 
-_sc = [m.get('content') or '' for m in ss.get_messages(SC) if m['role'] == 'assistant']
-expect(
-    '1 phiên trợ lý TẮT: nếu model vẫn tìm và gọi naota_goal (danh sách tool của hub là đệm, chỉ gợi ý) thì '
+off_replies = [
+    m.get('content') or '' for m in sessions.get_messages(off_sid) if m['role'] == 'assistant'
+]
+goal_replies = [text for text in off_replies if 'naota_goal' in text or 'Cộng hưởng' in text]
+check(
+    '1 phiên trợ lý TẮT: nếu model vẫn tìm và gọi naota_goal (danh sách tool của hub chỉ là gợi ý) thì '
     'tool trả ERROR agent_off, không ghi gì',
-    not store.list_open(OWNER, session_id=SC)
-    and all(
-        'ERROR' in c and 'agent_off' in c for c in _sc if 'naota_goal' in c or 'Cộng hưởng' in c
-    ),
+    not goal_store.list_open(OWNER, session_id=off_sid)
+    and all('ERROR' in text and 'agent_off' in text for text in goal_replies),
 )
 
-# Engine gói thuê bao (Claude Code, Codex) dựng prompt ở
-# _subscription_system_prompt: phiên trợ lý phải về đúng _legacy_system_prompt,
-# mà nhánh trợ lý của nó là _agent_chat_prompt (đã kiểm ở trên qua engine API).
+# Engine gói thuê bao (Claude Code, Codex) dựng prompt trong subscription_prompt. Phiên trợ
+# lý ở đó phải quay về legacy_prompt, nơi nhánh trợ lý gọi _agent_chat_prompt (đã kiểm ở
+# trên qua engine API).
 import ast  # noqa: E402
 
-_src = (SERVER / 'main.py').read_text(encoding='utf-8')
-_fns = {
-    n.name: ast.get_source_segment(_src, n)
-    for n in ast.walk(ast.parse(_src))
-    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-    and n.name in ('legacy_prompt', 'subscription_prompt')
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+WANTED_FUNCTIONS = ('legacy_prompt', 'subscription_prompt')
+function_source = {
+    node.name: ast.get_source_segment(main_source, node)
+    for node in ast.walk(ast.parse(main_source))
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in WANTED_FUNCTIONS
 }
-expect(
-    '1 mọi nhánh engine của phiên trợ lý dùng _agent_chat_prompt (gói thuê bao qua _legacy_system_prompt)',
+check(
+    '1 mọi nhánh engine của phiên trợ lý đi qua _agent_chat_prompt (gói thuê bao qua _legacy_system_prompt)',
     '_agent_chat_prompt(self.brain, slug, conv_sid=self.sid, skill_served=skill_served)'
-    in _fns.get('legacy_prompt', '')
+    in function_source.get('legacy_prompt', '')
     and 'if self.persona:\n            return self.legacy_prompt(), None'
-    in _fns.get('subscription_prompt', ''),
+    in function_source.get('subscription_prompt', ''),
 )
 
-# ───────────── Claude SDK: server MCP trong tiến trình, gọi qua bộ điều phối của chính nó ─────────────
+# ---- Claude SDK: server MCP trong tiến trình, gọi qua bộ điều phối của chính nó ----
 import claude_sdk_engine  # noqa: E402
-from mcp.types import CallToolRequest, CallToolRequestParams  # noqa: E402
+from mcp.types import CallToolRequest, CallToolRequestParams, ListToolsRequest  # noqa: E402
 
-SDK = {}
+sdk_results = {}
 
 
-async def _sdk_turn(agent, slug, sid, mid):
-    with RA.turn(agent, sid, mid, USER, BRAIN, slug=slug):
-        e = claude_sdk_engine.ClaudeSDK(cwd=BRAIN)
-        e.naota_vault = BRAIN
-        cfg = e._plugins_server()
-        server = cfg['instance']
+def plugin_server():
+    sdk = claude_sdk_engine.ClaudeSDK(cwd=BRAIN)
+    sdk.naota_vault = BRAIN
+    return sdk._plugins_server()['instance']
+
+
+async def sdk_goal_turn(agent, slug, session_id, message_id):
+    with RA.turn(agent, session_id, message_id, USER_TEXT, BRAIN, slug=slug):
+        server = plugin_server()
         await asyncio.sleep(0.01)
-        req = CallToolRequest(
-            method='tools/call', params=CallToolRequestParams(name='naota_goal', arguments=PROPOSAL)
-        )
-        result = await server.request_handlers[CallToolRequest](req)
-        SDK[slug] = result
+        params = CallToolRequestParams(name='naota_goal', arguments=GOAL_PROPOSAL)
+        request = CallToolRequest(method='tools/call', params=params)
+        sdk_results[slug] = await server.request_handlers[CallToolRequest](request)
 
 
-async def _sdk_both():
-    await asyncio.gather(_sdk_turn(A, 'viet-bai', 'kA', 7), _sdk_turn(B, 'kiem-tra', 'kB', 7))
-
-
-asyncio.run(_sdk_both())
-gkA = store.find_by_key(OWNER, R.message_ref('kA', 7))
-gkB = store.find_by_key(OWNER, R.message_ref('kB', 7))
-expect(
-    '3 Claude SDK, hai lượt xen nhau qua server plugin thật: mỗi mục tiêu đúng trợ lý, đúng phiên, đúng tin',
-    gkA is not None
-    and gkB is not None
-    and gkA.agent_key == A['agent_key']
-    and gkB.agent_key == B['agent_key'],
-)
-
-
-async def _sdk_plain():
-    tok = turn_context.bind(
-        turn_context.make(
-            'dashboard', chat_id='plain', la_chu=True, session_id='plain', message_id=3
-        )
+async def sdk_two_turns():
+    await asyncio.gather(
+        sdk_goal_turn(writer_agent, 'viet-bai', 'kA', 7),
+        sdk_goal_turn(checker_agent, 'kiem-tra', 'kB', 7),
     )
-    try:
-        e = claude_sdk_engine.ClaudeSDK(cwd=BRAIN)
-        e.naota_vault = BRAIN
-        cfg = e._plugins_server()
-        names = [
-            t.name
-            for t in (
-                await cfg['instance'].request_handlers[
-                    __import__('mcp.types').types.ListToolsRequest
-                ](__import__('mcp.types').types.ListToolsRequest(method='tools/list'))
-            ).root.tools
-        ]
-        return names
-    finally:
-        turn_context.reset(tok)
 
 
-expect(
-    '3 Claude SDK, lượt chat thường: server plugin không mang naota_goal',
-    'naota_goal' not in asyncio.run(_sdk_plain()),
+asyncio.run(sdk_two_turns())
+sdk_writer_goal = goal_store.find_by_key(OWNER, R.message_ref('kA', 7))
+sdk_checker_goal = goal_store.find_by_key(OWNER, R.message_ref('kB', 7))
+check(
+    '3 Claude SDK, hai lượt xen kẽ qua server plugin thật: mỗi mục tiêu đúng trợ lý, đúng phiên, đúng tin',
+    sdk_writer_goal is not None
+    and sdk_checker_goal is not None
+    and sdk_writer_goal.agent_key == writer_agent['agent_key']
+    and sdk_checker_goal.agent_key == checker_agent['agent_key'],
 )
 
-# ───────────── P1-2: file trợ lý mất, không có lượt chat ─────────────
-calls = {'n': 0}
+
+async def sdk_plain_tool_names():
+    plain_turn = turn_context.make(
+        'dashboard', chat_id='plain', la_chu=True, session_id='plain', message_id=3
+    )
+    binding = turn_context.bind(plain_turn)
+    try:
+        server = plugin_server()
+        listing = await server.request_handlers[ListToolsRequest](
+            ListToolsRequest(method='tools/list')
+        )
+        return [tool.name for tool in listing.root.tools]
+    finally:
+        turn_context.reset(binding)
 
 
-class _Eng:
+check(
+    '3 Claude SDK, lượt chat thường: server plugin không có naota_goal',
+    'naota_goal' not in asyncio.run(sdk_plain_tool_names()),
+)
+
+# ---- P1-2: file trợ lý mất khi không có lượt chat ----
+engine_runs = {'n': 0}
+
+
+class CountingEngine:
     max_wall_s = None
 
     def is_available(self):
         return True
 
     async def query(self, prompt):
-        calls['n'] += 1
+        engine_runs['n'] += 1
         yield {'type': 'final', 'content': '# Hướng dẫn\n\n## Lỗi hay gặp\n\n- Thiếu phiếu\n'}
 
 
-main._resonance_engine = lambda s, t='resonance': (_Eng(), {'provider': 'fake', 'text_only': True})
-deliv = Path(BRAIN) / 'Docs' / 'hd.md'
-deliv.unlink(missing_ok=True)
-gm = gB[0] if gB else gkB
-store.finish_handoff(OWNER, gm.id, gm.revision, gm.request_ref, None)  # nhả lịch đã giữ trong lượt
-fB = Path(BRAIN) / 'agents' / 'kiem-tra.md'
-fB.unlink()
+main._resonance_engine = lambda s, t='resonance': (
+    CountingEngine(),
+    {'provider': 'fake', 'text_only': True},
+)
+deliverable = Path(BRAIN) / 'Docs' / 'hd.md'
+deliverable.unlink(missing_ok=True)
+watched_goal = checker_goals[0] if checker_goals else sdk_checker_goal
+# Nhả lịch mà lượt chat đã giữ cho mục tiêu này.
+goal_store.finish_handoff(
+    OWNER, watched_goal.id, watched_goal.revision, watched_goal.request_ref, None
+)
+checker_file = Path(BRAIN) / 'agents' / 'kiem-tra.md'
+checker_file.unlink()
+renamed_file = checker_file.with_name('kiem-tra-moi.md')
 
 
-def tick():
-    with __import__('sqlite3').connect(
-        str(store.path)
-    ) as c:  # đưa lịch của mục tiêu này tới hạn ngay
-        c.execute(
-            'UPDATE wakeups SET due_at=? WHERE goal_id!=?', (9e18, gm.id)
-        )  # chỉ mục tiêu đang xét
-        c.execute('UPDATE wakeups SET due_at=? WHERE goal_id=?', (time.time() - 1, gm.id))
-    asyncio.run(R.tick(store, time.time(), main._resonance_deps, limit=20))
+def tick_only_watched_goal():
+    """Đẩy lịch của mọi mục tiêu khác ra rất xa, cho mục tiêu đang xét tới hạn, rồi chạy một nhịp."""
+    import sqlite3
+
+    with sqlite3.connect(str(goal_store.path)) as conn:
+        conn.execute('UPDATE wakeups SET due_at=? WHERE goal_id!=?', (9e18, watched_goal.id))
+        conn.execute(
+            'UPDATE wakeups SET due_at=? WHERE goal_id=?', (time.time() - 1, watched_goal.id)
+        )
+    asyncio.run(R.tick(goal_store, time.time(), main._resonance_deps, limit=20))
 
 
-tick()
-expect(
+def checker_status():
+    return goal_store.agent_by_key(BRAIN, checker_agent['agent_key'])['status']
+
+
+tick_only_watched_goal()
+check(
     '4 file trợ lý bị xoá tay, không có lượt chat: nhịp nền KHÔNG gọi engine, không đăng, không chốt đạt',
-    calls['n'] == 0 and not deliv.exists() and store.get(OWNER, gm.id).status == 'active',
+    engine_runs['n'] == 0
+    and not deliverable.exists()
+    and goal_store.get(OWNER, watched_goal.id).status == 'active',
 )
-expect(
-    '4 sổ chuyển missing, mục tiêu chặn agent_missing',
-    store.agent_by_key(BRAIN, B['agent_key'])['status'] == 'missing'
-    and store.run_state(OWNER, gm.id)['block_reason'] == 'agent_missing',
+check(
+    '4 sổ ghi missing, mục tiêu bị chặn vì agent_missing',
+    checker_status() == 'missing'
+    and goal_store.run_state(OWNER, watched_goal.id)['block_reason'] == 'agent_missing',
 )
-fB.with_name('kiem-tra-moi.md').write_text(
-    '---\nname: Kiểm tra\n---\nđổi tên tay\n', encoding='utf-8'
+renamed_file.write_text('---\nname: Kiểm tra\n---\nđổi tên tay\n', encoding='utf-8')
+tick_only_watched_goal()
+check('4 đổi tên tay (file mang tên khác): vẫn chặn, engine không chạy', engine_runs['n'] == 0)
+renamed_file.rename(checker_file)
+tick_only_watched_goal()
+check(
+    '4 đặt file về đúng tên: vẫn chặn cho tới khi chủ dự án xác nhận',
+    engine_runs['n'] == 0 and checker_status() == 'missing',
 )
-tick()
-expect('4 đổi tên tay (file mang tên khác): vẫn chặn, không gọi engine', calls['n'] == 0)
-fB.with_name('kiem-tra-moi.md').rename(fB)
-tick()
-expect(
-    '4 đặt file lại đúng tên: vẫn chặn tới khi chủ dự án xác nhận',
-    calls['n'] == 0 and store.agent_by_key(BRAIN, B['agent_key'])['status'] == 'missing',
-)
-mid_r = ss.append_message(SB, 'user', USER)
+request_message = sessions.append_message(checker_sid, 'user', USER_TEXT)
 from fastapi.testclient import TestClient  # noqa: E402
 
-r = TestClient(main.app, base_url='http://127.0.0.1:8080').post(
-    '/goal-requests', params={'brain': BRAIN}, json={'message_ref': R.message_ref(SB, mid_r)}
+client = TestClient(main.app, base_url='http://127.0.0.1:8080')
+response = client.post(
+    '/goal-requests',
+    params={'brain': BRAIN},
+    json={'message_ref': R.message_ref(checker_sid, request_message)},
 )
-expect(
-    '4 /goal-requests trên phiên của trợ lý đang missing: 403', r.status_code == 403, r.status_code
+check(
+    '4 /goal-requests trên phiên của trợ lý đang missing trả 403',
+    response.status_code == 403,
+    response.status_code,
 )
-store.agent_confirm(OWNER, B['agent_key'], True)
-store.wake_agent_goals(BRAIN, B['agent_key'])
-tick()
-expect(
-    '4 chủ xác nhận đúng trợ lý cũ: mục tiêu chạy lại theo quyền hiện tại',
-    calls['n'] == 1 and deliv.exists(),
+goal_store.agent_confirm(OWNER, checker_agent['agent_key'], True)
+goal_store.wake_agent_goals(BRAIN, checker_agent['agent_key'])
+tick_only_watched_goal()
+check(
+    '4 chủ xác nhận đúng trợ lý cũ: mục tiêu chạy lại theo quyền hiện có',
+    engine_runs['n'] == 1 and deliverable.exists(),
 )
 
-if _failures:
-    print(f'\n{len(_failures)} FAIL:', _failures)
+if failures:
+    print(f'\n{len(failures)} FAIL:', failures)
     sys.exit(1)
 print('\nOK')

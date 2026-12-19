@@ -1,59 +1,65 @@
-"""One brain, many spellings: compare brain identifiers by what they point at.
+"""Compare brain identifiers by the folder they point at, however they are spelled.
 
-The same brain reaches the stores in several shapes. The dashboard sends the short alias
-"brain" for the default brain and "<dir>" (from "path:<dir>") for any other; Telegram `/brain`,
-chat tools and older records store an absolute path such as "/brains/Brain Default". A filter
-that compares those strings directly hides a bot from the brain it belongs to.
+The same brain shows up in several shapes. The dashboard sends the short alias "brain" for the
+default brain and "<dir>" (taken from "path:<dir>") for others; Telegram `/brain`, chat tools
+and older records keep an absolute path such as "/brains/Brain Default". Comparing those
+strings as they are would hide a bot from the brain it belongs to.
 
-`same_brain` resolves both sides to an absolute path and compares those. It is strict on
-purpose: an unknown or deleted path is NOT folded into the default brain (unlike
-`main._brain_root`, which falls back to the default for a chat turn), so a filter never shows
-another brain's records under Brain Default.
-"""
+`same_brain` resolves both sides to absolute paths before comparing. It is deliberately strict:
+an unknown or deleted path is NOT treated as the default brain (unlike `main._brain_root`,
+which falls back to the default for a chat turn), so a filter can never list another brain's
+records under Brain Default."""
 
-from __future__ import annotations
-
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 
 import default_brain
 
 DEFAULT_ALIAS = 'brain'
-_default_dir_fn: Optional[Callable[[], Any]] = None
+_PATH_PREFIX = 'path:'
+_default_dir_source: Callable[[], Any] | None = None
 
 
-def set_default_dir(fn: Callable[[], Any]) -> None:
-    """main.py hands over its `_default_brain_dir` so both sides agree on the default brain."""
-    global _default_dir_fn
-    _default_dir_fn = fn
+def set_default_dir(provider: Callable[[], Any]) -> None:
+    """Let main.py share its `_default_brain_dir`, so both modules agree on the default brain."""
+    global _default_dir_source
+    _default_dir_source = provider
 
 
 def default_dir() -> Path:
-    if _default_dir_fn is not None:
-        return Path(_default_dir_fn())
-    return default_brain.path(default_brain.brains_dir_from_env())
+    provider = _default_dir_source
+    if provider is not None:
+        return Path(provider())
+    from_env = default_brain.brains_dir_from_env()
+    return default_brain.path(from_env)
 
 
-def canonical(value: Any) -> str:
-    """Absolute resolved path of a brain identifier, or "" when it names no brain."""
-    v = str(value or '').strip()
-    if v.startswith('path:'):
-        v = v[5:].strip()
-    if not v:
+def _clean(value: Any) -> str:
+    return str(value or '').strip()
+
+
+def canonical(identifier: Any) -> str:
+    """The resolved absolute path a brain identifier names, or "" when it names none."""
+    text = _clean(identifier)
+    if text.startswith(_PATH_PREFIX):
+        text = text[len(_PATH_PREFIX) :].strip()
+    if not text:
         return ''
-    p = default_dir() if v == DEFAULT_ALIAS else Path(v).expanduser()
+    folder = default_dir() if text == DEFAULT_ALIAS else Path(text).expanduser()
     try:
-        return str(p.resolve())
+        folder = folder.resolve()
     except OSError:
-        return str(p)
+        pass  # keep the unresolved path; it still compares sensibly
+    return str(folder)
 
 
-def same_brain(a: Any, b: Any) -> bool:
-    """True when two brain identifiers name the same brain. Empty never matches anything."""
-    sa, sb = str(a or '').strip(), str(b or '').strip()
-    if not sa or not sb:
-        return False
-    if sa == sb:
-        return True
-    ca = canonical(sa)
-    return bool(ca) and ca == canonical(sb)
+def _resolve_to_same(left: str, right: str) -> bool:
+    resolved = canonical(left)
+    return resolved != '' and resolved == canonical(right)
+
+
+def same_brain(first: Any, second: Any) -> bool:
+    """Whether two identifiers name one brain. An empty identifier matches nothing."""
+    left, right = _clean(first), _clean(second)
+    return bool(left and right) and (left == right or _resolve_to_same(left, right))

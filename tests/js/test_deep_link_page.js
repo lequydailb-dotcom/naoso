@@ -1,171 +1,180 @@
-/* `#p=<page id>` opens a dashboard page.
+/* `#p=<page id>` opens a page of the dashboard.
 
        node tests/js/test_deep_link_page.js
 
-   Before: only `#open=<vault path>` and `#cs=<spec>` were read, once, on load. Five modules set
-   `location.hash = "#kanban"` (or "#mcp", "#" + id) when the Alpine nav store was not ready, which
-   looked like a route but did nothing. Now `#p=<id>` is read on load next to the other two, a
-   `hashchange` listener handles all three in an open tab, and those fallbacks write `#p=<id>`.
+   Previously only `#open=<vault path>` and `#cs=<spec>` were read, and only once at load. Five modules
+   fell back to `location.hash = "#kanban"` (or "#mcp", "#" + id) when the Alpine nav store was not
+   ready yet; that looked like a route but did nothing. Now `#p=<id>` is read at load beside the other
+   two, a `hashchange` listener handles all three while the tab stays open, and those fallbacks write
+   `#p=<id>`.
 
-   Runs console.js's deepLinkPage and runDeepLink for real in a vm; the rest is read from source. */
+   console.js's deepLinkPage and runDeepLink run for real inside a vm; everything else is read from
+   the source. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const CONSOLE = D('console.js');
+const repoRoot = path.join(__dirname, '..', '..');
+const readDashboard = (name) => fs.readFileSync(path.join(repoRoot, 'dashboard', name), 'utf8');
+const consoleJs = readDashboard('console.js');
 
-const fails = [];
-const check = (name, cond, extra) => {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') +
-      name +
-      (!cond && extra !== undefined ? '  ' + JSON.stringify(extra) : ''),
-  );
-  if (!cond) fails.push(name);
-};
+const failed = [];
+function check(label, passed, detail) {
+  const note = !passed && detail !== undefined ? '  ' + JSON.stringify(detail) : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
+}
 
-// ============================================================
-// 1. deepLinkPage: which hash names which page
-// ============================================================
-const railSrc = (/const RAIL_ITEMS = \[([\s\S]*?)\]\.map\(/.exec(CONSOLE) || [])[1];
-const gopSrc = (/const TRANG_GOP = (\{[^}]*\});/.exec(CONSOLE) || [])[1];
-const fnStart = CONSOLE.search(/\tfunction deepLinkPage\(\w+\) \{/);
-const fnSrc = fnStart < 0 ? '' : CONSOLE.slice(fnStart, CONSOLE.indexOf('\n\t}\n', fnStart) + 3);
-check('console.js has RAIL_ITEMS, TRANG_GOP and deepLinkPage', !!(railSrc && gopSrc && fnSrc));
+// ---------- 1. deepLinkPage: which hash names which page ----------
+const railItemsSource = (/const RAIL_ITEMS = \[([\s\S]*?)\]\.map\(/.exec(consoleJs) || [])[1];
+const mergedPagesSource = (/const TRANG_GOP = (\{[^}]*\});/.exec(consoleJs) || [])[1];
+const pageFnStart = consoleJs.search(/\tfunction deepLinkPage\(\w+\) \{/);
+const pageFnSource =
+  pageFnStart < 0
+    ? ''
+    : consoleJs.slice(pageFnStart, consoleJs.indexOf('\n\t}\n', pageFnStart) + 3);
+check(
+  'console.js has RAIL_ITEMS, TRANG_GOP and deepLinkPage',
+  !!(railItemsSource && mergedPagesSource && pageFnSource),
+);
 
-const ids = vm.runInNewContext('[' + railSrc + ']');
-const ctx = { RAIL_BY_ID: Object.fromEntries(ids.map((id) => [id, { id }])) };
-vm.createContext(ctx);
+const railIds = vm.runInNewContext('[' + railItemsSource + ']');
+const pageSandbox = vm.createContext({
+  RAIL_BY_ID: Object.fromEntries(railIds.map((id) => [id, { id }])),
+});
 vm.runInContext(
-  'const TRANG_GOP = ' + gopSrc + ';\n' + fnSrc + '\nthis.deepLinkPage = deepLinkPage;',
-  ctx,
+  'const TRANG_GOP = ' +
+    mergedPagesSource +
+    ';\n' +
+    pageFnSource +
+    '\nthis.deepLinkPage = deepLinkPage;',
+  pageSandbox,
 );
-const page = ctx.deepLinkPage;
+const pageFor = pageSandbox.deepLinkPage;
+const allEmpty = (...hashes) => hashes.every((hash) => pageFor(hash) === '');
 
-check('CANARY: #p=tasks opens the Tasks page', page('#p=tasks') === 'tasks', page('#p=tasks'));
 check(
-  'every rail page id works',
-  ids.every((id) => page('#p=' + id) === id),
+  'CANARY: #p=tasks opens the Tasks page',
+  pageFor('#p=tasks') === 'tasks',
+  pageFor('#p=tasks'),
 );
-check('a hidden page (coding) still works', page('#p=coding') === 'coding');
 check(
-  'old ids that moved still work (navigateTo sends them on)',
-  page('#p=kanban') === 'kanban' &&
-    page('#p=selfimprove') === 'selfimprove' &&
-    page('#p=agents') === 'agents',
+  'every rail page id resolves',
+  railIds.every((id) => pageFor('#p=' + id) === id),
 );
-check('ids are matched without regard to case', page('#p=Tasks') === 'tasks');
-check('an unknown page id is ignored quietly', page('#p=nope') === '' && page('#p=') === '');
+check('a hidden page (coding) still resolves', pageFor('#p=coding') === 'coding');
+check(
+  'old ids that moved still resolve (navigateTo forwards them)',
+  ['kanban', 'selfimprove', 'agents'].every((id) => pageFor('#p=' + id) === id),
+);
+check('ids match regardless of case', pageFor('#p=Tasks') === 'tasks');
+check('an unknown id is quietly ignored', allEmpty('#p=nope', '#p='));
 check(
   'CANARY: Object prototype keys are not pages',
-  page('#p=constructor') === '' && page('#p=__proto__') === '' && page('#p=toString') === '',
+  allEmpty('#p=constructor', '#p=__proto__', '#p=toString'),
 );
 check(
-  'not a #p= hash: nothing',
-  page('#tasks') === '' &&
-    page('') === '' &&
-    page(null) === '' &&
-    page('#open=wiki%2Fa.md') === '' &&
-    page('#cs=agent:x') === '',
+  'a hash that is not #p=: nothing',
+  allEmpty('#tasks', '', null, '#open=wiki%2Fa.md', '#cs=agent:x'),
 );
 check(
-  'junk after the id is not a page',
-  page('#p=tasks/x') === '' && page('#p=tasks?x=1') === '' && page('#p=tasks&b=1') === '',
+  'trailing junk after the id is not a page',
+  allEmpty('#p=tasks/x', '#p=tasks?x=1', '#p=tasks&b=1'),
 );
 
-// ============================================================
-// 2. runDeepLink: one handler for load and hashchange
-// ============================================================
-const bootSrc = CONSOLE.slice(CONSOLE.indexOf('function boot()'));
-const rdStart = bootSrc.indexOf('\t\tlet deepHashDone = null;');
-const rdEnd = bootSrc.indexOf('\n\t\t};\n', rdStart);
-const rdSrc = rdStart < 0 || rdEnd < 0 ? '' : bootSrc.slice(rdStart, rdEnd + 5);
-check('boot() defines runDeepLink', !!rdSrc);
+// ---------- 2. runDeepLink: one handler for load and for hashchange ----------
+const bootSource = consoleJs.slice(consoleJs.indexOf('function boot()'));
+const handlerStart = bootSource.indexOf('\t\tlet deepHashDone = null;');
+const handlerEnd = bootSource.indexOf('\n\t\t};\n', handlerStart);
+const handlerSource =
+  handlerStart < 0 || handlerEnd < 0 ? '' : bootSource.slice(handlerStart, handlerEnd + 5);
+check('boot() defines runDeepLink', !!handlerSource);
 check(
-  'CANARY: a hashchange listener runs it in an open tab',
-  /window\.addEventListener\(['"]hashchange['"], runDeepLink\);/.test(bootSrc),
+  'CANARY: a hashchange listener runs it while the tab is open',
+  /window\.addEventListener\(['"]hashchange['"], runDeepLink\);/.test(bootSource),
 );
 check(
-  'the load read goes through the same handler, after settings',
-  /freshSettings\(\)\.then\([\s\S]*?\n\t{3}runDeepLink\(\);\n\t{2}\}\);/.test(bootSrc),
+  'the load-time read uses the same handler, after settings',
+  /freshSettings\(\)\.then\([\s\S]*?\n\t{3}runDeepLink\(\);\n\t{2}\}\);/.test(bootSource),
 );
 check(
   'the old one-off load read is gone (no second copy of the rules)',
-  (bootSrc.match(/\/\^#open=\(\.\+\)\$\//g) || []).length === 1,
+  (bootSource.match(/\/\^#open=\(\.\+\)\$\//g) || []).length === 1,
 );
 
-const calls = [];
-const rctx = {
+const actions = [];
+const handlerSandbox = vm.createContext({
   location: { hash: '' },
-  openVaultPath: (p) => calls.push('open:' + p),
-  moCongSu: (s) => calls.push('cs:' + s),
-  deepLinkPage: page,
-  Alpine: { store: (n) => (n === 'nav' ? { go: (id) => calls.push('go:' + id) } : null) },
-};
-vm.createContext(rctx);
-vm.runInContext(rdSrc + '\nthis.runDeepLink = runDeepLink;', rctx);
-const run = (hash) => {
-  calls.length = 0;
-  rctx.location.hash = hash;
-  rctx.runDeepLink();
-  return calls.slice();
-};
+  deepLinkPage: pageFor,
+  openVaultPath: (vaultPath) => actions.push('open:' + vaultPath),
+  moCongSu: (spec) => actions.push('cs:' + spec),
+  Alpine: {
+    store: (name) => (name === 'nav' ? { go: (id) => actions.push('go:' + id) } : null),
+  },
+});
+vm.runInContext(handlerSource + '\nthis.runDeepLink = runDeepLink;', handlerSandbox);
 
-check("#p=tasks -> nav.go('tasks')", JSON.stringify(run('#p=tasks')) === '["go:tasks"]', calls);
+// Set the hash, run the handler once, and return what it did.
+function follow(hash) {
+  actions.length = 0;
+  handlerSandbox.location.hash = hash;
+  handlerSandbox.runDeepLink();
+  return actions.slice();
+}
+const did = (hash, expected) => JSON.stringify(follow(hash)) === JSON.stringify(expected);
+
+check("#p=tasks -> nav.go('tasks')", did('#p=tasks', ['go:tasks']), actions);
 check(
-  '#open= still opens through openVaultPath, decoded',
-  JSON.stringify(run('#open=wiki%2Fa%20b.md')) === '["open:wiki/a b.md"]',
-  calls,
+  '#open= still goes through openVaultPath, decoded',
+  did('#open=wiki%2Fa%20b.md', ['open:wiki/a b.md']),
+  actions,
 );
 check(
   '#cs= still opens the partner chat, decoded',
-  JSON.stringify(run('#cs=agent%3Aviet-bai')) === '["cs:agent:viet-bai"]',
-  calls,
+  did('#cs=agent%3Aviet-bai', ['cs:agent:viet-bai']),
+  actions,
 );
-check('an unknown page does nothing', run('#p=nope').length === 0);
-check('a plain heading anchor does nothing', run('#muc-2').length === 0);
-check('a broken %-escape does nothing and does not throw', run('#open=%E0%A4%A').length === 0);
-run('#p=mcp');
-calls.length = 0;
-rctx.runDeepLink();
+check('an unknown page does nothing', follow('#p=nope').length === 0);
+check('an ordinary heading anchor does nothing', follow('#muc-2').length === 0);
+check('a broken %-escape does nothing and does not throw', follow('#open=%E0%A4%A').length === 0);
+
+follow('#p=mcp');
+actions.length = 0;
+handlerSandbox.runDeepLink();
 check(
-  'CANARY: the same hash is handled once (load read and a racing hashchange)',
-  calls.length === 0,
-  calls,
+  'CANARY: the same hash is handled only once (load read racing a hashchange)',
+  actions.length === 0,
+  actions,
 );
 check(
-  'going back to an earlier hash handles it again',
-  JSON.stringify(run('#p=tasks')) === '["go:tasks"]' &&
-    JSON.stringify(run('#p=mcp')) === '["go:mcp"]',
+  'returning to an earlier hash handles it again',
+  did('#p=tasks', ['go:tasks']) && did('#p=mcp', ['go:mcp']),
 );
 check(
   'the handler never writes the hash itself (no loop with the #p= fallbacks)',
-  !/location\.hash\s*=/.test(rdSrc) && !/history\.(push|replace)State/.test(rdSrc),
+  !/location\.hash\s*=/.test(handlerSource) && !/history\.(push|replace)State/.test(handlerSource),
 );
 
-// ============================================================
-// 3. The fallbacks of other modules now write a hash that works
-// ============================================================
-for (const [file, want] of [
-  ['background-strip.js', "location.hash = '#p=kanban'"],
-  ['chat-viec.js', "location.hash = '#p=' + page"],
-  ['composer-plus.js', 'location.hash = "#p=" + id'],
-  ['teams.js', "location.hash = '#p=mcp'"],
-  ['github-connect.js', "location.hash = '#p=mcp'"],
-]) {
-  const src = D(file);
-  check(file + ': the nav-store fallback writes #p=', src.includes(want));
+// ---------- 3. the other modules' fallbacks now write a hash that works ----------
+const fallbacks = {
+  'background-strip.js': "location.hash = '#p=kanban'",
+  'chat-viec.js': "location.hash = '#p=' + page",
+  'composer-plus.js': "location.hash = '#p=' + id",
+  'teams.js': "location.hash = '#p=mcp'",
+  'github-connect.js': "location.hash = '#p=mcp'",
+};
+for (const [file, expectedLine] of Object.entries(fallbacks)) {
+  const source = readDashboard(file);
+  check(file + ': the nav-store fallback writes #p=', source.includes(expectedLine));
   check(
-    file + ': no bare page hash left (#kanban, #mcp, "#" + id)',
-    !/location\.hash = ["']#(?!p=)/.test(src),
+    file + ': no bare page hash remains (#kanban, #mcp, "#" + id)',
+    !/location\.hash = ["']#(?!p=)/.test(source),
   );
 }
 
 console.log('');
-if (fails.length) {
-  console.log(fails.length + ' FAILED: ' + fails.join(', '));
+if (failed.length) {
+  console.log(failed.length + ' FAILED: ' + failed.join(', '));
   process.exit(1);
 }
 console.log('OK - test_deep_link_page: all pass');

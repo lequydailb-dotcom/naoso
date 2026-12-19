@@ -506,6 +506,7 @@ check('không nhóm bị chặn nào giữ chỗ trong pool sau lượt', not ru
 check('pulse ngủ đông không giữ khoá bận của agent', api.teams().busy_of(KC['lan']) is None)
 
 # ═════ kịch bản đo VPS: chuẩn bị sẵn, không tự chạy ═════
+import re  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 
@@ -546,7 +547,7 @@ check(
 check(
     'kịch bản VPS ghi rõ CHƯA CHẠY và chỉ GET',
     VPS.read_text(encoding='utf-8').startswith('"""CHƯA CHẠY')
-    and 'method="GET"' in VPS.read_text(encoding='utf-8'),
+    and re.search(r'method=["\']GET["\']', VPS.read_text(encoding='utf-8')) is not None,
 )
 
 finish()

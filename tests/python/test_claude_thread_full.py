@@ -150,7 +150,7 @@ def test_cold_turns_rerun_only_when_no_tool_ran():
 def test_installed_with_the_other_wrappers():
     assert 'claude_thread_full.install()' in (SERVER / 'claude_cli.py').read_text(encoding='utf-8')
     warm = (SERVER / 'claude_warm.py').read_text(encoding='utf-8')
-    assert 'yield background.merge(claude_thread_full.after_tools(event, turn.ran_tool))' in warm
+    assert 'yield background.merge(claude_thread_full.after_tools(item, turn.ran_tool))' in warm
     claude_thread_full.install()
     layers = 0
     func = eng.map_message

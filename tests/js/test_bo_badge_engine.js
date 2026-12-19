@@ -1,129 +1,129 @@
-/* Badge engine+model ở đầu khung hội thoại đã BỎ - và bỏ cả dây chuyền nuôi nó.
+/* Nhãn engine+model ở đỉnh khung chat đã được gỡ, cùng toàn bộ phần mã chỉ sống để nuôi nó.
 
        node tests/js/test_bo_badge_engine.js
 
-   Yêu cầu: "ở trên cùng có dòng ký hiệu model này không cần thiết vì dưới
-   khung chat có hiển thị model rồi, nên xóa đi để có phần cho tính năng mới anh sắp update".
+   Anh Vương thấy dòng đó thừa vì dưới ô chat đã có thanh model, và muốn lấy chỗ cho tính năng
+   sắp ra.
 
-   Bỏ một badge thì dễ, nhưng nếu chỉ gỡ cái thẻ HTML thì để lại một dây chuyền chạy không
-   tải: `refreshEngineBadge()` vẫn gọi `/settings` mỗi lần đổi model để ghi vào một node không
-   còn tồn tại, `MutationObserver` vẫn rình một node null, và trang Trò chuyện vẫn giữ ô phản
-   chiếu rỗng. File này khoá việc dọn HẾT dây chuyền đó.
+   Chỉ xoá thẻ HTML thì còn sót cả chuỗi chạy không: refreshEngineBadge() vẫn gọi /settings mỗi
+   lần đổi model để ghi vào node đã mất, MutationObserver vẫn canh một node null, trang Trò
+   chuyện vẫn giữ ô phản chiếu trống. Test này bắt phải dọn sạch hết.
 
-   NHƯNG KHÔNG ĐƯỢC MẤT THÔNG TIN. Badge cũ nói engine+model THẬT SỰ đã chạy (máy chủ khai),
-   khác hẳn thanh model dưới ô chat - thanh đó nói model đang được CẤU HÌNH. Hai thứ trùng
-   nhau lúc bình thường, và lệch nhau đúng lúc cần biết nhất: model chính quá tải, Naota đẩy
-   sang model dự phòng. Đã chốt: dời thông tin đó xuống dòng nhỏ dưới TỪNG câu trả
-   lời, chỗ đang hiện mức token. Đặt ở đó còn đúng hơn badge cũ: badge chỉ nói về lượt cuối,
-   nên cuộn ngược lên một hội thoại từng đổi model là nó nói sai về mọi tin phía trên. */
+   Có điều thông tin không được mất. Nhãn cũ cho biết engine+model máy chủ đã thật sự dùng, còn
+   thanh model chỉ cho biết model đang chọn trong cài đặt. Bình thường hai cái trùng nhau, nhưng
+   lệch đúng lúc quan trọng: model chính quá tải và Naota chuyển sang model dự phòng. Vì vậy
+   thông tin đó chuyển xuống dòng nhỏ dưới mỗi câu trả lời, cạnh mức token. Chỗ mới còn đúng
+   hơn, vì nhãn cũ chỉ nói về lượt cuối nên cuộn lên những tin cũ là thấy sai. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const HTML = D('index.html');
-const APP = D('app.js');
-const CONSOLE = D('console.js');
-const PICKER = D('model-picker.js');
-const VI = JSON.parse(D(path.join('i18n', 'vi.json')));
-const EN = JSON.parse(D(path.join('i18n', 'en.json')));
+const repoRoot = path.join(__dirname, '..', '..');
+const fromDashboard = (...parts) =>
+  fs.readFileSync(path.join(repoRoot, 'dashboard', ...parts), 'utf8');
 
-const fails = [];
-const check = (name, cond, them) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (!cond && them ? '  [' + them + ']' : ''));
-  if (!cond) fails.push(name);
-};
+const indexHtml = fromDashboard('index.html');
+const appJs = fromDashboard('app.js');
+const consoleJs = fromDashboard('console.js');
+const pickerJs = fromDashboard('model-picker.js');
+const viDict = JSON.parse(fromDashboard('i18n', 'vi.json'));
+const enDict = JSON.parse(fromDashboard('i18n', 'en.json'));
 
-// ---- 1. Thẻ và kiểu dáng đã đi ----
-check('index.html không còn #engineBadge', !/engineBadge/.test(HTML));
-check('style.css không còn .engine-badge', !/\.engine-badge/.test(D('style.css')));
-check('console.css không còn luật riêng cho badge', !/engine-badge/.test(D('console.css')));
+const failed = [];
+function check(label, passed, detail) {
+  const extra = !passed && detail ? '  [' + detail + ']' : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + extra);
+  if (!passed) failed.push(label);
+}
 
-// ---- 2. Dây chuyền cập nhật đã đi hết, không sót một mắt nào ----
-// ENGINE_LABEL KHÔNG nằm trong danh sách này: nó là bảng tra tên provider, và giờ dòng nhỏ
-// dưới mỗi tin dùng lại chính nó. Xoá bảng đi thì dòng đó in ra id trần ("anthropic-cli").
-['setEngineBadge', 'refreshEngineBadge', '_mainProviderModel'].forEach((n) =>
-  check('app.js không còn ' + n, !new RegExp('\\b' + n + '\\b').test(APP)),
-);
+const firstMatch = (text, pattern) => (text.match(pattern) || [])[0];
+
+// Phần 1: thẻ HTML và CSS của nhãn không còn.
+check('index.html hết #engineBadge', !/engineBadge/.test(indexHtml));
+check('style.css hết .engine-badge', !/\.engine-badge/.test(fromDashboard('style.css')));
+check('console.css hết luật riêng của nhãn', !/engine-badge/.test(fromDashboard('console.css')));
+
+// Phần 2: chuỗi cập nhật nhãn bị gỡ trọn.
+// Không có ENGINE_LABEL ở đây: đó là bảng tên provider mà dòng nhỏ dưới mỗi tin đang dùng.
+// Mất bảng thì dòng đó hiện id thô kiểu "anthropic-cli".
+for (const name of ['setEngineBadge', 'refreshEngineBadge', '_mainProviderModel']) {
+  check('app.js hết ' + name, !new RegExp('\\b' + name + '\\b').test(appJs));
+}
 check(
-  'không còn ai gọi refreshEngineBadge qua window',
-  !/refreshEngineBadge/.test(CONSOLE) && !/refreshEngineBadge/.test(PICKER),
-);
-
-// ---- 3. Ô phản chiếu ở trang Trò chuyện + observer đã đi ----
-check('console.js không còn #cpEngine', !/cpEngine/.test(CONSOLE));
-check('và không còn CSS .cp-engine', !/\.cp-engine\b/.test(CONSOLE));
-// MutationObserver rình một node đã bị xoá là rò rỉ im lặng: nó không nổ, chỉ không bao giờ
-// bắn, và người đọc code sau này tưởng badge vẫn đang được đồng bộ.
-check('không còn MutationObserver rình badge', !/_chatEngObs/.test(CONSOLE));
-// Mục "tiêu đề được trả lại bề ngang" ĐÃ BỎ: gỡ hẳn tiêu đề tĩnh "Trò chuyện với
-// Naota" khỏi thanh (yêu cầu nên không còn bề ngang nào để trả. Chỗ trống đó
-// giờ là của chip project - xem tests/js/test_khung_project.js.
-check('thanh tiêu đề trang Trò chuyện không còn tiêu đề tĩnh', !/cp-title/.test(CONSOLE));
-
-// ---- 4. Từ điển không giữ khoá mồ côi ----
-check('vi.json không còn khoá chat.engine_badge', VI['chat.engine_badge'] === undefined);
-check('en.json không còn khoá chat.engine_badge', EN['chat.engine_badge'] === undefined);
-
-// ---- 5. Chỗ hiển thị model THẬT SỰ còn lại vẫn nguyên ----
-// Lý do bỏ badge là "dưới khung chat đã có model rồi" - nên thanh model bắt buộc phải còn,
-// và trang Trò chuyện phải vẫn mượn nó. Bỏ badge mà lỡ tay bỏ luôn chỗ kia là mất sạch.
-check('thanh model vẫn còn trong index.html', /id="modelBar"/.test(HTML));
-check(
-  'và trang Trò chuyện vẫn mượn thanh model',
-  /CHAT_NODE_IDS = \[[^\]]*['"]modelBar['"]/.test(CONSOLE),
-  (CONSOLE.match(/CHAT_NODE_IDS = \[[^\]]*\]/) || [])[0],
+  'không file nào còn gọi refreshEngineBadge qua window',
+  !/refreshEngineBadge/.test(consoleJs) && !/refreshEngineBadge/.test(pickerJs),
 );
 
-// ---- 5b. Thông tin engine+model KHÔNG mất, chỉ đổi chỗ ----
-const CTX = (APP.match(/function drawContextLine[\s\S]*?\n\}/) || [''])[0];
-check('tìm được drawContextLine', CTX.length > 200);
-check('dòng nhỏ dưới mỗi tin có engine', /pkt\.engine/.test(CTX), CTX.slice(0, 120));
-check('và có model, cắt ngắn cho vừa dòng', /shortModelName\(pkt\.model\)/.test(CTX), CTX);
+// Phần 3: ô phản chiếu ở trang Trò chuyện và observer canh nó.
+check('console.js hết #cpEngine', !/cpEngine/.test(consoleJs));
+check('console.js hết CSS .cp-engine', !/\.cp-engine\b/.test(consoleJs));
+// Observer canh một node đã xoá không báo lỗi, chỉ không bao giờ chạy; người đọc sau lại tưởng
+// nhãn vẫn được đồng bộ.
+check('không còn MutationObserver canh nhãn', !/_chatEngObs/.test(consoleJs));
+// Tiêu đề tĩnh "Trò chuyện với Naota" cũng đã gỡ khỏi thanh; chỗ đó nay thuộc chip project
+// (xem tests/js/test_khung_project.js).
+check('thanh trang Trò chuyện không còn tiêu đề tĩnh', !/cp-title/.test(consoleJs));
+
+// Phần 4: từ điển không giữ khoá không ai dùng.
+check('vi.json hết khoá chat.engine_badge', viDict['chat.engine_badge'] === undefined);
+check('en.json hết khoá chat.engine_badge', enDict['chat.engine_badge'] === undefined);
+
+// Phần 5: thanh model là lý do gỡ nhãn, nên nó phải còn và trang Trò chuyện vẫn dùng nó.
+check('index.html còn thanh model', /id="modelBar"/.test(indexHtml));
 check(
-  'tên provider tra từ bảng, không in id trần',
-  /ENGINE_LABEL\[pkt\.engine\] \|\| pkt\.engine/.test(CTX),
-  CTX,
-);
-check('bảng nhãn provider vẫn còn trong app.js', /const ENGINE_LABEL = \{/.test(APP));
-// Tên model đầy đủ phải xem được ở đâu đó: dòng bị cắt ngắn cho vừa, nên tooltip là chỗ duy nhất.
-// Câu tiếng Việt đã dời vào từ điển i18n, nên bắc cả hai vế: app.js gọi ĐÚNG khoá
-// tooltip (và vẫn nối tên model đầy đủ vào), và khoá đó trong vi.json mang ĐÚNG câu cần có.
-check(
-  'tooltip nói rõ đây là bộ não THẬT đã chạy, kèm tên model đầy đủ',
-  /window\.t\('app\.ctx_engine'/.test(CTX) &&
-    /': ' \+ pkt\.model/.test(CTX) &&
-    (VI['app.ctx_engine'] || '').includes('Model THẬT đã chạy lượt này'),
-  CTX,
-);
-// Hai nửa của dòng này tới từ hai chỗ khác nhau trong payload. Điều kiện vào cũ là
-// `!data.ctx_path` -> có engine mà thiếu ctx_path là mất luôn nửa đang có.
-check(
-  'thiếu ctx_path nhưng có engine thì VẪN vẽ dòng',
-  /!\(pkt\.ctx_path \|\| pkt\.engine\)/.test(CTX),
-  CTX.slice(0, 260),
-);
-// Lớp "saved" tô màu "đang tiết kiệm token". Không biết ctx_path mà vẫn gắn là nói dối bằng màu.
-check(
-  'không có ctx_path thì không gắn bừa lớp tô màu',
-  /pkt\.ctx_path && !existing \? ' saved' : ''/.test(CTX),
-  CTX,
+  'trang Trò chuyện vẫn mượn thanh model',
+  /CHAT_NODE_IDS = \[[^\]]*['"]modelBar['"]/.test(consoleJs),
+  firstMatch(consoleJs, /CHAT_NODE_IDS = \[[^\]]*\]/),
 );
 
+// Phần 6: engine+model thật chuyển xuống dòng nhỏ dưới mỗi tin.
+const ctxLine = (appJs.match(/function drawContextLine[\s\S]*?\n\}/) || [''])[0];
+check('có hàm drawContextLine', ctxLine.length > 200);
+check('dòng nhỏ có engine', /pkt\.engine/.test(ctxLine), ctxLine.slice(0, 120));
+check('dòng nhỏ có model, rút gọn cho vừa', /shortModelName\(pkt\.model\)/.test(ctxLine), ctxLine);
 check(
-  'index.html bump app.js để trình duyệt không giữ bản cũ',
-  /app\.js\?v=(99|\d{3,})/.test(HTML),
-  (HTML.match(/app\.js\?v=\d+/) || [])[0],
+  'tên provider lấy từ bảng, không in id thô',
+  /ENGINE_LABEL\[pkt\.engine\] \|\| pkt\.engine/.test(ctxLine),
+  ctxLine,
+);
+check('app.js còn bảng ENGINE_LABEL', /const ENGINE_LABEL = \{/.test(appJs));
+// Dòng nhỏ bị rút gọn, nên tên model đầy đủ chỉ còn ở tooltip. Câu tooltip nằm trong từ điển,
+// nên kiểm cả hai: app.js gọi đúng khoá và nối tên model đầy đủ, vi.json giữ đúng câu.
+check(
+  'tooltip nói đây là model thật đã chạy, kèm tên đầy đủ',
+  /window\.t\('app\.ctx_engine'/.test(ctxLine) &&
+    /': ' \+ pkt\.model/.test(ctxLine) &&
+    (viDict['app.ctx_engine'] || '').includes('Model THẬT đã chạy lượt này'),
+  ctxLine,
+);
+// Engine và ctx_path tới từ hai chỗ khác nhau trong payload. Điều kiện cũ `!data.ctx_path`
+// làm mất luôn phần engine khi payload thiếu ctx_path.
+check(
+  'thiếu ctx_path mà có engine thì dòng vẫn hiện',
+  /!\(pkt\.ctx_path \|\| pkt\.engine\)/.test(ctxLine),
+  ctxLine.slice(0, 260),
+);
+// Lớp "saved" tô màu tiết kiệm token; không có ctx_path mà vẫn tô là báo sai.
+check(
+  'không có ctx_path thì không tô lớp saved',
+  /pkt\.ctx_path && !existing \? ' saved' : ''/.test(ctxLine),
+  ctxLine,
+);
+
+// Phần 7: số phiên bản trong index.html tăng để trình duyệt lấy file mới.
+check(
+  'index.html tăng số phiên bản app.js',
+  /app\.js\?v=(99|\d{3,})/.test(indexHtml),
+  firstMatch(indexHtml, /app\.js\?v=\d+/),
 );
 check(
-  'và bump console.js',
-  /console\.js\?v=(12[4-9]|1[3-9]\d|[2-9]\d\d)/.test(HTML),
-  (HTML.match(/console\.js\?v=\d+/) || [])[0],
+  'index.html tăng số phiên bản console.js',
+  /console\.js\?v=(12[4-9]|1[3-9]\d|[2-9]\d\d)/.test(indexHtml),
+  firstMatch(indexHtml, /console\.js\?v=\d+/),
 );
 
 console.log();
-if (fails.length) {
-  console.log('FAIL ' + fails.length + ': ' + fails.join('; '));
+if (failed.length) {
+  console.log('FAIL ' + failed.length + ': ' + failed.join('; '));
   process.exit(1);
 }
 console.log('Tất cả xanh.');

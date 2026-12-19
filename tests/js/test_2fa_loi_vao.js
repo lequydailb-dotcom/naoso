@@ -1,115 +1,125 @@
-/* Xác thực 2 lớp phải TÌM THẤY ĐƯỢC từ trang Cài đặt, không chỉ từ trang Tài khoản.
+/* Two-factor sign-in has to be FINDABLE from the Settings page, not only from the Account page.
 
        node tests/js/test_2fa_loi_vao.js
 
-   Naota có HAI bề mặt cài đặt tài khoản, và đó là lịch sử chứ không phải thiết kế:
+   Naota has TWO account settings surfaces, for historical reasons rather than by design:
 
-   1. Trang **Tài khoản** (console.js renderAccount) - đủ thứ, gồm cả luồng bật 2FA có QR.
-   2. Khối **"Tài khoản đăng nhập"** trong #quickSet (index.html), được nhúng vào trang
-      **Cài đặt** lúc render - chỉ có đổi mật khẩu / đăng xuất / tắt đăng nhập.
+   1. The **Account** page (console.js renderAccount): everything, including the 2FA setup
+      flow with its QR code.
+   2. The **"Tài khoản đăng nhập"** block inside #quickSet (index.html), embedded into the
+      **Settings** page at render time: only change password, sign out, turn sign-in off.
 
-   Một lần 2FA được thêm vào chỗ (1) mà quên chỗ (2). Hậu quả không phải "thiếu một nút": người dùng
-   mở trang Cài đặt, thấy một khối tài khoản không nhắc gì tới 2FA, và kết luận Naota chưa có
-   tính năng đó - trong khi nó đã chạy được cả ngày. Tính năng bảo mật mà người dùng không tìm
-   ra thì bằng không.
+   2FA was once added to (1) and forgotten in (2). The damage was not "a missing button": a user
+   opened Settings, saw an account block with no word about 2FA, and concluded Naota did not
+   have it, while it had been working all day. A security feature nobody can find is worth
+   nothing.
 
-   File này canh ba thứ:
+   This file guards three things:
 
-   1. **Có lối vào ở chỗ (2).** Đây là nội dung chính.
-   2. **Chỉ là LỐI ĐI, không phải bản sao.** Luồng quét QR phải nằm đúng một chỗ. Hai bản sao
-      của một luồng bảo mật là hai chỗ phải sửa mỗi lần đổi, và chỗ nào quên sửa thì thành lỗ.
-   3. **Cache-busting đã bump.** console.js/console.css đổi mà quên tăng ?v= thì trình duyệt
-      người dùng giữ bản cũ, và bản vá này đơn giản là không tới nơi. */
+   1. **There is an entry point in (2).** That is the main point.
+   2. **It is only a PATH, not a copy.** The QR flow must exist in exactly one place. Two
+      copies of a security flow mean two places to update on every change, and whichever one
+      is forgotten becomes a hole.
+   3. **Cache busting was bumped.** If console.js/console.css change without a higher ?v=, the
+      browser keeps the old copy and the fix simply never arrives. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const html = fs.readFileSync(path.join(ROOT, 'dashboard', 'index.html'), 'utf8');
-const js = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const css = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.css'), 'utf8');
-// Chữ tiếng Việt đã dời vào từ điển i18n, nên phép thử phải bắc cả hai vế:
-// giao diện gọi ĐÚNG khoá, và khoá đó trong vi.json mang ĐÚNG câu cần có.
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
+const dashboardDir = path.join(path.resolve(__dirname, '..', '..'), 'dashboard');
+const readDashboard = (...parts) => fs.readFileSync(path.join(dashboardDir, ...parts), 'utf8');
+const indexHtml = readDashboard('index.html');
+const consoleJs = readDashboard('console.js');
+const consoleCss = readDashboard('console.css');
+// The Vietnamese wording now lives in the i18n dictionary, so a check has to cover both
+// halves: the UI uses the RIGHT key, and that key in vi.json carries the RIGHT sentence.
+const viStrings = JSON.parse(readDashboard('i18n', 'vi.json'));
 
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failedNames = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedNames.push(label);
 }
 
-// ---- 1. Lối vào tồn tại, và nằm ĐÚNG trong khối tài khoản của #quickSet ----
-check('index.html có điểm neo #setTfaRow', /id="setTfaRow"/.test(html));
-const quick = html.slice(html.indexOf('id="quickSet"'));
-const khoiTk = quick.slice(quick.indexOf('Tài khoản đăng nhập'));
+// ---- 1. The entry point exists, inside the account block of #quickSet ----
+check('index.html có điểm neo #setTfaRow', /id="setTfaRow"/.test(indexHtml));
+const quickSettings = indexHtml.slice(indexHtml.indexOf('id="quickSet"'));
+const accountBlock = quickSettings.slice(quickSettings.indexOf('Tài khoản đăng nhập'));
+const anchorAt = accountBlock.indexOf('id="setTfaRow"');
 check(
   "điểm neo nằm trong khối 'Tài khoản đăng nhập', không lạc sang khối khác",
-  khoiTk.indexOf('id="setTfaRow"') >= 0 &&
-    khoiTk.indexOf('id="setTfaRow"') < khoiTk.indexOf('</div>\n      </div>') + 4000,
+  anchorAt >= 0 && anchorAt < accountBlock.indexOf('</div>\n      </div>') + 4000,
 );
-check('console.js có hàm đổ nội dung cho nó', /async function renderTfaRow\(/.test(js));
-
-// Phải gọi TRƯỚC vòng nối [data-settings-go]: nút nằm trong khối vừa nhúng và dựa vào chính
-// vòng đó để có hành động. Gọi sau là nút hiện ra nhưng bấm không ăn - loại hỏng im lặng nhất.
-const iGoi = js.indexOf('await renderTfaRow()');
-const iNoi = js.search(/\w+\.querySelectorAll\(['"]\[data-settings-go\]['"]\)/);
-check('renderTfaRow được gọi trong renderSettings', iGoi > 0);
 check(
-  'CANARY: gọi TRƯỚC vòng nối [data-settings-go], nếu không nút bấm sẽ không ăn',
-  iGoi > 0 && iNoi > 0 && iGoi < iNoi,
+  'console.js có hàm đổ nội dung vào điểm neo',
+  /async function renderTfaRow\(/.test(consoleJs),
 );
 
-// ---- 2. Chỉ là lối đi, KHÔNG nhân đôi luồng bật ----
-const ham = js.slice(
-  js.indexOf('async function renderTfaRow('),
-  js.indexOf('async function renderSettings('),
+// The call must come BEFORE the [data-settings-go] wiring loop: the button sits in the block
+// just embedded and gets its action from that loop. Called later, the button shows up but
+// does nothing, the quietest kind of breakage.
+const renderCallAt = consoleJs.indexOf('await renderTfaRow()');
+const wiringLoopAt = consoleJs.search(/\w+\.querySelectorAll\(['"]\[data-settings-go\]['"]\)/);
+check('renderSettings có gọi renderTfaRow', renderCallAt > 0);
+check(
+  'CANARY: lời gọi đứng trước vòng nối [data-settings-go], không thì nút bấm không chạy',
+  renderCallAt > 0 && wiringLoopAt > 0 && renderCallAt < wiringLoopAt,
 );
-check('nút dùng chung đường chuyển trang sẵn có', /data-settings-go="account"/.test(ham));
-// Cấm theo ENDPOINT chứ không theo chữ trần: dòng trạng thái CÓ đọc `totp_recovery_left` để
-// khoe còn mấy mã, và đó là đọc trạng thái chứ không phải nhân đôi luồng. Cấm chữ "recovery"
-// trần thì canary đỏ vì chính cái nó nên cho phép.
-for (const cam of [
+
+// ---- 2. Only a path; the setup flow is NOT duplicated ----
+const statusRowSource = consoleJs.slice(
+  consoleJs.indexOf('async function renderTfaRow('),
+  consoleJs.indexOf('async function renderSettings('),
+);
+check('nút dùng lại đường chuyển trang có sẵn', /data-settings-go="account"/.test(statusRowSource));
+// Forbid by ENDPOINT, not by a bare word: the status row DOES read `totp_recovery_left` to
+// show how many codes are left, and that is reading state, not a second flow. Banning the bare
+// word "recovery" would turn the canary red on exactly what it ought to allow.
+const setupFlowMarkers = [
   '/auth/2fa/start',
   '/auth/2fa/enable',
   '/auth/2fa/disable',
   '/auth/2fa/recovery',
   'qr_svg',
   'hienMaKhoiPhuc',
-]) {
+];
+for (const marker of setupFlowMarkers) {
   check(
-    `CANARY: KHÔNG nhân đôi luồng bật ('${cam}' không nằm trong dòng trạng thái)`,
-    !ham.includes(cam),
+    `CANARY: không có bản sao luồng bật ('${marker}' không có trong dòng trạng thái)`,
+    !statusRowSource.includes(marker),
   );
 }
-check('chỉ đọc trạng thái qua /auth/status', /fetch\(['"]\/auth\/status['"]\)/.test(ham));
-// Chưa có mật khẩu thì chưa có gì để chồng lớp hai lên - phải nói thứ tự, đừng đưa nút chết.
-check('chưa đặt mật khẩu -> nói phải đặt mật khẩu trước', /needs_setup/.test(ham));
+check('chỉ đọc trạng thái qua /auth/status', /fetch\(['"]\/auth\/status['"]\)/.test(statusRowSource));
+// With no password yet there is nothing to stack a second factor on: say what comes first
+// instead of offering a dead button.
+check('chưa có mật khẩu thì nhắc đặt mật khẩu trước', /needs_setup/.test(statusRowSource));
 check(
-  'và không đưa nút bấm ở trạng thái đó',
-  ham.indexOf('needs_setup') < ham.indexOf('data-settings-go="account"'),
+  'và ở trạng thái đó không hiện nút bấm',
+  statusRowSource.indexOf('needs_setup') < statusRowSource.indexOf('data-settings-go="account"'),
 );
 check(
-  'có cảnh báo khi mã khôi phục sắp hết',
-  ham.includes('cs.tfa_row_low') && (VI['cs.tfa_row_low'] || '').includes('sắp hết'),
+  'có cảnh báo khi mã khôi phục gần hết',
+  statusRowSource.includes('cs.tfa_row_low') &&
+    (viStrings['cs.tfa_row_low'] || '').includes('sắp hết'),
 );
 
-// Luồng bật thật vẫn phải còn nguyên ở trang Tài khoản - đừng dời nhầm sang đây.
-check('luồng quét QR vẫn nằm ở trang Tài khoản', js.includes('/auth/2fa/start'));
+// The real setup flow must stay on the Account page; do not move it here by mistake.
+check('luồng quét QR vẫn ở trang Tài khoản', consoleJs.includes('/auth/2fa/start'));
 
-// ---- 3. Kiểu dáng + cache-busting ----
-check('console.css có kiểu cho dòng trạng thái', /\.set-tfa\s*\{/.test(css));
-const v = (re) => {
-  const m = html.match(re);
-  return m ? Number(m[1]) : -1;
-};
+// ---- 3. Styling and cache busting ----
+check('console.css có kiểu cho dòng trạng thái', /\.set-tfa\s*\{/.test(consoleCss));
+function versionParam(pattern) {
+  const found = indexHtml.match(pattern);
+  return found ? Number(found[1]) : -1;
+}
 check(
-  'index.html bump ?v= của console.js (nếu không, người dùng giữ bản cũ)',
-  v(/console\.js\?v=(\d+)/) >= 99,
+  'index.html đã tăng ?v= của console.js (không thì người dùng giữ bản cũ)',
+  versionParam(/console\.js\?v=(\d+)/) >= 99,
 );
-check('index.html bump ?v= của console.css', v(/console\.css\?v=(\d+)/) >= 42);
+check('index.html đã tăng ?v= của console.css', versionParam(/console\.css\?v=(\d+)/) >= 42);
 
 console.log('');
-if (fails.length) {
-  console.log(`${fails.length} test HỎNG: ` + fails.join(', '));
+if (failedNames.length) {
+  console.log(`${failedNames.length} test HỎNG: ` + failedNames.join(', '));
   process.exit(1);
 }
-console.log('Tất cả test 2fa_loi_vao đã qua.');
+console.log('Mọi mục của 2fa_loi_vao đều qua.');

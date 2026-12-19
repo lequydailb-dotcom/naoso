@@ -1,11 +1,15 @@
-"""Append-only isolated skill-view metadata; never execution or live authority.
+"""Append-only metadata of isolated skill views. It never grants execution or live authority.
 
-Encrypted manifests and current host authority require separate verification.
-These joins only establish immutable lineage within the existing shared store.
+Encrypted manifests and the host's current authority are verified elsewhere; the joins in these
+triggers only prove immutable lineage inside the shared store.
+
+The SQL below must stay byte-for-byte as it is (whitespace aside): `assert_installed` compares it
+with what existing databases already hold, and any other change reads as a tampered schema.
 """
 
 
 def _digest(column):
+    """CHECK clause: `column` holds exactly 64 lowercase hex characters."""
     return f"CHECK(length({column})=64 AND {column} NOT GLOB '*[^0-9a-f]*')"
 
 
@@ -185,29 +189,42 @@ IMMUTABLE = (
 )
 
 
+_IMMUTABLE_GUARD = (
+    'CREATE TRIGGER {table}_{action} BEFORE {verb} ON {table} '
+    "BEGIN SELECT RAISE(ABORT,'immutable_improvement_history'); END"
+)
+_OBJECT_NAME = r'CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) ([a-z_][a-z_0-9]*)'
+
+
+def _canonical(sql):
+    """SQL with runs of whitespace folded and any trailing semicolon dropped."""
+    return ' '.join((sql or '').split()).rstrip(';')
+
+
+def _expected_statements():
+    guards = [
+        _IMMUTABLE_GUARD.format(table=table, action=verb.lower(), verb=verb)
+        for table in IMMUTABLE
+        for verb in ('UPDATE', 'DELETE')
+    ]
+    return [*SCHEMA, *guards]
+
+
 def assert_installed(connection):
-    """Refuse changed draft guards before authority, without repairing history."""
+    """Refuse altered draft guards before any authority is used; history is never repaired."""
     import re
-    from improvement_store import ConflictError
+
     from improvement_operation_schema import assert_installed as assert_operations
+    from improvement_store import ConflictError
 
     assert_operations(connection)
-    statements = list(SCHEMA)
-    statements.extend(
-        f'CREATE TRIGGER {table}_{action.lower()} BEFORE {action} ON {table} '
-        "BEGIN SELECT RAISE(ABORT,'immutable_improvement_history'); END"
-        for table in IMMUTABLE
-        for action in ('UPDATE', 'DELETE')
-    )
-    installed = {
-        row['name']: ' '.join((row['sql'] or '').split()).rstrip(';')
+    present = {
+        row['name']: _canonical(row['sql'])
         for row in connection.execute(
             "SELECT name,sql FROM sqlite_master WHERE name LIKE 'improvement_%'"
         )
     }
-    for statement in statements:
-        name = re.match(
-            r'CREATE (?:UNIQUE )?(?:TABLE|INDEX|TRIGGER) ([a-z_][a-z_0-9]*)', statement
-        )[1]
-        if installed.get(name) != ' '.join(statement.split()).rstrip(';'):
+    for statement in _expected_statements():
+        name = re.match(_OBJECT_NAME, statement)[1]
+        if present.get(name) != _canonical(statement):
             raise ConflictError('view_schema_changed')

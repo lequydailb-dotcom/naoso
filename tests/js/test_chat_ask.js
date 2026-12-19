@@ -1,123 +1,137 @@
-/* Test bo boc khoi NAOTA_ASK. Chay tay / CI:
-       node dashboard/test_chat_ask.js
-   KHONG can trinh duyet: chi test ham thuan extract(). */
+/* Unit test for the NAOTA_ASK block parser in dashboard/chat-ask.js.
+
+       node tests/js/test_chat_ask.js
+
+   extract() is a pure function, so no browser is needed. One last case draws a chip through
+   render() against a tiny fake document. */
 const { extract, render } = require('../../dashboard/chat-ask.js');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-// ---- 1. Khoi hop le ----
-const okBlock =
-  'Doanh thu hom nay 250k.\n\n<!-- NAOTA_ASK: {"question":"Xem ky nao?","header":"Ky","options":[{"label":"Tuan nay","desc":"7 ngay"},{"label":"Thang nay","desc":"Tu mung 1"}]} -->';
-let r = extract(okBlock);
-check('hop le: clean bo sach khoi', r.clean === 'Doanh thu hom nay 250k.');
-check('hop le: doc dung question', r.ask && r.ask.question === 'Xem ky nao?');
-check('hop le: doc dung header', r.ask && r.ask.header === 'Ky');
+// Wraps a JSON payload in the HTML comment the model emits at the end of an answer.
+function askComment(payload) {
+  return '<!-- NAOTA_ASK: ' + payload + ' -->';
+}
+
+// A one-question block whose single option carries the given label.
+function singleOption(label) {
+  return askComment('{"question":"Chon?","options":[{"label":"' + label + '"}]}');
+}
+
+function firstLabel(parsed) {
+  return parsed.ask.options[0].label;
+}
+
+// A well-formed block: the visible text loses the comment and every field is read back.
+const validReply =
+  'Doanh thu hom nay 250k.\n\n' +
+  askComment(
+    '{"question":"Xem ky nao?","header":"Ky","options":[{"label":"Tuan nay","desc":"7 ngay"},{"label":"Thang nay","desc":"Tu mung 1"}]}',
+  );
+let parsed = extract(validReply);
+check('valid block: comment removed from the text', parsed.clean === 'Doanh thu hom nay 250k.');
+check('valid block: question read', parsed.ask && parsed.ask.question === 'Xem ky nao?');
+check('valid block: header read', parsed.ask && parsed.ask.header === 'Ky');
 check(
-  'hop le: doc dung 2 lua chon',
-  r.ask &&
-    r.ask.options.length === 2 &&
-    r.ask.options[0].label === 'Tuan nay' &&
-    r.ask.options[1].desc === 'Tu mung 1',
+  'valid block: both options read',
+  parsed.ask &&
+    parsed.ask.options.length === 2 &&
+    parsed.ask.options[0].label === 'Tuan nay' &&
+    parsed.ask.options[1].desc === 'Tu mung 1',
 );
 
-// ---- 2. Khong co khoi ----
-r = extract('Chi la cau tra loi binh thuong.');
-check('khong khoi: ask = null', r.ask === null);
-check('khong khoi: clean giu nguyen text', r.clean === 'Chi la cau tra loi binh thuong.');
+// Plain answers pass through untouched.
+const plainReply = 'Chi la cau tra loi binh thuong.';
+parsed = extract(plainReply);
+check('no block: ask is null', parsed.ask === null);
+check('no block: text unchanged', parsed.clean === plainReply);
 
-// ---- 3. JSON hong: KHONG duoc nuot cau tra loi, van phai bo khoi rac ----
-r = extract('Cau tra loi that.\n\n<!-- NAOTA_ASK: {"question": broken json here -->');
-check('json hong: ask = null', r.ask === null);
-check('json hong: van giu cau tra loi', r.clean === 'Cau tra loi that.');
-check('json hong: khoi rac bi bo, khong lo ra man hinh', r.clean.indexOf('NAOTA_ASK') === -1);
+// Broken JSON must not swallow the answer, yet the junk comment still has to go.
+parsed = extract('Cau tra loi that.\n\n' + askComment('{"question": broken json here'));
+check('broken json: ask is null', parsed.ask === null);
+check('broken json: answer kept', parsed.clean === 'Cau tra loi that.');
+check('broken json: junk never reaches the screen', parsed.clean.indexOf('NAOTA_ASK') === -1);
 
-// ---- 4. Thua lua chon -> cat con 4 ----
-const many =
-  '<!-- NAOTA_ASK: {"question":"Chon?","options":[{"label":"a"},{"label":"b"},{"label":"c"},{"label":"d"},{"label":"e"},{"label":"f"}]} -->';
-r = extract(many);
-check('thua lua chon: cat con 4', r.ask && r.ask.options.length === 4);
-check('thua lua chon: giu 4 cai dau', r.ask && r.ask.options[3].label === 'd');
-check('thieu desc: desc thanh chuoi rong', r.ask && r.ask.options[0].desc === '');
-
-// ---- 5. options rong / thieu question -> coi nhu khong co khoi ----
-r = extract('Text.\n<!-- NAOTA_ASK: {"question":"Chon?","options":[]} -->');
-check('options rong: ask = null', r.ask === null);
-check('options rong: van bo khoi', r.clean === 'Text.');
-r = extract('<!-- NAOTA_ASK: {"options":[{"label":"a"}]} -->');
-check('thieu question: ask = null', r.ask === null);
-
-// ---- 6. Khoi nam GIUA bai (khong phai cuoi) van boc duoc ----
-r = extract(
-  'Dau bai.\n<!-- NAOTA_ASK: {"question":"Chon?","options":[{"label":"a"}]} -->\nCuoi bai.',
-);
-check('khoi giua bai: van doc duoc ask', r.ask && r.ask.question === 'Chon?');
-check('khoi giua bai: clean noi lai 2 dau', r.clean === 'Dau bai.\n\nCuoi bai.');
-
-// ---- 7. Song chung voi NAOTA_METRICS ----
-const both =
-  'Bao cao.\n<!-- NAOTA_METRICS: [{"label":"Doanh thu","value":"250k"}] -->\n<!-- NAOTA_ASK: {"question":"Chon?","options":[{"label":"a"}]} -->';
-r = extract(both);
-check('song chung metrics: doc duoc ask', r.ask && r.ask.question === 'Chon?');
-check('song chung metrics: KHONG dung vao khoi metrics', r.clean.indexOf('NAOTA_METRICS') !== -1);
-
-// ---- 8. Dau vao khong phai chuoi ----
-r = extract(null);
-check('dau vao null: khong no', r.ask === null && r.clean === '');
-
-// ---- 9. Nhan dai hon tran: extract() phai CAT SAN - thu hien = thu gui ----
-// (hoi quy cho loi chip hien mot dang, gui mot dang khi nhan qua 40 ky tu)
-const longLabel = 'a'.repeat(300);
-const longBlock =
-  '<!-- NAOTA_ASK: {"question":"Chon?","options":[{"label":"' + longLabel + '"}]} -->';
-r = extract(longBlock);
-check('nhan dai: da bi cat con <= 40 ky tu', r.ask && r.ask.options[0].label.length <= 40);
+// Six options are trimmed to the first four; a missing desc becomes an empty string.
+const sixOptions = ['a', 'b', 'c', 'd', 'e', 'f'].map((name) => '{"label":"' + name + '"}');
+parsed = extract(askComment('{"question":"Chon?","options":[' + sixOptions.join(',') + ']}'));
+check('too many options: trimmed to 4', parsed.ask && parsed.ask.options.length === 4);
 check(
-  'nhan dai: cat dung con 39 + dau …',
-  r.ask && r.ask.options[0].label === 'a'.repeat(39) + '…',
+  'too many options: the first four survive',
+  parsed.ask && parsed.ask.options[3].label === 'd',
+);
+check('missing desc: becomes empty string', parsed.ask && parsed.ask.options[0].desc === '');
+
+// No options, or no question, counts as no block at all.
+parsed = extract('Text.\n' + askComment('{"question":"Chon?","options":[]}'));
+check('empty options: ask is null', parsed.ask === null);
+check('empty options: comment still removed', parsed.clean === 'Text.');
+parsed = extract(askComment('{"options":[{"label":"a"}]}'));
+check('missing question: ask is null', parsed.ask === null);
+
+// The block may sit in the middle of the answer, not only at the end.
+parsed = extract('Dau bai.\n' + singleOption('a') + '\nCuoi bai.');
+check('mid-answer block: ask still read', parsed.ask && parsed.ask.question === 'Chon?');
+check('mid-answer block: both halves rejoined', parsed.clean === 'Dau bai.\n\nCuoi bai.');
+
+// A NAOTA_METRICS comment next to it belongs to another parser and must stay in place.
+const metricsComment = '<!-- NAOTA_METRICS: [{"label":"Doanh thu","value":"250k"}] -->';
+parsed = extract('Bao cao.\n' + metricsComment + '\n' + singleOption('a'));
+check('with metrics: ask read', parsed.ask && parsed.ask.question === 'Chon?');
+check('with metrics: metrics comment left alone', parsed.clean.indexOf('NAOTA_METRICS') !== -1);
+
+parsed = extract(null);
+check('null input: does not throw', parsed.ask === null && parsed.clean === '');
+
+// Labels are capped at 40 characters inside extract() itself, so the chip shows exactly the
+// text that gets sent. A past bug drew one string and sent another once a label passed 40.
+const oversized = 'a'.repeat(300);
+parsed = extract(singleOption(oversized));
+check('long label: at most 40 characters', parsed.ask && firstLabel(parsed).length <= 40);
+check(
+  'long label: 39 characters plus the ellipsis',
+  parsed.ask && firstLabel(parsed) === 'a'.repeat(39) + '…',
 );
 check(
-  'nhan dai: KHONG con nguyen 300 ky tu (thu gui phai bang thu hien)',
-  r.ask && r.ask.options[0].label !== longLabel,
+  'long label: the full 300 characters are gone (sent text equals shown text)',
+  parsed.ask && firstLabel(parsed) !== oversized,
 );
 
-// ---- 10. Nhan ngan (<= 40 ky tu): giu nguyen, KHONG them "…" ----
-const shortLabel = 'Tuan nay';
-const shortBlock =
-  '<!-- NAOTA_ASK: {"question":"Chon?","options":[{"label":"' + shortLabel + '"}]} -->';
-r = extract(shortBlock);
-check('nhan ngan: giu nguyen khong doi', r.ask && r.ask.options[0].label === shortLabel);
-check('nhan ngan: khong bi them dau …', r.ask && r.ask.options[0].label.indexOf('…') === -1);
+// A short label is kept as is, with no ellipsis added.
+const brief = 'Tuan nay';
+parsed = extract(singleOption(brief));
+check('short label: unchanged', parsed.ask && firstLabel(parsed) === brief);
+check('short label: no ellipsis', parsed.ask && firstLabel(parsed).indexOf('…') === -1);
 
-// ---- 11. Nhan dai DUNG BANG tran (40 ky tu): giu nguyen, khong thua "…" ----
-// (hoi quy: cut() truoc day cat ca khi chi du 1 ky tu vi dung ">" thay vi ">=")
-const exactLabel = 'b'.repeat(40);
-const exactBlock =
-  '<!-- NAOTA_ASK: {"question":"Chon?","options":[{"label":"' + exactLabel + '"}]} -->';
-r = extract(exactBlock);
-check('nhan dung tran 40: giu nguyen', r.ask && r.ask.options[0].label === exactLabel);
-check('nhan dung tran 40: khong thua dau …', r.ask && r.ask.options[0].label.indexOf('…') === -1);
+// Exactly 40 characters is still within the limit. cut() once compared with the wrong
+// operator and trimmed a label that fit.
+const atLimit = 'b'.repeat(40);
+parsed = extract(singleOption(atLimit));
+check('40-character label: unchanged', parsed.ask && firstLabel(parsed) === atLimit);
+check('40-character label: no ellipsis', parsed.ask && firstLabel(parsed).indexOf('…') === -1);
 
-const oldDocument = global.document;
+// render() must put label and description in separate spans and escape the description.
+const realDocument = global.document;
 global.document = { createElement: () => ({}) };
-const host = { querySelector: () => null, appendChild: () => {} };
+const chipHost = { querySelector: () => null, appendChild: () => {} };
 const chip = render(
-  host,
+  chipHost,
   { question: 'Chọn?', options: [{ label: 'Có', desc: 'Gửi ngay <script>' }] },
   true,
 );
 check(
-  'chip vẽ nhãn và mô tả thành hai phần riêng',
+  'chip draws label and description as two parts',
   chip.innerHTML.includes('<span class="nt-ask-chip-label">Có</span>') &&
     chip.innerHTML.includes('<span class="nt-ask-chip-desc">Gửi ngay &lt;script&gt;</span>'),
 );
-global.document = oldDocument;
+global.document = realDocument;
 
-if (fails.length) {
-  console.log('\nFAIL - ' + fails.length + ' test: ' + fails.join(', '));
+if (failed.length) {
+  console.log('\nFAIL - ' + failed.length + ' check(s): ' + failed.join(', '));
   process.exit(1);
 }
-console.log('\nOK - test_chat_ask: tat ca pass');
+console.log('\nOK - test_chat_ask: everything passed');

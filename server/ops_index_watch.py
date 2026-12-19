@@ -1,165 +1,178 @@
-"""Keep every brain's operations index (Naota/index.md) current without rebuilding it blindly.
+"""Keep the operations index (Naota/index.md) of every brain up to date, rebuilding only on change.
 
-Before this, the scheduler rebuilt the index every 30 s, but only for the brains the loop scheduler knew about: the
-default brain plus brains that once had a loop or a reminder. Any other brain kept the index written the day it was
-created, so it said "0 agents" while the brain grew 18 of them, and an AI reading it to avoid duplicates was misled.
+The scheduler used to rebuild the index every 30 s, but only for brains the loop scheduler knew:
+the default brain and any brain that had ever held a loop or a reminder. Every other brain kept
+the index from the day it was made, so it read "0 agents" while the brain grew to 18, and an AI
+checking it for duplicates was led astray.
 
-Rebuilding every brain on every tick would fix that and cost a full parse of every agent, workflow, skill and plugin
-manifest, again and again, growing with the number of brains. So instead:
+Rebuilding all brains on each tick would cure that, at the price of parsing every agent,
+workflow, skill and plugin manifest over and over, more with each brain added. Instead:
 
-- Each sweep takes a cheap SIGNATURE of what the index is built from: stat calls only, no file is read or parsed.
-  Adding, removing or renaming a file moves its folder's mtime; editing one moves its own mtime and size.
-- Only a brain whose signature moved is rebuilt, and a sweep rebuilds at most `max_rebuilds` brains, the ones built
-  longest ago first, so a burst of changes across many brains spreads over a few ticks instead of one long one.
-- Inputs the signature cannot see (a plugin tool shown only when a per-brain setting is on, say) are covered by
-  `refresh_s`: a brain is rebuilt anyway once that much time has passed. The write itself stays change-gated in
-  `rebuild_naota_index`, so a refresh that finds nothing new never touches the disk.
+- Every sweep takes a cheap SIGNATURE of the index inputs using stat calls alone; nothing is read
+  or parsed. Adding, deleting or renaming a file changes its folder's mtime, and editing one
+  changes its own mtime and size.
+- Only brains whose signature changed are rebuilt, at most `max_rebuilds` per sweep, oldest
+  rebuild first, so a wave of edits across many brains is spread over several ticks rather than
+  one long one.
+- Inputs the signature cannot notice (say, a plugin tool that only shows while a per-brain
+  setting is on) are caught by `refresh_s`: once that long has passed a brain is rebuilt anyway.
+  `rebuild_naota_index` still writes only when something changed, so an idle refresh leaves the
+  disk alone.
 
-The module knows nothing about main.py: the caller passes how to sign one brain, how to sign what all brains share,
-and how to rebuild one brain. That keeps it testable with plain folders.
-"""
+Nothing here knows main.py: the caller supplies how to sign one brain, how to sign what all
+brains share, and how to rebuild one brain, which keeps it testable on plain folders."""
 
 from __future__ import annotations
 
-import hashlib
 import os
-import threading
-import time
+from collections.abc import Callable, Iterable
+from contextlib import ExitStack, suppress
+from hashlib import blake2b
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from threading import Lock
+from time import monotonic
 
 MAX_REBUILDS_PER_SWEEP = 4
 REFRESH_S = 30 * 60
 
-# Where a skill can live, same order as skill_router._READ_BASES. A disabled skill sits in <base>/.disabled/<slug>.
+# Where skills may live, in skill_router._READ_BASES order; a disabled one is in
+# <base>/.disabled/<slug>.
 SKILL_BASES = ('skills', '.claude/skills', '.agents')
-# Files that make a folder a plugin, same set plugins_host signs.
+# The files that mark a folder as a plugin, the same set plugins_host signs.
 PLUGIN_FILES = ('plugin.yaml', 'plugin.yml', 'plugin.py', '__init__.py')
+_SKILL_MANIFEST = ('SKILL.md',)
 
 
-def _stat(parts: list, path, keep_missing: bool = True) -> None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        if keep_missing:
-            parts.append((str(path), None))
-        return
-    parts.append((str(path), st.st_mtime_ns, st.st_size))
+class _Parts(list):
+    """The list of stat facts a signature is hashed from."""
+
+    def stat(self, path, keep_missing: bool = True) -> None:
+        """(path, mtime_ns, size); a missing path adds (path, None) unless keep_missing is off."""
+        info = None
+        with suppress(OSError):
+            info = os.stat(path)
+        if info is not None:
+            self.append((str(path), info.st_mtime_ns, info.st_size))
+        elif keep_missing:
+            self.append((str(path), None))
+
+    def md_folder(self, folder) -> None:
+        """The folder (adds, removes, renames) and each .md file right inside it (edits)."""
+        if folder:
+            self.stat(folder)
+            with suppress(OSError):
+                self.extend(sorted(_markdown_stats(folder)))
+
+    def manifests(self, folder, names: tuple[str, ...]) -> None:
+        """The folder and the manifest in each subfolder (skills/<slug>/SKILL.md,
+        plugins/<slug>/plugin.yaml)."""
+        subfolders = None
+        if folder:
+            self.stat(folder)
+            with suppress(OSError), os.scandir(folder) as listing:
+                subfolders = sorted(entry.path for entry in listing if entry.is_dir())
+        for sub in subfolders or ():
+            for name in names:
+                self.stat(os.path.join(sub, name), keep_missing=False)
 
 
-def _md_files(parts: list, folder) -> None:
-    """The folder itself (add, remove, rename) plus every .md directly inside it (edits)."""
-    if not folder:
-        return
-    _stat(parts, folder)
-    rows = []
-    try:
-        with os.scandir(folder) as it:
-            for e in it:
-                if e.name.endswith('.md') and e.is_file():
-                    st = e.stat()
-                    rows.append((e.path, st.st_mtime_ns, st.st_size))
-    except OSError:
-        return
-    parts.extend(sorted(rows))
+def _markdown_stats(folder) -> list:
+    """All (path, mtime_ns, size) of .md files in `folder`; raises OSError if it cannot be read."""
+    stats = []
+    with os.scandir(folder) as listing:
+        for entry in listing:
+            if entry.name.endswith('.md') and entry.is_file():
+                info = entry.stat()
+                stats.append((entry.path, info.st_mtime_ns, info.st_size))
+    return stats
 
 
-def _child_manifests(parts: list, folder, names: Tuple[str, ...]) -> None:
-    """The folder itself plus the manifest of each subfolder (skills/<slug>/SKILL.md, plugins/<slug>/plugin.yaml)."""
-    if not folder:
-        return
-    _stat(parts, folder)
-    try:
-        with os.scandir(folder) as it:
-            subdirs = sorted(e.path for e in it if e.is_dir())
-    except OSError:
-        return
-    for sd in subdirs:
-        for n in names:
-            _stat(parts, os.path.join(sd, n), keep_missing=False)
+def brain_signature(root, agents_dir, workflows_dir, plugins_dir: Path | None = None) -> str:
+    """A signature of one brain's index inputs: equal signatures mean nothing listed in the index
+    changed on disk."""
+    base = Path(root)
+    naota = base / 'Naota'
+    parts = _Parts()
+    parts.md_folder(agents_dir)
+    parts.md_folder(workflows_dir)
+    for skills in SKILL_BASES:
+        parts.manifests(base / skills, _SKILL_MANIFEST)
+        parts.manifests(base / skills / '.disabled', _SKILL_MANIFEST)
+    parts.md_folder(naota / 'loops')
+    # A loop that paused itself shows up in the index.
+    parts.stat(naota / 'loop-state.json')
+    parts.manifests(plugins_dir, PLUGIN_FILES)
+    # An index deleted or hand-edited has to be written again.
+    parts.stat(naota / 'index.md')
+    return blake2b(repr(list(parts)).encode('utf-8'), digest_size=16).hexdigest()
 
 
-def brain_signature(root, agents_dir, workflows_dir, plugins_dir: Optional[Path] = None) -> str:
-    """Signature of one brain's index inputs. Equal signatures mean nothing the index lists has changed on disk."""
-    root = Path(root)
-    parts: list = []
-    _md_files(parts, agents_dir)
-    _md_files(parts, workflows_dir)
-    for base in SKILL_BASES:
-        _child_manifests(parts, root / base, ('SKILL.md',))
-        _child_manifests(parts, root / base / '.disabled', ('SKILL.md',))
-    _md_files(parts, root / 'Naota' / 'loops')
-    _stat(parts, root / 'Naota' / 'loop-state.json')  # a loop that paused itself shows in the index
-    _child_manifests(parts, plugins_dir, PLUGIN_FILES)
-    _stat(parts, root / 'Naota' / 'index.md')  # deleted or edited by hand: write it again
-    return hashlib.blake2b(repr(parts).encode('utf-8'), digest_size=16).hexdigest()
+def _quietly(work, *args):
+    """work(*args), or None when it raises."""
+    with suppress(Exception):
+        return work(*args)
+
+
+def _no_shared_signature() -> None:
+    return None
 
 
 class IndexWatcher:
-    """Remembers, per brain, the signature at its last rebuild and when that was."""
+    """Per brain, the signature seen at its last rebuild and the time of that rebuild."""
 
     def __init__(
         self,
         signature_of: Callable[[str], str],
         rebuild: Callable[[str], dict],
-        shared_signature: Callable[[], object] = lambda: None,
+        shared_signature: Callable[[], object] = _no_shared_signature,
         max_rebuilds: int = MAX_REBUILDS_PER_SWEEP,
         refresh_s: float = REFRESH_S,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = monotonic,
     ):
-        self._signature_of = signature_of
-        self._rebuild = rebuild
-        self._shared = shared_signature
-        self._max = max(1, int(max_rebuilds))
-        self._refresh_s = refresh_s
-        self._clock = clock
-        self._seen: Dict[str, Tuple[object, float]] = {}
-        self._lock = threading.Lock()  # sweeps run in a worker thread; never let two overlap
+        self._signature_of, self._rebuild, self._shared = signature_of, rebuild, shared_signature
+        self._limit = max(1, int(max_rebuilds))
+        self._refresh_s, self._clock = refresh_s, clock
+        self._seen: dict[str, tuple[object, float]] = {}
+        # Sweeps run on a worker thread; two must never overlap.
+        self._busy = Lock()
 
-    def _sign(self, brain: str, shared) -> Optional[tuple]:
-        try:
-            return (shared, self._signature_of(brain))
-        except Exception:
-            return None
+    def _sign(self, brain: str, shared) -> tuple | None:
+        """(shared, own) signature of a brain, or None when signing it failed."""
+        with suppress(Exception):
+            return shared, self._signature_of(brain)
 
-    def sweep(self, brains: Iterable[str]) -> List[str]:
-        """Rebuild the brains whose index inputs changed (or whose refresh is due). Returns the ones rebuilt."""
-        if not self._lock.acquire(blocking=False):
-            return []
-        try:
-            try:
-                shared = self._shared()
-            except Exception:
-                shared = None
-            now = self._clock()
-            live, due = set(), []
-            for b in brains:
-                if b in live:
-                    continue
-                live.add(b)
-                sig = self._sign(b, shared)
-                if sig is None:
-                    continue
-                last = self._seen.get(b)
-                if last is None or last[0] != sig or now - last[1] >= self._refresh_s:
-                    due.append((last[1] if last else float('-inf'), b))
-            for gone in set(self._seen) - live:
-                del self._seen[gone]
-            due.sort(key=lambda x: x[0])
-            rebuilt = []
-            for _, b in due[: self._max]:
-                try:
-                    res = self._rebuild(b)
-                except Exception:
-                    res = None
-                if not (isinstance(res, dict) and res.get('ok')):
-                    continue  # not remembered: the next sweep tries again
-                sig = self._sign(
-                    b, shared
-                )  # signed AFTER the rebuild, which may have rewritten index.md
-                if sig is not None:
-                    self._seen[b] = (sig, now)
-                rebuilt.append(b)
-            return rebuilt
-        finally:
-            self._lock.release()
+    def sweep(self, brains: Iterable[str]) -> list[str]:
+        """Rebuild the brains whose index inputs changed or whose refresh is due; returns them."""
+        with ExitStack() as release_later:
+            if self._busy.acquire(blocking=False):
+                release_later.callback(self._busy.release)
+                return self._sweep_locked(brains)
+        return []
+
+    def _sweep_locked(self, brains: Iterable[str]) -> list[str]:
+        shared = _quietly(self._shared)
+        started = self._clock()
+        current: dict[str, tuple] = {}
+        for brain in brains:
+            if brain not in current:
+                current[brain] = self._sign(brain, shared)
+        for forgotten in set(self._seen) - set(current):
+            del self._seen[forgotten]
+        pending = []
+        for brain, signature in current.items():
+            last = self._seen.get(brain)
+            stale = last is None or last[0] != signature or started - last[1] >= self._refresh_s
+            if signature is not None and stale:
+                pending.append((float('-inf') if last is None else last[1], brain))
+        pending.sort(key=lambda item: item[0])
+        done = []
+        for _when, brain in pending[: self._limit]:
+            outcome = _quietly(self._rebuild, brain)
+            if isinstance(outcome, dict) and outcome.get('ok'):
+                # Signed AFTER the rebuild, which may itself have rewritten index.md. A failed
+                # rebuild is not remembered, so the next sweep tries it again.
+                signature = self._sign(brain, shared)
+                if signature is not None:
+                    self._seen[brain] = (signature, started)
+                done.append(brain)
+        return done

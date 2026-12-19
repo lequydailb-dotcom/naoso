@@ -1,201 +1,222 @@
-/* Việc nền báo xong KHÔNG được khoá cứng khung chat.
+/* A background job reporting back must NOT lock up the chat box.
 
        node tests/js/test_viec_nen_khong_khoa_chat.js
 
-   Lỗi đã gặp: sau khi có một đoạn chạy nền hiện ra thì không nói nữa, không nhắn tiếp vào khung chat, màn hình dừng ở trạng thái đang suy nghĩ.
+   The bug as seen: once a background-run notice appeared, voice stopped answering, new chat
+   messages went nowhere and the screen stayed stuck on "thinking".
 
-   Ba triệu chứng, MỘT gốc, và nó nằm ở dòng định tuyến khung WebSocket:
+   Three symptoms, one root, sitting in the line that routes WebSocket frames:
 
        const t = sid ? (turns[sid] || (turns[sid] = { ... running: true })) : null;
 
-   Khung `push` (việc nền đẩy kết quả vào khung chat) cũng đi qua dòng đó. Mà `turn_done` đã
-   XOÁ turns[sid] khi lượt kết thúc, nên dòng này HỒI SINH một lượt đã chết với cờ running=true
-   mà không còn turn_done nào tới để hạ xuống. Dây chuyền hỏng:
-     - syncActiveUI đọc cờ ấy -> isProcessing = true -> khoá nút gửi;
-     - sendMessage thấy phiên "đang trả lời" -> nuốt lặng mọi tin sau đó;
-     - vòng giữ mic trong app.js đòi !isProcessing -> mic không bao giờ mở lại.
+   The `push` frame (a background job dropping its result into the chat) went through that
+   line as well. turn_done had already DELETED turns[sid] when the turn ended, so the line
+   brought a dead turn back to life with running=true, and no later turn_done would ever clear
+   it. The knock-on effects:
+     - syncActiveUI read that flag, set isProcessing = true and disabled the send button;
+     - sendMessage saw a session "still answering" and silently dropped every later message;
+     - the mic hold loop in app.js needs !isProcessing, so the mic never reopened.
 
-   Test này CHẠY THẬT chính biểu thức định tuyến lấy từ app.js, không chỉ soi mẫu chữ. */
+   This test RUNS the routing expression lifted from app.js rather than only matching text. */
 const fs = require('fs');
 const path = require('path');
-const root = path.join(__dirname, '..', '..');
-const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
-const app = read('dashboard/app.js');
-const T = require('../../dashboard/voice-turn.js');
 
-let fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const repoRoot = path.join(__dirname, '..', '..');
+const appJs = fs.readFileSync(path.join(repoRoot, 'dashboard/app.js'), 'utf8');
+const VoiceTurnModule = require('../../dashboard/voice-turn.js');
+
+const failed = [];
+function check(label, passed, detail) {
+  const suffix = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failed.push(label);
 }
-const has = (acts, t) => acts.some((a) => a.type === t);
+const includesAction = (actions, type) => actions.some((action) => action.type === type);
 
-// ---- 1. Nhấc nguyên biểu thức định tuyến ra chạy ----
-const m = app.match(/const TURN_FRAMES = \[[\s\S]*?\n\tconst run = !chatId[\s\S]*?: null\);/);
-check('tìm được biểu thức định tuyến khung trong app.js', !!m);
-const dinhTuyen = new Function(
-  'turns',
-  'chatId',
-  'pkt',
-  (m ? m[0] : 'const run=null;') + '\nreturn run;',
+// --- 1. lift the whole routing expression out and run it -------------------------------------
+const routingMatch = appJs.match(
+  /const TURN_FRAMES = \[[\s\S]*?\n\tconst run = !chatId[\s\S]*?: null\);/,
+);
+check('the frame routing expression is found in app.js', !!routingMatch);
+const routingSource = (routingMatch ? routingMatch[0] : 'const run=null;') + '\nreturn run;';
+const routeFrame = new Function('turns', 'chatId', 'pkt', routingSource);
+
+const SESSION = 'abc123';
+let turns;
+let routed;
+
+// The turn has just ended, so turn_done already removed turns[SESSION]; then a push arrives.
+turns = {};
+routed = routeFrame(turns, SESSION, { type: 'push', content: 'Kết quả việc nền' });
+check('a push frame does NOT revive a finished turn', turns[SESSION] === undefined);
+check('a push frame routes to null (its receiver draws the message itself)', routed === null);
+
+turns = {};
+routed = routeFrame(turns, SESSION, { type: 'inbox' });
+check('an inbox frame does not create a turn either', turns[SESSION] === undefined);
+
+// Frames of a REAL turn must still create the buffer and mark it running, even for a background
+// session never seen before, because History needs to know that session is busy.
+turns = {};
+routed = routeFrame(turns, SESSION, { type: 'stream', content: 'xin' });
+check(
+  'a stream frame still creates a fresh buffer',
+  !!turns[SESSION] && turns[SESSION].running === true,
+);
+check('and routes to the buffer it just created', routed === turns[SESSION]);
+
+turns = {};
+routeFrame(turns, SESSION, { type: 'status', content: 'đang nghĩ' });
+check(
+  'a status frame still creates a fresh buffer',
+  !!turns[SESSION] && turns[SESSION].running === true,
 );
 
-// Lượt vừa kết thúc: turn_done đã xoá turns[sid].
-let turns = {};
-const SID = 'abc123';
-
-// Khung push của việc nền tới SAU khi lượt đã xong.
-let t = dinhTuyen(turns, SID, { type: 'push', content: 'Kết quả việc nền' });
-check('khung push KHÔNG dựng lại lượt đã chết', turns[SID] === undefined);
-check('khung push trả t = null (nơi nhận đã tự lo phần hiển thị)', t === null);
-
+// While a real turn is running, a push must leave that buffer alone: the background message
+// only adds one bubble and the streaming turn carries on.
 turns = {};
-t = dinhTuyen(turns, SID, { type: 'inbox' });
-check('khung inbox cũng không dựng lượt', turns[SID] === undefined);
-
-// Ngược lại: khung của một lượt THẬT vẫn phải dựng bộ đệm và đánh dấu đang chạy, kể cả khi
-// đó là phiên nền chưa từng thấy (Lịch sử cần biết phiên đó đang chạy).
-turns = {};
-t = dinhTuyen(turns, SID, { type: 'stream', content: 'xin' });
-check('khung stream vẫn dựng bộ đệm mới', !!turns[SID] && turns[SID].running === true);
-check('khung stream trả đúng bộ đệm vừa dựng', t === turns[SID]);
-
-turns = {};
-dinhTuyen(turns, SID, { type: 'status', content: 'đang nghĩ' });
-check('khung status vẫn dựng bộ đệm mới', !!turns[SID] && turns[SID].running === true);
-
-// Đang có lượt chạy thật thì push KHÔNG được đụng vào bộ đệm ấy (tin nền chỉ chèn thêm
-// một bong bóng, lượt đang stream vẫn chạy bình thường).
-turns = {};
-const dang = (turns[SID] = { text: 'nửa câu', bubble: {}, spoke: false, running: true });
-t = dinhTuyen(turns, SID, { type: 'push', content: 'việc nền xong' });
-check('đang có lượt chạy: push trả đúng bộ đệm đang có, không thay mới', t === dang);
-check('đang có lượt chạy: push không đổi cờ running', turns[SID].running === true);
-
-// Chuỗi ĐÚNG như người dùng gặp: lượt giọng xong -> turn_done xoá -> việc nền push về.
-turns = {};
-dinhTuyen(turns, SID, { type: 'stream', content: 'Ừ, để xem ngay.' });
-dinhTuyen(turns, SID, { type: 'response', content: 'Ừ, để xem ngay.' });
-delete turns[SID]; // turn_done làm đúng việc này
-dinhTuyen(turns, SID, { type: 'push', content: 'Xong việc nền rồi' });
+const liveTurn = { text: 'nửa câu', bubble: {}, spoke: false, running: true };
+turns[SESSION] = liveTurn;
+routed = routeFrame(turns, SESSION, { type: 'push', content: 'việc nền xong' });
+check('with a turn running, push routes to that same buffer, not a new one', routed === liveTurn);
 check(
-  'CA THẬT: sau việc nền, phiên KHÔNG còn bị coi là đang chạy',
-  !(turns[SID] && turns[SID].running),
+  'with a turn running, push leaves the running flag as it was',
+  turns[SESSION].running === true,
 );
 
-// ---- 2. sendMessage không được nuốt lặng tin từ mic ----
+// The exact sequence the user hit: voice turn ends, turn_done deletes it, the job pushes back.
+turns = {};
+routeFrame(turns, SESSION, { type: 'stream', content: 'Ừ, để xem ngay.' });
+routeFrame(turns, SESSION, { type: 'response', content: 'Ừ, để xem ngay.' });
+delete turns[SESSION]; // this is precisely what turn_done does
+routeFrame(turns, SESSION, { type: 'push', content: 'Xong việc nền rồi' });
 check(
-  'CANARY: bỏ hẳn kiểu nuốt lặng `if (turns[sid].running) return;`',
-  !/if \(turns\[sid\] && turns\[sid\]\.running\) return;/.test(app) &&
-    !/if \(turns\[chatId\] && turns\[chatId\]\.running\) return;/.test(app),
+  'REAL CASE: after the background job the session is no longer seen as running',
+  !(turns[SESSION] && turns[SESSION].running),
 );
-// trong cuộc gọi KHÔNG dừng lượt cũ nữa (lỗi gặp: liên
-// tục, mô hình bị cắt); câu xếp hàng và gửi khi lượt xong. Ngoài cuộc gọi (mic một lần) vẫn dừng rồi gửi.
+
+// --- 2. sendMessage must not silently drop mic input -----------------------------------------
 check(
-  'tin từ mic lúc đang gọi thì XẾP HÀNG, không dừng lượt cũ',
-  // typed text no longer stops at a silent return; it goes to the running turn (guiBoSung). Mic rules unchanged.
-  // 2026-11-16: that branch also tells a running /goal (guiBoSung(msg, atts, _goal)), so it spans a few lines.
+  'CANARY: the silent drop `if (turns[sid].running) return;` is gone',
+  !/if \(turns\[sid\] && turns\[sid\]\.running\) return;/.test(appJs) &&
+    !/if \(turns\[chatId\] && turns\[chatId\]\.running\) return;/.test(appJs),
+);
+// During a call the old turn is no longer stopped (it kept cutting the model off); the sentence
+// is queued and sent once the turn ends. Outside a call (one-shot mic) it still stops and sends.
+// Typed text goes to the running turn through sendAddon, which since 2026-11-16 also feeds a
+// running /goal (sendAddon(note, files, hasGoal)), so the branch spans a few lines.
+check(
+  'mic input during a call is QUEUED instead of stopping the old turn',
   /if \(!\(fromVoice \|\| talkMode\)\) \{\s*const hasGoal = [^\n]*\n\s*if \(sendAddon\(note, files, hasGoal\)[\s\S]{0,120}?\n\t\t\treturn;\s*\}[\s\S]{0,400}if \(talkMode\) \{\s*queueTurnFiller\(note, options\);\s*return;\s*\}\s*\n\s*stopTurn\(\);/.test(
-    app,
+    appJs,
   ),
 );
 
-// ---- 3. Cắt lời chỉ làm Naota im, lượt đang chạy viết nốt ----
-const b = new T.VoiceTurn();
-b.micOn();
-b.turnStart();
-b.ttsStart();
-check('trước khi cắt lời: đang xử lý và đang đọc', b.processing === true && b.speaking === true);
-let a = b.bargeConfirmed('doanh thu tuần này');
+// --- 3. barging in only silences Naota; the running turn finishes writing --------------------
+const turnState = new VoiceTurnModule.VoiceTurn();
+turnState.micOn();
+turnState.turnStart();
+turnState.ttsStart();
 check(
-  'cắt lời -> stop_tts + listen, KHÔNG stop_turn',
-  has(a, 'stop_tts') && has(a, 'listen') && !has(a, 'stop_turn'),
+  'before the barge-in: processing and speaking',
+  turnState.processing === true && turnState.speaking === true,
+);
+const bargeActions = turnState.bargeConfirmed('doanh thu tuần này');
+check(
+  'barge-in gives stop_tts and listen, NOT stop_turn',
+  includesAction(bargeActions, 'stop_tts') &&
+    includesAction(bargeActions, 'listen') &&
+    !includesAction(bargeActions, 'stop_turn'),
 );
 check(
-  'cắt lời -> lượt vẫn đang chạy (processing giữ nguyên), Naota thôi đọc',
-  b.processing === true && b.speaking === false,
+  'after barge-in the turn keeps running (processing unchanged) and Naota stops talking',
+  turnState.processing === true && turnState.speaking === false,
 );
 check(
-  'app.js: stop_tts lúc lượt còn chạy thì đánh dấu im phần còn lại của lượt',
+  'app.js: stop_tts during a running turn mutes the rest of that turn',
   /case 'stop_tts': \{[\s\S]{0,600}if \(openTurn && openTurn\.running\) \{\s*openTurn\.imLoa = true;\s*voiceChunker\.reset\(\);\s*\}/.test(
-    app,
+    appJs,
   ),
 );
 check(
-  'app.js: lượt đã bị cắt lời thì không đưa chữ ra loa nữa',
-  /function speakChunks\(pieces, run\) \{\s*\n\s*if \(run && run\.imLoa\) return;/.test(app),
+  'app.js: a muted turn sends no more text to the speaker',
+  /function speakChunks\(pieces, run\) \{\s*\n\s*if \(run && run\.imLoa\) return;/.test(appJs),
 );
 
-// ---- 4. Hàng chờ câu nói trong cuộc gọi: chạy THẬT cặp xepCauChoLuot/guiCauChoLuot từ nguồn ----
-const nguon = (app.match(
+// --- 4. the in-call sentence queue: run the real queueTurnFiller/sendQueuedFiller pair --------
+const queueSource = (appJs.match(
   /let fillerQueue = \[\],\s*fillerOpts = null;[\s\S]*?\nfunction sendQueuedFiller\(\) \{[\s\S]*?\n\}/,
 ) || [''])[0];
-check('nhấc được cặp hàm câu chờ lượt', nguon.indexOf('function sendQueuedFiller') > 0);
-const daGui = [],
-  nhap = [];
-const moi = { handsFree: true, running: true, speaking: false, queue: [] };
-const api = new Function(
-  'env',
-  'sendMessage',
-  'nhapGiong',
-  "let talkMode = env.handsFree; const activeSid = 's1';" +
-    'const turns = { get s1() { return { running: env.running }; } };' +
-    'const voice = { isSpeaking: () => env.speaking, isPaused: () => false, get speechQueue() { return env.queue; } };' +
-    nguon +
-    '\nreturn { xep: queueTurnFiller, gui: sendQueuedFiller, xem: () => fillerQueue.slice() };',
-)(
-  moi,
-  (t, o) => daGui.push([t, o]),
-  (t) => nhap.push(t),
-);
-api.xep('Nói chung là cũng ổn', { x: 1 });
-api.xep('còn cái này nữa');
 check(
-  'hai câu nói lúc đang trả lời được xếp hàng, hiện thành nháp ghép',
-  api.xem().length === 2 &&
-    nhap[nhap.length - 1] === 'Nói chung là cũng ổn còn cái này nữa' &&
-    daGui.length === 0,
+  'the queued-sentence function pair can be lifted out',
+  queueSource.indexOf('function sendQueuedFiller') > 0,
 );
-api.gui();
-check('lượt cũ còn chạy thì CHƯA gửi', daGui.length === 0);
-moi.running = false;
-moi.speaking = true;
-api.gui();
-check('lượt xong mà loa còn đọc thì CHƯA gửi (không cắt câu trả lời đang đọc)', daGui.length === 0);
-moi.speaking = false;
-api.gui();
-check(
-  'lượt xong và loa im thì gửi ĐÚNG MỘT tin ghép',
-  daGui.length === 1 &&
-    daGui[0][0] === 'Nói chung là cũng ổn còn cái này nữa' &&
-    daGui[0][1] &&
-    daGui[0][1].x === 1,
+
+const sentMessages = [];
+const draftUpdates = [];
+const callState = { handsFree: true, running: true, speaking: false, queue: [] };
+// The lifted code expects these app.js globals; the stand-ins read callState live.
+const harness = [
+  "let talkMode = env.handsFree; const activeSid = 's1';",
+  'const turns = { get s1() { return { running: env.running }; } };',
+  'const voice = { isSpeaking: () => env.speaking, isPaused: () => false, get speechQueue() { return env.queue; } };',
+  queueSource,
+  '\nreturn { queue: queueTurnFiller, flush: sendQueuedFiller, pending: () => fillerQueue.slice() };',
+].join('');
+const sentenceQueue = new Function('env', 'sendMessage', 'nhapGiong', harness)(
+  callState,
+  (text, opts) => sentMessages.push([text, opts]),
+  (text) => draftUpdates.push(text),
 );
-api.gui();
-check('gọi lại lần nữa không gửi lặp', daGui.length === 1);
+const JOINED = 'Nói chung là cũng ổn còn cái này nữa';
+
+sentenceQueue.queue('Nói chung là cũng ổn', { x: 1 });
+sentenceQueue.queue('còn cái này nữa');
 check(
-  'turn_done và lúc loa đọc xong đều gọi gửi câu chờ',
-  /if \(isViewed\) sendQueuedFiller\(\);/.test(app) &&
+  'two sentences spoken mid-answer are queued and shown as one joined draft',
+  sentenceQueue.pending().length === 2 &&
+    draftUpdates[draftUpdates.length - 1] === JOINED &&
+    sentMessages.length === 0,
+);
+sentenceQueue.flush();
+check('nothing is sent while the old turn still runs', sentMessages.length === 0);
+callState.running = false;
+callState.speaking = true;
+sentenceQueue.flush();
+check(
+  'turn done but the speaker still talking: not sent yet (the answer is not cut off)',
+  sentMessages.length === 0,
+);
+callState.speaking = false;
+sentenceQueue.flush();
+const [firstSent] = sentMessages;
+check(
+  'turn done and speaker quiet: exactly ONE joined message goes out',
+  sentMessages.length === 1 && firstSent[0] === JOINED && firstSent[1] && firstSent[1].x === 1,
+);
+sentenceQueue.flush();
+check('flushing again sends nothing twice', sentMessages.length === 1);
+check(
+  'both turn_done and the end of speech flush the queue',
+  /if \(isViewed\) sendQueuedFiller\(\);/.test(appJs) &&
     /onSpeakEnd: \(\) => \{\s*applyActions\(turnTaker\.ttsEnd\(\)\);\s*setTimeout\(sendQueuedFiller, 0\);\s*\}/.test(
-      app,
+      appJs,
     ),
 );
 check(
-  'cúp máy thì bỏ câu đang chờ',
-  /fillerQueue = \[\];\s*fillerOpts = null; \/\/ hanging up drops the pending filler/.test(app),
+  'hanging up drops any queued sentence',
+  /fillerQueue = \[\];\s*fillerOpts = null; \/\/ hanging up drops the pending filler/.test(appJs),
 );
 
-// Không có lượt nào chạy (đang đọc tin nền chẳng hạn) thì đừng bịa ra stop_turn.
-const b2 = new T.VoiceTurn();
-b2.micOn();
-b2.ttsStart();
-const a2 = b2.bargeConfirmed('');
+// With no turn running (say, a background message being read out) no stop_turn is invented.
+const idleTurn = new VoiceTurnModule.VoiceTurn();
+idleTurn.micOn();
+idleTurn.ttsStart();
+const idleActions = idleTurn.bargeConfirmed('');
 check(
-  'không có lượt đang chạy thì KHÔNG có stop_turn',
-  !has(a2, 'stop_turn') && has(a2, 'stop_tts'),
+  'no running turn means NO stop_turn',
+  !includesAction(idleActions, 'stop_turn') && includesAction(idleActions, 'stop_tts'),
 );
 
-console.log(fails.length ? '\n' + fails.length + ' FAIL' : '\nTat ca OK');
-process.exit(fails.length ? 1 : 0);
+console.log(failed.length ? '\n' + failed.length + ' FAIL' : '\nTat ca OK');
+process.exit(failed.length ? 1 : 0);

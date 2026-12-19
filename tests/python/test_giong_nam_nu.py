@@ -123,7 +123,7 @@ check(
 
 # ---- 3. every live voice carries male/female ----
 cat = (ROOT / 'dashboard' / 'voice-catalog.js').read_text(encoding='utf-8')
-known = {k.lower(): g for k, g in re.findall(r'"?([A-Za-z-]+)"?:\s*"([fmn])"', cat)}
+known = {k.lower(): g for k, g in re.findall(r'["\']?([A-Za-z-]+)["\']?:\s*["\']([fmn])["\']', cat)}
 offered = set()
 for p in voice_live.PROVIDERS.values():
     offered.update(v.lower() for v in p.get('voices') or [])

@@ -1,8 +1,8 @@
-"""Typed composed drafts over the existing encrypted candidate authority.
+"""Composed (third-slot) skill drafts, stored through the existing encrypted candidate records.
 
-Only the actual compose publisher uses these transaction-owned helpers. Ordinary
-staging keeps its two slots. A composed draft has no inherited edit/semantic
-authority; its history is authenticated again by the existing proposal reader.
+These helpers run inside the compose publisher's own transaction and nowhere else. Normal
+staging still has exactly two slots. A composed draft inherits no edit or semantic authority:
+the proposal reader authenticates its whole history again every time it is read.
 """
 
 from __future__ import annotations
@@ -21,8 +21,15 @@ from improvement_qualification_records import require_product_store
 from improvement_skill_patch import validate_body_patch
 from improvement_trial_records import _brain
 
+# The composed draft always takes the slot after the two ordinary candidates.
+_COMPOSED_SLOT = 3
+# Columns a published composition must share with the candidate it produced.
+_LINKED_COLUMNS = ('experiment_id', 'content_hash', 'patch_hash', 'provenance_hash')
+
 
 def decisions_document(identifier, authorization, product, parsed):
+    """The decisions record stored for a composition, tied to its operation and result."""
+    report = product['report']
     return {
         'version': 1,
         'kind': 'compose_decisions',
@@ -31,8 +38,33 @@ def decisions_document(identifier, authorization, product, parsed):
         'basis_hash': authorization['basis_hash'],
         'operation_id': product['row']['id'],
         'result_id': product['record']['id'],
-        'artifact_hash': product['report']['artifact']['hash'],
+        'artifact_hash': report['artifact']['hash'],
         'output': parsed['output'],
+    }
+
+
+def _composed_provenance(state, observed, patch, checked, refs, composition_id):
+    context = state['context']
+    return {
+        'version': 2,
+        'context_id': context['id'],
+        'experiment_id': context['experiment_id'],
+        'target_id': patch['target_id'],
+        'base_revision_id': patch['base_revision_id'],
+        'before_hash': patch['before_hash'],
+        'after_hash': checked['content_hash'],
+        'patch_hash': checked['patch_hash'],
+        'ordinal': _COMPOSED_SLOT,
+        'source_authority_hash': observed['source_authority_hash'],
+        'context_generation': state['grant']['generation'],
+        'authority_id': None,
+        'authority_generation': None,
+        'owner_request_event': None,
+        'evidence_refs': refs,
+        'semantic_status': 'unreviewed',
+        'reference_inventory': checked['reference_inventory'],
+        'dependency_status': 'unresolved',
+        'composition_id': composition_id,
     }
 
 
@@ -49,66 +81,54 @@ def prepare(
     event_key,
     stamp,
 ):
+    """Check a parsed compose output against the current target and write its blobs.
+
+    Returns the candidate row to insert later with `insert`; nothing is inserted here.
+    """
     IC.CaseStore(authoring.assets)._own_transaction(connection)
     require_product_store(authoring.assets, principal, connection=connection)
-    authoring._edit_open(connection, _brain(principal), state['context']['experiment_id'])
+    brain_id = _brain(principal)
+    authoring._edit_open(connection, brain_id, state['context']['experiment_id'])
     authoring._guard(connection, principal, state, observed)
-    patch = parsed['output']['patch']
-    if any(
-        patch[key] != value
-        for key, value in {
-            'target_id': state['target']['id'],
-            'base_revision_id': state['target']['current_revision_id'],
-            'before_hash': state['target']['source_hash'],
-        }.items()
-    ):
-        raise IM.ConflictError('composed_candidate_scope_changed')
-    checked = validate_body_patch(raw, patch, None)
-    input_bytes(patch)
-    input_bytes({'content': checked['content'].decode('utf-8')})
-    if checked['content'] != parsed['content'] or checked['content_hash'] != parsed['content_hash']:
-        raise AssetUnavailable('composed_candidate_bytes_changed')
-    refs = authoring._evidence(
-        connection, _brain(principal), state['context'], patch['evidence_refs']
-    )
-    provenance = {
-        'version': 2,
-        'context_id': state['context']['id'],
-        'experiment_id': state['context']['experiment_id'],
-        'target_id': patch['target_id'],
-        'base_revision_id': patch['base_revision_id'],
-        'before_hash': patch['before_hash'],
-        'after_hash': checked['content_hash'],
-        'patch_hash': checked['patch_hash'],
-        'ordinal': 3,
-        'source_authority_hash': observed['source_authority_hash'],
-        'context_generation': state['grant']['generation'],
-        'authority_id': None,
-        'authority_generation': None,
-        'owner_request_event': None,
-        'evidence_refs': refs,
-        'semantic_status': 'unreviewed',
-        'reference_inventory': checked['reference_inventory'],
-        'dependency_status': 'unresolved',
-        'composition_id': composition_id,
+    proposed = parsed['output']['patch']
+    target = state['target']
+    scope = {
+        'target_id': target['id'],
+        'base_revision_id': target['current_revision_id'],
+        'before_hash': target['source_hash'],
     }
-    content = authoring.blobs.write(_brain(principal), checked['content'])
-    patch_hash = authoring.blobs.write(_brain(principal), input_bytes(patch))
-    provenance_hash = authoring.blobs.write(_brain(principal), input_bytes(provenance))
-    if content != checked['content_hash'] or patch_hash != checked['patch_hash']:
+    for name, wanted in scope.items():
+        if proposed[name] != wanted:
+            raise IM.ConflictError('composed_candidate_scope_changed')
+    verified = validate_body_patch(raw, proposed, None)
+    input_bytes(proposed)
+    input_bytes({'content': verified['content'].decode('utf-8')})
+    same_bytes = (
+        verified['content'] == parsed['content']
+        and verified['content_hash'] == parsed['content_hash']
+    )
+    if not same_bytes:
+        raise AssetUnavailable('composed_candidate_bytes_changed')
+    refs = authoring._evidence(connection, brain_id, state['context'], proposed['evidence_refs'])
+    provenance = _composed_provenance(state, observed, proposed, verified, refs, composition_id)
+    content_hash = authoring.blobs.write(brain_id, verified['content'])
+    patch_hash = authoring.blobs.write(brain_id, input_bytes(proposed))
+    provenance_hash = authoring.blobs.write(brain_id, input_bytes(provenance))
+    if content_hash != verified['content_hash'] or patch_hash != verified['patch_hash']:
         raise AssetUnavailable('composed_candidate_publication_changed')
+    context = state['context']
     return {
         'id': 'isc_' + secrets.token_hex(12),
-        'brain_id': _brain(principal),
-        'context_id': state['context']['id'],
-        'experiment_id': state['context']['experiment_id'],
-        'target_id': patch['target_id'],
-        'base_revision_id': patch['base_revision_id'],
-        'base_hash': patch['before_hash'],
-        'base_generation': state['target']['generation'],
-        'ordinal': 3,
-        'content_hash': content,
-        'byte_size': checked['byte_size'],
+        'brain_id': brain_id,
+        'context_id': context['id'],
+        'experiment_id': context['experiment_id'],
+        'target_id': proposed['target_id'],
+        'base_revision_id': proposed['base_revision_id'],
+        'base_hash': proposed['before_hash'],
+        'base_generation': target['generation'],
+        'ordinal': _COMPOSED_SLOT,
+        'content_hash': content_hash,
+        'byte_size': verified['byte_size'],
         'patch_hash': patch_hash,
         'provenance_hash': provenance_hash,
         'authority_id': None,
@@ -119,197 +139,234 @@ def prepare(
     }
 
 
-def insert(authoring, connection, principal, composition_id, draft):
-    IC.CaseStore(authoring.assets)._own_transaction(connection)
-    brain = _brain(principal)
-    require_product_store(authoring.assets, principal, connection=connection)
-    published = connection.execute(
-        'SELECT * FROM improvement_compositions WHERE id=? AND brain_id=?', (composition_id, brain)
+def _composition(connection, brain, composition_id):
+    return connection.execute(
+        'SELECT * FROM improvement_compositions WHERE brain_id=? AND id=?',
+        (brain, composition_id),
     ).fetchone()
-    if (
-        published is None
-        or published['outcome'] != 'candidate'
-        or draft['brain_id'] != brain
-        or published['candidate_id'] != draft['id']
-        or any(
-            published[key] != draft[key]
-            for key in ('experiment_id', 'content_hash', 'patch_hash', 'provenance_hash')
-        )
-    ):
+
+
+def _links_candidate(composition, candidate):
+    """The composition row published this candidate, with the same stored hashes."""
+    return (
+        composition is not None
+        and composition['outcome'] == 'candidate'
+        and composition['candidate_id'] == candidate['id']
+        and all(composition[column] == candidate[column] for column in _LINKED_COLUMNS)
+    )
+
+
+def insert(authoring, connection, principal, composition_id, draft):
+    """Insert a prepared draft into slot three once its composition has been published."""
+    IC.CaseStore(authoring.assets)._own_transaction(connection)
+    brain_id = _brain(principal)
+    require_product_store(authoring.assets, principal, connection=connection)
+    published = _composition(connection, brain_id, composition_id)
+    linked = (
+        published is not None
+        and published['outcome'] == 'candidate'
+        and draft['brain_id'] == brain_id
+        and published['candidate_id'] == draft['id']
+        and all(published[column] == draft[column] for column in _LINKED_COLUMNS)
+    )
+    if not linked:
         raise IM.ConflictError('composed_candidate_publication_required')
-    ordinals = [
+    taken = [
         row[0]
         for row in connection.execute(
             'SELECT ordinal FROM improvement_skill_candidates '
-            'WHERE experiment_id=? AND brain_id=? ORDER BY ordinal',
-            (draft['experiment_id'], brain),
+            'WHERE brain_id=? AND experiment_id=? ORDER BY ordinal',
+            (brain_id, draft['experiment_id']),
         )
     ]
     if (
-        ordinals != [1, 2]
-        or draft['ordinal'] != 3
+        taken != [1, 2]
+        or draft['ordinal'] != _COMPOSED_SLOT
         or draft['authority_id'] is not None
         or draft['authority_generation'] is not None
     ):
         raise IM.ConflictError('composed_candidate_slots_changed')
-    fields = tuple(draft)
-    connection.execute(
-        'INSERT INTO improvement_skill_candidates ('
-        + ','.join(fields)
-        + ') VALUES('
-        + ','.join('?' for _ in fields)
-        + ')',
-        tuple(draft.values()),
+    columns = tuple(draft)
+    statement = 'INSERT INTO improvement_skill_candidates ({}) VALUES({})'.format(
+        ','.join(columns), ','.join('?' * len(columns))
     )
-    return authoring.records._public(
-        connection, authoring.records._row(connection, brain, draft['id'])
+    connection.execute(statement, tuple(draft.values()))
+    stored = authoring.records._row(connection, brain_id, draft['id'])
+    return authoring.records._public(connection, stored)
+
+
+def _canonical_blob(authoring, brain, digest):
+    """A JSON object blob that must be byte-for-byte in canonical form."""
+    stored = authoring.blobs.read(brain, digest)
+    document = json.loads(stored)
+    if type(document) is dict and IM._json(document).encode('utf-8') == stored:
+        return document
+    raise AssetUnavailable('composed_provenance_blob_changed')
+
+
+def _by_id(connection, table, brain, identifier):
+    return connection.execute(
+        f'SELECT * FROM {table} WHERE brain_id=? AND id=?', (brain, identifier)
+    ).fetchone()
+
+
+def _operation_matches(operation, result, request, composition, candidate, authorization):
+    return (
+        operation['kind'] == 'compose'
+        and operation['status'] == 'completed'
+        and operation['experiment_id'] == composition['experiment_id']
+        and operation['context_id'] == candidate['context_id']
+        and operation['input_hash'] == composition['input_hash']
+        and request['compose_authorization_id'] == authorization['id']
+        and request['definition_hash'] == authorization['definition_hash']
+        and result['operation_id'] == operation['id']
+        and result['attempt'] == operation['attempt']
+        and result['blob_hash'] == composition['output_hash']
     )
 
 
-def _load(authoring, brain, digest):
-    raw = authoring.blobs.read(brain, digest)
-    value = json.loads(raw)
-    if type(value) is not dict or IM._json(value).encode('utf-8') != raw:
-        raise AssetUnavailable('composed_provenance_blob_changed')
-    return value
+def _report_matches(report, result, operation):
+    return (
+        report.get('version') == 2
+        and IM._hash(report) == result['result_hash']
+        and report.get('operation_id') == operation['id']
+        and report.get('attempt') == operation['attempt']
+        and report.get('request_hash') == operation['request_hash']
+    )
+
+
+def _inputs_match(data, basis, candidate, composition, definition_hash):
+    return (
+        data.get('context_id') == candidate['context_id']
+        and data.get('definition_hash') == definition_hash
+        and basis.get('experiment_id') == composition['experiment_id']
+        and basis.get('definition_hash') == definition_hash
+    )
+
+
+def _event_matches(event, composition, operation, result, candidate):
+    return (
+        type(event) is dict
+        and event.get('composition_id') == composition['id']
+        and event.get('operation_id') == operation['id']
+        and event.get('result_id') == result['id']
+        and event.get('status') == 'candidate_staged'
+        and [entry.get('candidate_id') for entry in event.get('candidates', [])]
+        == [candidate['id']]
+    )
+
+
+def _call_matches(attempt, call, configuration, report):
+    return (
+        attempt['status'] == 'completed'
+        and attempt['engine_at'] is not None
+        and call['status'] == 'ok'
+        and call['engine'] == configuration['provider']
+        and call['model'] == configuration['model']
+        and attempt['materialization_hash'] == report['materialization_hash']
+        and attempt['result_json'] == IM._json(report)
+    )
 
 
 def read_provenance(authoring, connection, principal, candidate, provenance, patch, after):
-    """Cold immutable lineage, in addition to the caller's current source guard."""
+    """Re-prove a composed candidate's frozen lineage, on top of the caller's live source guard.
+
+    Raises AssetUnavailable at the first link that no longer holds; returns nothing.
+    """
     from improvement_compose_permissions import ComposePermissions, _permission_metadata
     from improvement_operation_results import OperationResults
     from improvement_operation_execution import OperationExecution
     from improvement_trial_records import HostContextRecords
     from improvement_role_workflow import _product_checks
 
-    brain = _brain(principal)
+    brain_id = _brain(principal)
     require_product_store(authoring.assets, principal, connection=connection)
-    row = connection.execute(
-        'SELECT * FROM improvement_compositions WHERE id=? AND brain_id=?',
-        (provenance['composition_id'], brain),
-    ).fetchone()
+    composition = _composition(connection, brain_id, provenance['composition_id'])
     if (
-        row is None
-        or row['outcome'] != 'candidate'
-        or row['candidate_id'] != candidate['id']
-        or any(
-            row[key] != candidate[key]
-            for key in ('experiment_id', 'content_hash', 'patch_hash', 'provenance_hash')
-        )
+        not _links_candidate(composition, candidate)
         or candidate['authority_id'] is not None
         or candidate['authority_generation'] is not None
     ):
         raise AssetUnavailable('composed_provenance_link_changed')
-    authorization = ComposePermissions._row(connection, brain, row['authorization_id'])
-    metadata = _permission_metadata(authoring.assets, connection, authorization)
-    if authorization['context_id'] != candidate['context_id'] or any(
-        authorization[key] != row[key] for key in ('experiment_id', 'input_hash', 'basis_hash')
-    ):
+
+    authorization = ComposePermissions._row(connection, brain_id, composition['authorization_id'])
+    permission = _permission_metadata(authoring.assets, connection, authorization)
+    permission_kept = authorization['context_id'] == candidate['context_id'] and all(
+        authorization[column] == composition[column]
+        for column in ('experiment_id', 'input_hash', 'basis_hash')
+    )
+    if not permission_kept:
         raise AssetUnavailable('composed_provenance_permission_changed')
-    operation = connection.execute(
-        'SELECT * FROM improvement_operations WHERE id=? AND brain_id=?',
-        (row['operation_id'], brain),
-    ).fetchone()
-    result = connection.execute(
-        'SELECT * FROM improvement_operation_results WHERE id=? AND brain_id=?',
-        (row['result_id'], brain),
-    ).fetchone()
-    if operation is None or result is None:
+
+    operation = _by_id(connection, 'improvement_operations', brain_id, composition['operation_id'])
+    result = _by_id(connection, 'improvement_operation_results', brain_id, composition['result_id'])
+    if None in (operation, result):
         raise AssetUnavailable('composed_provenance_result_unavailable')
     OperationRecords._public(operation)
-    request = json.loads(operation['request_json'])
-    if (
-        operation['kind'] != 'compose'
-        or operation['status'] != 'completed'
-        or operation['experiment_id'] != row['experiment_id']
-        or operation['context_id'] != candidate['context_id']
-        or operation['input_hash'] != row['input_hash']
-        or request['compose_authorization_id'] != authorization['id']
-        or request['definition_hash'] != authorization['definition_hash']
-        or result['operation_id'] != operation['id']
-        or result['attempt'] != operation['attempt']
-        or result['blob_hash'] != row['output_hash']
+    operation_request = json.loads(operation['request_json'])
+    if not _operation_matches(
+        operation, result, operation_request, composition, candidate, authorization
     ):
         raise AssetUnavailable('composed_provenance_result_changed')
-    # Reuse the actual reader, including native observations and encrypted
-    # durable decisions; a saved passing report alone is not intact history.
+
+    # Go through the real result reader (native observations and encrypted decisions
+    # included): a stored passing report on its own does not prove the history is intact.
     report = OperationResults.read_stored(
         authoring.assets, principal, operation['id'], operation['attempt']
     )
-    if (
-        report.get('version') != 2
-        or IM._hash(report) != result['result_hash']
-        or report.get('operation_id') != operation['id']
-        or report.get('attempt') != operation['attempt']
-        or report.get('request_hash') != operation['request_hash']
-    ):
+    if not _report_matches(report, result, operation):
         raise AssetUnavailable('composed_provenance_report_changed')
     _product_checks(report)
-    context = connection.execute(
-        'SELECT * FROM improvement_trial_contexts WHERE id=? AND brain_id=?',
-        (operation['context_id'], brain),
-    ).fetchone()
-    configuration = HostContextRecords(authoring.assets)._decode(context)['engine_config']
-    artifact = report['artifact']
-    raw_output = authoring.blobs.read(brain, artifact['blob_hash'])
-    if (
-        hashlib.sha256(raw_output).hexdigest() != artifact['hash']
-        or len(raw_output) != artifact['byte_size']
-    ):
+
+    context = _by_id(connection, 'improvement_trial_contexts', brain_id, operation['context_id'])
+    engine_config = HostContextRecords(authoring.assets)._decode(context)['engine_config']
+    stored_artifact = report['artifact']
+    output_bytes = authoring.blobs.read(brain_id, stored_artifact['blob_hash'])
+    artifact_intact = (
+        hashlib.sha256(output_bytes).hexdigest() == stored_artifact['hash']
+        and len(output_bytes) == stored_artifact['byte_size']
+    )
+    if not artifact_intact:
         raise AssetUnavailable('composed_provenance_artifact_changed')
-    data = _load(authoring, brain, row['input_hash'])
-    basis = _load(authoring, brain, row['basis_hash'])
-    if (
-        data.get('context_id') != candidate['context_id']
-        or data.get('definition_hash') != authorization['definition_hash']
-        or basis.get('experiment_id') != row['experiment_id']
-        or basis.get('definition_hash') != authorization['definition_hash']
-    ):
+
+    definition_hash = authorization['definition_hash']
+    data = _canonical_blob(authoring, brain_id, composition['input_hash'])
+    basis = _canonical_blob(authoring, brain_id, composition['basis_hash'])
+    if not _inputs_match(data, basis, candidate, composition, definition_hash):
         raise AssetUnavailable('composed_provenance_input_changed')
-    parsed = parse_compose_output(raw_output.decode('utf-8'), data)
-    document = decisions_document(
-        row['id'],
-        metadata,
-        {'row': dict(operation), 'record': dict(result), 'report': report},
-        parsed,
+
+    parsed = parse_compose_output(output_bytes.decode('utf-8'), data)
+    product = {'row': dict(operation), 'record': dict(result), 'report': report}
+    expected_decisions = decisions_document(composition['id'], permission, product, parsed)
+    decisions_kept = (
+        composition['decisions_hash'] == composition['decisions_blob_hash']
+        and _canonical_blob(authoring, brain_id, composition['decisions_blob_hash'])
+        == expected_decisions
+        and not parsed['keep_base']
+        and parsed['content'] == after
+        and parsed['output']['patch'] == patch
     )
-    if (
-        row['decisions_hash'] != row['decisions_blob_hash']
-        or _load(authoring, brain, row['decisions_blob_hash']) != document
-        or parsed['keep_base']
-        or parsed['content'] != after
-        or parsed['output']['patch'] != patch
-    ):
+    if not decisions_kept:
         raise AssetUnavailable('composed_provenance_decisions_changed')
-    payload = {
-        'authorization_id': row['authorization_id'],
-        'expected_generation': metadata['experiment_generation'],
-    }
+
     event = authoring.assets._replay(
-        connection, brain, candidate['owner_event_key'], 'compose_generate', payload
+        connection,
+        brain_id,
+        candidate['owner_event_key'],
+        'compose_generate',
+        {
+            'authorization_id': composition['authorization_id'],
+            'expected_generation': permission['experiment_generation'],
+        },
     )
-    if (
-        type(event) is not dict
-        or event.get('composition_id') != row['id']
-        or event.get('operation_id') != operation['id']
-        or event.get('result_id') != result['id']
-        or event.get('status') != 'candidate_staged'
-        or [item.get('candidate_id') for item in event.get('candidates', [])] != [candidate['id']]
-    ):
+    if not _event_matches(event, composition, operation, result, candidate):
         raise AssetUnavailable('composed_provenance_publication_changed')
-    # Reuse the actual role-call binder after every encrypted observation.
-    # Late observed token/cost updates are not new execution authority and do
-    # not need equality of the whole usage row.
-    attempt = OperationExecution._attempt(connection, operation)
-    call = OperationExecution.bound_call(connection, operation, attempt)
-    if (
-        attempt['status'] != 'completed'
-        or attempt['engine_at'] is None
-        or call['status'] != 'ok'
-        or call['engine'] != configuration['provider']
-        or call['model'] != configuration['model']
-        or attempt['materialization_hash'] != report['materialization_hash']
-        or attempt['result_json'] != IM._json(report)
-    ):
+
+    # Bind the role call through the real binder now that every encrypted observation has
+    # been read. Token or cost figures that arrive later grant no new execution authority,
+    # so the usage row is not compared as a whole.
+    final_attempt = OperationExecution._attempt(connection, operation)
+    role_call = OperationExecution.bound_call(connection, operation, final_attempt)
+    if not _call_matches(final_attempt, role_call, engine_config, report):
         raise AssetUnavailable('composed_provenance_call_changed')
     require_product_store(authoring.assets, principal, connection=connection)

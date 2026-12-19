@@ -1,71 +1,93 @@
-"""PreToolUse hook that keeps every Claude Code turn away from Naota's secret files.
+"""Hook PreToolUse giữ mọi lượt Claude Code tránh xa các file bí mật của Naota.
 
-Lives in its own module on purpose: `claude_sdk_engine.py` is pinned byte for byte to the source the native trial path
-was qualified with (docs/superpowers/evidence/2026-10-25-m5-native-qualification-cli310.json), so, like
-claude_bg_wait.py and the wrappers in claude_cli.py, this wraps `ClaudeSDK._options` from outside instead of editing it.
-`claude_cli` installs it where it builds every Claude engine (chat, loops, reminders, bots, Teams).
+Cố ý nằm ở module riêng: `claude_sdk_engine.py` bị ghim từng byte vào đúng mã nguồn mà đường trial
+native đã được kiểm định (docs/superpowers/evidence/2026-10-25-m5-native-qualification-cli310.json),
+nên giống claude_bg_wait.py và các lớp bọc trong claude_cli.py, file này bọc `ClaudeSDK._options` từ
+bên ngoài thay vì sửa nó. `claude_cli` cài nó ở chỗ dựng mọi engine Claude (chat, loop, nhắc việc, bot,
+Teams).
 
-The hook asks secret_guard.check_tool on every tool call (Bash, Read, Edit, Write, Grep, Glob...), at every permission
-level, and denies a call that touches settings.json in the state folder, .secret_key, sessions, tokens, the security
-log or a plan login. Each refusal is written to the security log. A gated Team step keeps its own PreToolUse hook: this
-one is added next to it. A qualified trial profile (`trial_profile`) builds its own options and is left untouched.
-"""
+Hook hỏi secret_guard.check_tool ở mọi lời gọi tool (Bash, Read, Edit, Write, Grep, Glob...), ở mọi
+mức quyền, và từ chối lời gọi chạm tới settings.json trong thư mục trạng thái, .secret_key, phiên,
+token, nhật ký bảo mật hay đăng nhập gói. Mỗi lần từ chối được ghi vào nhật ký bảo mật. Bước Team có
+cổng giữ hook PreToolUse riêng của nó: hook này được thêm bên cạnh. Hồ sơ trial đã kiểm định
+(`trial_profile`) tự dựng options và không bị đụng tới."""
+
 from __future__ import annotations
 
-_MARK = "_naota_secret_hook"
+_MARK = '_naota_secret_hook'
+
+
+def _deny(reason: str) -> dict:
+    decision = {
+        'hookEventName': 'PreToolUse',
+        'permissionDecision': 'deny',
+        'permissionDecisionReason': reason,
+    }
+    return {'hookSpecificOutput': decision}
 
 
 async def secret_guard_hook(input_data, tool_use_id, context):
-    """PreToolUse: deny a call that reads or writes a secret file of Naota. Fails open on an error inside the guard
-    itself: it is a tripwire on top of the other rails, never the only one."""
+    """PreToolUse: từ chối lời gọi đọc hay ghi một file bí mật của Naota.
+
+    Chính bộ kiểm có lỗi thì cho qua: đây là dây báo động đặt thêm trên các rào khác, không bao giờ là
+    rào duy nhất."""
+    request = input_data or {}
     try:
         import secret_guard
-        name = str((input_data or {}).get("tool_name") or "")
-        tool_input = (input_data or {}).get("tool_input") or {}
-        hit = secret_guard.check_tool(name, tool_input)
+
+        tool_name = str(request.get('tool_name') or '')
+        tool_input = request.get('tool_input') or {}
+        hit = secret_guard.check_tool(tool_name, tool_input)
     except Exception:  # noqa: BLE001
         return {}
     if not hit:
         return {}
-    secret_guard.note_blocked(f"claude:{name}", hit, str(tool_input)[:80])
-    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                   "permissionDecisionReason": secret_guard.refusal(hit)}}
+    secret_guard.note_blocked(f'claude:{tool_name}', hit, str(tool_input)[:80])
+    return _deny(secret_guard.refusal(hit))
+
+
+def _has_guard(matchers) -> bool:
+    return any(secret_guard_hook in (getattr(entry, 'hooks', None) or []) for entry in matchers)
 
 
 def add_to_options(opts):
-    """Add the hook to built ClaudeAgentOptions, next to any PreToolUse hook already there. Returns `opts`."""
-    if opts is None or not hasattr(opts, "hooks"):
+    """Thêm hook vào ClaudeAgentOptions đã dựng, đứng trước mọi hook PreToolUse đã có. Trả `opts`."""
+    if opts is None or not hasattr(opts, 'hooks'):
         return opts
     from claude_agent_sdk import HookMatcher
-    hooks = dict(getattr(opts, "hooks", None) or {})
-    pre = list(hooks.get("PreToolUse") or [])
-    if any(secret_guard_hook in (getattr(m, "hooks", None) or []) for m in pre):
+
+    hooks = dict(getattr(opts, 'hooks', None) or {})
+    existing = list(hooks.get('PreToolUse') or [])
+    if _has_guard(existing):
         return opts
-    hooks["PreToolUse"] = [HookMatcher(matcher=None, hooks=[secret_guard_hook])] + pre
+    hooks['PreToolUse'] = [HookMatcher(matcher=None, hooks=[secret_guard_hook]), *existing]
     opts.hooks = hooks
     return opts
 
 
 def install() -> bool:
-    """Wrap ClaudeSDK._options once. Idempotent. False when the installed SDK has no PreToolUse hooks."""
+    """Bọc ClaudeSDK._options một lần; gọi lại không sao. False khi SDK đã cài không có hook PreToolUse.
+
+    Chỉ xét lớp ngoài cùng: lớp bọc nào khác cài sau thì hook này bọc lại lên trên, để luôn ở ngoài."""
     import claude_sdk_engine as eng
-    cls = eng.ClaudeSDK
-    if getattr(cls._options, _MARK, False):
+
+    sdk = eng.ClaudeSDK
+    if getattr(sdk._options, _MARK, False):
         return True
-    if not cls.pre_tool_hooks_supported():
+    if not sdk.pre_tool_hooks_supported():
         return False
-    original = cls._options
+    inner = sdk._options
 
     def _options(self):
-        opts = original(self)
-        if getattr(self, "trial_profile", None) is not None:
-            return opts
+        built = inner(self)
+        if getattr(self, 'trial_profile', None) is not None:
+            return built
         try:
-            return add_to_options(opts)
-        except Exception:  # noqa: BLE001 - the guard must never stop a turn from starting
-            return opts
+            return add_to_options(built)
+        except Exception:  # noqa: BLE001 - bộ kiểm không bao giờ được chặn một lượt bắt đầu
+            return built
 
     setattr(_options, _MARK, True)
-    _options.__wrapped__ = original
-    cls._options = _options
+    _options.__wrapped__ = inner
+    sdk._options = _options
     return True

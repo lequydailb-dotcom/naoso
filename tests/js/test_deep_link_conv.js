@@ -1,135 +1,157 @@
-/* `#ht=<id>` opens one conversation of the Inbox (Hộp thư).
+/* A `#ht=<id>` link jumps straight to one chat of the Inbox (Hộp thư).
 
        node tests/js/test_deep_link_conv.js
 
-   A report listing customers who wait for an answer should carry a button that opens that
-   customer's chat. Runs console.js's deepLinkConv, chat-render.js's link rule and conversations.js's openFrom. */
+   Why: a report that lists customers still waiting for a reply needs a button per customer that
+   lands on their conversation. The pieces exercised here are deepLinkConv in console.js, the link
+   rule in chat-render.js and openFrom in conversations.js. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const CONSOLE = D('console.js');
-const RENDER = D('chat-render.js');
-const CONV = D('conversations.js');
+const repoRoot = path.join(__dirname, '..', '..');
+const dashboardFile = (name) => fs.readFileSync(path.join(repoRoot, 'dashboard', name), 'utf8');
+const consoleJs = dashboardFile('console.js');
+const chatRenderJs = dashboardFile('chat-render.js');
+const conversationsJs = dashboardFile('conversations.js');
 
-const fails = [];
-const check = (name, cond, extra) => {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') +
-      name +
-      (!cond && extra !== undefined ? '  ' + JSON.stringify(extra) : ''),
-  );
-  if (!cond) fails.push(name);
-};
-const cut = (src, head) => {
-  const a = src.indexOf(head);
-  if (a < 0) return '';
-  // ends at the first closing brace back at the head's own indentation
-  const ind = src.slice(src.lastIndexOf('\n', a) + 1, a).match(/^\s*/)[0] + head.match(/^\s*/)[0];
-  const end = '\n' + ind + '}\n';
-  return src.slice(a, src.indexOf(end, a) + end.length);
-};
+const failed = [];
+function check(label, passed, detail) {
+  const suffix = !passed && detail !== undefined ? '  ' + JSON.stringify(detail) : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failed.push(label);
+}
 
-(async () => {
-  const fnSrc = cut(CONSOLE, '\tfunction deepLinkConv(');
-  check('console.js has deepLinkConv', !!fnSrc);
-  const ctx = {};
-  vm.createContext(ctx);
-  vm.runInContext(fnSrc + '\nthis.f = deepLinkConv;', ctx);
-  const f = ctx.f;
-  check('CANARY: #ht=<number> names a conversation', f('#ht=1') === 1 && f('#ht=4821') === 4821);
+// Cut one function out of a source file, from its header to the first closing brace back at
+// the header's own indentation.
+function sliceFunction(source, header) {
+  const start = source.indexOf(header);
+  if (start < 0) return '';
+  const lineIndent = source.slice(source.lastIndexOf('\n', start) + 1, start).match(/^\s*/)[0];
+  const closing = '\n' + lineIndent + header.match(/^\s*/)[0] + '}\n';
+  return source.slice(start, source.indexOf(closing, start) + closing.length);
+}
+
+// Run a snippet in a fresh sandbox built from `globals`, and return that sandbox.
+function runIn(globals, code) {
+  vm.createContext(globals);
+  vm.runInContext(code, globals);
+  return globals;
+}
+
+function loadDeepLinkConv() {
+  const source = sliceFunction(consoleJs, '\tfunction deepLinkConv(');
+  check('deepLinkConv exists in console.js', !!source);
+  return runIn({}, source + '\nthis.f = deepLinkConv;').f;
+}
+
+function parserCases(parse) {
   check(
-    'zero, letters, markup and extras are ignored',
-    f('#ht=0') === 0 &&
-      f('#ht=abc') === 0 &&
-      f('#ht=1<img>') === 0 &&
-      f('#ht=1&x=2') === 0 &&
-      f('#ht=') === 0,
+    'CANARY: a numeric #ht= value picks a conversation',
+    parse('#ht=1') === 1 && parse('#ht=4821') === 4821,
   );
+  const rejected = ['#ht=0', '#ht=abc', '#ht=1<img>', '#ht=1&x=2', '#ht='];
   check(
-    'other hashes are not conversation links',
-    f('#p=conversations') === 0 && f('#task=k:1') === 0 && f(null) === 0,
-  );
-
-  // runDeepLink hands a #ht= link to openConvLink
-  const bootSrc = CONSOLE.slice(CONSOLE.indexOf('function boot()'));
-  const rdStart = bootSrc.indexOf('\t\tlet deepHashDone = null;');
-  const rdSrc = bootSrc.slice(rdStart, bootSrc.indexOf('\n\t\t};\n', rdStart) + 5);
-  const calls = [];
-  const rctx = {
-    location: { hash: '#ht=77' },
-    window: { addEventListener() {} },
-    openVaultPath: () => calls.push('open'),
-    moCongSu: () => calls.push('cs'),
-    deepLinkPage: () => '',
-    deepLinkTask: () => '',
-    openTaskLink: () => calls.push('task'),
-    deepLinkConv: f,
-    openConvLink: (id) => calls.push('conv:' + id),
-    Alpine: { store: () => ({ go: (id) => calls.push('go:' + id) }) },
-  };
-  vm.createContext(rctx);
-  vm.runInContext(rdSrc + '\nrunDeepLink();', rctx);
-  check('CANARY: runDeepLink opens the conversation', calls.join() === 'conv:77', calls);
-
-  // chat-render.js turns [text](#ht=id) into an in-app link, and only for a plain number
-  check(
-    'chat-render renders #ht= as a nt-ht link',
-    /class="nt-ht" href="#ht=\$\{inboxMatch\[1\]\}"/.test(RENDER),
+    'zero, words, tags and trailing params give no id',
+    rejected.every((hash) => parse(hash) === 0),
   );
   check(
-    'chat-render click opens it through NaotaOpenConv',
-    /a\.nt-ht[\s\S]{0,400}NaotaOpenConv/.test(RENDER),
+    'hashes for other things do not count',
+    parse('#p=conversations') === 0 && parse('#task=k:1') === 0 && parse(null) === 0,
   );
-  check('console.js exposes NaotaOpenConv', /window\.NaotaOpenConv = openConvLink/.test(CONSOLE));
+}
 
-  // conversations.js openFrom with conv: selects that chat and clears the filters
-  const moSrc = cut(CONV, '\tfunction openFrom(options) {');
-  const c2 = {
-    _pendingOpen: null,
-    _chon: 0,
-    _msgs: [1],
-    _conv: {},
-    _threadSig: 'x',
-    _headSig: 'x',
-    _tab: '',
+// runDeepLink lives inside boot(); lift it out and feed it a #ht= hash.
+function routerOpensConversation(parse) {
+  const bootBody = consoleJs.slice(consoleJs.indexOf('function boot()'));
+  const from = bootBody.indexOf('\t\tlet deepHashDone = null;');
+  const routerSource = bootBody.slice(from, bootBody.indexOf('\n\t\t};\n', from) + 5);
+  const seen = [];
+  const note = (what) => () => seen.push(what);
+  runIn(
+    {
+      location: { hash: '#ht=77' },
+      window: { addEventListener() {} },
+      openVaultPath: note('open'),
+      moCongSu: note('cs'),
+      deepLinkPage: () => '',
+      deepLinkTask: () => '',
+      openTaskLink: note('task'),
+      deepLinkConv: parse,
+      openConvLink: (id) => seen.push('conv:' + id),
+      Alpine: { store: () => ({ go: (id) => seen.push('go:' + id) }) },
+    },
+    routerSource + '\nrunDeepLink();',
+  );
+  check('CANARY: runDeepLink routes to the conversation', seen.join() === 'conv:77', seen);
+}
+
+// chat-render.js makes [text](#ht=id) an in-app link, only for a plain number.
+function chatRenderWiring() {
+  check(
+    'chat-render emits an nt-ht link for #ht=',
+    /class="nt-ht" href="#ht=\$\{inboxMatch\[1\]\}"/.test(chatRenderJs),
+  );
+  check(
+    'clicking it goes through NaotaOpenConv',
+    /a\.nt-ht[\s\S]{0,400}NaotaOpenConv/.test(chatRenderJs),
+  );
+  check(
+    'NaotaOpenConv is published by console.js',
+    /window\.NaotaOpenConv = openConvLink/.test(consoleJs),
+  );
+}
+
+// openFrom({conv}) should select that chat and drop every leftover filter.
+function inboxSelectsConversation() {
+  const openFromSource = sliceFunction(conversationsJs, '\tfunction openFrom(options) {');
+  const sandbox = {
     TABS: ['inbox', 'bot'],
-    normalizeTab: (x) => x,
-    _host: null,
+    normalizeTab: (tab) => tab,
     document: { body: { contains: () => false } },
     went: '',
   };
-  c2.Alpine = {
-    store: () => ({
-      go(id) {
-        c2.went = id;
-      },
-    }),
-  };
-  c2.window = { Alpine: c2.Alpine };
-  vm.createContext(c2);
-  vm.runInContext(
-    "var _pendingOpen=this._pendingOpen,_chon=0,_msgs=[1],_conv={},_threadSig='x',_headSig='x',_tab='',_host=null;" +
-      moSrc +
-      "\nopenFrom({tab:'inbox', conv: 42}); this.r = {chon:_chon, cho:_pendingOpen, msgs:_msgs.length, conv:_conv, tab:_tab};",
-    c2,
-  );
+  const alpine = { store: () => ({ go: (page) => (sandbox.went = page) }) };
+  sandbox.Alpine = alpine;
+  sandbox.window = { Alpine: alpine };
+  const moduleState = [
+    'var _pendingOpen = null;',
+    'var _chon = 0;',
+    'var _msgs = [1];',
+    'var _conv = {};',
+    "var _threadSig = 'x';",
+    "var _headSig = 'x';",
+    "var _tab = '';",
+    'var _host = null;',
+  ].join('\n');
+  const probe =
+    "\nopenFrom({tab:'inbox', conv: 42});" +
+    ' this.r = {chon:_chon, cho:_pendingOpen, msgs:_msgs.length, conv:_conv, tab:_tab};';
+  const state = runIn(sandbox, moduleState + '\n' + openFromSource + probe).r;
   check(
-    'CANARY: openFrom opens that conversation with no filter left',
-    c2.r.chon === 42 &&
-      JSON.stringify(c2.r.cho) === '{}' &&
-      c2.r.msgs === 0 &&
-      c2.r.conv === null &&
-      c2.r.tab === 'inbox' &&
-      c2.went === 'conversations',
-    c2.r,
+    'CANARY: openFrom lands on that conversation with filters cleared',
+    state.chon === 42 &&
+      JSON.stringify(state.cho) === '{}' &&
+      state.msgs === 0 &&
+      state.conv === null &&
+      state.tab === 'inbox' &&
+      sandbox.went === 'conversations',
+    state,
   );
+}
 
-  if (fails.length) {
-    console.log('\n' + fails.length + ' failed');
+async function main() {
+  const parse = loadDeepLinkConv();
+  parserCases(parse);
+  routerOpensConversation(parse);
+  chatRenderWiring();
+  inboxSelectsConversation();
+
+  if (failed.length) {
+    console.log('\n' + failed.length + ' failed');
     process.exit(1);
   }
   console.log('\nall ok');
-})();
+}
+
+main();

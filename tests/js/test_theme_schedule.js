@@ -1,278 +1,337 @@
-/* Light/dark theme by hand or by the clock.
+/* Theme: dark, light, or Auto (light by day, dark by night on a schedule).
 
-       node tests/js/test_theme_schedule.js
+   Run:  node tests/js/test_theme_schedule.js
 
-   Settings offers three choices: always dark, always light, or Auto, where the
-   page turns light at the morning hour and dark at the evening hour by itself.
-
-   What this pins, by RUNNING the real code rather than grepping it:
-   - theme.js with a fake clock: the right tone at each hour, overnight windows, equal times,
-     a bad stored schedule, the 30-second tick crossing the boundary, and the top-bar button
-     dropping back to a manual choice.
-   - The tiny pre-paint script at the top of index.html computes the SAME answer as
-     theme.js for every minute of the day. If they drift, Auto users see the page flash
-     the wrong tone on every load, and nothing else would catch it.
-   - renderThemeBox in console.js draws the three choices and the two time fields, with every
-     label present in both dictionaries. */
+   Everything here executes the shipped code instead of reading it:
+   1. dashboard/theme.js runs inside a hand-made window/document with a clock we move ourselves,
+      so we can walk across the morning and evening switch points, overnight schedules,
+      a schedule where both times are equal, a corrupted saved schedule, the 30 second poll and
+      the top-bar button that turns Auto back into a manual pick.
+   2. index.html carries a one-line script that paints the theme before any CSS loads. It must
+      reach the same verdict as theme.js at every minute of the day, otherwise every page load
+      in Auto mode flickers into the wrong tone first. Only this test would notice.
+   3. console.js renders the Settings card (three choices, two time inputs), and every label it
+      asks for must exist in both language files. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const REPO = path.resolve(__dirname, '..', '..');
+const readRepoFile = (...parts) => fs.readFileSync(path.join(REPO, ...parts), 'utf8');
+
+const failedLabels = [];
+function expect(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failedLabels.push(label);
 }
 
-// ---- Minimal browser for theme.js ----
-function boot(store, clock) {
-  const attrs = {};
-  const listeners = {};
-  const docListeners = {};
-  const timers = [];
-  const events = [];
-  const meta = {
-    attrs: {},
-    setAttribute(k, v) {
-      this.attrs[k] = v;
+// A Date whose no-argument form reads the current time from a callback we control.
+function dateFrozenAt(readNow) {
+  return class ControlledDate extends Date {
+    constructor(...args) {
+      if (args.length) super(...args);
+      else super(readNow());
+    }
+  };
+}
+
+// Small event registry: on(type, fn) and emit(type, event).
+function eventHub() {
+  const byType = {};
+  return {
+    on(type, handler) {
+      if (!byType[type]) byType[type] = [];
+      byType[type].push(handler);
+    },
+    emit(type, event) {
+      for (const handler of byType[type] || []) handler(event);
     },
   };
-  const btn = {
+}
+
+// Loads theme.js against fake browser objects. `saved` doubles as localStorage, `clock.now`
+// is the epoch ms the page believes it is.
+function loadTheme(saved, clock) {
+  const htmlAttrs = {};
+  const windowEvents = eventHub();
+  const documentEvents = eventHub();
+  const pollers = [];
+  const dispatched = [];
+
+  const themeColorMeta = {
+    attrs: {},
+    setAttribute(name, value) {
+      this.attrs[name] = value;
+    },
+  };
+  const toggleButton = {
     attrs: {},
     title: '',
-    setAttribute(k, v) {
-      this.attrs[k] = v;
+    setAttribute(name, value) {
+      this.attrs[name] = value;
     },
-    addEventListener(ev, fn) {
-      this.click = fn;
-    },
-  };
-  const root = {
-    getAttribute: (k) => (k in attrs ? attrs[k] : null),
-    setAttribute: (k, v) => {
-      attrs[k] = String(v);
-    },
-    removeAttribute: (k) => {
-      delete attrs[k];
+    addEventListener(type, handler) {
+      this.click = handler;
     },
   };
-  const doc = {
-    documentElement: root,
+  const htmlElement = {
+    getAttribute: (name) => (name in htmlAttrs ? htmlAttrs[name] : null),
+    setAttribute: (name, value) => {
+      htmlAttrs[name] = String(value);
+    },
+    removeAttribute: (name) => {
+      delete htmlAttrs[name];
+    },
+  };
+  const fakeDocument = {
+    documentElement: htmlElement,
     readyState: 'complete',
     hidden: false,
     head: { appendChild() {} },
-    querySelector: (s) => (s.includes('theme-color') ? meta : null),
-    getElementById: (id) => (id === 'themeToggle' ? btn : null),
-    createElement: () => meta,
-    addEventListener: (ev, fn) => {
-      (docListeners[ev] = docListeners[ev] || []).push(fn);
+    querySelector: (selector) => (selector.includes('theme-color') ? themeColorMeta : null),
+    getElementById: (id) => (id === 'themeToggle' ? toggleButton : null),
+    createElement: () => themeColorMeta,
+    addEventListener: documentEvents.on,
+  };
+  const fakeWindow = {
+    addEventListener: windowEvents.on,
+    dispatchEvent: (event) => {
+      dispatched.push(event);
+      windowEvents.emit(event.type, event);
     },
   };
-  const win = {
-    addEventListener: (ev, fn) => {
-      (listeners[ev] = listeners[ev] || []).push(fn);
-    },
-    dispatchEvent: (e) => {
-      events.push(e);
-      (listeners[e.type] || []).forEach((f) => f(e));
-    },
-  };
-  class CustomEvent {
-    constructor(type, o) {
+  class FakeCustomEvent {
+    constructor(type, init) {
       this.type = type;
-      this.detail = o && o.detail;
+      this.detail = init && init.detail;
     }
   }
-  const ls = {
-    getItem: (k) => (k in store ? store[k] : null),
-    setItem: (k, v) => {
-      store[k] = String(v);
+  const fakeStorage = {
+    getItem: (key) => (key in saved ? saved[key] : null),
+    setItem: (key, value) => {
+      saved[key] = String(value);
     },
   };
-  class FakeDate extends Date {
-    constructor(...a) {
-      if (a.length) super(...a);
-      else super(clock.now);
-    }
-  }
-  new Function(
+  const recordInterval = (handler, ms) => {
+    pollers.push({ fn: handler, ms });
+    return pollers.length;
+  };
+
+  const runThemeScript = new Function(
     'window',
     'document',
     'localStorage',
     'CustomEvent',
     'Date',
     'setInterval',
-    fs.readFileSync(path.join(ROOT, 'dashboard', 'theme.js'), 'utf8'),
-  )(win, doc, ls, CustomEvent, FakeDate, (fn, ms) => {
-    timers.push({ fn, ms });
-    return timers.length;
-  });
+    readRepoFile('dashboard', 'theme.js'),
+  );
+  runThemeScript(
+    fakeWindow,
+    fakeDocument,
+    fakeStorage,
+    FakeCustomEvent,
+    dateFrozenAt(() => clock.now),
+    recordInterval,
+  );
+
   return {
-    T: win.naotaTheme,
-    root,
-    btn,
-    meta,
-    store,
-    events,
-    timers,
-    light: () => root.getAttribute('data-theme') === 'light',
-    fire: (ev, e) => (listeners[ev] || []).forEach((f) => f(e || {})),
-    fireDoc: (ev) => (docListeners[ev] || []).forEach((f) => f({})),
+    api: fakeWindow.naotaTheme,
+    button: toggleButton,
+    meta: themeColorMeta,
+    saved,
+    dispatched,
+    pollers,
+    isLight: () => htmlElement.getAttribute('data-theme') === 'light',
+    tick: () => pollers[0].fn(),
+    emitWindow: (type, event) => windowEvents.emit(type, event || {}),
+    emitDocument: (type) => documentEvents.emit(type, {}),
   };
 }
-const at = (h, m) => new Date(2026, 9, 4, h, m || 0).getTime();
 
-// ---- Defaults and manual modes ----
-// Since NAOTA 1.0.0 a device that never picked a theme is LIGHT; Auto only when chosen.
+// Epoch ms for a fixed day (4 Oct 2026) at hour:minute local time.
+const clockAt = (hour, minute) => new Date(2026, 9, 4, hour, minute || 0).getTime();
+const themeAt = (saved, hour) => loadTheme(saved, { now: clockAt(hour) });
+
+// ---------- first run and manual choices ----------
+// NAOTA 1.0.0 changed the default: a device with no saved choice stays light. Auto is opt-in.
 {
-  const b = boot({}, { now: at(12) });
-  check('no saved choice means Light', b.T.mode() === 'light');
-  check('so a fresh device is light at noon', b.light());
-  check('and nothing is written until the user picks', !('naota.theme' in b.store));
-  check('a fresh device is still light at night', boot({}, { now: at(22) }).light());
-  check(
-    'an explicit Auto choice is dark at night',
-    !boot({ 'naota.theme': 'auto' }, { now: at(22) }).light(),
+  const page = themeAt({}, 12);
+  expect('nothing saved -> mode is light', page.api.mode() === 'light');
+  expect('nothing saved -> light at midday', page.isLight());
+  expect('nothing saved -> storage untouched until a pick', !('naota.theme' in page.saved));
+  expect('nothing saved -> still light at 22:00', themeAt({}, 22).isLight());
+  expect('saved Auto -> dark at 22:00', !themeAt({ 'naota.theme': 'auto' }, 22).isLight());
+  expect('saved dark -> stays dark at midday', !themeAt({ 'naota.theme': 'dark' }, 12).isLight());
+
+  const savedAutoNight = () => themeAt({ 'naota.theme': 'auto' }, 22);
+  expect(
+    'saved Auto is honoured: dark at 22:00 and mode reads auto',
+    !savedAutoNight().isLight() && savedAutoNight().api.mode() === 'auto',
   );
-  check(
-    'an explicit dark choice is kept',
-    !boot({ 'naota.theme': 'dark' }, { now: at(12) }).light(),
+  expect(
+    'built-in schedule is light 06:00, dark 18:00',
+    JSON.stringify(page.api.schedule()) === '{"light":"06:00","dark":"18:00"}',
   );
-  check(
-    'an explicit Auto choice is kept (dark at night)',
-    !boot({ 'naota.theme': 'auto' }, { now: at(22) }).light() &&
-      boot({ 'naota.theme': 'auto' }, { now: at(22) }).T.mode() === 'auto',
+
+  page.api.setMode('light');
+  expect(
+    'setMode(light) paints light and saves it',
+    page.isLight() && page.saved['naota.theme'] === 'light',
   );
-  check(
-    'default schedule is 06:00 to 18:00',
-    JSON.stringify(b.T.schedule()) === '{"light":"06:00","dark":"18:00"}',
+  expect('theme-color meta turns white for light', page.meta.attrs.content === '#ffffff');
+
+  page.api.setMode('bogus');
+  expect(
+    'an unknown mode is stored as auto',
+    page.saved['naota.theme'] === 'auto' && page.isLight(),
   );
-  b.T.setMode('light');
-  check('manual light turns light', b.light() && b.store['naota.theme'] === 'light');
-  check('browser bar colour follows the tone', b.meta.attrs.content === '#ffffff');
-  b.T.setMode('bogus');
-  check('unknown mode falls back to Auto', b.store['naota.theme'] === 'auto' && b.light());
 }
 {
-  const b = boot({ 'naota.theme': 'dim' }, { now: at(12) });
-  check("old 'dim' value is migrated to dark", b.store['naota.theme'] === 'dark' && !b.light());
-}
-
-// ---- Auto: the clock decides ----
-{
-  const clock = { now: at(12) };
-  const b = boot({ 'naota.theme': 'auto' }, clock);
-  check('auto at noon is light', b.light());
-  check('next change is the evening time', b.T.nextChange() === '18:00');
-  check('button tooltip says Auto', /Auto by time, light now/.test(b.btn.title), b.btn.title);
-  check('the clock is polled every 30 seconds', b.timers.length === 1 && b.timers[0].ms === 30000);
-
-  const before = b.events.length;
-  b.timers[0].fn();
-  check('a tick with no change does not repaint canvases', b.events.length === before);
-
-  clock.now = at(18, 0);
-  b.timers[0].fn();
-  check('tick at 18:00 turns dark', !b.light());
-  check('and tells canvases once', b.events.length === before + 1);
-  check('next change is now the morning time', b.T.nextChange() === '06:00');
-
-  clock.now = at(6, 0);
-  b.fireDoc('visibilitychange');
-  check('coming back to the tab at 06:00 turns light at once', b.light());
-
-  clock.now = at(5, 59);
-  b.fire('focus');
-  check('05:59 is still night', !b.light());
-
-  // Top-bar button: a manual pick of the other tone, leaving Auto.
-  clock.now = at(12);
-  b.fire('focus');
-  b.btn.click();
-  check('button in Auto picks the other tone by hand', !b.light() && b.T.mode() === 'dark');
-  clock.now = at(13);
-  b.timers[0].fn();
-  check('and the clock no longer overrides it', !b.light());
-}
-
-// ---- Schedules: custom, overnight, equal, broken ----
-{
-  const clock = { now: at(21) };
-  const b = boot({ 'naota.theme': 'auto' }, clock);
-  check(
-    'setSchedule rejects garbage',
-    b.T.setSchedule('25:00', '18:00') === false && b.T.setSchedule('abc', '18:00') === false,
-  );
-  check(
-    'setSchedule accepts and normalises',
-    b.T.setSchedule('7:05', '22:30') === true && b.store['naota.theme.schedule'] === '07:05-22:30',
-  );
-  check('21:00 inside 07:05-22:30 is light right away', b.light());
-
-  b.T.setSchedule('20:00', '04:00'); // night-shift worker: light overnight
-  check('overnight window: 21:00 is light', b.light());
-  check('overnight window: 03:59 is light', b.T.lightAt(new Date(at(3, 59)), b.T.schedule()));
-  check('overnight window: 04:00 is dark', !b.T.lightAt(new Date(at(4, 0)), b.T.schedule()));
-  check('overnight window: noon is dark', !b.T.lightAt(new Date(at(12)), b.T.schedule()));
-
-  b.T.setSchedule('08:00', '08:00');
-  check('equal times mean dark all day', !b.light() && b.T.nextChange() === '');
-
-  const bad = boot({ 'naota.theme': 'auto', 'naota.theme.schedule': 'nonsense' }, { now: at(12) });
-  check(
-    'a broken stored schedule falls back to the default',
-    bad.light() && bad.T.schedule().light === '06:00',
+  // Older builds had a third tone called 'dim'; it now maps to dark.
+  const legacy = themeAt({ 'naota.theme': 'dim' }, 12);
+  expect(
+    "legacy 'dim' is rewritten to dark",
+    legacy.saved['naota.theme'] === 'dark' && !legacy.isLight(),
   );
 }
 
-// ---- Another tab changes the setting ----
+// ---------- Auto follows the clock ----------
 {
-  const store = { 'naota.theme': 'dark' };
-  const clock = { now: at(12) };
-  const b = boot(store, clock);
-  store['naota.theme'] = 'auto';
-  b.fire('storage', { key: 'naota.theme' });
-  check('a change in another tab applies here', b.light());
-  store['naota.theme.schedule'] = '13:00-14:00';
-  b.fire('storage', { key: 'naota.theme.schedule' });
-  check('a schedule change in another tab applies here', !b.light());
+  const clock = { now: clockAt(12) };
+  const page = loadTheme({ 'naota.theme': 'auto' }, clock);
+  expect('Auto at midday is light', page.isLight());
+  expect('upcoming switch is 18:00', page.api.nextChange() === '18:00');
+  expect(
+    'button title mentions Auto and light',
+    /Auto by time, light now/.test(page.button.title),
+    page.button.title,
+  );
+  expect(
+    'a single 30 s poller is registered',
+    page.pollers.length === 1 && page.pollers[0].ms === 30000,
+  );
+
+  const eventsSoFar = page.dispatched.length;
+  page.tick();
+  expect(
+    'a tick that changes nothing fires no repaint event',
+    page.dispatched.length === eventsSoFar,
+  );
+
+  clock.now = clockAt(18, 0);
+  page.tick();
+  expect('tick at 18:00 -> dark', !page.isLight());
+  expect('exactly one repaint event for the switch', page.dispatched.length === eventsSoFar + 1);
+  expect('upcoming switch is now 06:00', page.api.nextChange() === '06:00');
+
+  clock.now = clockAt(6, 0);
+  page.emitDocument('visibilitychange');
+  expect('tab shown again at 06:00 -> light immediately', page.isLight());
+
+  clock.now = clockAt(5, 59);
+  page.emitWindow('focus');
+  expect('05:59 counts as night', !page.isLight());
+
+  // The top-bar toggle leaves Auto and pins the opposite tone.
+  clock.now = clockAt(12);
+  page.emitWindow('focus');
+  page.button.click();
+  expect(
+    'toggle while in Auto pins the opposite tone',
+    !page.isLight() && page.api.mode() === 'dark',
+  );
+  clock.now = clockAt(13);
+  page.tick();
+  expect('after that the clock leaves it alone', !page.isLight());
 }
 
-// ---- The pre-paint script in index.html must agree with theme.js ----
-const html = fs.readFileSync(path.join(ROOT, 'dashboard', 'index.html'), 'utf8');
-const pre = (html.match(
+// ---------- custom, overnight, equal and broken schedules ----------
+{
+  const page = loadTheme({ 'naota.theme': 'auto' }, { now: clockAt(21) });
+  const api = page.api;
+  expect(
+    'setSchedule refuses invalid times',
+    api.setSchedule('25:00', '18:00') === false && api.setSchedule('abc', '18:00') === false,
+  );
+  expect(
+    'setSchedule pads and saves valid times',
+    api.setSchedule('7:05', '22:30') === true &&
+      page.saved['naota.theme.schedule'] === '07:05-22:30',
+  );
+  expect('21:00 falls inside 07:05-22:30, light at once', page.isLight());
+
+  // Someone working nights wants light from 20:00 to 04:00.
+  api.setSchedule('20:00', '04:00');
+  const lightAtTime = (hour, minute) =>
+    api.lightAt(new Date(clockAt(hour, minute)), api.schedule());
+  expect('overnight 20-04: 21:00 light', page.isLight());
+  expect('overnight 20-04: 03:59 light', lightAtTime(3, 59));
+  expect('overnight 20-04: 04:00 dark', !lightAtTime(4, 0));
+  expect('overnight 20-04: 12:00 dark', !lightAtTime(12));
+
+  api.setSchedule('08:00', '08:00');
+  expect(
+    'same time twice -> dark all day, no next switch',
+    !page.isLight() && api.nextChange() === '',
+  );
+
+  const corrupt = loadTheme(
+    { 'naota.theme': 'auto', 'naota.theme.schedule': 'nonsense' },
+    { now: clockAt(12) },
+  );
+  expect(
+    'unreadable saved schedule -> default schedule',
+    corrupt.isLight() && corrupt.api.schedule().light === '06:00',
+  );
+}
+
+// ---------- a second tab edits the setting ----------
+{
+  const shared = { 'naota.theme': 'dark' };
+  const page = loadTheme(shared, { now: clockAt(12) });
+
+  shared['naota.theme'] = 'auto';
+  page.emitWindow('storage', { key: 'naota.theme' });
+  expect('mode edited in another tab is picked up', page.isLight());
+
+  shared['naota.theme.schedule'] = '13:00-14:00';
+  page.emitWindow('storage', { key: 'naota.theme.schedule' });
+  expect('schedule edited in another tab is picked up', !page.isLight());
+}
+
+// ---------- the inline pre-paint script in index.html ----------
+const indexHtml = readRepoFile('dashboard', 'index.html');
+const prePaintMatch = indexHtml.match(
   /<script>(\(function\(\)\{try\{var m=localStorage\.getItem\('naota\.theme'\)[\s\S]*?)<\/script>/,
-) || [])[1];
-check('found the pre-paint script', !!pre);
-check(
-  'theme.js is cache-busted past the old version',
-  /\/static\/theme\.js\?v=([3-9]|\d\d)/.test(html),
 );
-if (pre) {
-  const runPre = (store, now) => {
-    const attrs = {};
-    class FakeDate extends Date {
-      constructor(...a) {
-        if (a.length) super(...a);
-        else super(now);
-      }
-    }
-    new Function('localStorage', 'document', 'Date', pre)(
-      { getItem: (k) => (k in store ? store[k] : null) },
-      {
-        documentElement: {
-          setAttribute: (k, v) => {
-            attrs[k] = v;
-          },
-        },
+const prePaintSource = prePaintMatch ? prePaintMatch[1] : undefined;
+expect('pre-paint script located in index.html', !!prePaintSource);
+expect(
+  'theme.js URL carries a fresh cache-busting version',
+  /\/static\/theme\.js\?v=([3-9]|\d\d)/.test(indexHtml),
+);
+
+if (prePaintSource) {
+  // Run the inline script alone and report whether it chose light.
+  const prePaintIsLight = (saved, now) => {
+    const written = {};
+    const htmlElement = {
+      setAttribute: (name, value) => {
+        written[name] = value;
       },
-      FakeDate,
+    };
+    const storage = { getItem: (key) => (key in saved ? saved[key] : null) };
+    new Function('localStorage', 'document', 'Date', prePaintSource)(
+      storage,
+      { documentElement: htmlElement },
+      dateFrozenAt(() => now),
     );
-    return attrs['data-theme'] === 'light';
+    return written['data-theme'] === 'light';
   };
-  const cases = [
+
+  // 'unset' = nothing saved; undefined = Auto with no schedule stored.
+  const scheduleVariants = [
     'unset',
     undefined,
     '06:00-18:00',
@@ -281,119 +340,145 @@ if (pre) {
     '08:00-08:00',
     'nonsense',
   ];
-  let mismatch = '';
-  for (const sch of cases) {
-    const store = sch === 'unset' ? {} : { 'naota.theme': 'auto' };
-    if (sch && sch !== 'unset') store['naota.theme.schedule'] = sch;
-    for (let m = 0; m < 1440 && !mismatch; m += 1) {
-      const now = at(0, m);
-      const b = boot(Object.assign({}, store), { now });
-      if (b.light() !== runPre(store, now)) mismatch = (sch || 'default') + ' @ ' + m + ' min';
+  let firstDisagreement = '';
+  for (const variant of scheduleVariants) {
+    const saved = {};
+    if (variant !== 'unset') saved['naota.theme'] = 'auto';
+    if (variant && variant !== 'unset') saved['naota.theme.schedule'] = variant;
+    for (let minute = 0; minute < 1440 && !firstDisagreement; minute += 1) {
+      const now = clockAt(0, minute);
+      const viaThemeJs = loadTheme({ ...saved }, { now }).isLight();
+      if (viaThemeJs !== prePaintIsLight(saved, now)) {
+        firstDisagreement = (variant || 'default') + ' @ ' + minute + ' min';
+      }
     }
   }
-  check('pre-paint and theme.js agree for every minute of the day', !mismatch, mismatch);
-  check('pre-paint keeps manual light', runPre({ 'naota.theme': 'light' }, at(23)));
-  check('pre-paint keeps manual dark', !runPre({ 'naota.theme': 'dark' }, at(12)));
-  check('pre-paint: no saved choice is Light (at noon)', runPre({}, at(12)));
-  check('pre-paint: no saved choice is Light (at night too)', runPre({}, at(22)));
-  check('pre-paint: explicit Auto is dark at night', !runPre({ 'naota.theme': 'auto' }, at(22)));
-  check(
-    "pre-paint: old 'dim' stays dark, no flash before the migration",
-    !runPre({ 'naota.theme': 'dim' }, at(12)) &&
-      !boot({ 'naota.theme': 'dim' }, { now: at(12) }).light(),
+  expect('pre-paint matches theme.js at all 1440 minutes', !firstDisagreement, firstDisagreement);
+
+  expect(
+    'pre-paint honours manual light',
+    prePaintIsLight({ 'naota.theme': 'light' }, clockAt(23)),
+  );
+  expect('pre-paint honours manual dark', !prePaintIsLight({ 'naota.theme': 'dark' }, clockAt(12)));
+  expect('pre-paint with nothing saved is light at midday', prePaintIsLight({}, clockAt(12)));
+  expect('pre-paint with nothing saved is light at 22:00', prePaintIsLight({}, clockAt(22)));
+  expect(
+    'pre-paint in Auto is dark at 22:00',
+    !prePaintIsLight({ 'naota.theme': 'auto' }, clockAt(22)),
+  );
+  expect(
+    "pre-paint treats legacy 'dim' as dark, so no flash before theme.js migrates it",
+    !prePaintIsLight({ 'naota.theme': 'dim' }, clockAt(12)) &&
+      !themeAt({ 'naota.theme': 'dim' }, 12).isLight(),
   );
 }
 
-// ---- Settings card in console.js ----
-// decl is a RegExp for the function head; its first group is the parameter name.
-function bodyOf(src, decl) {
-  const m = decl.exec(src);
-  const i = m ? m.index : -1;
-  if (i < 0) return null;
-  let d = 0,
-    j = src.indexOf('{', i);
-  const start = j;
-  for (; j < src.length; j++) {
-    if (src[j] === '{') d++;
-    else if (src[j] === '}' && !--d) break;
+// ---------- the Settings card drawn by console.js ----------
+// Returns the text between the braces that follow `header`, or null if `header` is absent.
+// `header` is a RegExp for the function head; its first group is the parameter name.
+function functionBody(source, header) {
+  const found = header.exec(source);
+  const headerAt = found ? found.index : -1;
+  if (headerAt < 0) return null;
+  const open = source.indexOf('{', headerAt);
+  let depth = 0;
+  let pos = open;
+  while (pos < source.length) {
+    const ch = source[pos];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) break;
+    }
+    pos += 1;
   }
-  return src.slice(start + 1, j);
+  return source.slice(open + 1, pos);
 }
-const consoleSrc = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const renderHead = /function renderThemeBox\((\w+)\) \{/;
-const nowHead = /function themeNowText\((\w+)\) \{/;
-const renderBody = bodyOf(consoleSrc, renderHead);
-const nowBody = bodyOf(consoleSrc, nowHead);
-const renderParam = (renderHead.exec(consoleSrc) || [])[1];
-const nowParam = (nowHead.exec(consoleSrc) || [])[1];
-check('found renderThemeBox and themeNowText in console.js', !!renderBody && !!nowBody);
-check(
-  'settings page mounts the theme card',
-  /id="vpThemeBox"/.test(consoleSrc) &&
-    /renderThemeBox\(document\.getElementById\(['"]vpThemeBox['"]\)\)/.test(consoleSrc),
+
+const consoleJs = readRepoFile('dashboard', 'console.js');
+const renderThemeBoxHead = /function renderThemeBox\((\w+)\) \{/;
+const themeNowTextHead = /function themeNowText\((\w+)\) \{/;
+const renderThemeBoxBody = functionBody(consoleJs, renderThemeBoxHead);
+const themeNowTextBody = functionBody(consoleJs, themeNowTextHead);
+const renderThemeBoxParam = (renderThemeBoxHead.exec(consoleJs) || [])[1];
+const themeNowTextParam = (themeNowTextHead.exec(consoleJs) || [])[1];
+expect(
+  'console.js defines renderThemeBox and themeNowText',
+  !!renderThemeBoxBody && !!themeNowTextBody,
+);
+expect(
+  'Settings mounts the card into #vpThemeBox',
+  /id="vpThemeBox"/.test(consoleJs) &&
+    /renderThemeBox\(document\.getElementById\(['"]vpThemeBox['"]\)\)/.test(consoleJs),
 );
 
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+const escapeHtml = (value) =>
+  String(value == null ? '' : value).replace(/[&<>"]/g, (ch) => HTML_ESCAPES[ch]);
+
 for (const lang of ['vi', 'en']) {
-  const dict = JSON.parse(
-    fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', lang + '.json'), 'utf8'),
-  );
-  const t = (k, v) =>
-    typeof dict[k] === 'string'
-      ? dict[k].replace(/\{(\w+)\}/g, (m, n) => (v && v[n] != null ? v[n] : m))
-      : '!!MISSING:' + k + '!!';
-  const esc = (s) =>
-    String(s == null ? '' : s).replace(
-      /[&<>"]/g,
-      (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c],
+  const dictionary = JSON.parse(readRepoFile('dashboard', 'i18n', lang + '.json'));
+  // Missing keys come back as a loud marker so the label check below can find them.
+  const translate = (key, vars) => {
+    if (typeof dictionary[key] !== 'string') return '!!MISSING:' + key + '!!';
+    return dictionary[key].replace(/\{(\w+)\}/g, (whole, name) =>
+      vars && vars[name] != null ? vars[name] : whole,
     );
-  const draw = (b) => {
+  };
+  const renderCard = (page) => {
     const box = { innerHTML: '', querySelectorAll: () => [], querySelector: () => null };
-    const themeNowText = new Function('t', nowParam, nowBody).bind(null, t);
-    new Function(renderParam, 'window', 't', 'esc', 'toast', 'themeNowText', renderBody)(
-      box,
-      { naotaTheme: b.T },
-      t,
-      esc,
-      () => {},
-      themeNowText,
+    const themeNowText = new Function('t', themeNowTextParam, themeNowTextBody).bind(null, translate);
+    const render = new Function(
+      renderThemeBoxParam,
+      'window',
+      't',
+      'esc',
+      'toast',
+      'themeNowText',
+      renderThemeBoxBody,
     );
+    render(box, { naotaTheme: page.api }, translate, escapeHtml, () => {}, themeNowText);
     return box.innerHTML;
   };
-  const manual = draw(boot({ 'naota.theme': 'light' }, { now: at(12) }));
-  check(
-    `[${lang}] three choices drawn`,
-    ['dark', 'light', 'auto'].every((v) => manual.includes(`data-theme-mode="${v}"`)),
+
+  const manualHtml = renderCard(themeAt({ 'naota.theme': 'light' }, 12));
+  expect(
+    `[${lang}] dark, light and auto buttons are all there`,
+    ['dark', 'light', 'auto'].every((mode) => manualHtml.includes(`data-theme-mode="${mode}"`)),
   );
-  check(
-    `[${lang}] the current choice is selected`,
-    /seg-btn sel" data-theme-mode="light"/.test(manual),
+  expect(
+    `[${lang}] the saved choice is highlighted`,
+    /seg-btn sel" data-theme-mode="light"/.test(manualHtml),
   );
-  check(`[${lang}] no time fields in manual mode`, !manual.includes('type="time"'));
-  const auto = draw(boot({ 'naota.theme': 'auto' }, { now: at(20) }));
-  check(
-    `[${lang}] Auto shows both time fields`,
-    auto.includes('id="vpThemeLight" value="06:00"') &&
-      auto.includes('id="vpThemeDark" value="18:00"'),
+  expect(`[${lang}] manual mode hides the time inputs`, !manualHtml.includes('type="time"'));
+
+  const autoHtml = renderCard(themeAt({ 'naota.theme': 'auto' }, 20));
+  expect(
+    `[${lang}] Auto shows the light and dark time inputs`,
+    autoHtml.includes('id="vpThemeLight" value="06:00"') &&
+      autoHtml.includes('id="vpThemeDark" value="18:00"'),
   );
-  check(`[${lang}] Auto says when it switches next`, auto.includes('06:00'));
-  const flat = draw(
-    boot({ 'naota.theme': 'auto', 'naota.theme.schedule': '08:00-08:00' }, { now: at(20) }),
+  expect(`[${lang}] Auto names the next switch time`, autoHtml.includes('06:00'));
+
+  const equalTimesHtml = renderCard(
+    themeAt({ 'naota.theme': 'auto', 'naota.theme.schedule': '08:00-08:00' }, 20),
   );
-  check(
-    `[${lang}] equal times explain the all-dark result`,
-    flat.includes(esc(dict['settings.theme.now_flat'])),
+  expect(
+    `[${lang}] equal times show the always-dark explanation`,
+    equalTimesHtml.includes(escapeHtml(dictionary['settings.theme.now_flat'])),
   );
-  const all = manual + auto + flat;
-  check(
-    `[${lang}] every label has a translation`,
-    !all.includes('!!MISSING:'),
-    (all.match(/!!MISSING:[^!]+!!/g) || []).join(', '),
+
+  const everything = manualHtml + autoHtml + equalTimesHtml;
+  expect(
+    `[${lang}] no label is missing a translation`,
+    !everything.includes('!!MISSING:'),
+    (everything.match(/!!MISSING:[^!]+!!/g) || []).join(', '),
   );
-  check(
-    `[${lang}] tooltip keys for Auto exist`,
-    !!dict['top.theme_auto_light'] && !!dict['top.theme_auto_dark'],
+  expect(
+    `[${lang}] top-bar Auto tooltip keys are present`,
+    !!dictionary['top.theme_auto_light'] && !!dictionary['top.theme_auto_dark'],
   );
 }
 
-console.log(fails.length ? '\nFAIL: ' + fails.join(', ') : '\nAll OK');
-process.exit(fails.length ? 1 : 0);
+console.log(failedLabels.length ? '\nFAIL: ' + failedLabels.join(', ') : '\nAll OK');
+process.exit(failedLabels.length ? 1 : 0);

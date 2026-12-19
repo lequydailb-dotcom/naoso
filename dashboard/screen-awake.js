@@ -1,56 +1,98 @@
-/* screen-awake.js - giữ màn hình sáng trong lúc gọi Naota.
+/* screen-awake.js - keeps the screen on while the user is in a voice call with Naota.
 
-   Trên iPhone (app mở từ màn hình chính), màn hình tự tắt giữa cuộc gọi là
-   Naota không nghe, không đáp, vì trình duyệt điện thoại tạm dừng trang và cắt mic khi khoá máy.
-   Cách xử lý: giữ màn hình sáng (Screen Wake Lock) suốt cuộc gọi. Trình duyệt tự nhả khoá khi
-   trang bị ẩn (chuyển app, bấm nút nguồn), nên mở lại trang mà vẫn đang gọi thì xin lại.
-   Máy không hỗ trợ thì thôi, không hỏi han gì: cuộc gọi vẫn chạy như trước.
-   Ghi chú: KHÔNG dùng ký tự em dash. */
-(function (root) {
-  "use strict";
+   On an iPhone home-screen app, the screen turning itself off mid-call means Naota stops
+   hearing and answering: the phone browser suspends the page and cuts the mic once it locks.
+   The fix is a Screen Wake Lock held for the whole call. Browsers drop that lock by themselves
+   whenever the page is hidden (another app, the power button), so when the page comes back and
+   the call is still going we ask for it again. Devices without the API are left alone, with no
+   prompt of any kind, and the call works exactly as it did before. */
+(function (scope) {
+	'use strict';
 
-  function create(opts) {
-    opts = opts || {};
-    var nav = opts.navigator || root.navigator, doc = opts.document || root.document;
-    var want = false, lock = null, pending = null;
+	function create(options) {
+		const settings = options || {};
+		const browser = settings.navigator || scope.navigator;
+		const page = settings.document || scope.document;
+		const state = { wanted: false, sentinel: null, inflight: null };
 
-    function supported() { return !!(nav && nav.wakeLock && nav.wakeLock.request); }
+		const supported = () => Boolean(browser && browser.wakeLock && browser.wakeLock.request);
 
-    function request() {
-      if (!want || lock || pending || !supported()) return pending || Promise.resolve(!!lock);
-      if (doc && doc.visibilityState && doc.visibilityState !== "visible") return Promise.resolve(false);
-      // Gọi request NGAY trong lời gọi hold() (đang ở cú bấm mic): có trình duyệt đòi cử chỉ người dùng.
-      var req;
-      try { req = nav.wakeLock.request("screen"); } catch (e) { return Promise.resolve(false); }
-      pending = Promise.resolve(req).then(function (l) {
-        pending = null;
-        if (!want) { try { l.release(); } catch (e) {} return false; }   // cúp máy trong lúc đang xin
-        lock = l;
-        try { l.addEventListener("release", function () { if (lock === l) lock = null; }); } catch (e) {}
-        return true;
-      }, function () { pending = null; return false; });
-      return pending;
-    }
+		const pageHidden = () =>
+			Boolean(page && page.visibilityState && page.visibilityState !== 'visible');
 
-    function hold() { want = true; return request(); }
+		// Drop a sentinel quietly; some browsers throw when it is already gone.
+		function letGo(sentinel) {
+			try {
+				sentinel.release();
+			} catch (ignored) {
+				/* already released */
+			}
+		}
 
-    function release() {
-      want = false;
-      var l = lock;
-      lock = null;
-      if (l) { try { l.release(); } catch (e) {} }
-    }
+		function adopt(sentinel) {
+			state.inflight = null;
+			if (!state.wanted) {
+				// The call ended while the lock was still being granted.
+				letGo(sentinel);
+				return false;
+			}
+			state.sentinel = sentinel;
+			try {
+				sentinel.addEventListener('release', () => {
+					if (state.sentinel === sentinel) state.sentinel = null;
+				});
+			} catch (ignored) {
+				/* no release event on this browser */
+			}
+			return true;
+		}
 
-    if (doc && doc.addEventListener) {
-      doc.addEventListener("visibilitychange", function () {
-        if (want && doc.visibilityState === "visible") request();
-      });
-    }
+		function acquire() {
+			const busy = !state.wanted || state.sentinel || state.inflight || !supported();
+			if (busy) return state.inflight || Promise.resolve(Boolean(state.sentinel));
+			if (pageHidden()) return Promise.resolve(false);
+			// The request must start synchronously inside hold() (still within the mic tap),
+			// because some browsers only grant it during a user gesture.
+			let asked;
+			try {
+				asked = browser.wakeLock.request('screen');
+			} catch (refused) {
+				return Promise.resolve(false);
+			}
+			state.inflight = Promise.resolve(asked).then(adopt, () => {
+				state.inflight = null;
+				return false;
+			});
+			return state.inflight;
+		}
 
-    return { hold: hold, release: release, active: function () { return !!lock; }, supported: supported };
-  }
+		function hold() {
+			state.wanted = true;
+			return acquire();
+		}
 
-  var api = { create: create };
-  if (typeof module === "object" && module.exports) module.exports = api;
-  else root.NaotaScreenAwake = create();
-})(typeof window !== "undefined" ? window : globalThis);
+		function release() {
+			state.wanted = false;
+			const held = state.sentinel;
+			state.sentinel = null;
+			if (held) letGo(held);
+		}
+
+		if (page && page.addEventListener) {
+			page.addEventListener('visibilitychange', () => {
+				if (state.wanted && page.visibilityState === 'visible') acquire();
+			});
+		}
+
+		return {
+			hold,
+			release,
+			active: () => Boolean(state.sentinel),
+			supported,
+		};
+	}
+
+	const exported = { create };
+	if (typeof module === 'object' && module.exports) module.exports = exported;
+	else scope.NaotaScreenAwake = create();
+})(typeof window !== 'undefined' ? window : globalThis);

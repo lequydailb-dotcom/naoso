@@ -1,102 +1,110 @@
-/* Dải "Hệ thống" trong rail không được đứng lại một mình sau khi rỗng ruột.
+/* The "Hệ thống" strip in the rail must never be left behind once it is empty.
 
        node tests/js/test_dai_he_thong_mo_coi.js
 
-   Lỗi đã gặp: "thi thoảng chữ hệ thống to lại hiện ra trong khi chỗ đó đáng
-   nhẽ là không có gì" - một nhãn "Hệ thống" cỡ lớn nằm giữa ô chọn ngôn ngữ và hàng version,
-   bên dưới trống trơn.
+   Symptom reported: now and then a large "Hệ thống" heading appeared between the
+   language picker and the version row, with nothing at all underneath it.
 
-   Nguyên nhân: trên màn hẹp `mobile-chat.js` dựng một khung `.rail-sys` (nhãn + chỗ chứa) rồi
-   mượn ba thứ từ HUD bỏ vào (chọn brain, đổi tông, dải VỪA GỌI). Khi quay về desktop nó TRẢ
-   ba thứ đó về chỗ cũ - nhưng KHÔNG dọn cái khung. `ensureSysHost` lại giữ tham chiếu và
-   thoát sớm nếu đã dựng, nên cái nhãn ở lại vĩnh viễn, đứng trên một khoảng trống.
+   Cause: on narrow screens `mobile-chat.js` builds a `.rail-sys` box (heading plus a
+   container) and borrows a few controls from the HUD into it (brain picker, theme
+   switch, the recent-calls strip). Going back to desktop returned those controls to
+   their old places but left the box itself. `ensureSysHost` kept its reference and
+   returned early when one existed, so the heading stayed forever above a blank gap.
 
-   Đây là loại lỗi chỉ lộ ra khi ĐỔI BỀ NGANG, nên đọc code một lượt rất dễ bỏ qua: nhánh
-   mobile hoàn toàn đúng, chỉ nhánh quay về là thiếu một dòng. */
+   This only shows up when the viewport WIDTH changes, which is why a read-through
+   misses it: the mobile branch is correct, the way back was missing one line. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const JS = fs.readFileSync(path.join(ROOT, 'dashboard', 'mobile-chat.js'), 'utf8');
-
-const fails = [];
-const check = (name, cond, them) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (!cond && them ? '  [' + them + ']' : ''));
-  if (!cond) fails.push(name);
-};
-
-const place = (JS.match(/function arrangeDrawer\(\)[\s\S]*?\n\t\t\}/) || [''])[0];
-check('tìm được placeSystem', place.length > 100);
-
-// ---- 1. Có hàm dọn, và nó dọn CẢ tham chiếu ----
-const bo = (JS.match(/function dropDrawerBox\(\)[\s\S]*?\n\t\t\}/) || [''])[0];
-check('có hàm gỡ khung khỏi rail', bo.length > 20, bo);
-check('gỡ khỏi DOM', /removeChild\(drawerBox\)/.test(bo), bo);
-// Chỉ removeChild mà giữ biến là lần sau ensureSysHost thoát sớm, khung không bao giờ dựng lại
-// -> quay về màn hẹp thì mất luôn nhóm Hệ thống. Phải xoá cả tham chiếu.
-check(
-  'và xoá cả tham chiếu để lần sau dựng lại được',
-  /drawerBox = null/.test(bo) && /drawerButtons = null/.test(bo),
-  bo,
+const mobileChatJs = fs.readFileSync(
+  path.join(__dirname, '..', '..', 'dashboard', 'mobile-chat.js'),
+  'utf8',
 );
 
-// ---- 2. Quay về desktop thì dọn ----
+const failedChecks = [];
+function check(label, passed, detail) {
+  const suffix = !passed && detail ? '  [' + detail + ']' : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failedChecks.push(label);
+}
+
+// Both functions are nested two tabs deep, so their body ends at "\n\t\t}".
+const firstMatch = (pattern) => (mobileChatJs.match(pattern) || [''])[0];
+const placeSystemBody = firstMatch(/function arrangeDrawer\(\)[\s\S]*?\n\t\t\}/);
+const removeHostBody = firstMatch(/function dropDrawerBox\(\)[\s\S]*?\n\t\t\}/);
+
+check('arrangeDrawer was found', placeSystemBody.length > 100);
+
+// A teardown helper exists and drops the references as well as the node.
+check('a helper removes the box from the rail', removeHostBody.length > 20, removeHostBody);
 check(
-  'trả nút về desktop xong là dọn khung',
-  /if \(!phone\.matches\) \{[\s\S]{0,300}borrowed\.forEach\(putBack\);\s*\n\s*borrowed = \[\];[\s\S]{0,20}dropDrawerBox\(\)/.test(
-    place,
-  ),
-  place,
+  'it detaches the box from the DOM',
+  /removeChild\(drawerBox\)/.test(removeHostBody),
+  removeHostBody,
 );
-// Nhánh desktop mà `moved` rỗng (khung dựng hụt, hoặc nút bị vẽ lại mất) trước đây không làm
-// gì cả - đúng ca để lại nhãn mồ côi.
+// Calling removeChild while keeping the variable means the next ensureSysHost returns
+// early and never rebuilds, so the System group vanishes on the next narrow screen.
 check(
-  'desktop mà moved rỗng vẫn dọn (ca để lại nhãn mồ côi)',
-  /\n\t\t\t\t\}\n\t\t\t\tdropDrawerBox\(\);\n\t\t\t\treturn;/.test(place),
-  place,
+  'it also clears the references so the box can be rebuilt',
+  /drawerBox = null/.test(removeHostBody) && /drawerButtons = null/.test(removeHostBody),
+  removeHostBody,
 );
 
-// ---- 3. Màn hẹp: nhãn không được đứng một mình ----
-check(
-  'màn hẹp mà khung không còn nút nào thì cũng dọn',
-  /drawerBox && !drawerBox\.querySelector\(/.test(place),
-  place,
-);
-// Dải VỪA GỌI (#sysBar) đã bỏ, nên chỉ còn hai thứ được mượn.
-check(
-  'soi đúng hai thứ được mượn vào khung',
-  /querySelector\('\.navbar-brain, #themeToggle'\)/.test(place),
-  place,
-);
-check(
-  'dọn xong thì reset moved để lần sau mượn lại được',
-  /!drawerBox\.querySelector\([\s\S]{0,80}borrowed = \[\];/.test(place),
-  place,
-);
+// Each case below inspects arrangeDrawer and prints it when the pattern is missing.
+const placeSystemRules = [
+  // Returning to desktop tears the box down.
+  [
+    'returning the controls to desktop also removes the box',
+    /if \(!phone\.matches\) \{[\s\S]{0,300}borrowed\.forEach\(putBack\);\s*\n\s*borrowed = \[\];[\s\S]{0,20}dropDrawerBox\(\)/,
+  ],
+  // The desktop branch with an empty `borrowed` (box half-built, or controls redrawn away)
+  // used to do nothing, which is exactly how the orphan heading appeared.
+  [
+    'desktop with an empty borrowed list still removes the box (the orphan case)',
+    /\n\t\t\t\t\}\n\t\t\t\tdropDrawerBox\(\);\n\t\t\t\treturn;/,
+  ],
+  // Narrow screen: the heading must not stand alone either.
+  [
+    'narrow screen with no borrowed control left also removes the box',
+    /drawerBox && !drawerBox\.querySelector\(/,
+  ],
+  // The recent-calls strip (#sysBar) is gone, so only two borrowed controls remain.
+  [
+    'looks for exactly the two borrowed controls',
+    /querySelector\('\.navbar-brain, #themeToggle'\)/,
+  ],
+  [
+    'resets borrowed after cleanup so the next borrow can happen',
+    /!drawerBox\.querySelector\([\s\S]{0,80}borrowed = \[\];/,
+  ],
+];
+for (const [label, pattern] of placeSystemRules) {
+  check(label, pattern.test(placeSystemBody), placeSystemBody);
+}
 
-// ---- 4. Nhánh mobile vốn đúng thì giữ nguyên ----
+// The mobile branch was right all along and has to stay that way.
 check(
-  'màn hẹp vẫn mượn đủ hai thứ',
-  /borrow\(document\.querySelector\('\.navbar-brain'\)/.test(place) &&
-    /borrow\(document\.getElementById\('themeToggle'\)/.test(place),
-  place,
+  'narrow screen still borrows both controls',
+  /borrow\(document\.querySelector\('\.navbar-brain'\)/.test(placeSystemBody) &&
+    /borrow\(document\.getElementById\('themeToggle'\)/.test(placeSystemBody),
+  placeSystemBody,
 );
-check('không còn mượn dải VỪA GỌI đã bỏ', !/sysBar/.test(JS));
+check('the removed recent-calls strip is no longer borrowed', !/sysBar/.test(mobileChatJs));
 // On phones the light/dark switch sits in the drawer foot, left of the collapse button.
 check(
-  'nút sáng tối xuống đáy ngăn kéo, cạnh nút thu mở',
-  /borrow\(document\.getElementById\('themeToggle'\), true, true\)/.test(place) &&
-    /foot\.insertBefore\(el, foot\.querySelector\('\.rail-collapse-btn'\)\)/.test(JS),
+  'theme switch moves to the drawer foot beside the collapse button',
+  /borrow\(document\.getElementById\('themeToggle'\), true, true\)/.test(placeSystemBody) &&
+    /foot\.insertBefore\(el, foot\.querySelector\('\.rail-collapse-btn'\)\)/.test(mobileChatJs),
 );
 check(
-  'và chỉ mượn khi chưa mượn (không mượn chồng)',
-  /if \(!borrowed\.length\)/.test(place),
-  place,
+  'borrows only when nothing is borrowed yet (no double borrowing)',
+  /if \(!borrowed\.length\)/.test(placeSystemBody),
+  placeSystemBody,
 );
 
 console.log();
-if (fails.length) {
-  console.log('FAIL ' + fails.length + ': ' + fails.join('; '));
+if (failedChecks.length) {
+  console.log('FAIL ' + failedChecks.length + ': ' + failedChecks.join('; '));
   process.exit(1);
 }
-console.log('Tất cả xanh.');
+console.log('All green.');

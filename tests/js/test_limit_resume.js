@@ -1,102 +1,143 @@
-/* The "het luot goi thue bao, tu chay lai luc HH:MM" (limit-resume.js).
+/* limit-resume.js: the card saying the plan's quota ran out and the turn re-runs at HH:MM.
        node tests/js/test_limit_resume.js
-   Chi test cac ham thuan (describe / fmtWhen / fmtLeft): chu tren the phai noi dung trang
-   thai server gui xuong, va dong "con X phut" phai doc duoc. Khong can DOM. */
-const R = require('../../dashboard/limit-resume.js');
+   Only the pure helpers are exercised (describe / fmtWhen / fmtLeft): the card text has to
+   match the state the server sends, and the "time left" line has to read naturally. No DOM. */
+const limitResume = require('../../dashboard/limit-resume.js');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failedLabels = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedLabels.push(label);
 }
 
-// Moc co dinh: 2026-09-05 10:00 gio may. Tinh epoch tu gio dia phuong de khong phu thuoc TZ.
-const base = new Date(2026, 8, 5, 10, 0, 0).getTime() / 1000;
+// Fixed reference point: 2026-09-05 10:00 local time. Built from local fields so the result
+// does not depend on the machine's timezone.
+const NOW = new Date(2026, 8, 5, 10, 0, 0).getTime() / 1000;
+const MINUTE = 60;
+const HOUR = 3600;
+const DAY = 86400;
+const describeAt = (status) => limitResume.describe(status, NOW);
 
-// ---- fmtLeft ----
-check('fmtLeft: 0 -> rong', R.fmtLeft(0) === '');
-check('fmtLeft: 30s -> duoi 1 phut', R.fmtLeft(30) === 'còn dưới 1 phút');
-check('fmtLeft: 42 phut', R.fmtLeft(42 * 60 + 5) === 'còn 42 phút');
-check('fmtLeft: 1 gio 5 phut', R.fmtLeft(3600 + 5 * 60) === 'còn 1 giờ 5 phút');
-check("fmtLeft: 2 gio chan khong thua ' 0 phut'", R.fmtLeft(7200) === 'còn 2 giờ');
+// --- fmtLeft: remaining time in words ---
+const leftCases = [
+  ['fmtLeft: 0 gives empty', 0, ''],
+  ['fmtLeft: 30 s reads as under a minute', 30, 'còn dưới 1 phút'],
+  ['fmtLeft: 42 minutes', 42 * MINUTE + 5, 'còn 42 phút'],
+  ['fmtLeft: 1 hour 5 minutes', HOUR + 5 * MINUTE, 'còn 1 giờ 5 phút'],
+  ["fmtLeft: a whole 2 hours has no trailing ' 0 phut'", 2 * HOUR, 'còn 2 giờ'],
+];
+for (const [label, seconds, expected] of leftCases) {
+  check(label, limitResume.fmtLeft(seconds) === expected);
+}
 
-// ---- fmtWhen ----
-check('fmtWhen: cung ngay chi gio:phut', R.fmtWhen(base + 3661, base) === '11:01');
-check(
-  'fmtWhen: khac ngay kem ngay/thang',
-  R.fmtWhen(base + 86400 * 2, base) === '10:00 ngày 07/09',
-);
-check('fmtWhen: 0 -> rong', R.fmtWhen(0, base) === '');
+// --- fmtWhen: clock time, plus the date when it is not today ---
+const whenCases = [
+  ['fmtWhen: same day shows hour:minute only', NOW + 3661, '11:01'],
+  ['fmtWhen: another day adds day/month', NOW + DAY * 2, '10:00 ngày 07/09'],
+  ['fmtWhen: 0 gives empty', 0, ''],
+];
+for (const [label, epoch, expected] of whenCases) {
+  check(label, limitResume.fmtWhen(epoch, NOW) === expected);
+}
 
-// ---- describe: hen tu chay ----
-let d = R.describe({ state: 'scheduled', auto: true, resume_at: base + 42 * 60 }, base);
-check(
-  'scheduled: noi gio va con bao lau',
-  d.text === 'Tự chạy lại lúc 10:42' && d.left === 'còn 42 phút',
-);
-check(
-  'scheduled: co o tick, co nut chay ngay, khong busy',
-  d.showAuto && d.showNow && !d.busy && d.auto,
-);
-d = R.describe({ state: 'scheduled', auto: true, resume_at: base - 5 }, base);
-check('scheduled qua gio: dang cho may chu', /chờ máy chủ/.test(d.text) && d.left === '');
+// --- describe: an automatic re-run is booked ---
+{
+  const booked = describeAt({ state: 'scheduled', auto: true, resume_at: NOW + 42 * MINUTE });
+  check(
+    'scheduled: states the time and how long is left',
+    booked.text === 'Tự chạy lại lúc 10:42' && booked.left === 'còn 42 phút',
+  );
+  check(
+    'scheduled: checkbox and run-now button shown, not busy',
+    booked.showAuto && booked.showNow && !booked.busy && booked.auto,
+  );
+  const overdue = describeAt({ state: 'scheduled', auto: true, resume_at: NOW - 5 });
+  check(
+    'scheduled but past due: waiting on the server',
+    /chờ máy chủ/.test(overdue.text) && overdue.left === '',
+  );
+}
 
-// ---- describe: tat ----
-d = R.describe({ state: 'off', auto: false, reason: 'off', resume_at: base + 600 }, base);
-check(
-  'off: noi moc mo lai va khong tu chay',
-  d.text === 'Hạn mức mở lại lúc 10:10. Không tự chạy lại.' && d.showAuto && !d.auto,
-);
-d = R.describe({ state: 'off', auto: false, reason: 'no_reset' }, base);
-check(
-  'no_reset: giai thich, KHONG co o tick (bat cung vo nghia)',
-  /không nói lúc nào/.test(d.text) && !d.showAuto && d.showNow,
-);
-d = R.describe({ state: 'off', auto: false, reason: 'partial' }, base);
-check(
-  'partial: het luot giua cau tra loi, chi co nut chay lai, khong o tick',
-  /giữa chừng/.test(d.text) && !d.showAuto && d.showNow && !d.busy,
-);
-d = R.describe({ state: 'off', auto: false, reason: 'max_attempts', max_attempts: 3 }, base);
-check('max_attempts: noi da thu 3 lan', /3 lần/.test(d.text) && !d.showAuto);
-d = R.describe({ state: 'off', auto: false, reason: 'too_far', resume_at: base + 86400 * 3 }, base);
-check('too_far: noi moc kem ngay', /08\/09/.test(d.text) && /quá xa/.test(d.text));
+// --- describe: auto re-run is off, for each reason ---
+{
+  const manual = describeAt({ state: 'off', auto: false, reason: 'off', resume_at: NOW + 600 });
+  check(
+    'off: names the reset time and says it will not re-run',
+    manual.text === 'Hạn mức mở lại lúc 10:10. Không tự chạy lại.' &&
+      manual.showAuto &&
+      !manual.auto,
+  );
+  const noReset = describeAt({ state: 'off', auto: false, reason: 'no_reset' });
+  check(
+    'no_reset: explains, and has NO checkbox (turning it on would mean nothing)',
+    /không nói lúc nào/.test(noReset.text) && !noReset.showAuto && noReset.showNow,
+  );
+  const partial = describeAt({ state: 'off', auto: false, reason: 'partial' });
+  check(
+    'partial: quota ran out mid-answer, only a re-run button, no checkbox',
+    /giữa chừng/.test(partial.text) && !partial.showAuto && partial.showNow && !partial.busy,
+  );
+  const exhausted = describeAt({
+    state: 'off',
+    auto: false,
+    reason: 'max_attempts',
+    max_attempts: 3,
+  });
+  check('max_attempts: says it tried 3 times', /3 lần/.test(exhausted.text) && !exhausted.showAuto);
+  const distant = describeAt({
+    state: 'off',
+    auto: false,
+    reason: 'too_far',
+    resume_at: NOW + DAY * 3,
+  });
+  check(
+    'too_far: names the date of the reset',
+    /08\/09/.test(distant.text) && /quá xa/.test(distant.text),
+  );
+}
 
-// ---- describe: cac trang thai khac ----
-d = R.describe({ state: 'running' }, base);
-check('running: busy, khong nut', d.busy && !d.showNow && /Đang chạy lại/.test(d.text));
-d = R.describe({ state: 'done', done_at: base + 60 }, base);
-check('done: noi da chay lai luc may gio', d.text === 'Đã chạy lại lúc 10:01.' && !d.showNow);
-d = R.describe({ state: 'cancelled' }, base);
-check('cancelled: giai thich vi tin moi', /tin mới/.test(d.text) && !d.showNow);
-// Stop in the chat drops the re-run too (server _stop_web_chat sends reason "stopped"): the card says so, not "new message".
-d = R.describe({ state: 'cancelled', reason: 'stopped' }, base);
-check(
-  'cancelled by Stop: says the turn was stopped',
-  /bị dừng/.test(d.text) && !/tin mới/.test(d.text) && !d.showNow,
-);
-d = R.describe({ state: 'pending', resume_at: base + 600 }, base);
-check(
-  'pending (chua co khung resume): chi nhac moc, chua co nut',
-  d.text === 'Hạn mức mở lại lúc 10:10.' && !d.showNow && !d.showAuto,
-);
-d = R.describe(null, base);
-check('dau vao null: khong no', typeof d.text === 'string');
+// --- describe: the remaining states ---
+{
+  const running = describeAt({ state: 'running' });
+  check(
+    'running: busy, no button',
+    running.busy && !running.showNow && /Đang chạy lại/.test(running.text),
+  );
+  const done = describeAt({ state: 'done', done_at: NOW + 60 });
+  check('done: says when it re-ran', done.text === 'Đã chạy lại lúc 10:01.' && !done.showNow);
+  const supersededByMessage = describeAt({ state: 'cancelled' });
+  check(
+    'cancelled: explains a newer message replaced it',
+    /tin mới/.test(supersededByMessage.text) && !supersededByMessage.showNow,
+  );
+  // Pressing Stop in the chat also drops the pending re-run (the server's _stop_web_chat sends
+  // reason "stopped"), and the card has to say that rather than blame a new message.
+  const stopped = describeAt({ state: 'cancelled', reason: 'stopped' });
+  check(
+    'cancelled by Stop: says the turn was stopped',
+    /bị dừng/.test(stopped.text) && !/tin mới/.test(stopped.text) && !stopped.showNow,
+  );
+  const pending = describeAt({ state: 'pending', resume_at: NOW + 600 });
+  check(
+    'pending (no resume frame yet): only the reset time, no buttons',
+    pending.text === 'Hạn mức mở lại lúc 10:10.' && !pending.showNow && !pending.showAuto,
+  );
+  check('null input does not throw', typeof describeAt(null).text === 'string');
+}
 
-// Chu tren the khong duoc chua em dash.
-const all = ['scheduled', 'off', 'running', 'done', 'cancelled', 'gone', 'pending']
-  .map(
-    (st) =>
-      R.describe(
-        { state: st, auto: st === 'scheduled', reason: 'off', resume_at: base + 100 },
-        base,
-      ).text,
-  )
-  .join(' ');
-check('khong co em dash', all.indexOf('\u2014') === -1 && all.indexOf('\u2013') === -1);
+// The card text must not contain long dashes of either kind.
+const STATES = ['scheduled', 'off', 'running', 'done', 'cancelled', 'gone', 'pending'];
+const everyCardText = STATES.map(
+  (state) =>
+    describeAt({ state, auto: state === 'scheduled', reason: 'off', resume_at: NOW + 100 }).text,
+).join(' ');
+check(
+  'no em or en dash in any card',
+  everyCardText.indexOf('\u2014') === -1 && everyCardText.indexOf('\u2013') === -1,
+);
 
-if (fails.length) {
-  console.log('\n' + fails.length + ' FAIL');
+if (failedLabels.length) {
+  console.log('\n' + failedLabels.length + ' FAIL');
   process.exit(1);
 }
-console.log('\nOK tat ca');
+console.log('\nOK, everything holds');

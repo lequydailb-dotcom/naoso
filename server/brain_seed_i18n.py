@@ -1,19 +1,21 @@
-"""File hạt giống của brain mới theo ngôn ngữ của người dùng.
+"""Seed files of a new brain, in the user's language.
 
-Brain mới được rải sẵn vài file cho người dùng ĐỌC: Dashboard, chỉ mục bộ nhớ, README của lớp
-điều phối, bốn file điều hướng wiki. Trước bản này chúng luôn là tiếng Việt, nên người dùng
-tiếng Anh mở brain đầu tiên ra đã thấy toàn chữ Việt.
+A new brain starts with a few files meant to be READ: the Dashboard, the memory index, the README
+of the orchestration layer and four wiki navigation files. They used to be Vietnamese only, so an
+English-speaking user opened their very first brain and found it all in Vietnamese.
 
-Cố ý KHÔNG có ở đây: `CLAUDE.md`/`AGENTS.md` của brain. Đó là hướng dẫn cho AI, và luật của
-repo là không dịch prompt (them-mot-ngon-ngu, mục "Những gì không phải làm").
+Deliberately NOT here: the brain's `CLAUDE.md` / `AGENTS.md`. Those instruct the AI, and the repo
+rule is that prompts are not translated (them-mot-ngon-ngu, section "Những gì không phải làm").
 
-Hai đường vào:
-  - `chon(goc)`: lúc TẠO file. Có request (tạo brain từ dashboard) thì theo thiết bị đang gọi.
-  - `doi_ngon_ngu(root, ma)`: lúc người dùng CHỐT ngôn ngữ giao diện. Brain mặc định được tạo
-    ngay khi server khởi động, trước khi có trình duyệt nào ghé, nên nó luôn ra tiếng Việt;
-    hàm này viết lại những file hạt giống CÒN NGUYÊN (nội dung đúng y một bản hạt giống) sang
-    ngôn ngữ vừa chọn. File người dùng đã sửa dù một ký tự thì không bao giờ bị đụng tới.
-"""
+Two ways in:
+  - `chon(goc)`: when a file is CREATED. With a request (a brain made from the dashboard) it
+    follows the calling device.
+  - `doi_ngon_ngu(root, ma)`: when the user SETTLES the interface language. The default brain is
+    made as the server starts, before any browser has visited, so it always comes out in
+    Vietnamese; this rewrites the seed files that are still UNTOUCHED (exactly equal to one of the
+    seed versions) in the chosen language. A file the user changed, even by one character, is
+    never touched."""
+
 from __future__ import annotations
 
 import re
@@ -22,154 +24,226 @@ from pathlib import Path
 import lang_registry
 import localefmt
 
-# ---------------------------------------------------------------------------
-# Các bản hạt giống. Khoá = tên hạt giống; mỗi hạt giống có một bản cho từng ngôn ngữ.
-# Bản tiếng Việt PHẢI giống từng ký tự với hằng số gốc trong main.py / meta_tools.py: đó là
-# cách `doi_ngon_ngu` nhận ra file còn nguyên. Test test_brain_seed_ngon_ngu.py canh chuyện đó.
-# ---------------------------------------------------------------------------
-_TASKS = (
-    "```tasks\nnot done\ndue before today\nsort by due\nlimit 20\n```\n\n",
-    "```tasks\nnot done\ndue today\n```\n\n",
-    "```tasks\nnot done\ndue after today\nsort by due\nlimit 20\n```\n\n",
-    "```tasks\nnot done\nno due date\nlimit 20\n```\n",
+
+def _text(*lines: str) -> str:
+    """Join lines with newlines; every line passed here ends with one."""
+    return ''.join(lines)
+
+
+# The seed versions: key = seed name, one text per language. The Vietnamese text MUST match the
+# original constant in main.py / meta_tools.py character for character, since that is how
+# `doi_ngon_ngu` tells an untouched file; test_brain_seed_ngon_ngu.py guards it.
+def _task_query(*rules: str) -> str:
+    return '```tasks\nnot done\n' + ''.join(rule + '\n' for rule in rules) + '```\n'
+
+
+_OVERDUE = _task_query('due before today', 'sort by due', 'limit 20') + '\n'
+_TODAY = _task_query('due today') + '\n'
+_UPCOMING = _task_query('due after today', 'sort by due', 'limit 20') + '\n'
+_UNDATED = _task_query('no due date', 'limit 20')
+
+
+def _dashboard(overdue: str, today: str, upcoming: str, undated: str) -> str:
+    sections = zip(
+        (f'🔴 {overdue}', f'🟡 {today}', f'🟢 {upcoming}', f'📥 {undated}'),
+        (_OVERDUE, _TODAY, _UPCOMING, _UNDATED),
+    )
+    return '# Dashboard\n\n' + ''.join(f'## {title}\n\n{query}' for title, query in sections)
+
+
+_HANDOFF_HEAD = '---\ntype: session-handoff\nstatus: clear\nupdated:\n---\n\n# Session Handoff\n\n'
+
+
+def _versions(vi: str, en: str) -> dict:
+    return {'vi': vi, 'en': en}
+
+
+def _checklist(*labels: str) -> str:
+    return ''.join(f'- **{label}:**\n' for label in labels)
+
+
+HAT_GIONG = dict(
+    dashboard=_versions(
+        vi=_dashboard('Nhiệm vụ quá hạn', 'Nhiệm vụ hôm nay', 'Sắp tới', 'Chưa có hạn'),
+        en=_dashboard('Overdue', 'Due today', 'Coming up', 'No due date'),
+    ),
+    memory=_versions(
+        vi=_text(
+            '# Bộ nhớ Naota - Index\n\n',
+            '> Chỉ mục bộ nhớ dài hạn của Naota. Mỗi dòng = 1 ký ức, trỏ tới file trong `facts/`.\n',
+            '> Nội dung file này được nạp vào đầu mỗi câu hỏi để Naota nhớ ngữ cảnh.\n\n',
+            '_(Chưa có ký ức nào. Naota sẽ học dần sau mỗi hội thoại.)_\n',
+        ),
+        en=_text(
+            '# Naota Memory - Index\n\n',
+            "> Index of Naota's long-term memory. One line = one memory, pointing to a file in `facts/`.\n",
+            '> This file is loaded at the start of every question so Naota remembers the context.\n\n',
+            '_(No memories yet. Naota learns a little after every conversation.)_\n',
+        ),
+    ),
+    naota_readme=_versions(
+        vi=_text(
+            '# Naota\n\n',
+            'Lớp điều phối của NAOTA trong vault này.\n\n',
+            '- `agents/` - các Agent (vai trò + skills + bộ nhớ riêng)\n',
+            '- `workflows/` - quy trình nhiều agent (status active/off)\n',
+            '- Skills dùng chung ở `skills/` (tự mirror sang `.claude/skills` cho Claude Code native)\n',
+        ),
+        en=_text(
+            '# Naota\n\n',
+            'The NAOTA orchestration layer of this vault.\n\n',
+            '- `agents/` - Agents (role + skills + their own memory)\n',
+            '- `workflows/` - multi-agent workflows (status active/off)\n',
+            '- Shared skills live in `skills/` (mirrored to `.claude/skills` for native Claude Code)\n',
+        ),
+    ),
+    wiki_index=_versions(
+        vi=_text(
+            '# Wiki Index\n\n',
+            'Catalog nội dung wiki (cập nhật mỗi lần INGEST). ',
+            'Đọc file này trước khi trả lời câu hỏi.\n\n',
+            '_(Chưa có trang wiki nào. Thả source vào `sources/` rồi bảo Naota ',
+            '"tiêu hoá giúp tôi" để bắt đầu tích luỹ tri thức.)_\n',
+        ),
+        en=_text(
+            '# Wiki Index\n\n',
+            "Catalogue of the wiki's content (updated on every INGEST). ",
+            'Read this file before answering a question.\n\n',
+            '_(No wiki pages yet. Drop a source into `sources/` and ask Naota ',
+            'to "digest it" to start building up knowledge.)_\n',
+        ),
+    ),
+    wiki_log=_versions(
+        vi=_text(
+            '# Wiki Log\n\n',
+            'Nhật ký thời gian (append-only). Mỗi entry: `## [YYYY-MM-DD] loại | tiêu đề` ',
+            '(loại: init/ingest/update/query/lint/migrate).\n',
+        ),
+        en=_text(
+            '# Wiki Log\n\n',
+            'Time-ordered log (append-only). Each entry: `## [YYYY-MM-DD] kind | title` ',
+            '(kind: init/ingest/update/query/lint/migrate).\n',
+        ),
+    ),
+    open_questions=_versions(
+        vi=_text(
+            '# Open Questions\n\n',
+            'Câu hỏi wiki chưa trả lời đủ. Format mỗi dòng:\n',
+            '- [ ] (YYYY-MM-DD) [[Chủ đề]]: câu hỏi/khoảng trống - status: open\n',
+        ),
+        en=_text(
+            '# Open Questions\n\n',
+            'Questions the wiki cannot fully answer yet. One per line:\n',
+            '- [ ] (YYYY-MM-DD) [[Topic]]: question or gap - status: open\n',
+        ),
+    ),
+    session_handoff=_versions(
+        vi=_text(
+            _HANDOFF_HEAD,
+            'Trạng thái phiên hiện hành để chuyển giữa các AI/model mà không mất mạch. ',
+            'Cập nhật khi chuẩn bị đổi model hoặc dừng giữa việc dài.\n\n',
+            _checklist(
+                'Mục tiêu',
+                'Đã hoàn thành',
+                'Đang làm',
+                'Quyết định đã chốt',
+                'Chưa xác minh',
+                'Bước tiếp theo',
+                'File liên quan',
+            ),
+        ),
+        en=_text(
+            _HANDOFF_HEAD,
+            'Current session state, so work can move between AIs/models without losing the thread. ',
+            'Update it before switching models or pausing a long job.\n\n',
+            _checklist(
+                'Goal',
+                'Done',
+                'In progress',
+                'Decisions made',
+                'Not yet verified',
+                'Next step',
+                'Related files',
+            ),
+        ),
+    ),
 )
 
-HAT_GIONG = {
-    "dashboard": {
-        "vi": ("# Dashboard\n\n"
-               "## 🔴 Nhiệm vụ quá hạn\n\n" + _TASKS[0] +
-               "## 🟡 Nhiệm vụ hôm nay\n\n" + _TASKS[1] +
-               "## 🟢 Sắp tới\n\n" + _TASKS[2] +
-               "## 📥 Chưa có hạn\n\n" + _TASKS[3]),
-        "en": ("# Dashboard\n\n"
-               "## 🔴 Overdue\n\n" + _TASKS[0] +
-               "## 🟡 Due today\n\n" + _TASKS[1] +
-               "## 🟢 Coming up\n\n" + _TASKS[2] +
-               "## 📥 No due date\n\n" + _TASKS[3]),
-    },
-    "memory": {
-        "vi": ("# Bộ nhớ Naota - Index\n\n"
-               "> Chỉ mục bộ nhớ dài hạn của Naota. Mỗi dòng = 1 ký ức, trỏ tới file trong `facts/`.\n"
-               "> Nội dung file này được nạp vào đầu mỗi câu hỏi để Naota nhớ ngữ cảnh.\n\n"
-               "_(Chưa có ký ức nào. Naota sẽ học dần sau mỗi hội thoại.)_\n"),
-        "en": ("# Naota Memory - Index\n\n"
-               "> Index of Naota's long-term memory. One line = one memory, pointing to a file in `facts/`.\n"
-               "> This file is loaded at the start of every question so Naota remembers the context.\n\n"
-               "_(No memories yet. Naota learns a little after every conversation.)_\n"),
-    },
-    "naota_readme": {
-        "vi": ("# Naota\n\nLớp điều phối của NAOTA trong vault này.\n\n"
-               "- `agents/` - các Agent (vai trò + skills + bộ nhớ riêng)\n"
-               "- `workflows/` - quy trình nhiều agent (status active/off)\n"
-               "- Skills dùng chung ở `skills/` (tự mirror sang `.claude/skills` cho Claude Code native)\n"),
-        "en": ("# Naota\n\nThe NAOTA orchestration layer of this vault.\n\n"
-               "- `agents/` - Agents (role + skills + their own memory)\n"
-               "- `workflows/` - multi-agent workflows (status active/off)\n"
-               "- Shared skills live in `skills/` (mirrored to `.claude/skills` for native Claude Code)\n"),
-    },
-    "wiki_index": {
-        "vi": ("# Wiki Index\n\n"
-               "Catalog nội dung wiki (cập nhật mỗi lần INGEST). Đọc file này trước khi trả lời câu hỏi.\n\n"
-               "_(Chưa có trang wiki nào. Thả source vào `sources/` rồi bảo Naota \"tiêu hoá giúp tôi\" để bắt đầu tích luỹ tri thức.)_\n"),
-        "en": ("# Wiki Index\n\n"
-               "Catalogue of the wiki's content (updated on every INGEST). Read this file before answering a question.\n\n"
-               "_(No wiki pages yet. Drop a source into `sources/` and ask Naota to \"digest it\" to start building up knowledge.)_\n"),
-    },
-    "wiki_log": {
-        "vi": ("# Wiki Log\n\n"
-               "Nhật ký thời gian (append-only). Mỗi entry: `## [YYYY-MM-DD] loại | tiêu đề` (loại: init/ingest/update/query/lint/migrate).\n"),
-        "en": ("# Wiki Log\n\n"
-               "Time-ordered log (append-only). Each entry: `## [YYYY-MM-DD] kind | title` (kind: init/ingest/update/query/lint/migrate).\n"),
-    },
-    "open_questions": {
-        "vi": ("# Open Questions\n\n"
-               "Câu hỏi wiki chưa trả lời đủ. Format mỗi dòng:\n"
-               "- [ ] (YYYY-MM-DD) [[Chủ đề]]: câu hỏi/khoảng trống - status: open\n"),
-        "en": ("# Open Questions\n\n"
-               "Questions the wiki cannot fully answer yet. One per line:\n"
-               "- [ ] (YYYY-MM-DD) [[Topic]]: question or gap - status: open\n"),
-    },
-    "session_handoff": {
-        "vi": ("---\ntype: session-handoff\nstatus: clear\nupdated:\n---\n\n"
-               "# Session Handoff\n\n"
-               "Trạng thái phiên hiện hành để chuyển giữa các AI/model mà không mất mạch. Cập nhật khi chuẩn bị đổi model hoặc dừng giữa việc dài.\n\n"
-               "- **Mục tiêu:**\n- **Đã hoàn thành:**\n- **Đang làm:**\n- **Quyết định đã chốt:**\n"
-               "- **Chưa xác minh:**\n- **Bước tiếp theo:**\n- **File liên quan:**\n"),
-        "en": ("---\ntype: session-handoff\nstatus: clear\nupdated:\n---\n\n"
-               "# Session Handoff\n\n"
-               "Current session state, so work can move between AIs/models without losing the thread. Update it before switching models or pausing a long job.\n\n"
-               "- **Goal:**\n- **Done:**\n- **In progress:**\n- **Decisions made:**\n"
-               "- **Not yet verified:**\n- **Next step:**\n- **Related files:**\n"),
-    },
-}
+# The memory index placeholder, in EVERY language. learn.py swaps it for the first memory, so it
+# must spot the English one too, or an English brain would keep "No memories yet" next to real
+# memories forever.
+GIU_CHO_BO_NHO = re.compile(r'_\((?:Chưa có ký ức|No memories yet).*?\)_', re.DOTALL)
 
-# Dòng giữ chỗ của chỉ mục bộ nhớ ở MỌI ngôn ngữ. learn.py thay dòng này bằng ký ức đầu tiên,
-# nên nó phải nhận ra cả bản tiếng Anh, không thì brain tiếng Anh giữ dòng "No memories yet"
-# mãi bên cạnh các ký ức thật.
-GIU_CHO_BO_NHO = re.compile(r"_\((?:Chưa có ký ức|No memories yet).*?\)_", re.DOTALL)
-
-_TEN_THEO_VI = {ban["vi"]: ten for ten, ban in HAT_GIONG.items()}
+_SEED_BY_VIETNAMESE = {versions['vi']: name for name, versions in HAT_GIONG.items()}
 
 
-def _ma(ma: str | None = None) -> str:
-    return lang_registry.chuan_hoa(ma or "") or localefmt.ngon_ngu_giao_dien()
+def _language(code: str | None = None) -> str:
+    return lang_registry.chuan_hoa(code or '') or localefmt.ngon_ngu_giao_dien()
 
 
 def ban(ten: str, ma: str | None = None) -> str:
-    """Bản của hạt giống `ten` cho ngôn ngữ `ma` (mặc định: ngôn ngữ giao diện hiện tại)."""
-    return lang_registry.chon_ban_dich(_ma(ma), HAT_GIONG[ten])
+    """Seed `ten` in language `ma` (by default, the current interface language)."""
+    return lang_registry.chon_ban_dich(_language(ma), HAT_GIONG[ten])
 
 
 def chon(goc: str, ma: str | None = None) -> str:
-    """Nhận đúng hằng số hạt giống tiếng Việt, trả bản theo ngôn ngữ. Chuỗi lạ trả nguyên văn,
-    nên gọi bọc quanh một hằng số chưa được đăng ký ở đây là vô hại."""
-    ten = _TEN_THEO_VI.get(goc)
-    return ban(ten, ma) if ten else goc
+    """Given the exact Vietnamese seed constant, return the version in the right language. Any
+    other string comes back as it is, so wrapping a constant not registered here does no harm."""
+    seed = _SEED_BY_VIETNAMESE.get(goc)
+    return ban(seed, ma) if seed else goc
 
 
-def _thu_muc_con(root: Path, mau: str, mac_dinh: str) -> Path:
+def _subfolder(root: Path, pattern: str, fallback: str) -> Path:
+    """The first folder of `root` (by name) matching `pattern`, else `root / fallback`."""
     try:
-        for p in sorted(root.iterdir()):
-            if p.is_dir() and re.match(mau, p.name, re.I):
-                return p
+        folders = [entry for entry in sorted(root.iterdir()) if entry.is_dir()]
     except OSError:
-        pass
-    return root / mac_dinh
+        folders = []
+    matches = (entry for entry in folders if re.match(pattern, entry.name, re.I))
+    return next(matches, root / fallback)
 
 
 def _vi_tri(root: Path) -> dict:
-    wiki = _thu_muc_con(root, r"^(\d+\s*[-_.]\s*)?wiki$", "wiki")
-    return {
-        "dashboard": _thu_muc_con(root, r"^(\d+\s*[-_.]\s*)?dashboard$", "00 - Dashboard") / "Dashboard.md",
-        "memory": root / "memory" / "MEMORY.md",
-        "naota_readme": root / "Naota" / "README.md",
-        "wiki_index": wiki / "index.md",
-        "wiki_log": wiki / "log.md",
-        "open_questions": wiki / "_open-questions.md",
-        "session_handoff": wiki / "_session-handoff.md",
-    }
+    """Where each seed file of the brain `root` lives."""
+    wiki = _subfolder(root, r'^(\d+\s*[-_.]\s*)?wiki$', 'wiki')
+    dashboard = _subfolder(root, r'^(\d+\s*[-_.]\s*)?dashboard$', '00 - Dashboard')
+    return dict(
+        dashboard=dashboard / 'Dashboard.md',
+        memory=root / 'memory' / 'MEMORY.md',
+        naota_readme=root / 'Naota' / 'README.md',
+        wiki_index=wiki / 'index.md',
+        wiki_log=wiki / 'log.md',
+        open_questions=wiki / '_open-questions.md',
+        session_handoff=wiki / '_session-handoff.md',
+    )
+
+
+def _retranslate(name: str, path: Path, code: str) -> bool:
+    """Rewrite one seed file if it is still untouched; True when its text changed."""
+    if not path.is_file():
+        return False
+    current = path.read_text(encoding='utf-8')
+    # Not equal to any seed version: the user edited it, so leave it alone.
+    if current not in HAT_GIONG[name].values():
+        return False
+    wanted = ban(name, code)
+    if wanted == current:
+        return False
+    path.write_text(wanted, encoding='utf-8')
+    return True
 
 
 def doi_ngon_ngu(root, ma: str) -> list:
-    """Viết lại các file hạt giống CÒN NGUYÊN của brain `root` sang ngôn ngữ `ma`.
+    """Rewrite the still UNTOUCHED seed files of brain `root` in language `ma`.
 
-    "Còn nguyên" = nội dung đúng y một bản hạt giống của bất kỳ ngôn ngữ nào. Trả về danh sách
-    tên hạt giống đã đổi. Không ném lỗi: đây là việc phụ chạy lúc lưu cài đặt."""
-    ma = lang_registry.chuan_hoa(ma or "")
-    if not ma:
-        return []
-    doi = []
-    for ten, p in _vi_tri(Path(root)).items():
+    "Untouched" means the text equals one of the seed versions, in any language. Returns the
+    names of the seeds that changed. Never raises: this is a side job of saving the settings."""
+    code = lang_registry.chuan_hoa(ma or '')
+    changed = []
+    for name, path in _vi_tri(Path(root)).items() if code else ():
         try:
-            if not p.is_file():
-                continue
-            hien = p.read_text(encoding="utf-8")
-            if hien not in HAT_GIONG[ten].values():
-                continue   # người dùng đã sửa: không đụng
-            moi = ban(ten, ma)
-            if moi != hien:
-                p.write_text(moi, encoding="utf-8")
-                doi.append(ten)
-        except Exception:
-            continue
-    return doi
+            if _retranslate(name, path, code):
+                changed.append(name)
+        except Exception:  # noqa: BLE001
+            pass
+    return changed

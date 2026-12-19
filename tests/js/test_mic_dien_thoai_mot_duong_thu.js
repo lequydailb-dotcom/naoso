@@ -1,249 +1,258 @@
-/* Điện thoại: chỉ MỘT đường được thu mic lúc nghe, không thì nhận dạng câm.
+/* Trên điện thoại, lúc nghe chỉ được có MỘT đường giữ mic, nếu không phần nhận dạng sẽ câm.
 
        node tests/js/test_mic_dien_thoai_mot_duong_thu.js
 
-   Người dùng báo: "Nghe được ok rồi. Nhưng CHỈ ĐƯỢC 1 LẦN.
-   Làm tươi lại web thì lại không nghe được, phải RESET PERMISSION cho mic lại thì mới nghe
-   được tiếp." Và: "mặc dù cấu hình vẫn đang cấp quyền nhưng Naota không nghe được".
+   Người dùng báo: nghe được, nhưng chỉ một lần. Tải lại trang là hết nghe, phải đặt lại quyền mic
+   mới nghe tiếp; và dù cài đặt vẫn cho phép mic, Naota vẫn không nghe được.
 
-   Nguyên nhân KHÔNG phải quyền. Trang thu mic bằng HAI đường độc lập: luồng getUserMedia (đo
-   mức âm cho hiệu ứng phát sáng, ngắt lời, ghi âm Groq) và SpeechRecognition, thứ thu bằng
-   luồng RIÊNG của nó. Máy tính chạy song song được, điện thoại thì không. Bản cũ mở luồng
-   getUserMedia ngay trước recognition.start() rồi GIỮ SUỐT ĐỜI TRANG (không chỗ nào tắt
-   track), nên:
+   Lỗi không nằm ở quyền. Trang lấy mic theo HAI đường riêng: luồng getUserMedia (đo âm lượng cho
+   vòng sáng, cho ngắt lời, cho ghi âm Groq) và SpeechRecognition, cái này tự mở luồng mic riêng.
+   Máy tính chạy cả hai cùng lúc được, điện thoại thì không. Bản cũ mở getUserMedia ngay trước
+   recognition.start() và giữ nó tới khi đóng trang (không chỗ nào tắt track), nên:
 
-     - lần đầu, quyền chưa cấp: getUserMedia treo chờ người bấm Cho phép -> nhận dạng kịp
-       chiếm mic trước -> nghe được ĐÚNG MỘT LƯỢT;
-     - lượt sau, luồng mic đã nằm sẵn -> nhận dạng không còn mic -> câm;
-     - tải lại trang, quyền đã cấp nên getUserMedia trả về tức thì -> chiếm trước -> câm ngay;
-     - reset quyền -> hộp xin phép quay lại -> lại trễ -> lại nghe được một lượt.
+     - lần đầu chưa có quyền: getUserMedia đứng chờ người bấm Cho phép, nhận dạng giành được mic
+       trước, nghe được đúng một lượt;
+     - lượt sau: luồng mic còn nằm đó, nhận dạng không có mic, câm;
+     - tải lại trang: đã có quyền nên getUserMedia trả ngay, giành mic trước, câm luôn;
+     - đặt lại quyền: hộp xin phép hiện lại, lại chậm, lại nghe được một lượt.
 
-   Ba triệu chứng, một nguyên nhân: cuộc đua giữa hai đường thu mic.
+   Ba biểu hiện, một gốc: hai đường tranh nhau mic.
 
-   Chữa: trên điện thoại, lúc NGHE chỉ để SpeechRecognition giữ mic. Luồng getUserMedia chỉ
-   sống lúc Naota ĐỌC, là lúc nhận dạng đã bị abort, nên ngắt lời vẫn nguyên vẹn. */
+   Cách chữa: trên điện thoại, lúc NGHE chỉ để SpeechRecognition cầm mic. Luồng getUserMedia chỉ
+   mở lúc Naota ĐỌC, khi nhận dạng đã bị abort, nên ngắt lời vẫn chạy được. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const repoRoot = path.resolve(__dirname, '..', '..');
+const voiceSource = fs.readFileSync(path.join(repoRoot, 'dashboard', 'voice.js'), 'utf8');
+
+const failures = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failures.push(label);
 }
 
-// ---- Luồng mic giả: đếm số lần được xin, và track có bị tắt hay không ----
-function micGia() {
-  const d = { soLanXin: 0, tracks: [] };
+function liveTrack() {
+  return {
+    readyState: 'live',
+    stop() {
+      this.readyState = 'ended';
+    },
+  };
+}
+const countLive = (tracks) => tracks.filter((track) => track.readyState === 'live').length;
+
+// getUserMedia giả: nhớ đã bị xin bao nhiêu lần và từng track còn sống hay đã tắt.
+function fakeMicrophone() {
+  const stats = { requests: 0, tracks: [] };
+  stats.liveCount = () => countLive(stats.tracks);
   const getUserMedia = async () => {
-    d.soLanXin++;
-    const track = {
-      readyState: 'live',
-      stop() {
-        this.readyState = 'ended';
-      },
-    };
-    d.tracks.push(track);
+    stats.requests++;
+    const track = liveTrack();
+    stats.tracks.push(track);
     return { getTracks: () => [track] };
   };
-  d.conSong = () => d.tracks.filter((t) => t.readyState === 'live').length;
-  return { getUserMedia, d };
+  return { getUserMedia, stats };
 }
 
-function nhanDangGia() {
-  const d = { soLanStart: 0, soLanAbort: 0, dangMo: null };
-  class SRGia {
+function fakeRecognizer() {
+  const stats = { starts: 0, aborts: 0, live: null };
+  const later = (fn) => setTimeout(fn, 0);
+  class FakeSpeechRecognition {
     start() {
-      d.soLanStart++;
-      d.dangMo = this;
-      setTimeout(() => this.onstart && this.onstart(), 0);
+      stats.starts++;
+      stats.live = this;
+      later(() => this.onstart && this.onstart());
     }
     stop() {
-      const s = this;
-      setTimeout(() => s.onend && s.onend(), 0);
+      later(() => this.onend && this.onend());
     }
     abort() {
-      d.soLanAbort++;
-      const s = this;
-      setTimeout(() => s.onend && s.onend(), 0);
+      stats.aborts++;
+      later(() => this.onend && this.onend());
     }
   }
-  return { SRGia, d };
+  return { Recognition: FakeSpeechRecognition, stats };
 }
 
-function napVoice(SRGia, ua, getUserMedia) {
-  const an = () => ({ fftSize: 128, getByteFrequencyData() {}, getByteTimeDomainData() {} });
-  const ctx = {
+// Nạp voice.js với user agent và getUserMedia cho trước; AudioContext giả đủ cho bộ đo âm lượng.
+function loadVoice(Recognition, userAgent, getUserMedia) {
+  const makeAnalyser = () => ({
+    fftSize: 128,
+    getByteFrequencyData() {},
+    getByteTimeDomainData() {},
+  });
+  const audioContext = {
     state: 'running',
     resume() {},
     createMediaStreamSource: () => ({ connect() {} }),
-    createAnalyser: an,
+    createAnalyser: makeAnalyser,
   };
-  const win = {
-    SpeechRecognition: SRGia,
+  const fakeStorage = { getItem: () => null, setItem() {} };
+  const fakeWindow = {
+    SpeechRecognition: Recognition,
     speechSynthesis: { getVoices: () => [], cancel() {}, speak() {}, speaking: false },
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: fakeStorage,
     AudioContext: function () {
-      return ctx;
+      return audioContext;
     },
     isSecureContext: true,
   };
-  const doc = { addEventListener() {}, createElement: () => ({ play: () => Promise.resolve() }) };
-  const nav = { userAgent: ua, platform: 'x', maxTouchPoints: 0, mediaDevices: { getUserMedia } };
-  const src = fs.readFileSync(path.join(ROOT, 'dashboard', 'voice.js'), 'utf8');
-  const AudioGia = function () {
+  const fakeDocument = {
+    addEventListener() {},
+    createElement: () => ({ play: () => Promise.resolve() }),
+  };
+  const fakeNavigator = {
+    userAgent,
+    platform: 'x',
+    maxTouchPoints: 0,
+    mediaDevices: { getUserMedia },
+  };
+  const FakeAudio = function () {
     return { play: () => Promise.resolve(), setAttribute() {} };
   };
-  return new Function(
+  const factory = new Function(
     'window',
     'localStorage',
     'navigator',
     'document',
     'Audio',
-    src + '; return NaotaVoice;',
-  )(win, win.localStorage, nav, doc, AudioGia);
+    voiceSource + '; return NaotaVoice;',
+  );
+  return factory(fakeWindow, fakeStorage, fakeNavigator, fakeDocument, FakeAudio);
 }
 
-const cho = (ms) => new Promise((r) => setTimeout(r, ms));
-const UA_ANDROID =
+// Mỗi ca một bộ mới: nhận dạng giả, mic giả, và một NaotaVoice trên user agent đó.
+function setup(userAgent, getUserMediaOverride) {
+  const recognizer = fakeRecognizer();
+  const mic = fakeMicrophone();
+  const NaotaVoice = loadVoice(
+    recognizer.Recognition,
+    userAgent,
+    getUserMediaOverride || mic.getUserMedia,
+  );
+  return { voice: new NaotaVoice({}), recognizer: recognizer.stats, mic: mic.stats };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const ANDROID_UA =
   'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0 Mobile Safari/537.36';
-const UA_IPHONE =
+const IPHONE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1';
-const UA_PC = 'Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/128.0 Safari/537.36';
+const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/128.0 Safari/537.36';
 
 (async () => {
-  // ---- 1. Android: LÚC NGHE, luồng getUserMedia không được giữ mic ----
+  // ----- 1. Android: đang nghe thì getUserMedia không được cầm mic -----
   {
-    const { SRGia, d: sr } = nhanDangGia();
-    const { getUserMedia, d: mic } = micGia();
-    const NaotaVoice = napVoice(SRGia, UA_ANDROID, getUserMedia);
-    const v = new NaotaVoice({});
-    check('Android: nhận ra là điện thoại', v._laDiDong() === true);
-    v.startListening();
-    await cho(20);
-    check('Android: nhận dạng VẪN được mở (không phá đường nghe)', sr.soLanStart === 1);
+    const { voice, recognizer, mic } = setup(ANDROID_UA);
+    check('Android: được nhận là điện thoại', voice._laDiDong() === true);
+    voice.startListening();
+    await sleep(20);
+    check('Android: nhận dạng vẫn mở, đường nghe không bị phá', recognizer.starts === 1);
     check(
-      'Android: không giữ luồng getUserMedia nào khi đang nghe',
-      mic.conSong() === 0 && !v.micStream,
-      `xin=${mic.soLanXin} song=${mic.conSong()}`,
+      'Android: đang nghe không có luồng getUserMedia nào sống',
+      mic.liveCount() === 0 && !voice.micStream,
+      `xin=${mic.requests} song=${mic.liveCount()}`,
     );
 
-    // Lượt thứ HAI - đúng chỗ bản cũ chết ("chỉ được 1 lần").
-    v.userStopped = true;
-    v.isListening = false;
-    v.startListening();
-    await cho(20);
+    // Lượt thứ hai: đúng chỗ bản cũ hỏng ("chỉ được một lần").
+    voice.userStopped = true;
+    voice.isListening = false;
+    voice.startListening();
+    await sleep(20);
     check(
-      'Android: lượt thứ HAI vẫn mở nhận dạng và vẫn không ai giành mic',
-      sr.soLanStart === 2 && mic.conSong() === 0,
-      `start=${sr.soLanStart} song=${mic.conSong()}`,
+      'Android: lượt thứ hai vẫn mở nhận dạng, vẫn không ai tranh mic',
+      recognizer.starts === 2 && mic.liveCount() === 0,
+      `start=${recognizer.starts} song=${mic.liveCount()}`,
     );
   }
 
-  // ---- 2. Android: luồng mic ĐÃ mở (lúc Naota đọc) phải được TRẢ khi quay lại nghe ----
+  // ----- 2. Android: luồng mic đã mở lúc đọc phải được trả lại khi quay về nghe -----
   {
-    const { SRGia } = nhanDangGia();
-    const { getUserMedia, d: mic } = micGia();
-    const NaotaVoice = napVoice(SRGia, UA_ANDROID, getUserMedia);
-    const v = new NaotaVoice({});
-    await v._startMicMeter(); // giả cảnh ngắt lời lúc đọc đã mở luồng mic
+    const { voice, mic } = setup(ANDROID_UA);
+    // Như lúc đang đọc, ngắt lời đã mở luồng mic.
+    await voice._startMicMeter();
     check(
-      'Android: lúc đọc thì CÓ mở luồng mic (ngắt lời còn sống)',
-      mic.conSong() === 1 && !!v.micStream,
+      'Android: lúc đọc có mở luồng mic (ngắt lời còn dùng được)',
+      mic.liveCount() === 1 && !!voice.micStream,
     );
-    v.startListening();
-    await cho(20);
+    voice.startListening();
+    await sleep(20);
     check(
-      'Android: quay lại nghe thì TẮT track, trả mic cho nhận dạng',
-      mic.conSong() === 0 && !v.micStream,
-      `song=${mic.conSong()}`,
+      'Android: về lại chế độ nghe thì tắt track, nhường mic cho nhận dạng',
+      mic.liveCount() === 0 && !voice.micStream,
+      `song=${mic.liveCount()}`,
     );
   }
 
-  // ---- 3. Android: ngắt lời vẫn mở lại được luồng mic trong lúc đọc ----
+  // ----- 3. Android: trong lúc đọc, ngắt lời vẫn mở lại được luồng mic -----
   {
-    const { SRGia } = nhanDangGia();
-    const { getUserMedia, d: mic } = micGia();
-    const NaotaVoice = napVoice(SRGia, UA_ANDROID, getUserMedia);
-    const v = new NaotaVoice({});
-    v.handsFree = true;
-    v.bargeEnabled = true;
-    v._giuTaiKhiDoc(); // đúng thứ _speakNext gọi lúc bắt đầu đọc
-    await cho(20);
+    const { voice, mic } = setup(ANDROID_UA);
+    voice.handsFree = true;
+    voice.bargeEnabled = true;
+    // Chính hàm mà _speakNext gọi khi bắt đầu đọc.
+    voice._giuTaiKhiDoc();
+    await sleep(20);
     check(
-      'Android: đang đọc thì ngắt lời vẫn có luồng mic để đo',
-      mic.conSong() === 1 && !!v.micStream && !!v.inAnalyser,
-      `song=${mic.conSong()}`,
+      'Android: đang đọc thì ngắt lời có luồng mic để đo',
+      mic.liveCount() === 1 && !!voice.micStream && !!voice.inAnalyser,
+      `song=${mic.liveCount()}`,
     );
   }
 
-  // ---- 3b. Luồng mic về MUỘN (đang chờ hộp xin quyền) mà đã quay lại nghe -> phải trả ----
+  // ----- 3b. Luồng mic về trễ (hộp xin quyền còn chờ) khi đã quay lại nghe: phải trả ngay -----
   {
-    const { SRGia } = nhanDangGia();
-    // getUserMedia treo lại, đúng cảnh hộp xin quyền chờ người bấm Cho phép.
-    let moKhoa = null;
-    const tracks = [];
-    const getUserMedia = () =>
+    // getUserMedia treo cho tới khi gọi grantPermission(), như lúc hộp xin quyền đang chờ bấm.
+    let grantPermission = null;
+    const lateTracks = [];
+    const slowGetUserMedia = () =>
       new Promise((resolve) => {
-        moKhoa = () => {
-          const t = {
-            readyState: 'live',
-            stop() {
-              this.readyState = 'ended';
-            },
-          };
-          tracks.push(t);
-          resolve({ getTracks: () => [t] });
+        grantPermission = () => {
+          const track = liveTrack();
+          lateTracks.push(track);
+          resolve({ getTracks: () => [track] });
         };
       });
-    const NaotaVoice = napVoice(SRGia, UA_ANDROID, getUserMedia);
-    const v = new NaotaVoice({});
-    v.handsFree = true;
-    v.bargeEnabled = true;
-    v._giuTaiKhiDoc(); // Naota bắt đầu đọc -> xin mic, nhưng còn treo
-    await cho(5);
-    v.startListening(); // đọc xong, quay lại nghe TRONG LÚC còn treo
-    await cho(5);
-    moKhoa(); // giờ người dùng mới bấm Cho phép
-    await cho(20);
+    const { voice } = setup(ANDROID_UA, slowGetUserMedia);
+    voice.handsFree = true;
+    voice.bargeEnabled = true;
+    voice._giuTaiKhiDoc(); // Naota bắt đầu đọc, xin mic nhưng còn treo
+    await sleep(5);
+    voice.startListening(); // đọc xong, quay lại nghe trong khi vẫn còn treo
+    await sleep(5);
+    grantPermission(); // tới lúc này người dùng mới bấm Cho phép
+    await sleep(20);
     check(
-      'Android: luồng mic về muộn lúc đang nghe thì bị TRẢ, không gán vào',
-      tracks.filter((t) => t.readyState === 'live').length === 0 && !v.micStream,
-      `song=${tracks.filter((t) => t.readyState === 'live').length} micStream=${!!v.micStream}`,
+      'Android: luồng mic về trễ lúc đang nghe thì bị trả lại, không gắn vào',
+      countLive(lateTracks) === 0 && !voice.micStream,
+      `song=${countLive(lateTracks)} micStream=${!!voice.micStream}`,
     );
   }
 
-  // ---- 4. iPhone cũng là điện thoại, cùng luật ----
+  // ----- 4. iPhone cũng là điện thoại, cùng một luật -----
   {
-    const { SRGia } = nhanDangGia();
-    const { getUserMedia, d: mic } = micGia();
-    const NaotaVoice = napVoice(SRGia, UA_IPHONE, getUserMedia);
-    const v = new NaotaVoice({});
-    check('iPhone: nhận ra là điện thoại', v._laDiDong() === true);
-    v.startListening();
-    await cho(20);
-    check('iPhone: không giữ luồng getUserMedia khi đang nghe', mic.conSong() === 0);
+    const { voice, mic } = setup(IPHONE_UA);
+    check('iPhone: được nhận là điện thoại', voice._laDiDong() === true);
+    voice.startListening();
+    await sleep(20);
+    check('iPhone: đang nghe không giữ luồng getUserMedia', mic.liveCount() === 0);
   }
 
-  // ---- 5. MÁY TÍNH giữ nguyên hành vi cũ: hai đường chạy song song, có phát sáng ----
+  // ----- 5. Máy tính giữ cách cũ: hai đường song song, có vòng sáng -----
   {
-    const { SRGia, d: sr } = nhanDangGia();
-    const { getUserMedia, d: mic } = micGia();
-    const NaotaVoice = napVoice(SRGia, UA_PC, getUserMedia);
-    const v = new NaotaVoice({});
-    check('PC: KHÔNG bị coi là điện thoại', v._laDiDong() === false);
-    v.startListening();
-    await cho(20);
+    const { voice, recognizer, mic } = setup(DESKTOP_UA);
+    check('PC: không bị nhận nhầm là điện thoại', voice._laDiDong() === false);
+    voice.startListening();
+    await sleep(20);
     check(
-      'PC: vẫn mở luồng mic cho hiệu ứng phát sáng như cũ',
-      mic.conSong() === 1 && !!v.micStream,
-      `song=${mic.conSong()}`,
+      'PC: vẫn mở luồng mic cho vòng sáng như trước',
+      mic.liveCount() === 1 && !!voice.micStream,
+      `song=${mic.liveCount()}`,
     );
-    check('PC: và nhận dạng vẫn chạy', sr.soLanStart === 1);
+    check('PC: nhận dạng vẫn chạy', recognizer.starts === 1);
   }
 
-  console.log(fails.length ? '\nFAIL: ' + fails.join(', ') : '\nTat ca OK');
-  process.exit(fails.length ? 1 : 0);
+  console.log(failures.length ? '\nFAIL: ' + failures.join(', ') : '\nTat ca OK');
+  process.exit(failures.length ? 1 : 0);
 })();

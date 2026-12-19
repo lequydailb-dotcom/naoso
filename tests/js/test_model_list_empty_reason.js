@@ -1,169 +1,194 @@
-/* The shared model list (dashboard/model-list.js) when a provider has NO list to show.
+/* The shared model list (dashboard/model-list.js) for a provider that has NO list to offer.
 
        node tests/js/test_model_list_empty_reason.js
 
-   13/11/2026: a user's picker said "Could not load the model list" under OpenAI Compatible and nothing else. The
-   server had the reason all along (`error` of /provider/models: wrong address, refused key, a seller that lists
-   nothing) and the picker threw it away. Worse, the empty answer was kept for five minutes and then handed out once
-   more, so the picker stayed empty long after the card was fixed on the Models page.
+   On 13/11/2026 a user's picker showed "Could not load the model list" under OpenAI Compatible and no
+   more. The server knew why all along (the `error` field of /provider/models: a wrong address, a rejected
+   key, a seller with an empty catalogue) but the picker dropped it. Worse, that empty answer was cached
+   for five minutes and served again, so the picker stayed empty well after the card was fixed on the
+   Models page.
 
-   Runs the real render with a fake fetch and a fake clock. */
+   This drives the real render with a fake fetch and a fake clock. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const repoRoot = path.join(__dirname, '..', '..');
+const readDashboard = (...parts) =>
+  fs.readFileSync(path.join(repoRoot, 'dashboard', ...parts), 'utf8');
+
+const failed = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
 }
 
-let clock = 1000000;
-const asked = [];
-const ANSWER = {}; // provider id -> what /provider/models answers now
-const sandbox = {
-  window: { t: (k) => 'T:' + k, ic: (n) => `<i data-ic="${n}"></i>` },
-  Date: { now: () => clock },
-  fetch: async (url) => {
-    const pid = decodeURIComponent((url.match(/provider=([^&]+)/) || [])[1] || '');
-    asked.push(pid);
-    const a = ANSWER[pid];
-    if (a === 'down') throw new Error('network down');
-    return { json: async () => a };
-  },
+// ---------- fake server and clock ----------
+let now = 1000000;
+const requestLog = [];
+const serverReply = {}; // provider id -> what /provider/models returns right now ('down' = network error)
+const sandbox = vm.createContext({
   console,
-};
+  Date: { now: () => now },
+  window: { t: (key) => 'T:' + key, ic: (name) => `<i data-ic="${name}"></i>` },
+  fetch: async (url) => {
+    const providerMatch = url.match(/provider=([^&]+)/);
+    const providerId = decodeURIComponent((providerMatch || [])[1] || '');
+    requestLog.push(providerId);
+    const reply = serverReply[providerId];
+    if (reply === 'down') throw new Error('network down');
+    return { json: async () => reply };
+  },
+});
 sandbox.globalThis = sandbox;
-vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(ROOT, 'dashboard', 'model-list.js'), 'utf8'), sandbox);
-const ML = sandbox.window.NaotaModelList;
-const PROVS = [
+vm.runInContext(readDashboard('model-list.js'), sandbox);
+const modelList = sandbox.window.NaotaModelList;
+
+const PROVIDERS = [
   { id: 'openai-compat', label: 'OPENAI COMPATIBLE', configured: true },
   { id: 'anthropic-compat', label: 'CLAUDE COMPATIBLE', configured: true },
 ];
-const count = (pid) => asked.filter((x) => x === pid).length;
+const requestsFor = (providerId) => requestLog.filter((id) => id === providerId).length;
+const renderOpen = (providerId, extra) =>
+  modelList.render({ providers: PROVIDERS, expanded: providerId, ...extra });
+const nextTick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+const REASON =
+  'api.example.com did not return a model list (HTTP 404). <b>Open</b> the Models page.';
+
+async function checkProvider(id) {
+  // 1. An empty list shows the server's reason and points to the Models page.
+  serverReply[id] = { models: [], live: false, error: REASON };
+  let html = await renderOpen(id);
+  check(id + ': the empty list still says there is no list', html.includes('T:mpick.no_list'));
+  check(
+    id + ": ...then the server's reason, escaped",
+    html.includes(
+      'api.example.com did not return a model list (HTTP 404). &lt;b&gt;Open&lt;/b&gt;',
+    ),
+    html,
+  );
+  check(
+    id + ': ...and a link to the Models page',
+    /class="mb-link" data-goto="models">T:mpick\.fix_on_models</.test(html),
+    html,
+  );
+  check(
+    id + ': why() hands the reason to a caller',
+    modelList.why(id) === REASON,
+    modelList.why(id),
+  );
+
+  // 2. Redrawing straight away does not ask again (one popup draws several times).
+  const requestsBefore = requestsFor(id);
+  await renderOpen(id);
+  check(
+    id + ': a redraw seconds later reuses the answer',
+    requestsFor(id) === requestsBefore,
+    requestsFor(id) - requestsBefore,
+  );
+
+  // 3. Opening it later asks AGAIN instead of replaying the stale empty list.
+  now += 10 * 1000;
+  serverReply[id] = { models: ['fixed-model'], live: true };
+  check(id + ': a stale empty answer counts as not loaded', modelList.peek(id) === null);
+  html = await renderOpen(id);
+  check(
+    id + ': opened again later, the picker shows the list as it is now',
+    html.includes('data-model="fixed-model"') && !html.includes('T:mpick.no_list'),
+    html,
+  );
+  check(id + ': ...and the reason is cleared', modelList.why(id) === '');
+
+  // noWait (the chat composer): a stale empty answer draws "loading" and waits, never the old empty line.
+  serverReply[id] = { models: [], live: false, error: REASON };
+  modelList.clearCache();
+  await modelList.models(id);
+  now += 10 * 1000;
+  serverReply[id] = { models: ['late-model'], live: true };
+  const composerOptions = { providers: PROVIDERS, expanded: id, noWait: true };
+  html = await modelList.render(composerOptions);
+  check(
+    id + ": noWait draws 'loading' for a stale empty answer",
+    html.includes('T:mpick.loading') && composerOptions.cho.length === 1,
+    html,
+  );
+  await Promise.all(composerOptions.cho);
+  html = await renderOpen(id, { noWait: true });
+  check(id + ': ...and then the list', html.includes('data-model="late-model"'), html);
+
+  // 4. A list already in hand survives a network failure.
+  now += 6 * 60 * 1000; // beyond the five-minute refresh
+  serverReply[id] = 'down';
+  await modelList.models(id); // hands back the old list and refreshes in the background
+  await nextTick();
+  await nextTick();
+  check(
+    id + ': a failed refresh keeps the list in hand',
+    JSON.stringify(await modelList.models(id)) === JSON.stringify(['late-model']),
+    JSON.stringify(modelList.peek(id)),
+  );
+
+  // 5. A first load that fails outright: empty, no invented reason, link still present.
+  modelList.clearCache();
+  html = await renderOpen(id);
+  check(
+    id + ': a failed first load shows the plain line and the link',
+    html.includes('T:mpick.no_list') &&
+      html.includes('data-goto="models"') &&
+      modelList.why(id) === '',
+    html,
+  );
+  modelList.clearCache();
+}
 
 (async () => {
-  for (const pid of ['openai-compat', 'anthropic-compat']) {
-    const WHY =
-      'api.example.com did not return a model list (HTTP 404). <b>Open</b> the Models page.';
-    // ---- 1. an empty list shows the server's reason and the way to the Models page ----
-    ANSWER[pid] = { models: [], live: false, error: WHY };
-    let h = await ML.render({ providers: PROVS, expanded: pid });
-    check(pid + ': the empty list still says there is no list', h.includes('T:mpick.no_list'));
-    check(
-      pid + ": ...followed by the server's reason, escaped",
-      h.includes('api.example.com did not return a model list (HTTP 404). &lt;b&gt;Open&lt;/b&gt;'),
-      h,
-    );
-    check(
-      pid + ': ...and a link to the Models page',
-      /class="mb-link" data-goto="models">T:mpick\.fix_on_models</.test(h),
-      h,
-    );
-    check(pid + ': why() gives the reason to a caller', ML.why(pid) === WHY, ML.why(pid));
+  for (const provider of PROVIDERS) await checkProvider(provider.id);
 
-    // ---- 2. a redraw right after does not ask again (one popup draws several times) ----
-    const n1 = count(pid);
-    await ML.render({ providers: PROVS, expanded: pid });
-    check(pid + ': a redraw within seconds reuses the answer', count(pid) === n1, count(pid) - n1);
-
-    // ---- 3. the next open asks AGAIN instead of repeating the old empty list ----
-    clock += 10 * 1000;
-    ANSWER[pid] = { models: ['fixed-model'], live: true };
-    check(pid + ': an old empty answer counts as not loaded', ML.peek(pid) === null);
-    h = await ML.render({ providers: PROVS, expanded: pid });
-    check(
-      pid + ': opened again later, the picker shows the list that is there now',
-      h.includes('data-model="fixed-model"') && !h.includes('T:mpick.no_list'),
-      h,
-    );
-    check(pid + ': ...and the reason is gone', ML.why(pid) === '');
-
-    // noWait (the chat composer): an old empty answer draws "loading" and waits, never the stale empty line
-    ANSWER[pid] = { models: [], live: false, error: WHY };
-    ML.clearCache();
-    await ML.models(pid);
-    clock += 10 * 1000;
-    ANSWER[pid] = { models: ['late-model'], live: true };
-    const o = { providers: PROVS, expanded: pid, noWait: true };
-    h = await ML.render(o);
-    check(
-      pid + ": noWait draws 'loading' for an old empty answer",
-      h.includes('T:mpick.loading') && o.cho.length === 1,
-      h,
-    );
-    await Promise.all(o.cho);
-    h = await ML.render({ providers: PROVS, expanded: pid, noWait: true });
-    check(pid + ': ...then the list', h.includes('data-model="late-model"'), h);
-
-    // ---- 4. a list in hand survives a network failure ----
-    clock += 6 * 60 * 1000; // past the five-minute refresh
-    ANSWER[pid] = 'down';
-    await ML.models(pid); // returns the old list, refreshes behind
-    await new Promise((r) => setTimeout(r, 0));
-    await new Promise((r) => setTimeout(r, 0));
-    check(
-      pid + ': a failed refresh keeps the list in hand',
-      JSON.stringify(await ML.models(pid)) === JSON.stringify(['late-model']),
-      JSON.stringify(ML.peek(pid)),
-    );
-
-    // ---- 5. a first load that fails outright: empty, no reason invented, link still there ----
-    ML.clearCache();
-    h = await ML.render({ providers: PROVS, expanded: pid });
-    check(
-      pid + ': a failed first load shows the plain line and the link',
-      h.includes('T:mpick.no_list') && h.includes('data-goto="models"') && ML.why(pid) === '',
-      h,
-    );
-    ML.clearCache();
-  }
-
-  // ---- 6. search reads what is in hand: a dead gateway is not asked again on every keystroke ----
-  ANSWER['openai-compat'] = { models: [], live: false, error: 'x' };
-  ANSWER['anthropic-compat'] = { models: ['claude-x'], live: true };
-  await ML.models('openai-compat');
-  await ML.models('anthropic-compat');
-  clock += 60 * 1000;
-  const before = count('openai-compat');
-  const o = { providers: PROVS, filter: 'claude' };
-  const h = await ML.render(o);
+  // 6. Search works on what is in hand, so a dead gateway is not asked on every keystroke.
+  serverReply['openai-compat'] = { models: [], live: false, error: 'x' };
+  serverReply['anthropic-compat'] = { models: ['claude-x'], live: true };
+  await modelList.models('openai-compat');
+  await modelList.models('anthropic-compat');
+  now += 60 * 1000;
+  const requestsBefore = requestsFor('openai-compat');
+  const searchOptions = { providers: PROVIDERS, filter: 'claude' };
+  const searchHtml = await modelList.render(searchOptions);
   check(
     'search does not ask the empty provider again',
-    count('openai-compat') === before && o.cho.length === 0,
-    o.cho.length,
+    requestsFor('openai-compat') === requestsBefore && searchOptions.cho.length === 0,
+    searchOptions.cho.length,
   );
-  check("search still finds the other provider's model", h.includes('data-model="claude-x"'), h);
+  check(
+    "search still finds the other provider's model",
+    searchHtml.includes('data-model="claude-x"'),
+    searchHtml,
+  );
 
-  // ---- 7. the Models page drops the kept lists after it changes a key or a gateway ----
-  const cs = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
+  // 7. The Models page drops the cached lists after a key or gateway changes.
+  const consoleJs = readDashboard('console.js');
   check(
     'console.js has forgetModelLists() calling clearCache',
-    /function forgetModelLists\(\)[\s\S]{0,160}NaotaModelList\.clearCache\(\)/.test(cs),
+    /function forgetModelLists\(\)[\s\S]{0,160}NaotaModelList\.clearCache\(\)/.test(consoleJs),
   );
   check(
     'saving the model section forgets the lists',
-    /if \(section === 'model'\) \{\s*forgetModelLists\(\);/.test(cs),
+    /if \(section === 'model'\) \{\s*forgetModelLists\(\);/.test(consoleJs),
   );
-  const connects = cs.split('forgetModelLists();').length - 1;
+  const forgetCalls = consoleJs.split('forgetModelLists();').length - 1;
   check(
-    'each gateway connect (old card forms and the key sheet) forgets them too',
-    connects >= 4,
-    connects,
+    'every gateway connect (old card forms and the key sheet) forgets them as well',
+    forgetCalls >= 4,
+    forgetCalls,
   );
   for (const lang of ['vi', 'en']) {
-    const d = JSON.parse(
-      fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', lang + '.json'), 'utf8'),
-    );
-    check(lang + '.json has mpick.fix_on_models', !!d['mpick.fix_on_models']);
+    const dictionary = JSON.parse(readDashboard('i18n', lang + '.json'));
+    check(lang + '.json has mpick.fix_on_models', !!dictionary['mpick.fix_on_models']);
   }
 
-  if (fails.length) {
-    console.log('\n' + fails.length + ' FAILED:\n  - ' + fails.join('\n  - '));
+  if (failed.length) {
+    console.log('\n' + failed.length + ' FAILED:\n  - ' + failed.join('\n  - '));
     process.exit(1);
   }
   console.log('\nAll green.');

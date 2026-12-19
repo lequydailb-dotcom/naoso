@@ -1,46 +1,49 @@
-/* A browser speech-recognition error does not end a recording the ear is still making.
+/* When the browser recognizer errors out, a recording that the upload ear is still making goes on.
 
        node tests/js/test_dictate_speech_error.js
 
-   A computer with an upload ear runs Web Speech (live text) and the recorder side by side. Chrome's recognizer can
-   fail on its own ("network"), then fires onend. Before the fix that error showed "failed" and onend called finish(),
-   which stopped and uploaded the recorder before the owner pressed stop. Pins:
-   - "network" then onend with a live recorder: no error, still listening, the recorder still running, nothing sent;
-   - stop then sends the recording once, goes transcribing, lands the ear's text and ends idle;
-   - that recording goes without the browser's draft: the draft stopped at the error, and the server rejected an ear
-     text that went on past it as "not matching the draft", keeping the cut sentence instead;
-   - a run with no error still sends its draft;
-   - with no recorder (Web Speech only) the same error still ends the run with "failed";
-   - "not-allowed" still ends the run with "denied", even with a recorder. */
+   On a computer with an upload ear, dictate.js runs Web Speech (for live text) next to a
+   MediaRecorder. Chrome's recognizer sometimes dies by itself with "network" and then fires
+   onend. The old code reported "failed" there and onend called finish(), so the recording was
+   stopped and uploaded before the owner pressed stop. This file pins:
+   - "network" followed by onend while recording: no error, still listening, recorder alive,
+     nothing uploaded yet;
+   - stop then uploads once, shows transcribing, lands the ear's text and returns to idle;
+   - that upload carries no browser draft: the draft froze at the error, and the server used to
+     reject a longer ear text as "not matching the draft" and keep the cut-off sentence;
+   - a run without an error still sends its draft;
+   - with Web Speech alone (no recorder) the same error still ends the run as "failed";
+   - "not-allowed" still ends the run as "denied", recorder or not. */
 const path = require('path');
-const ROOT = path.join(__dirname, '../..');
-const fails = [];
-function check(name, cond, got) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') +
-      name +
-      (cond || got === undefined ? '' : '  -> ' + JSON.stringify(got)),
-  );
-  if (!cond) fails.push(name);
+
+const dictatePath = path.join(path.join(__dirname, '../..'), 'dashboard/dictate.js');
+
+const failed = [];
+function check(label, passed, actual) {
+  const detail = passed || actual === undefined ? '' : '  -> ' + JSON.stringify(actual);
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + detail);
+  if (!passed) failed.push(label);
 }
-const tick = () => new Promise((r) => setTimeout(r, 0));
-const settle = async () => {
-  for (let i = 0; i < 12; i++) await tick();
+
+// Let a dozen macrotask turns pass so timers, promises and fake onend/onstop callbacks all run.
+async function flushQueue() {
+  for (let turn = 0; turn < 12; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+}
+const lastOf = (list) => list[list.length - 1];
+
+// What each scenario records; reset by startDictation().
+const seen = {
+  recognizers: [],
+  mediaRecorders: [],
+  earRequests: [],
+  uploadedDrafts: [],
+  earKind: 'upload',
 };
 
-const PC = {
-  userAgent:
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36',
-};
-
-let runs = [],
-  recorders = [],
-  calls = [],
-  drafts = [],
-  ear = 'upload';
-class FakeSR {
+// Stand-in for SpeechRecognition. say() pushes an interim result, fail() errors then ends.
+class StubRecognizer {
   constructor() {
-    runs.push(this);
+    seen.recognizers.push(this);
   }
   start() {}
   stop() {
@@ -48,21 +51,21 @@ class FakeSR {
   }
   abort() {}
   say(text) {
-    this.onresult({
-      resultIndex: 0,
-      results: [Object.assign([{ transcript: text }], { isFinal: false })],
-    });
+    const result = Object.assign([{ transcript: text }], { isFinal: false });
+    this.onresult({ resultIndex: 0, results: [result] });
   }
   fail(code) {
-    this.onerror && this.onerror({ error: code });
-    this.onend && this.onend();
+    if (this.onerror) this.onerror({ error: code });
+    if (this.onend) this.onend();
   }
 }
-class Rec {
+
+// Stand-in for MediaRecorder: hands out one chunk on start, fires onstop shortly after stop.
+class StubMediaRecorder {
   constructor() {
     this.state = 'inactive';
     this.mimeType = 'audio/webm';
-    recorders.push(this);
+    seen.mediaRecorders.push(this);
   }
   start() {
     this.state = 'recording';
@@ -73,122 +76,140 @@ class Rec {
     setTimeout(() => this.onstop && this.onstop(), 0);
   }
 }
+
+const desktopChrome =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';
 Object.defineProperty(globalThis, 'navigator', {
-  value: Object.assign({}, PC, {
+  value: {
+    userAgent: desktopChrome,
     mediaDevices: { getUserMedia: () => Promise.resolve({ getTracks: () => [{ stop() {} }] }) },
-  }),
+  },
   configurable: true,
   writable: true,
 });
-global.window = { SpeechRecognition: FakeSR };
-global.MediaRecorder = Rec;
-const json = (v) => Promise.resolve({ json: () => Promise.resolve(v) });
-global.fetch = (url, init) => {
-  url = String(url);
-  if (/\/stt$/.test(url)) drafts.push(init.body.get('draft'));
-  if (url.indexOf('/voice/ear') !== -1) return json({ kind: ear });
-  if (url.indexOf('/stt/fix') !== -1) {
-    calls.push('fix');
-    return json({ ok: true, text: 'Naota đã nghe hết rồi.' });
-  }
-  if (url.indexOf('/stt') !== -1) {
-    calls.push('stt');
-    return json({ ok: true, text: 'naota đã nghe hết rồi' });
-  }
-  return json({});
-};
-function fresh() {
-  delete require.cache[require.resolve(path.join(ROOT, 'dashboard/dictate.js'))];
-  return require(path.join(ROOT, 'dashboard/dictate.js'));
-}
-async function begin(kind) {
-  runs = [];
-  recorders = [];
-  calls = [];
-  drafts = [];
-  ear = kind;
-  const D = fresh(),
-    out = { states: [], texts: [], errors: [] };
-  await D.warm();
-  out.d = D.create({
-    onText: (t, f) => out.texts.push([t, !!f]),
-    onState: (s) => out.states.push(s),
-    onError: (c) => out.errors.push(c),
-  });
-  out.d.start();
-  await settle();
-  return out;
-}
-const last = (a) => a[a.length - 1];
+global.window = { SpeechRecognition: StubRecognizer };
+global.MediaRecorder = StubMediaRecorder;
 
-(async () => {
-  // 1. A computer with an ear: the recognizer fails on its own, the recording goes on.
-  let t = await begin('upload');
+const reply = (payload) => Promise.resolve({ json: () => Promise.resolve(payload) });
+global.fetch = (target, init) => {
+  const url = String(target);
+  if (/\/stt$/.test(url)) seen.uploadedDrafts.push(init.body.get('draft'));
+  if (url.includes('/voice/ear')) return reply({ kind: seen.earKind });
+  if (url.includes('/stt/fix')) {
+    seen.earRequests.push('fix');
+    return reply({ ok: true, text: 'Naota đã nghe hết rồi.' });
+  }
+  if (url.includes('/stt')) {
+    seen.earRequests.push('stt');
+    return reply({ ok: true, text: 'naota đã nghe hết rồi' });
+  }
+  return reply({});
+};
+
+// Load dictate.js fresh, set which ear the server reports, and start one dictation run.
+async function startDictation(earKind) {
+  seen.recognizers = [];
+  seen.mediaRecorders = [];
+  seen.earRequests = [];
+  seen.uploadedDrafts = [];
+  seen.earKind = earKind;
+  delete require.cache[require.resolve(dictatePath)];
+  const Dictate = require(dictatePath);
+  const run = { states: [], texts: [], errors: [] };
+  await Dictate.warm();
+  run.d = Dictate.create({
+    onText: (text, isFinal) => run.texts.push([text, !!isFinal]),
+    onState: (state) => run.states.push(state),
+    onError: (code) => run.errors.push(code),
+  });
+  run.d.start();
+  await flushQueue();
+  return run;
+}
+
+async function recognizerDiesWhileRecording() {
+  const run = await startDictation('upload');
   check(
     'Web Speech and the recorder both run',
-    runs.length === 1 && recorders.length === 1 && last(t.states) === 'listening',
+    seen.recognizers.length === 1 &&
+      seen.mediaRecorders.length === 1 &&
+      lastOf(run.states) === 'listening',
   );
-  runs[0].say('naota đã nghe');
-  runs[0].fail('network');
-  await settle();
-  check('a network error shows no failure while the recorder runs', t.errors.length === 0);
+  const [recognizer] = seen.recognizers;
+  recognizer.say('naota đã nghe');
+  recognizer.fail('network');
+  await flushQueue();
+  check('a network error shows no failure while the recorder runs', run.errors.length === 0);
   check(
     'still listening after the recognizer ended',
-    last(t.states) === 'listening' && t.d.active(),
+    lastOf(run.states) === 'listening' && run.d.active(),
   );
   check(
     'the recorder is still recording',
-    recorders.length === 1 && recorders[0].state === 'recording',
+    seen.mediaRecorders.length === 1 && seen.mediaRecorders[0].state === 'recording',
   );
-  check('nothing was sent to the ear yet', calls.length === 0);
-  check('the recognizer was not started again', runs.length === 1);
-  t.d.stop();
-  await settle();
-  check('stop sends the recording once', calls.filter((c) => c === 'stt').length === 1);
-  check(
-    'stop goes transcribing, then idle',
-    t.states.filter((s) => s === 'transcribing').length === 1 && last(t.states) === 'idle',
-  );
+  check('nothing was sent to the ear yet', seen.earRequests.length === 0);
+  check('the recognizer was not started again', seen.recognizers.length === 1);
+
+  run.d.stop();
+  await flushQueue();
+  const uploads = seen.earRequests.filter((request) => request === 'stt').length;
+  const transcribing = run.states.filter((state) => state === 'transcribing').length;
+  const finalText = lastOf(run.texts);
+  check('stop sends the recording once', uploads === 1);
+  check('stop goes transcribing, then idle', transcribing === 1 && lastOf(run.states) === 'idle');
   check(
     "the ear's text lands as the final text",
-    last(t.texts)[1] && last(t.texts)[0] === 'Naota đã nghe hết rồi.',
+    finalText[1] && finalText[0] === 'Naota đã nghe hết rồi.',
   );
-  check('still no error after stop', t.errors.length === 0);
+  check('still no error after stop', run.errors.length === 0);
   check(
     'the partial draft is not sent with the recording',
-    drafts.length === 1 && drafts[0] === '',
-    drafts,
+    seen.uploadedDrafts.length === 1 && seen.uploadedDrafts[0] === '',
+    seen.uploadedDrafts,
   );
+}
 
-  // 1b. No error: the draft goes with the recording, as before.
-  t = await begin('upload');
-  runs[0].say('naota đã nghe hết rồi');
-  t.d.stop();
-  await settle();
+async function cleanRunKeepsDraft() {
+  const run = await startDictation('upload');
+  seen.recognizers[0].say('naota đã nghe hết rồi');
+  run.d.stop();
+  await flushQueue();
   check(
     'no error: the draft is sent with the recording',
-    drafts.length === 1 && drafts[0] === 'naota đã nghe hết rồi',
-    drafts,
+    seen.uploadedDrafts.length === 1 && seen.uploadedDrafts[0] === 'naota đã nghe hết rồi',
+    seen.uploadedDrafts,
   );
+}
 
-  // 2. Web Speech only (no ear): the same error still ends the run with "failed".
-  t = await begin('');
-  check('no ear: no recorder', runs.length === 1 && recorders.length === 0);
-  runs[0].fail('network');
-  await settle();
-  check('no ear: the network error shows failed', t.errors.indexOf('failed') !== -1);
-  check('no ear: the run ends idle', last(t.states) === 'idle' && !t.d.active());
+async function webSpeechOnlyFails() {
+  const run = await startDictation('');
+  check('no ear: no recorder', seen.recognizers.length === 1 && seen.mediaRecorders.length === 0);
+  seen.recognizers[0].fail('network');
+  await flushQueue();
+  check('no ear: the network error shows failed', run.errors.includes('failed'));
+  check('no ear: the run ends idle', lastOf(run.states) === 'idle' && !run.d.active());
+}
 
-  // 3. The mic is refused: the run ends even with a recorder.
-  t = await begin('upload');
-  runs[0].fail('not-allowed');
-  await settle();
-  check('not-allowed still shows denied', t.errors.indexOf('denied') !== -1);
+async function micRefusedEndsRun() {
+  const run = await startDictation('upload');
+  seen.recognizers[0].fail('not-allowed');
+  await flushQueue();
+  check('not-allowed still shows denied', run.errors.includes('denied'));
   check(
     'not-allowed still ends the run',
-    !t.d.active() && recorders[0].state === 'inactive' && last(t.states) !== 'listening',
+    !run.d.active() &&
+      seen.mediaRecorders[0].state === 'inactive' &&
+      lastOf(run.states) !== 'listening',
   );
+}
 
-  console.log(fails.length ? '\nFAILED (' + fails.length + ')' : '\nALL PASS');
-  process.exit(fails.length ? 1 : 0);
+(async () => {
+  await recognizerDiesWhileRecording();
+  await cleanRunKeepsDraft();
+  await webSpeechOnlyFails();
+  await micRefusedEndsRun();
+
+  console.log(failed.length ? '\nFAILED (' + failed.length + ')' : '\nALL PASS');
+  process.exit(failed.length ? 1 : 0);
 })();

@@ -1,141 +1,176 @@
-/* Paths to Naota's own code are not shown as files in the Brain.
+/* Đường dẫn tới mã của chính app Naota không được vẽ thành link file trong Brain.
+   Run: node tests/js/test_link_app_code.js
 
-       node tests/js/test_link_app_code.js
+   Bối cảnh: bản Docker đặt Naota ở /app còn các bộ não ở /brains. Khi AI đọc mã nguồn app rồi trích
+   lại kiểu `/app/server/engine.py:3126`, khung chat từng biến nó thành link Brain
+   (data-vault-path="app/server/engine.py", chú thích "Open to edit"). Bấm vào thì Brain báo không
+   thấy file, còn link markdown tới /app/... mở tab mới ra trang 404.
 
-   After reading the app's source, the AI quotes paths such as `/app/server/engine.py:3126` (Docker installs Naota at
-   /app, the brains live at /brains). The chat drew some of these as Brain file links: inline `/app/server/engine.py`
-   and any file:///app/... link became data-vault-path="app/server/engine.py" with the tooltip "Open to edit", and a
-   click opened a "file not found" box in the Brain. A markdown link to /app/... opened a new tab with a 404.
-   Now such a path is code with a note that it is Naota app code outside the Brain, and no click leads anywhere.
-
-   A full path outside the brain that cannot be opened from this page (a VPS, a domain, Docker) also stays plain
-   code instead of falling through to a Brain link. Links into the brain keep working, and the note editor keeps a
-   markdown link as written so saving the note does not rewrite it. */
+   Bây giờ: những đường dẫn đó hiện thành code kèm ghi chú "mã app Naota, nằm ngoài Brain", bấm không
+   đi đâu cả. Đường dẫn đầy đủ nằm ngoài bộ não mà trang này không mở được (VPS, tên miền, Docker)
+   cũng chỉ là code thường. Link trỏ vào bộ não vẫn chạy như cũ, và trình sửa ghi chú giữ nguyên link
+   markdown để lưu ghi chú không làm đổi chữ. */
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-global.currentBrainPath = () => 'brain'; // default brain -> folder "Brain Default"
-const { mdToHtml } = require(path.join(ROOT, 'dashboard', 'chat-render.js'));
-const VI = require(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'));
-const EN = require(path.join(ROOT, 'dashboard', 'i18n', 'en.json'));
+const repoRoot = path.join(__dirname, '..', '..');
+const dashboardFile = (...parts) => path.join(repoRoot, 'dashboard', ...parts);
 
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') +
-      name +
-      (cond || extra == null ? '' : '  [' + String(extra).slice(0, 300) + ']'),
-  );
-  if (!cond) fails.push(name);
-}
-const vaultPath = (html) => {
-  const m = /data-vault-path="([^"]*)"/.exec(html);
-  return m ? m[1] : null;
-};
-let h;
-const NOTE = VI['crender.app_code'];
-// App code: no Brain link, no new tab, the path visible, the note in the tooltip.
-function isAppCode(md, shown) {
-  const h = mdToHtml(md);
-  const ok =
-    vaultPath(h) === null &&
-    !/<a\b/.test(h) &&
-    /class="nt-appcode"/.test(h) &&
-    h.includes('>' + shown + '</code>') &&
-    !!NOTE &&
-    h.includes('title="' + NOTE);
-  return [ok, h];
+// Bộ não mặc định "brain" ứng với thư mục "Brain Default" trên đĩa.
+global.currentBrainPath = () => 'brain';
+const { mdToHtml } = require(dashboardFile('chat-render.js'));
+const viStrings = require(dashboardFile('i18n', 'vi.json'));
+const enStrings = require(dashboardFile('i18n', 'en.json'));
+
+const failedLabels = [];
+function check(label, passed, detail) {
+  const suffix = passed || detail == null ? '' : '  [' + String(detail).slice(0, 300) + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failedLabels.push(label);
 }
 
+function linkedVaultPath(html) {
+  const found = /data-vault-path="([^"]*)"/.exec(html);
+  return found ? found[1] : null;
+}
+
+const appCodeNote = viStrings['crender.app_code'];
+
+// Một đoạn được coi là mã app khi: không có link Brain, không có thẻ <a>, mang lớp nt-appcode,
+// hiện đúng đường dẫn và ghi chú nằm trong title.
+function renderAsAppCode(markdown, visibleText) {
+  const html = mdToHtml(markdown);
+  const looksRight =
+    linkedVaultPath(html) === null &&
+    !/<a\b/.test(html) &&
+    /class="nt-appcode"/.test(html) &&
+    html.includes('>' + visibleText + '</code>') &&
+    !!appCodeNote &&
+    html.includes('title="' + appCodeNote);
+  return { looksRight, html };
+}
+
 check(
-  'i18n key crender.app_code in vi and en',
-  !!VI['crender.app_code'] && !!EN['crender.app_code'],
+  'both vi and en carry the crender.app_code string',
+  !!viStrings['crender.app_code'] && !!enStrings['crender.app_code'],
 );
 
-// 1. The paths from the report, in every form the AI writes them.
-let r = isAppCode('`/app/server/engine.py:3126`', '/app/server/engine.py:3126');
-check('inline code with a line number is marked as app code', r[0], r[1]);
-r = isAppCode('`/app/server/engine.py`', '/app/server/engine.py');
-check('CANARY: inline /app/server/engine.py is not a Brain link', r[0], r[1]);
-r = isAppCode('`file:///app/server/engine.py`', 'file:///app/server/engine.py');
-check('inline file:///app/... is not a Brain link', r[0], r[1]);
-r = isAppCode('[engine.py:3126](/app/server/engine.py:3126)', '/app/server/engine.py:3126');
+// Phần 1: các dạng AI hay viết khi trích mã app. extra (nếu có) là điều kiện thêm trên html.
+const appCodeCases = [
+  {
+    label: 'inline path with a line number renders as app code',
+    markdown: '`/app/server/engine.py:3126`',
+    visible: '/app/server/engine.py:3126',
+  },
+  {
+    label: 'CANARY: plain inline /app/server/engine.py gets no Brain link',
+    markdown: '`/app/server/engine.py`',
+    visible: '/app/server/engine.py',
+  },
+  {
+    label: 'inline file:///app/... gets no Brain link',
+    markdown: '`file:///app/server/engine.py`',
+    visible: 'file:///app/server/engine.py',
+  },
+  {
+    label: 'markdown link into /app/... shows the path, no tab to a 404',
+    markdown: '[engine.py:3126](/app/server/engine.py:3126)',
+    visible: '/app/server/engine.py:3126',
+    extra: (html) => html.includes('engine.py:3126 <code'),
+  },
+  {
+    label: 'file:///app/... link ending in #L keeps the line and is no Brain link',
+    markdown: '[engine.py](file:///app/server/engine.py#L3126)',
+    visible: '/app/server/engine.py#L3126',
+  },
+  {
+    label: 'link text equal to the path is printed only once',
+    markdown: '[/app/server/engine.py](/app/server/engine.py)',
+    visible: '/app/server/engine.py',
+    extra: (html) => html.split('/app/server/engine.py').length === 3,
+  },
+];
+for (const { label, markdown, visible, extra } of appCodeCases) {
+  const { looksRight, html } = renderAsAppCode(markdown, visible);
+  check(label, extra ? looksRight && extra(html) : looksRight, html);
+}
+
+const escapedHtml = mdToHtml('[x](file:///app/a%26b%22.py)');
 check(
-  'markdown link to /app/... opens no 404 tab and shows the path',
-  r[0] && r[1].includes('engine.py:3126 <code'),
-  r[1],
-);
-r = isAppCode('[engine.py](file:///app/server/engine.py#L3126)', '/app/server/engine.py#L3126');
-check('file:///app/... link with #L line is not a Brain link and keeps the line', r[0], r[1]);
-r = isAppCode('[/app/server/engine.py](/app/server/engine.py)', '/app/server/engine.py');
-check(
-  'a link whose text is the path shows it once',
-  r[0] && r[1].split('/app/server/engine.py').length === 3,
-  r[1],
-);
-h = mdToHtml('[x](file:///app/a%26b%22.py)');
-check(
-  'a decoded path is escaped in the tooltip and the text',
-  /nt-appcode/.test(h) && h.includes('/app/a&amp;b&quot;.py') && !h.includes('a&b"'),
-  h,
+  'decoded path is HTML-escaped in both tooltip and text',
+  /nt-appcode/.test(escapedHtml) &&
+    escapedHtml.includes('/app/a&amp;b&quot;.py') &&
+    !escapedHtml.includes('a&b"'),
+  escapedHtml,
 );
 
-// 2. Full paths outside the brain where they cannot open (Node has no `location`: not on the owner's machine).
-h = mdToHtml('`/home/u/shop-app/server/engine.py`');
+// Phần 2: chạy trong Node nên không có `location`, tức là không phải máy của chủ. Đường dẫn đầy
+// đủ ngoài bộ não khi đó không mở được, phải ở dạng code thường.
+const outsideInline = mdToHtml('`/home/u/shop-app/server/engine.py`');
 check(
-  'off the machine: inline full path outside the brain stays plain code',
-  h.includes('<code>/home/u/shop-app/server/engine.py</code>') &&
-    vaultPath(h) === null &&
-    !/<a\b/.test(h),
-  h,
+  'not on the owner machine: inline full path outside the brain is plain code',
+  outsideInline.includes('<code>/home/u/shop-app/server/engine.py</code>') &&
+    linkedVaultPath(outsideInline) === null &&
+    !/<a\b/.test(outsideInline),
+  outsideInline,
 );
-h = mdToHtml('[engine.py](file:///home/u/shop-app/server/engine.py)');
+const outsideFileLink = mdToHtml('[engine.py](file:///home/u/shop-app/server/engine.py)');
 check(
-  'off the machine: file:// link outside the brain is not a Brain link',
-  vaultPath(h) === null &&
-    !/<a\b/.test(h) &&
-    h.includes('<code>/home/u/shop-app/server/engine.py</code>'),
-  h,
-);
-
-// 3. Brain links unchanged.
-check(
-  'relative app/... is still a Brain path (a brain may have such a folder)',
-  vaultPath(mdToHtml('[x](app/server/engine.py)')) === 'app/server/engine.py',
-);
-check(
-  '/brains/<brain>/... still opens the Brain file',
-  vaultPath(mdToHtml('[x](/brains/Brain%20Default/wiki/a.md)')) === 'wiki/a.md',
-);
-check(
-  'file:///brains/<brain>/... still opens the Brain file',
-  vaultPath(mdToHtml('[x](file:///brains/Brain%20Default/wiki/a.md)')) === 'wiki/a.md',
-);
-check(
-  'full path into the brain still opens the Brain file',
-  vaultPath(mdToHtml('`/home/u/brains/Brain Default/wiki/a.md`')) === 'wiki/a.md',
-);
-check(
-  'inline vault path still a link',
-  vaultPath(mdToHtml('`Naota/loops/x.md`')) === 'Naota/loops/x.md',
+  'not on the owner machine: file:// link outside the brain is no Brain link',
+  linkedVaultPath(outsideFileLink) === null &&
+    !/<a\b/.test(outsideFileLink) &&
+    outsideFileLink.includes('<code>/home/u/shop-app/server/engine.py</code>'),
+  outsideFileLink,
 );
 
-// 4. The note editor keeps markdown links as links, so turndown saves them back unchanged.
-h = mdToHtml('[engine.py](/app/server/engine.py)', null, { trinhSua: true });
-check(
-  'note editor: a link to /app/... stays a link',
-  /<a href="\/app\/server\/engine\.py"/.test(h),
-  h,
-);
-h = mdToHtml('[x](/Users/a/Documents/x.html)', null, { trinhSua: true });
-check(
-  'note editor: a link to a full path stays a link',
-  /<a href="\/Users\/a\/Documents\/x\.html"/.test(h),
-  h,
-);
+// Phần 3: link vào bộ não phải giữ nguyên hành vi cũ.
+const brainLinkCases = [
+  [
+    'relative app/... still counts as a Brain path (a brain may own such a folder)',
+    '[x](app/server/engine.py)',
+    'app/server/engine.py',
+  ],
+  [
+    '/brains/<brain>/... still opens the file in the Brain',
+    '[x](/brains/Brain%20Default/wiki/a.md)',
+    'wiki/a.md',
+  ],
+  [
+    'file:///brains/<brain>/... still opens the file in the Brain',
+    '[x](file:///brains/Brain%20Default/wiki/a.md)',
+    'wiki/a.md',
+  ],
+  [
+    'full path that lands inside the brain still opens the Brain file',
+    '`/home/u/brains/Brain Default/wiki/a.md`',
+    'wiki/a.md',
+  ],
+  ['inline vault path is still linked', '`Naota/loops/x.md`', 'Naota/loops/x.md'],
+];
+for (const [label, markdown, expectedPath] of brainLinkCases) {
+  check(label, linkedVaultPath(mdToHtml(markdown)) === expectedPath);
+}
 
-if (fails.length) {
-  console.log('\nFAIL - ' + fails.length + ' check(s)');
+// Phần 4: trong trình sửa ghi chú link phải còn là link, để turndown ghi ngược ra y như cũ.
+const editorOptions = { trinhSua: true };
+const editorCases = [
+  [
+    'note editor keeps a /app/... link as a link',
+    '[engine.py](/app/server/engine.py)',
+    /<a href="\/app\/server\/engine\.py"/,
+  ],
+  [
+    'note editor keeps a full-path link as a link',
+    '[x](/Users/a/Documents/x.html)',
+    /<a href="\/Users\/a\/Documents\/x\.html"/,
+  ],
+];
+for (const [label, markdown, anchorPattern] of editorCases) {
+  const html = mdToHtml(markdown, null, editorOptions);
+  check(label, anchorPattern.test(html), html);
+}
+
+if (failedLabels.length) {
+  console.log('\nFAIL - ' + failedLabels.length + ' check(s)');
   process.exit(1);
 }
 console.log('\nOK - test_link_app_code: all pass');

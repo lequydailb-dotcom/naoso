@@ -1,88 +1,104 @@
-/* Ba loi UX + loi Groq 429.
-       node tests/js/test_ui_fixes_0_12_1.js
-
-   1. Zoom chat khong tu thu khi chuyen tab -> overlay de len trang moi.
-   2. Dien thoai: cham vao note mo trinh sua, ma thanh nut tran khoi man hep nen khong thoat duoc.
-   3. Doi model o trang Models thi thanh model trong chat khong doi theo.
-
-   Kiem tren SOURCE that, khong doc thuoc long. */
+/*
+ * Three UX bugs fixed together (shipped alongside a Groq 429 fix).
+ *
+ *   node tests/js/test_ui_fixes_0_12_1.js
+ *
+ * 1. A zoomed chat did not close on a tab switch, so its overlay covered the new page.
+ * 2. On a phone, tapping a note opened the editor, whose button bar overflowed the narrow screen
+ *    and left no way out.
+ * 3. Changing the model on the Models page did not update the model bar in the chat.
+ *
+ * Every check reads the real source rather than a copy of the expected text.
+ */
 const fs = require('fs');
 const path = require('path');
 
-const D = (f) => fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', f), 'utf8');
-const CONSOLE = D('console.js');
-const APP = D('app.js');
-const FE = D('file-editor.js');
+const dashboardFile = (name) =>
+  fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', name), 'utf8');
+const consoleSource = dashboardFile('console.js');
+const editorSource = dashboardFile('file-editor.js');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failures = [];
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failures.push(label);
 }
 
-// ---- 1. Chuyen tab khong duoc de overlay chat treo lai ----
-// Loi goc cu: overlay zoom MUON node cua cockpit (#chatArea, #modelBar...), roi trang ma
-// khong thu thi overlay de len trang moi VA cac node do van nam trong overlay.
-// sua tan goc: bo han overlay - phong to gio la CHUYEN sang trang Tro chuyen. Khong con
-// lop noi thi khong con gi de treo. Chi tiet duong di moi o test_chat_zoom_sang_trang.js;
-// o day chi khoa cai INVARIANT: khong duoc de mot lop noi muon node cua HUD quay lai.
-const navStart = CONSOLE.indexOf('function navigateTo(id)');
-const navEnd = CONSOLE.indexOf('\n\tfunction ', navStart + 10);
-check('tim thay navigateTo', navStart !== -1 && navEnd > navStart);
-const NAV = CONSOLE.slice(navStart, navEnd);
-// _pageLeave tra node ve HUD truoc khi cviewBody bi ghi de - day moi la duong tra node that.
+// The text of console.js from `startMarker` up to `endMarker` (searched after the start). The end
+// marker may be a string or a RegExp.
+function sliceBetween(startMarker, endMarker, searchOffset = 0) {
+  const start = consoleSource.indexOf(startMarker);
+  let end;
+  if (endMarker instanceof RegExp) {
+    const found = start < 0 ? -1 : consoleSource.slice(start + searchOffset).search(endMarker);
+    end = found < 0 ? -1 : start + searchOffset + found;
+  } else {
+    end = consoleSource.indexOf(endMarker, start + searchOffset);
+  }
+  return { start, end, text: consoleSource.slice(start, end) };
+}
+
+// Bug 1. The old zoom overlay BORROWED cockpit nodes (#chatArea, #modelBar...) and, when the page
+// changed without closing it, stayed on top while still holding them. The root fix removed the
+// overlay: zooming now navigates to the Chat page. test_chat_zoom_sang_trang.js covers that path;
+// this file only pins the invariant that no floating layer borrows HUD nodes again.
+const navigate = sliceBetween('function navigateTo(id)', '\n\tfunction ', 10);
+check('navigateTo was found', navigate.start !== -1 && navigate.end > navigate.start);
+// _pageLeave hands the nodes back to the HUD before cviewBody is overwritten.
 check(
-  'roi trang thi tra node chat ve HUD truoc',
-  NAV.indexOf('_pageLeave') !== -1 && NAV.indexOf('leave()') < NAV.indexOf('store.active = id'),
+  'leaving a page returns the chat nodes to the HUD first',
+  navigate.text.indexOf('_pageLeave') !== -1 &&
+    navigate.text.indexOf('leave()') < navigate.text.indexOf('store.active = id'),
 );
 check(
-  'CANARY: khong con lop noi muon node cua HUD',
-  fs
-    .readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'chat-zoom.js'), 'utf8')
-    .indexOf('appendChild') === -1,
+  'CANARY: no floating layer borrows HUD nodes any more',
+  dashboardFile('chat-zoom.js').indexOf('appendChild') === -1,
 );
 
-// ---- 2. Dien thoai: khong mo trinh sua note ----
-const onStart = CONSOLE.indexOf('window.NaotaOpenNote = function');
-const onEnd = onStart < 0 ? -1 : onStart + CONSOLE.slice(onStart).search(/\n\s*\};/);
-check('tim thay NaotaOpenNote', onStart !== -1 && onEnd > onStart);
-const ON = CONSOLE.slice(onStart, onEnd);
-check('dien thoai thi KHONG mo trinh sua note', ON.indexOf('isNarrow()') !== -1);
-// Im lang khong lam gi la dung loi UX vua sua o cho khac - phai noi ly do.
+// Bug 2. Phones do not open the note editor.
+const openNote = sliceBetween('window.NaotaOpenNote = function', /\n\s*\};/);
+check('NaotaOpenNote was found', openNote.start !== -1 && openNote.end > openNote.start);
+check('on a phone the note editor is NOT opened', openNote.text.indexOf('isNarrow()') !== -1);
+// Doing nothing silently would repeat a UX mistake fixed elsewhere, so the reason is shown. It
+// uses the console.js toast: window.NaotaToast never existed, so the older call said nothing.
 check(
-  'khong im lang: co bao ly do cho nguoi dung',
-  // The reason is said with the toast of console.js (window.NaotaToast was never set, so the old call was silent).
-  /toast\(window\.t\(['"]cs\.note_mobile_off['"]\)\)/.test(ON),
+  'the user is told why instead of nothing happening',
+  /toast\(window\.t\(['"]cs\.note_mobile_off['"]\)\)/.test(openNote.text),
 );
-check('chan TRUOC khi goi openNote', ON.indexOf('isNarrow()') < ON.indexOf('openNote('));
-
-// Trinh sua van phai thoat duoc neu toi day bang duong khac (trang Tep tin).
-check('trinh sua co CSS cho man hep', FE.indexOf('@media(max-width:700px)') !== -1);
-check('thanh nut xuong dong duoc thay vi tran ra ngoai', FE.indexOf('flex-wrap:wrap') !== -1);
-
-// ---- 3. Doi model phai dong bo moi cho hien thi ----
-check('co ham lam moi dung chung', CONSOLE.indexOf('function refreshModelUi()') !== -1);
-check('lam moi thanh chon model', CONSOLE.indexOf('window.initModelBar') !== -1);
-// Phep thu "lam moi badge engine" DA BO cung luc bo badge engine+model o dau khung
-// hoi thoai. Doi model van phai dong bo hai cho con lai (thanh chon model + trang Models); mot
-// canary tro vao ham da xoa thi khong canh gi ca, chi do cho vui.
-
-const saveStart = CONSOLE.search(/async function saveSetting\(\w+, dataObj\)/);
-const saveEnd = CONSOLE.indexOf('\n\t}', saveStart);
-// the name of saveSetting's first parameter (the settings section)
-const secVar = (CONSOLE.slice(saveStart).match(/^async function saveSetting\((\w+),/) || [])[1];
-const SAVE = CONSOLE.slice(saveStart, saveEnd > saveStart ? saveEnd : saveStart + 900);
-check('luu cai dat model thi lam moi ngay', SAVE.indexOf('refreshModelUi()') !== -1);
 check(
-  'chi lam moi khi doi model, khong lam moi bua',
-  new RegExp('\\b' + secVar + ' === [\'"]model[\'"]').test(SAVE) &&
-    new RegExp('append\\([\'"]section[\'"], ' + secVar + '\\)').test(SAVE),
+  'the phone guard comes BEFORE openNote is called',
+  openNote.text.indexOf('isNarrow()') < openNote.text.indexOf('openNote('),
 );
-check('ve trang chat/home cung lam moi', NAV.indexOf('refreshModelUi()') !== -1);
+// Reached some other way (the Files page), the editor must still be escapable.
+check('the editor has narrow-screen CSS', editorSource.indexOf('@media(max-width:700px)') !== -1);
+check('its button bar wraps instead of overflowing', editorSource.indexOf('flex-wrap:wrap') !== -1);
+
+// Bug 3. A model change refreshes every place that shows it. The old check on the engine badge
+// went away with that badge at the top of the chat; a canary pointing at deleted code guards
+// nothing. The model bar and the Models page remain.
+check(
+  'a shared refresh function exists',
+  consoleSource.indexOf('function refreshModelUi()') !== -1,
+);
+check('the model bar is refreshed', consoleSource.indexOf('window.initModelBar') !== -1);
+
+const saveStart = consoleSource.search(/async function saveSetting\(\w+, dataObj\)/);
+const saveEnd = consoleSource.indexOf('\n\t}', saveStart);
+const saveSetting = consoleSource.slice(saveStart, saveEnd > saveStart ? saveEnd : saveStart + 900);
+// The name saveSetting gives its first parameter (the settings section).
+const sectionParam = (consoleSource.slice(saveStart).match(/^async function saveSetting\((\w+),/) ||
+  [])[1];
+check('saving the model setting refreshes at once', saveSetting.indexOf('refreshModelUi()') !== -1);
+check(
+  'the refresh is limited to model changes',
+  new RegExp('\\b' + sectionParam + ' === [\'"]model[\'"]').test(saveSetting) &&
+    new RegExp('append\\([\'"]section[\'"], ' + sectionParam + '\\)').test(saveSetting),
+);
+check('returning to chat/home also refreshes', navigate.text.indexOf('refreshModelUi()') !== -1);
 
 console.log();
-if (fails.length) {
-  console.log('THAT BAI ' + fails.length + ': ' + fails.join(', '));
+if (failures.length) {
+  console.log(`THAT BAI ${failures.length}: ${failures.join(', ')}`);
   process.exit(1);
 }
 console.log('OK - test_ui_fixes_0_12_1: tat ca pass');

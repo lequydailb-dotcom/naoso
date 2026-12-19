@@ -1,24 +1,46 @@
-// The Team chat's file picker is put IN the page before it opens and stays there until the pick is done. Owner,
-// 2026-11-15, on an iPhone: several photos picked in a team chat attached nothing. The input was clicked without
-// joining the page, so iOS Safari could drop it while it prepared the photos and its change event never fired.
+// Ô chọn file của chat Team phải được gắn VÀO trang trước khi mở, và ở yên đó tới khi chọn xong.
+// Lỗi chủ gặp trên iPhone ngày 15/11/2026: chọn mấy tấm ảnh trong chat Team mà không đính kèm được
+// tấm nào. Thẻ input được bấm khi chưa nằm trong trang, nên Safari iOS có thể vứt nó đi trong lúc
+// chuẩn bị ảnh, và sự kiện change không bao giờ tới.
 //
-//     node tests/js/test_team_file_picker.js
+// Run: node tests/js/test_team_file_picker.js
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const D = path.join(__dirname, '..', '..', 'dashboard');
-const src = fs.readFileSync(path.join(D, 'teams.js'), 'utf8');
-let fails = 0;
-function check(name, cond, extra) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (cond || !extra ? '' : '  ' + extra));
-  if (!cond) fails++;
+
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const teamsSource = fs.readFileSync(path.join(dashboardDir, 'teams.js'), 'utf8');
+
+let failCount = 0;
+function check(label, passed, detail) {
+  const suffix = passed || !detail ? '' : '  ' + detail;
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failCount++;
 }
 
-// A tiny DOM: enough for one <input type="file"> and document.body.
-const log = [];
-function fakeInput() {
-  const on = {};
-  const el = {
+// DOM tí hon: chỉ đủ cho một <input type="file"> và document.body. Mọi thao tác được ghi vào
+// domEvents theo dạng [tên, phần tử, ...] để kiểm thứ tự gắn rồi mới bấm.
+const domEvents = [];
+
+const fakeBody = {
+  kids: [],
+  appendChild(node) {
+    node.parentNode = fakeBody;
+    this.kids.push(node);
+    domEvents.push(['append', node]);
+    return node;
+  },
+  removeChild(node) {
+    this.kids = this.kids.filter((kid) => kid !== node);
+    node.parentNode = null;
+    domEvents.push(['remove', node]);
+    return node;
+  },
+};
+
+function makeFileInput() {
+  const listeners = {};
+  const input = {
     tagName: 'INPUT',
     type: '',
     accept: '',
@@ -27,109 +49,115 @@ function fakeInput() {
     style: {},
     files: [],
     parentNode: null,
-    addEventListener: (ev, fn) => {
-      (on[ev] = on[ev] || []).push(fn);
+    addEventListener(eventName, handler) {
+      if (!listeners[eventName]) listeners[eventName] = [];
+      listeners[eventName].push(handler);
     },
-    fire: (ev) => (on[ev] || []).forEach((fn) => fn({ target: el })),
-    click: () => log.push(['click', el, el.parentNode === body]),
+    fire(eventName) {
+      for (const handler of listeners[eventName] || []) handler({ target: input });
+    },
+    click() {
+      domEvents.push(['click', input, input.parentNode === fakeBody]);
+    },
   };
-  return el;
+  return input;
 }
-const body = {
-  kids: [],
-  appendChild(el) {
-    el.parentNode = body;
-    this.kids.push(el);
-    log.push(['append', el]);
-    return el;
-  },
-  removeChild(el) {
-    this.kids = this.kids.filter((k) => k !== el);
-    el.parentNode = null;
-    log.push(['remove', el]);
-    return el;
-  },
+
+global.document = {
+  body: fakeBody,
+  createElement: (tag) => (tag === 'input' ? makeFileInput() : {}),
 };
-global.document = { body, createElement: (tag) => (tag === 'input' ? fakeInput() : {}) };
 
-const T = require(path.join(D, 'teams.js'));
-check('pickFiles is exported for tests', typeof T.pickFiles === 'function');
+const Teams = require(path.join(dashboardDir, 'teams.js'));
+check('pickFiles is exported so tests can reach it', typeof Teams.pickFiles === 'function');
 
-// 1. Several photos: the input is in the page when it opens, takes many files, and hands every one over.
-let got = null;
-const a = T.pickFiles((files) => {
-  got = files;
+// Ca 1: chọn nhiều ảnh. Ô chọn đã nằm trong trang lúc mở, nhận nhiều file và trao hết đi.
+let received = null;
+const firstPicker = Teams.pickFiles((files) => {
+  received = files;
 });
-const clicked = log.filter((x) => x[0] === 'click')[0];
+const firstClick = domEvents.find((event) => event[0] === 'click');
 check(
-  'the picker joins the page BEFORE it opens',
-  clicked && clicked[1] === a && clicked[2] === true,
-  JSON.stringify(log.map((x) => x[0])),
-);
-check('the picker takes several files', a.type === 'file' && a.multiple === true && !a.accept);
-check('the picker is hidden', a.style.display === 'none');
-a.files = [{ name: 'IMG_1.jpeg' }, { name: 'IMG_2.jpeg' }, { name: 'IMG_3.jpeg' }];
-a.fire('change');
-check(
-  'every picked photo reaches the composer',
-  got && got.length === 3 && got[2].name === 'IMG_3.jpeg',
-  JSON.stringify(got),
+  'the picker is in the page BEFORE it is opened',
+  firstClick && firstClick[1] === firstPicker && firstClick[2] === true,
+  JSON.stringify(domEvents.map((event) => event[0])),
 );
 check(
-  'the picker stays in the page after the pick (its files may still be uploading)',
-  a.parentNode === body,
+  'the picker accepts several files',
+  firstPicker.type === 'file' && firstPicker.multiple === true && !firstPicker.accept,
+);
+check('the picker is invisible', firstPicker.style.display === 'none');
+
+firstPicker.files = ['IMG_1.jpeg', 'IMG_2.jpeg', 'IMG_3.jpeg'].map((name) => ({ name }));
+firstPicker.fire('change');
+check(
+  'every chosen photo arrives at the composer',
+  received && received.length === 3 && received[2].name === 'IMG_3.jpeg',
+  JSON.stringify(received),
+);
+check(
+  'the picker remains in the page after picking (files may still be uploading)',
+  firstPicker.parentNode === fakeBody,
 );
 
-// 2. An empty change (some browsers fire one) adds nothing.
-got = null;
-a.files = [];
-a.fire('change');
-check('an empty pick calls nothing', got === null);
+// Ca 2: vài trình duyệt bắn change rỗng; khi đó không được gọi gì.
+received = null;
+firstPicker.files = [];
+firstPicker.fire('change');
+check('an empty change calls nothing', received === null);
 
-// 3. The next pick replaces the previous picker: one hidden input at a time.
-const b = T.pickFiles(() => {});
+// Ca 3: lần chọn sau thay ô cũ, lúc nào cũng chỉ một input ẩn.
+const secondPicker = Teams.pickFiles(() => {});
 check(
-  'the next pick removes the previous picker',
-  a.parentNode === null && b.parentNode === body && body.kids.length === 1,
+  'a new pick takes the old picker out of the page',
+  firstPicker.parentNode === null &&
+    secondPicker.parentNode === fakeBody &&
+    fakeBody.kids.length === 1,
 );
 
-// 4. Closing the picker without a pick removes it.
-b.fire('cancel');
-check('cancel removes the picker', b.parentNode === null && body.kids.length === 0);
+// Ca 4: đóng hộp chọn mà không chọn gì thì ô chọn bị gỡ.
+secondPicker.fire('cancel');
+check(
+  'cancelling removes the picker',
+  secondPicker.parentNode === null && fakeBody.kids.length === 0,
+);
 
-// 5. A picker for one kind of file (importing a team .zip) takes one file.
-const c = T.pickFiles(() => {}, '.zip,application/zip');
+// Ca 5: ô chọn cho một loại file (nhập Team từ .zip) chỉ nhận một file.
+const zipPicker = Teams.pickFiles(() => {}, '.zip,application/zip');
 check(
-  'a typed picker takes one file of that kind',
-  c.accept === '.zip,application/zip' && c.multiple === false,
+  'a typed picker accepts a single file of that type',
+  zipPicker.accept === '.zip,application/zip' && zipPicker.multiple === false,
 );
-c.fire('cancel');
+zipPicker.fire('cancel');
 
-// 6. No detached picker comes back: pickFiles is the only place teams.js makes an input, and every picker goes through it.
+// Ca 6: không để ô chọn tách rời quay lại. teams.js chỉ tạo input ở pickFiles, và mọi chỗ cần
+// chọn file đều gọi qua nó.
 check(
-  'teams.js makes an <input> in one place only',
-  (src.match(/createElement\('input'\)/g) || []).length === 1,
+  'teams.js creates an <input> in exactly one place',
+  (teamsSource.match(/createElement\('input'\)/g) || []).length === 1,
 );
-check(
-  'attaching in chat uses pickFiles',
-  /data\.plusAttach\) \{\s*setPlusMenu\(false\);\s*return pickFiles\(addAttachments\);\s*\}/.test(src),
-);
-check(
-  'adding team documents uses pickFiles',
-  /data\.infoAddFile\) return pickFiles\(uploadTeamDocs\)/.test(src),
-);
-check(
-  'documents in the create box use pickFiles',
-  /tmp-doc-upload'\)\) return pickFiles\(pickerUploadDocs\)/.test(src),
-);
-check(
-  'importing a team uses pickFiles',
-  /pickFiles\(function \(fileList\) \{\s*var fileObj = fileList\[0\];/.test(src),
-);
+const callerPatterns = [
+  [
+    'chat attachments go through pickFiles',
+    /data\.plusAttach\) \{\s*setPlusMenu\(false\);\s*return pickFiles\(addAttachments\);\s*\}/,
+  ],
+  [
+    'adding team documents goes through pickFiles',
+    /data\.infoAddFile\) return pickFiles\(uploadTeamDocs\)/,
+  ],
+  [
+    'documents in the create dialog go through pickFiles',
+    /tmp-doc-upload'\)\) return pickFiles\(pickerUploadDocs\)/,
+  ],
+  ['team import goes through pickFiles', /pickFiles\(function \(fileList\) \{\s*var fileObj = fileList\[0\];/],
+];
+for (const [label, pattern] of callerPatterns) {
+  check(label, pattern.test(teamsSource));
+}
 
 delete global.document;
-if (fails) {
-  console.log('\nFAIL - test_team_file_picker: ' + fails);
+if (failCount) {
+  console.log('\nFAIL - test_team_file_picker: ' + failCount);
   process.exit(1);
 }
 console.log('\nOK - test_team_file_picker');

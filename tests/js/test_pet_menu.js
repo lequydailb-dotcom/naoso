@@ -482,14 +482,14 @@ check(
   const pmSrc = read('dashboard/pet-menu.js');
   check(
     'phone: press and hold on a row picks it up, a quick swipe stays a scroll',
-    /var LONG_PRESS = 3\d\d/.test(pmSrc) &&
-      /"touchmove"[\s\S]{0,400}e\.preventDefault\(\)/.test(pmSrc) &&
+    /var HOLD_MS = 3\d\d/.test(pmSrc) &&
+      /'touchmove'[\s\S]{0,400}event\.preventDefault\(\)/.test(pmSrc) &&
       /\{ passive: false \}/.test(pmSrc) &&
-      /clearTimeout\(lp\.timer\); lp = null;/.test(pmSrc),
+      /clearTimeout\(press\.timer\);\s*press = null;/.test(pmSrc),
   );
   check(
     "a long press does not open the phone's copy menu",
-    /"contextmenu"/.test(pmSrc) && /-webkit-touch-callout: none/.test(read('dashboard/style.css')),
+    /'contextmenu'/.test(pmSrc) && /-webkit-touch-callout: none/.test(read('dashboard/style.css')),
   );
   check(
     'pet.js builds its menu from the saved list',

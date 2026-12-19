@@ -1,46 +1,59 @@
-// Team page: explanations fold into the (i) ("gập nốt dòng giải thích và mô tả ở tên của nhóm ấy").
+// On the Team page every explanation moves into its (i) tip, team description included
+// (anh Vương: "gập nốt dòng giải thích và mô tả ở tên của nhóm ấy").
 //
 //     node tests/js/test_team_info_tips.js
 //
-// Renders the real functions of dashboard/teams.js. In Node there is no info-tip.js, so infoBody() draws its block open as
-// <div class="info-body">; each explanation must sit in such a block and nowhere else as a visible line.
+// The real render functions of dashboard/teams.js are called. Node has no info-tip.js, so
+// infoBody() falls back to an open <div class="info-body"> block. Each help text has to appear
+// inside such a block and never as a visible line elsewhere.
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const ROOT = path.join(__dirname, '..', '..');
-const TM = require(path.join(ROOT, 'dashboard', 'teams.js'));
-const src = fs.readFileSync(path.join(ROOT, 'dashboard', 'teams.js'), 'utf8');
-const vi = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
-const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'en.json'), 'utf8'));
 
-let fails = 0;
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || !extra ? '' : '  ' + String(extra).slice(0, 400)),
+const dashboardDir = path.join(path.join(__dirname, '..', '..'), 'dashboard');
+const readText = (...parts) => fs.readFileSync(path.join(dashboardDir, ...parts), 'utf8');
+const teams = require(path.join(dashboardDir, 'teams.js'));
+const teamsSource = readText('teams.js');
+const viDict = JSON.parse(readText('i18n', 'vi.json'));
+const enDict = JSON.parse(readText('i18n', 'en.json'));
+
+let failureCount = 0;
+function check(label, passed, detail) {
+  const extra = passed || !detail ? '' : '  ' + String(detail).slice(0, 400);
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + extra);
+  if (!passed) failureCount++;
+}
+
+// In Node teams.js renders with the Vietnamese dictionary; this gives a key's text escaped the
+// same way teams.js escapes it, so it can be searched for in the HTML.
+const HTML_ESCAPES = [
+  [/&/g, '&amp;'],
+  [/</g, '&lt;'],
+  [/>/g, '&gt;'],
+  [/"/g, '&quot;'],
+  [/'/g, '&#39;'],
+];
+function drawnText(key) {
+  return HTML_ESCAPES.reduce(
+    (text, [pattern, entity]) => text.replace(pattern, entity),
+    String(viDict[key]),
   );
-  if (!cond) fails++;
 }
-// The text of `key` as teams.js draws it in Node (tw falls back to the key itself when no dictionary is loaded).
-// teams.js translates with the Vietnamese dictionary in Node; match the drawn text, escaped as teams.js escapes it.
-function T(k) {
-  return String(vi[k])
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+
+const INFO_BLOCK = /<div class="info-body"[^>]*>([\s\S]*?)<\/div>/g;
+function insideTip(html, needle) {
+  return [...html.matchAll(INFO_BLOCK)].some((block) => block[1].includes(needle));
 }
-function inInfoBody(html, needle) {
-  const re = /<div class="info-body"[^>]*>([\s\S]*?)<\/div>/g;
-  let m;
-  while ((m = re.exec(html))) if (m[1].includes(needle)) return true;
-  return false;
-}
-function outsideInfoBody(html, needle) {
+function visibleOutsideTip(html, needle) {
   return html.replace(/<div class="info-body"[^>]*>[\s\S]*?<\/div>/g, '').includes(needle);
 }
+// The help text for `key` is in a tip and nowhere else.
+function onlyInTip(html, key) {
+  const text = drawnText(key);
+  return insideTip(html, text) && !visibleOutsideTip(html, text);
+}
 
-const team = {
+const sampleTeam = {
   id: 'tm_x',
   name: 'Shop',
   description: 'Sells online',
@@ -51,82 +64,82 @@ const team = {
   mandate: null,
 };
 
-// Reply log: the note on what counts sits in the (i).
-const turns = TM.turnsHtml([], team);
+// Reply log: what counts as a turn is explained in the tip.
+const turnsHtml = teams.turnsHtml([], sampleTeam);
+check('reply log keeps its note in the tip', onlyInTip(turnsHtml, 'teams.turns_note'), turnsHtml);
+
+// Authority card: the scope sentence goes in the tip next to the title.
+const leaderTeam = { ...sampleTeam, members: [{ agent_key: 'a', slug: 'a', name: 'A' }] };
+const authorityHtml = teams.authorityHtml(leaderTeam);
 check(
-  'reply log: note folded into (i)',
-  inInfoBody(turns, T('teams.turns_note')) && !outsideInfoBody(turns, T('teams.turns_note')),
-  turns,
+  'authority keeps its scope in the tip',
+  onlyInTip(authorityHtml, 'teams.auth.scope'),
+  authorityHtml,
 );
 
-// Authority: the scope sentence sits in the (i) by the title.
-const auth = TM.authorityHtml(
-  Object.assign({}, team, { members: [{ agent_key: 'a', slug: 'a', name: 'A' }] }),
+// Mandate form: source-writing help sits in the tip by the Sources label; the label must still
+// target the textarea, not the (i) button nested inside it.
+const mandateHtml = teams.mandateHtml({ mandate: null }, true);
+check(
+  'mandate keeps sources help in the tip',
+  onlyInTip(mandateHtml, 'teams.md.sources_help'),
+  mandateHtml,
 );
 check(
-  'authority: scope folded into (i)',
-  inInfoBody(auth, T('teams.auth.scope')) && !outsideInfoBody(auth, T('teams.auth.scope')),
-  auth,
+  'mandate label is tied to its textarea, not to the (i) button inside it',
+  /<label class="tm-field" for="tm-md-sources">/.test(mandateHtml) &&
+    /<textarea id="tm-md-sources" name="tm-md-sources"/.test(mandateHtml),
+  mandateHtml,
 );
 
-// Mandate form: how to write sources sits in the (i) by the Sources label, and the textarea stays the label's control.
-const md = TM.mandateHtml({ mandate: null }, true);
+// Since 17/11/2026 the Team tab has no Advanced section, so its note must not show up at all.
+const teamTabHtml = teams.teamTabHtml(sampleTeam, {});
 check(
-  'mandate: sources help folded into (i)',
-  inInfoBody(md, T('teams.md.sources_help')) && !outsideInfoBody(md, T('teams.md.sources_help')),
-  md,
-);
-check(
-  'mandate: labels point at their textarea (the (i) button inside a label must not become its control)',
-  /<label class="tm-field" for="tm-md-sources">/.test(md) &&
-    /<textarea id="tm-md-sources" name="tm-md-sources"/.test(md),
-  md,
+  'advanced section is gone and its note is not drawn loose',
+  !teamTabHtml.includes(drawnText('teams.advanced_note')),
+  teamTabHtml,
 );
 
-// 17/11/2026: the Advanced section is gone from the Team tab, so its note is not drawn anywhere.
-const tab = TM.teamTabHtml(team, {});
+// infoTabMarkup is not exported, so read its source: the description sits in the tip beside the
+// name, and the files and links headings each carry their own help tip.
+const infoStart = teamsSource.indexOf('function infoTabMarkup(tm)');
+const infoTabSource = teamsSource.slice(
+  infoStart,
+  teamsSource.indexOf('\n\tfunction ', infoStart + 10),
+);
 check(
-  'advanced: gone, its note is not drawn as a loose line either',
-  !tab.includes(T('teams.advanced_note')),
-  tab,
+  'info panel puts the description in a tip beside the name, not on a line below',
+  infoTabSource.includes("(tm.description ? infoButton() : '')") &&
+    infoTabSource.includes('(tm.description ? infoBlock(escapeHtml(tm.description)') &&
+    !/'<span class="tm-sub">'\s*\+\s*escapeHtml\(tm\.description\)/.test(infoTabSource),
+);
+check(
+  'files and links headings in the info panel have help tips',
+  infoTabSource.includes("infoBlock(escapeHtml(tr('teams.info_files_help')))") &&
+    infoTabSource.includes("infoBlock(escapeHtml(tr('teams.info_links_help')))"),
 );
 
-// Info panel (not exported): the description goes in the (i) beside the name; files and links explain themselves there too.
-const info = src.slice(
-  src.indexOf('function infoTabMarkup(tm)'),
-  src.indexOf('\n\tfunction ', src.indexOf('function infoTabMarkup(tm)') + 10),
-);
-check(
-  'info panel: description in the (i) beside the team name, no line under it',
-  info.includes("(tm.description ? infoButton() : '')") &&
-    info.includes('(tm.description ? infoBlock(escapeHtml(tm.description)') &&
-    !/'<span class="tm-sub">'\s*\+\s*escapeHtml\(tm\.description\)/.test(info),
-);
-check(
-  'info panel: files and links headings carry an (i) with their help',
-  info.includes("infoBlock(escapeHtml(tr('teams.info_files_help')))") &&
-    info.includes("infoBlock(escapeHtml(tr('teams.info_links_help')))"),
-);
-
-// Dictionaries: the empty lines are short now, the help lives in its own key, both languages.
-[
+// Both dictionaries: help moved to its own key, and the empty-state lines are short.
+const infoKeys = [
   'teams.info_files_help',
   'teams.info_links_help',
   'teams.info_no_files',
   'teams.info_no_links',
-].forEach(function (k) {
-  check('i18n vi+en have ' + k, typeof vi[k] === 'string' && typeof en[k] === 'string');
-});
+];
+for (const key of infoKeys) {
+  check(
+    'vi and en both define ' + key,
+    typeof viDict[key] === 'string' && typeof enDict[key] === 'string',
+  );
+}
+const emptyLineKeys = ['teams.info_no_files', 'teams.info_no_links'];
 check(
-  'empty files/links lines are one short sentence',
-  vi['teams.info_no_files'].length <= 30 &&
-    vi['teams.info_no_links'].length <= 30 &&
-    en['teams.info_no_files'].length <= 30 &&
-    en['teams.info_no_links'].length <= 30,
+  'empty files and links lines are one short sentence',
+  [viDict, enDict].every((dict) => emptyLineKeys.every((key) => dict[key].length <= 30)),
 );
 
-if (fails) {
-  console.log('\n' + fails + ' FAILED');
+if (failureCount) {
+  console.log('\n' + failureCount + ' FAILED');
   process.exit(1);
 }
 console.log('\nOK - team page explanations live in the (i)');

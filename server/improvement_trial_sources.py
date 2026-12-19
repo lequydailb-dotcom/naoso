@@ -1,176 +1,192 @@
-"""Read-only membership checks between immutable cases and a host-observed inventory.
+"""Read-only checks that immutable cases belong to an inventory the host observed itself.
 
-This primitive does not establish provider permission. The host must independently
-observe permission/version freshness, bind the canonical inventory into its grant,
-and revalidate it at execution boundaries. Caller-provided hashes are not authority.
+Passing here does not prove the provider granted anything. The host has to observe permission
+and version freshness on its own, bind the canonical inventory into its grant, and check it again
+at every execution boundary. A hash handed in by a caller is never authority.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 from datetime import datetime
+from hashlib import sha256
+from json import loads
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import improvement_cases as IC
-import improvement_store as IM
-from evidence_store import redact
-from improvement_blobs import AssetUnavailable, MAX_ASSET_BYTES
+import evidence_store
+import improvement_cases as cases
+import improvement_store as store
+from improvement_blobs import MAX_ASSET_BYTES, AssetUnavailable
 
-_MATCH_FIELDS = {
-    'source_ref',
-    'source_version',
-    'source_hash',
-    'fixture_hash',
-    'timezone',
-    'data_period',
-    'cutoff',
-    'schema',
-    'redaction',
-    'sufficient_source',
-}
+_MATCH_FIELDS = frozenset(
+    'source_ref source_version source_hash fixture_hash timezone data_period cutoff schema'
+    ' redaction sufficient_source'.split()
+)
 _FIELDS = _MATCH_FIELDS | {'identity', 'permission_id', 'permission_version', 'freshness_policy'}
 MAX_INVENTORY_ENTRIES = 1000
+_FRESHNESS = {'snapshot_version', 'require_current_version'}
+_PINNED_DIGESTS = ('source_hash', 'fixture_hash')
+_MAX_SNAPSHOTS = 100
 
 
-def validate_inventory(value):
-    """Canonicalize only closed, sufficient snapshot metadata; never credentials or grants."""
-    if not isinstance(value, list) or len(value) > MAX_INVENTORY_ENTRIES:
-        raise ValueError('invalid_trial_source_inventory')
-    for entry in value:
-        IC._fields(entry, _FIELDS)
-    entries = IC._frozen(value)
-    if redact(entries) != entries:
-        raise ValueError('credential_bearing_trial_source_inventory')
-    for entry in entries:
-        for key in _FIELDS - {'permission_version', 'sufficient_source'}:
-            IC._text(entry[key])
-        for key in ('identity', 'source_hash', 'fixture_hash'):
-            IC._digest(entry[key])
-        if (
-            type(entry['permission_version']) is not int
-            or entry['permission_version'] <= 0
-            or entry['sufficient_source'] is not True
-            or entry['freshness_policy'] not in {'snapshot_version', 'require_current_version'}
-        ):
-            raise ValueError('invalid_trial_source_permission')
-        try:
-            ZoneInfo(entry['timezone'])
-            if datetime.fromisoformat(entry['cutoff']).utcoffset() is None:
-                raise ValueError('timezone_required')
-        except (ValueError, ZoneInfoNotFoundError) as error:
-            raise ValueError('invalid_source_time') from error
-    encoded = [IM._json(entry) for entry in entries]
-    if len(encoded) != len(set(encoded)):
-        raise ValueError('duplicate_trial_source_inventory')
-    return [entry for _, entry in sorted(zip(encoded, entries), key=lambda item: item[0])]
-
-
-def _manifest(row):
-    """Recheck immutable row integrity rather than trusting status/hash columns alone."""
-    manifest = json.loads(row['manifest_json'])
-    IC._fields(manifest, IC._SNAPSHOT_KEYS)
-    if (
-        type(manifest['version']) is not int
-        or manifest['version'] != 1
-        or manifest['sufficient_source'] is not True
-        or manifest['freshness'] != 'current'
-        or row['status'] != 'sufficient'
-    ):
-        raise PermissionError('trial_source_insufficient')
-    for key in IC._SNAPSHOT_KEYS - {'version', 'sufficient_source'}:
-        IC._text(manifest[key])
-    IC._digest(manifest['grant_hash'])
-    for key in ('source_hash', 'fixture_hash'):
-        IC._digest(row[key])
+def _require_zoned(timezone, *stamps):
+    """The zone must exist and every ISO stamp must carry an offset."""
     try:
-        ZoneInfo(manifest['timezone'])
-        for key in ('captured_at', 'cutoff'):
-            if datetime.fromisoformat(manifest[key]).utcoffset() is None:
+        ZoneInfo(timezone)
+        for stamp in stamps:
+            if datetime.fromisoformat(stamp).utcoffset() is None:
                 raise ValueError('timezone_required')
     except (ValueError, ZoneInfoNotFoundError) as error:
         raise ValueError('invalid_source_time') from error
-    pinned = {
-        **manifest,
-        'source_hash': row['source_hash'],
-        'fixture_hash': row['fixture_hash'],
-        'status': row['status'],
-    }
-    if IM._hash(pinned) != row['manifest_hash']:
-        raise IM.ConflictError('trial_source_manifest_changed')
+
+
+def _check_entry(entry):
+    for name in _FIELDS - {'permission_version', 'sufficient_source'}:
+        cases._text(entry[name])
+    for name in ('identity', *_PINNED_DIGESTS):
+        cases._digest(entry[name])
+    version = entry['permission_version']
+    permitted = (
+        type(version) is int
+        and version > 0
+        and entry['sufficient_source'] is True
+        and entry['freshness_policy'] in _FRESHNESS
+    )
+    if not permitted:
+        raise ValueError('invalid_trial_source_permission')
+    _require_zoned(entry['timezone'], entry['cutoff'])
+
+
+def validate_inventory(value):
+    """The canonical form of closed, sufficient snapshot metadata; credentials and grants never."""
+    if not isinstance(value, list) or MAX_INVENTORY_ENTRIES < len(value):
+        raise ValueError('invalid_trial_source_inventory')
+    for raw_entry in value:
+        cases._fields(raw_entry, _FIELDS)
+    frozen = cases._frozen(value)
+    if evidence_store.redact(frozen) != frozen:
+        raise ValueError('credential_bearing_trial_source_inventory')
+    for entry in frozen:
+        _check_entry(entry)
+    keyed = [(store._json(entry), entry) for entry in frozen]
+    if len({text for text, _ in keyed}) != len(keyed):
+        raise ValueError('duplicate_trial_source_inventory')
+    keyed.sort(key=lambda pair: pair[0])
+    return [entry for _, entry in keyed]
+
+
+def _manifest(row):
+    """Checks the immutable row itself again instead of trusting its status or hash columns."""
+    manifest = loads(row['manifest_json'])
+    cases._fields(manifest, cases._SNAPSHOT_KEYS)
+    version = manifest['version']
+    usable = (
+        type(version) is int
+        and version == 1
+        and manifest['sufficient_source'] is True
+        and manifest['freshness'] == 'current'
+        and row['status'] == 'sufficient'
+    )
+    if not usable:
+        raise PermissionError('trial_source_insufficient')
+    for name in cases._SNAPSHOT_KEYS - {'version', 'sufficient_source'}:
+        cases._text(manifest[name])
+    cases._digest(manifest['grant_hash'])
+    for name in _PINNED_DIGESTS:
+        cases._digest(row[name])
+    _require_zoned(manifest['timezone'], manifest['captured_at'], manifest['cutoff'])
+    sealed = dict(manifest)
+    sealed.update(
+        source_hash=row['source_hash'], fixture_hash=row['fixture_hash'], status=row['status']
+    )
+    if store._hash(sealed) != row['manifest_hash']:
+        raise store.ConflictError('trial_source_manifest_changed')
     return manifest
 
 
 def _exclude_baseline_body(raw, baseline):
-    """Basic exact full-body exclusion only; no partial or semantic taint claim."""
+    """Only an exact whole-body match is refused; nothing partial or semantic is claimed."""
     if raw and raw in baseline:
         raise PermissionError('trial_source_context_overlap')
 
 
-def authorize_case(connection, brain, request, inventory, *, blobs, baseline_content=None):
-    """Prove exact granted snapshot membership and bytes; return no case or content.
+def _snapshot_refs(case):
+    """The case's snapshot ids, refused unless a short, unique, nonempty list of strings."""
+    refs = case.get('snapshot_ids')
+    sound = (
+        isinstance(refs, list)
+        and 0 < len(refs) <= _MAX_SNAPSHOTS
+        and all(isinstance(ref, str) for ref in refs)
+        and len(set(refs)) == len(refs)
+    )
+    if not sound:
+        raise store.ConflictError('trial_source_case_changed')
+    return refs
 
-    No qualification reservation, exposure, solver projection or answer read occurs.
-    ``blobs`` is a required host dependency that verifies encrypted storage itself.
-    ``baseline_content`` is optional trusted host content; when supplied, reject
-    any complete nonempty source/fixture body embedded verbatim in that baseline.
+
+def _granted_case(connection, brain, request):
+    """The case the request names, after the case set and case are proven unchanged."""
+    set_id = request['case_set_id']
+    case_set = cases.CaseStore._row(connection, 'improvement_case_sets', brain, set_id)
+    listed = loads(case_set['manifest_json'])
+    stored_hash = case_set['manifest_hash']
+    if stored_hash != request['pins']['case_set_hash'] or store._hash(listed) != stored_hash:
+        raise store.ConflictError('trial_source_case_set_changed')
+    case_id = request['case_id']
+    # A scoped read-only lookup: _case never touches its CaseStore instance, hence None.
+    case = cases.CaseStore._case(None, connection, brain, set_id, case_id)
+    named = [item for item in listed.get('cases', []) if item.get('id') == case_id]
+    if len(named) != 1 or named[0] != case:
+        raise store.ConflictError('trial_source_case_changed')
+    return case
+
+
+def _verify_snapshot(connection, brain, snapshot_id, request, inventory, blobs, baseline):
+    row = cases.CaseStore._row(connection, 'improvement_snapshots', brain, snapshot_id)
+    manifest = _manifest(row)
+    if manifest['grant_hash'] != request['pins']['grant_hash']:
+        raise PermissionError('trial_source_grant_mismatch')
+    wanted = {
+        name: row[name] if name in _PINNED_DIGESTS else manifest[name] for name in _MATCH_FIELDS
+    }
+    granted = sum(all(entry[k] == v for k, v in wanted.items()) for entry in inventory)
+    if granted != 1:
+        raise PermissionError('trial_source_not_granted')
+    for digest in {row['source_hash'], row['fixture_hash']}:
+        body = blobs.read(brain, digest)
+        intact = (
+            isinstance(body, bytes)
+            and len(body) <= MAX_ASSET_BYTES
+            and sha256(body).hexdigest() == digest
+        )
+        if not intact:
+            raise AssetUnavailable('trial_source_bytes_changed')
+        if baseline is not None:
+            _exclude_baseline_body(body, baseline)
+
+
+def authorize_case(connection, brain, request, inventory, *, blobs, baseline_content=None):
+    """Proves the granted snapshots and their bytes match exactly; returns neither case nor content.
+
+    Nothing is reserved for qualification, exposed, projected for a solver or read from an answer.
+    ``blobs`` is a host dependency that must be given; it verifies the encrypted storage itself.
+    ``baseline_content`` is optional trusted host text; when it is given, any whole nonempty
+    source or fixture body found word for word inside it is refused.
     """
     if not callable(getattr(blobs, 'read', None)):
         raise ValueError('trial_source_blobs_required')
-    if baseline_content is not None and not isinstance(baseline_content, str):
+    has_baseline = baseline_content is not None
+    if has_baseline and not isinstance(baseline_content, str):
         raise ValueError('invalid_trial_source_baseline')
-    baseline = baseline_content.encode('utf-8') if baseline_content is not None else None
+    baseline = baseline_content.encode('utf-8') if has_baseline else None
     inventory = validate_inventory(inventory)
-    request = IC._frozen(request)
-    if not isinstance(request, dict) or not isinstance(request.get('pins'), dict):
+    request = cases._frozen(request)
+    if not (isinstance(request, dict) and isinstance(request.get('pins'), dict)):
         raise ValueError('invalid_trial_source_request')
-    IC._text(brain)
-    for key in ('case_set_id', 'case_id'):
-        IC._text(request.get(key), 128)
-    for key in ('case_set_hash', 'grant_hash'):
-        IC._digest(request['pins'].get(key))
-    case_set = IC.CaseStore._row(connection, 'improvement_case_sets', brain, request['case_set_id'])
-    manifest = json.loads(case_set['manifest_json'])
-    if (
-        case_set['manifest_hash'] != request['pins']['case_set_hash']
-        or IM._hash(manifest) != case_set['manifest_hash']
-    ):
-        raise IM.ConflictError('trial_source_case_set_changed')
-    # _case is a read-only scoped lookup and does not use its CaseStore instance.
-    case = IC.CaseStore._case(None, connection, brain, request['case_set_id'], request['case_id'])
-    matches = [item for item in manifest.get('cases', []) if item.get('id') == request['case_id']]
-    if len(matches) != 1 or matches[0] != case:
-        raise IM.ConflictError('trial_source_case_changed')
-    refs = case.get('snapshot_ids')
-    if (
-        not isinstance(refs, list)
-        or not refs
-        or len(refs) > 100
-        or any(not isinstance(ref, str) for ref in refs)
-        or len(set(refs)) != len(refs)
-    ):
-        raise IM.ConflictError('trial_source_case_changed')
-    for snapshot_id in refs:
-        snapshot = IC.CaseStore._row(connection, 'improvement_snapshots', brain, snapshot_id)
-        snapshot_manifest = _manifest(snapshot)
-        if snapshot_manifest['grant_hash'] != request['pins']['grant_hash']:
-            raise PermissionError('trial_source_grant_mismatch')
-        metadata = {
-            key: snapshot[key] if key in {'source_hash', 'fixture_hash'} else snapshot_manifest[key]
-            for key in _MATCH_FIELDS
-        }
-        if (
-            sum(all(entry[key] == value for key, value in metadata.items()) for entry in inventory)
-            != 1
-        ):
-            raise PermissionError('trial_source_not_granted')
-        for digest in {snapshot['source_hash'], snapshot['fixture_hash']}:
-            raw = blobs.read(brain, digest)
-            if (
-                not isinstance(raw, bytes)
-                or len(raw) > MAX_ASSET_BYTES
-                or hashlib.sha256(raw).hexdigest() != digest
-            ):
-                raise AssetUnavailable('trial_source_bytes_changed')
-            if baseline is not None:
-                _exclude_baseline_body(raw, baseline)
+    cases._text(brain)
+    for name in ('case_set_id', 'case_id'):
+        cases._text(request.get(name), 128)
+    for name in ('case_set_hash', 'grant_hash'):
+        cases._digest(request['pins'].get(name))
+    case = _granted_case(connection, brain, request)
+    for snapshot_id in _snapshot_refs(case):
+        _verify_snapshot(connection, brain, snapshot_id, request, inventory, blobs, baseline)

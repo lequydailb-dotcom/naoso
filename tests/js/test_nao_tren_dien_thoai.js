@@ -1,207 +1,226 @@
-/* Khoang nao tren DIEN THOAI: do thi phai du to de nhin, va ba nut goc phai phai bam duoc.
+/* The brain panel on a phone: the graph must be big enough to read, and the three buttons in
+   the top right corner must each be tappable.
 
        node tests/js/test_nao_tren_dien_thoai.js
 
-   Loi that đã gặp iPhone): "O dien thoai khi nao thu nho thi
-   no qua be ko thay gi ca."
+   Owner's report from an iPhone: once the brain panel shrinks on the phone, it is too small
+   to see anything.
 
-   Do lai bang trinh duyet that (Chromium 390x844, dpr 3) truoc khi sua: khoang nao cao 228px,
-   ma `zoomToFit(500, 70)` chua 70px moi ben -> con dung 88px cho TOAN BO do thi. Cum node ra
-   87x88 giua mot khung 390x228, tuc chiem 22% be ngang. Do la "cuc nho xiu" trong anh.
+   Measured in a real Chromium (390x844, dpr 3) before the fix: the panel was 228px tall and
+   `zoomToFit(500, 70)` reserved 70px on every side, leaving 88px for the whole graph. The
+   nodes ended up as an 87x88 blob in a 390x228 frame, about a fifth of the width.
 
-   Ba thu khac cong don vao cung mot cho:
-     - 8 nhan thu muc rai kin khung, ten dai ("BRAIN DEFAULT") tran han ra ngoai mep phai.
-     - Dai Agents/Skills/Workflows xep chong (so tren, nhan duoi) cao ~56px = mot phan tu khung.
-     - San luoi phoi canh bat dau tu 72% chieu cao, an them 28% cuoi.
+   Three more things piled onto the same spot:
+     - eight folder labels were spread around the frame, long names ("BRAIN DEFAULT") ran past
+       the right edge;
+     - the Agents/Skills/Workflows strip stacked number over label, about 56px, a quarter of
+       the frame;
+     - the perspective grid floor started at 72% height and took the bottom 28%.
 
-   Va mot loi CO SAN chua ai thay: ca ba nut goc phai deu mang class .brain-overlay-toggle, nen
-   dong `top: 7px` trong khoi mobile cua console.css de luon `.graph-timelapse-btn { top: 58px }`
-   ben style.css (cung do uu tien, console.css nap sau). Hai nut chong khit len nhau, nut ve sau
-   an het cu cham -> tren dien thoai KHONG BAM DUOC nut an nhan.
+   Plus an older bug nobody had noticed: all three corner buttons carry .brain-overlay-toggle,
+   so `top: 7px` in the mobile block of console.css overrode `.graph-timelapse-btn { top: 58px }`
+   from style.css (equal specificity, console.css loads later). Two buttons sat exactly on top
+   of each other and the later one swallowed every tap, so the label toggle could not be hit.
 
-   Kiem tren SOURCE that, khong doc thuoc long. */
+   Everything is checked against the real source files. */
 const fs = require('fs');
 const path = require('path');
 
-const D = (f) => fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', f), 'utf8');
-const GRAPH = D('graph.js');
-const APP = D('app.js');
-const CONSOLE_CSS = D('console.css');
-const STYLE = D('style.css');
-const HTML = D('index.html');
-const MOBILE = D('mobile-chat.js');
-
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+function dashboardFile(name) {
+  return fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', name), 'utf8');
 }
 
-// ---- 1. Le canh khung phai theo KICH THUOC KHUNG, khong phai hang so ----
-// Boc chu thich truoc khi soi: chu thich trong graph.js CO QUYEN nhac lai `zoomToFit(500, 70)`
-// de giai thich vi sao bo no, va bat nham chinh dong giai thich do la mot test vo dung.
-const GRAPH_CODE = GRAPH.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
-check(
-  'CANARY: khong con zoomToFit voi le cung 70',
-  GRAPH_CODE.indexOf('zoomToFit(500, 70)') === -1,
-);
-check('co ham tinh le theo khung', /_fitPad\s*\(\)\s*\{/.test(GRAPH));
-check(
-  'le tinh tu ben NHO nhat cua khung',
-  /\|\| 800;/.test(GRAPH) && /\|\| 600;/.test(GRAPH) && /Math\.min\(width, height\)/.test(GRAPH),
-);
-check(
-  'le co tran duoi/tren (khong bao gio 0, khong vuot 70)',
-  /Math\.min\(70, Math\.max\(10, Math\.round\(Math\.min\(width, height\) \/ 10\)\)\)/.test(GRAPH),
-);
-check('zoomToFit dung le da tinh', /zoomToFit\(ms, this\._fitPad\(\)\)/.test(GRAPH));
+const graphJs = dashboardFile('graph.js');
+const appJs = dashboardFile('app.js');
+const consoleCss = dashboardFile('console.css');
+const styleCss = dashboardFile('style.css');
+const indexHtml = dashboardFile('index.html');
+const mobileChatJs = dashboardFile('mobile-chat.js');
 
-// Bung/thu khoang nao doi kich thuoc canvas -> phai canh lai, va phai MO minZoom truoc.
-// Thieu buoc mo: lan fit truoc da kep minZoom o muc cua khung CU, khung to hon khong bao gio
-// zoom-out du de thay het do thi.
-check('co refit() de canh lai khi khung doi co', /refit\s*\(ms\s*=\s*400\)\s*\{/.test(GRAPH));
-const REFIT = GRAPH.slice(
-  GRAPH.indexOf('refit(ms = 400)'),
-  GRAPH.indexOf('resize() {', GRAPH.indexOf('refit(ms = 400)')),
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
+
+function stripComments(code) {
+  return code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+}
+
+// From the first occurrence of `marker` to the end of the text.
+function tailFrom(text, marker) {
+  return text.slice(text.indexOf(marker));
+}
+
+// ---- 1. fit padding scales with the frame instead of being a constant ----
+// Comments are removed first: graph.js may still mention `zoomToFit(500, 70)` to explain why it
+// went away, and matching that explanation would make the canary useless.
+const graphCode = stripComments(graphJs);
+check(
+  'CANARY: the fixed 70px zoomToFit padding is gone',
+  graphCode.indexOf('zoomToFit(500, 70)') === -1,
+);
+check('graph.js has a padding helper sized to the frame', /_fitPad\s*\(\)\s*\{/.test(graphJs));
+check(
+  'padding is based on the shorter side of the frame',
+  /\|\| 800;/.test(graphJs) && /\|\| 600;/.test(graphJs) && /Math\.min\(width, height\)/.test(graphJs),
 );
 check(
-  'CANARY: refit mo lai minZoom TRUOC khi fit',
-  REFIT.indexOf('minZoom(0.05)') !== -1 && REFIT.indexOf('minZoom(0.05)') < REFIT.indexOf('_fit('),
+  'padding is clamped between 10 and 70',
+  /Math\.min\(70, Math\.max\(10, Math\.round\(Math\.min\(width, height\) \/ 10\)\)\)/.test(graphJs),
+);
+check('zoomToFit uses the computed padding', /zoomToFit\(ms, this\._fitPad\(\)\)/.test(graphJs));
+
+// Growing or shrinking the panel resizes the canvas, so the graph has to be fitted again, and
+// minZoom must be relaxed first: the previous fit pinned minZoom to the OLD frame, so a larger
+// frame could never zoom out far enough to show everything.
+check(
+  'a refit() exists for when the frame changes size',
+  /refit\s*\(ms\s*=\s*400\)\s*\{/.test(graphJs),
+);
+const refitStart = graphJs.indexOf('refit(ms = 400)');
+const refitBody = graphJs.slice(refitStart, graphJs.indexOf('resize() {', refitStart));
+const relaxAt = refitBody.indexOf('minZoom(0.05)');
+check(
+  'CANARY: refit relaxes minZoom before fitting',
+  relaxAt !== -1 && relaxAt < refitBody.indexOf('_fit('),
 );
 check(
-  'refit do lai kich thuoc canvas truoc',
-  REFIT.indexOf('this.resize()') < REFIT.indexOf('_fit('),
+  'refit measures the canvas again before fitting',
+  refitBody.indexOf('this.resize()') < refitBody.indexOf('_fit('),
 );
 
-// ---- 2. Nhan thu muc: khung hep thi it nhan hon va khong tran mep ----
+// ---- 2. folder labels: fewer on a narrow frame, and never past the edge ----
 check(
-  'so nhan + ban kinh tinh theo be ngang khoang nao',
-  /const narrow = hostW < 620 \|\| hostH < 320;/.test(APP) && /narrow \? 4 : 8/.test(APP),
-);
-check('khung hep chua khe day rong hon cho chu trang thai', /narrow \? 104 : 76/.test(APP));
-check('ban kinh ngang keo vao trong khi hep', /const radX = narrow \? 33 : 40;/.test(APP));
-check(
-  'CANARY: desktop giu nguyen 8 nhan va ban kinh cu',
-  /narrow \? 4 : 8/.test(APP) && /narrow \? 33 : 40/.test(APP) && /narrow \? 34 : 32/.test(APP),
+  'label count and radius depend on the panel width',
+  /const narrow = hostW < 620 \|\| hostH < 320;/.test(appJs) && /narrow \? 4 : 8/.test(appJs),
 );
 check(
-  'ten dai bi kep + cat bang ba cham, khong tran ra ngoai khoang',
-  /\.concept-label \{ max-width: 32vw; \}/.test(CONSOLE_CSS) &&
+  'a narrow frame keeps a taller bottom gap for the status text',
+  /narrow \? 104 : 76/.test(appJs),
+);
+check('the horizontal radius pulls in when narrow', /const radX = narrow \? 33 : 40;/.test(appJs));
+check(
+  'CANARY: desktop keeps eight labels and the old radii',
+  /narrow \? 4 : 8/.test(appJs) && /narrow \? 33 : 40/.test(appJs) && /narrow \? 34 : 32/.test(appJs),
+);
+check(
+  'long names are capped and end in an ellipsis inside the panel',
+  /\.concept-label \{ max-width: 32vw; \}/.test(consoleCss) &&
     /\.concept-label \.cl-name, \.concept-label \.cl-meta \{[\s\S]{0,120}text-overflow: ellipsis/.test(
-      CONSOLE_CSS,
+      consoleCss,
     ),
 );
 check(
-  'xoay may thi rai lai nhan (co cache + debounce)',
-  /categoriesCache/.test(APP) && /addEventListener\('resize'/.test(APP) && /categoriesTimer/.test(APP),
+  'rotating the phone lays the labels out again (cached, debounced)',
+  /categoriesCache/.test(appJs) &&
+    /addEventListener\('resize'/.test(appJs) &&
+    /categoriesTimer/.test(appJs),
 );
 
-// ---- 3. San luoi khong an cho cua do thi tren khung thap ----
+// ---- 3. the grid floor leaves room for the graph on a short frame ----
 check(
-  'chan troi tut xuong khi khoang nao thap',
-  /heightPx \* \(heightPx < 320 \? 0\.86 : 0\.72\)/.test(APP),
+  'the horizon drops lower when the panel is short',
+  /heightPx \* \(heightPx < 320 \? 0\.86 : 0\.72\)/.test(appJs),
 );
 
-// ---- 4. Dai so lieu mong lai: so va nhan cung mot dong ----
-const MOB = CONSOLE_CSS.slice(CONSOLE_CSS.indexOf('@media (max-width: 860px)'));
+// ---- 4. stats strip is slimmer: number and label on one line ----
+const mobileCss = tailFrom(consoleCss, '@media (max-width: 860px)');
 check(
-  'bstat xep NGANG tren mobile (khong chong doc nhu desktop)',
-  /\.bstat \{ flex: 1 1 0; flex-direction: row;/.test(MOB),
-);
-check('nhan bstat khong con day xuong dong duoi', /\.bstat-lbl \{ margin-top: 0;/.test(MOB));
-
-// ---- 5. Ba nut goc phai KHONG duoc chong len nhau ----
-// Day la loi co san: chung deu la .brain-overlay-toggle nen `top: 7px` cua khoi mobile de
-// luon top: 58px cua .graph-timelapse-btn. Khoa lai bang cach doi console.css phai tu dat
-// top tuong minh cho ca hai nut con lai.
-const tlTop = /\.graph-timelapse-btn \{ top: 46px; \}/.test(MOB);
-const mxTop = /\.brain-max-btn \{ top: 85px; \}/.test(MOB);
-check('CANARY: mobile dat top tuong minh cho nut timelapse', tlTop);
-check('CANARY: mobile dat top tuong minh cho nut bung nao', mxTop);
-check(
-  'ba nut ba hang khac nhau, khong trung toa do',
-  /\.brain-overlay-toggle \{\s*top: 7px;/.test(MOB) && tlTop && mxTop,
-);
-// Man thap cung phai xep dung, chi khac khoang cach.
-const THAP = CONSOLE_CSS.slice(
-  CONSOLE_CSS.indexOf('@media (max-width: 860px) and (max-height: 620px)'),
+  'bstat is laid out in a row on mobile, not stacked as on desktop',
+  /\.bstat \{ flex: 1 1 0; flex-direction: row;/.test(mobileCss),
 );
 check(
-  'man thap van xep ba hang',
-  /\.graph-timelapse-btn \{ top: 42px; \}/.test(THAP) &&
-    /\.brain-max-btn \{ top: 77px; \}/.test(THAP),
+  'the bstat label no longer drops below the number',
+  /\.bstat-lbl \{ margin-top: 0;/.test(mobileCss),
 );
 
-// ---- 6. Bung nao toan man (mobile-only) ----
-check('co nut bung nao trong HTML', HTML.indexOf('id="brainMaxBtn"') !== -1);
+// ---- 5. the three corner buttons never overlap ----
+// The older bug above: all of them are .brain-overlay-toggle, so the mobile `top: 7px` beat
+// the timelapse button's 58px. The fix is that console.css sets an explicit top for both of
+// the other buttons, and that is what gets locked here.
+const timelapseHasTop = /\.graph-timelapse-btn \{ top: 46px; \}/.test(mobileCss);
+const maximizeHasTop = /\.brain-max-btn \{ top: 85px; \}/.test(mobileCss);
+check('CANARY: mobile gives the timelapse button its own top', timelapseHasTop);
+check('CANARY: mobile gives the maximize button its own top', maximizeHasTop);
 check(
-  'CANARY: desktop KHONG hien nut bung (khoang nao von la ca cot giua)',
-  /\.brain-max-btn \{ display: none; \}/.test(STYLE),
+  'the three buttons sit on three different rows',
+  /\.brain-overlay-toggle \{\s*top: 7px;/.test(mobileCss) && timelapseHasTop && maximizeHasTop,
 );
-check('mobile moi bat nut len', /\.brain-max-btn \{ display: grid; \}/.test(MOB));
+// Short screens use the same three rows with tighter spacing.
+const shortScreenCss = tailFrom(consoleCss, '@media (max-width: 860px) and (max-height: 620px)');
 check(
-  'bung nao thi khoang nao chiem het than, chat nhuong cho',
-  /body\.brain-max \.hud-center \{ flex: 1 1 auto; height: auto;/.test(MOB) &&
-    /body\.brain-max \.hud-right \{ display: none; \}/.test(MOB),
+  'short screens still stack three rows',
+  /\.graph-timelapse-btn \{ top: 42px; \}/.test(shortScreenCss) &&
+    /\.brain-max-btn \{ top: 77px; \}/.test(shortScreenCss),
+);
+
+// ---- 6. full screen brain, phone only ----
+check('index.html has the maximize button', indexHtml.indexOf('id="brainMaxBtn"') !== -1);
+check(
+  'CANARY: desktop hides the maximize button (the panel already fills the middle column)',
+  /\.brain-max-btn \{ display: none; \}/.test(styleCss),
+);
+check('only mobile turns the button on', /\.brain-max-btn \{ display: grid; \}/.test(mobileCss));
+check(
+  'maximized brain takes the whole body and the chat steps aside',
+  /body\.brain-max \.hud-center \{ flex: 1 1 auto; height: auto;/.test(mobileCss) &&
+    /body\.brain-max \.hud-right \{ display: none; \}/.test(mobileCss),
 );
 check(
-  'CANARY: chip dinh kem KHONG bi giau khi bung (giau la tuong gan hut)',
-  MOB.indexOf('body.brain-max .attach-bar') === -1,
+  'CANARY: attachment chips stay visible while maximized (hiding them looks like data loss)',
+  mobileCss.indexOf('body.brain-max .attach-bar') === -1,
 );
 check(
-  'bung/thu xong phai canh lai do thi',
-  /refitGraph\(340\)/.test(MOBILE) && /typeof graph\.refit === 'function'/.test(MOBILE),
+  'maximizing or restoring fits the graph again',
+  /refitGraph\(340\)/.test(mobileChatJs) && /typeof graph\.refit === 'function'/.test(mobileChatJs),
 );
 check(
-  've man rong thi bo co bung (khong thi khung chat bien mat tren desktop)',
-  /function leaveBrainMaxWhenWide\(\)/.test(MOBILE) &&
+  'going back to a wide screen clears the maximized flag (else the chat vanishes on desktop)',
+  /function leaveBrainMaxWhenWide\(\)/.test(mobileChatJs) &&
     /if \(phone\.matches \|\| !document\.body\.classList\.contains\('brain-max'\)\) return;\s*setBrainMax\(false\)/.test(
-      MOBILE,
+      mobileChatJs,
     ),
 );
 check(
-  'CANARY: gui tin khi dang bung thi tu thu lai (khong thu = go xong khong thay tra loi)',
+  'CANARY: sending while maximized restores the chat (otherwise the reply is never seen)',
   /document\.body\.classList\.contains\('brain-max'\)[\s\S]{0,260}getElementById\('brainMaxBtn'\)\.click\(\)/.test(
-    APP,
+    appJs,
   ),
 );
 
-// ---- 7. Cache asset phai bump, khong thi may dang mo van chay ban cu ----
-['style.css', 'console.css', 'app.js', 'graph.js', 'mobile-chat.js'].forEach((f) => {
-  const rx = new RegExp(f.replace('.', '\\.') + '\\?v=(\\d+)');
-  const m = HTML.match(rx);
-  check('index.html co danh so phien ban cho ' + f, !!m && Number(m[1]) > 0);
-});
+// ---- 7. asset versions are bumped, or already open phones keep the old files ----
+for (const asset of ['style.css', 'console.css', 'app.js', 'graph.js', 'mobile-chat.js']) {
+  const versionPattern = new RegExp(asset.replace('.', '\\.') + '\\?v=(\\d+)');
+  const found = indexHtml.match(versionPattern);
+  check('index.html carries a version number for ' + asset, !!found && Number(found[1]) > 0);
+}
 
-// ============================================================
-// Thanh nhan khung chat tren dien thoai
-// ============================================================
-// Lỗi đã gặp): "o khung chat dien thoai thi anh muon dua nut zoom
-// va ten model gan sat ben trai hon".
+// ---- chat panel title row on the phone ----
+// Owner asked to move the zoom button and the model name closer to the left in the phone chat.
 //
-// Mac dinh .panel-label la space-between: tren man rong thi dep, nhung tren dien thoai no nem
-// ten model + nut phong to ra tan mep phai, cach chu HOI THOAI mot khoang trong to - mat phai
-// quet ngang ca man moi doc duoc dang chay model nao.
+// .panel-label defaults to space-between. That suits a wide screen, but on a phone it throws the
+// model name and zoom button to the far right, leaving a gap after the chat title, so the eye
+// has to sweep the whole width to see which model runs.
 //
-// Do that trong Chromium 390px: truoc khi sua ten model bat dau o 115px, sau khi sua con 70px,
-// tuc ngay canh chu HOI THOAI (ket thuc o 62px). Nut phong to van nam gon trong hang ke ca khi
-// ten model dai ("Claude Code - claude-sonnet-5-20260101").
+// Measured in Chromium at 390px: the model name started at 115px before and 70px after, right
+// next to the chat title (which ends at 62px). The zoom button stayed inside the row even with a
+// long model name ("Claude Code - claude-sonnet-5-20260101").
 check(
-  'khung chat dien thoai: don ten model + nut phong to ve sat trai',
-  /\.hud-right \.panel-label \{[^}]*justify-content: flex-start/.test(CONSOLE_CSS),
+  'phone chat: the model name and zoom button sit to the left',
+  /\.hud-right \.panel-label \{[^}]*justify-content: flex-start/.test(consoleCss),
 );
 check(
-  'co khoang cach giua chu HOI THOAI va ten model',
-  /\.hud-right \.panel-label \{[^}]*gap: 8px/.test(CONSOLE_CSS),
+  'there is a gap between the chat title and the model name',
+  /\.hud-right \.panel-label \{[^}]*gap: 8px/.test(consoleCss),
 );
-// Phep thu "ten model dai khong day nut phong to ra ngoai" DA BO: badge engine+model
-// o dau khung hoi thoai khong con (da cho bo, model da hien o thanh ngay duoi o chat).
-// Khong con badge thi khong con thu de day nut di, va canh mot luat CSS cua mot phan tu da
-// bi xoa chi lam test do vi mot ly do sai. Hai phep thu tren van dung: hang tieu de van phai
-// neo trai va van phai co khoang cach.
+// A former check that a long model name did not push the zoom button out was dropped: the
+// engine and model badge at the top of the chat no longer exists (the model shows under the
+// chat box now). Guarding CSS for a removed element would only fail for the wrong reason. The
+// two checks above still matter: the title row stays anchored left with a gap.
 
-if (fails.length) {
-  console.error('\nFAIL - test_nao_tren_dien_thoai: ' + fails.length + ' loi');
+if (failed.length) {
+  console.error('\nFAIL - test_nao_tren_dien_thoai: ' + failed.length + ' loi');
   process.exit(1);
 }
 console.log('\nOK - test_nao_tren_dien_thoai: tat ca pass');

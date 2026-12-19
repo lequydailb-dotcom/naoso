@@ -1,15 +1,15 @@
-"""Append-only log of finished background work, one file per brain.
+"""Nhật ký chỉ ghi thêm của việc nền đã xong, mỗi bộ não một file.
 
-The Tasks page stats (task_stats.py) count what Naota did over any date range. Kanban jobs keep their own events and
-loops keep a markdown log, but a reminder keeps only its last run and a page watch only counters, so each finished
-reminder run and each page-watch alert adds one JSON line here:
+Phần thống kê trang Công việc (task_stats.py) đếm Naota đã làm gì trong một khoảng ngày bất kỳ. Job
+Kanban có sự kiện riêng và loop có nhật ký markdown, nhưng nhắc việc chỉ giữ lần chạy cuối còn theo
+dõi trang chỉ có bộ đếm, nên mỗi lần nhắc việc chạy xong và mỗi lần theo dõi trang báo động thêm một
+dòng JSON vào đây:
 
     <brain>/Naota/work-log.jsonl   {"ts": epoch, "kind": "reminder"|"watch", "ref": id, "title": "...",
                                     "status": "ok"|"fail"|"retry"|"stopped", "seconds": n, "mode": "task"|"notify"|...}
 
-Writing never raises (stats must not break the work they count). The file is cut back to its last KEEP lines when it
-grows past MAX_BYTES.
-"""
+Ghi không bao giờ ném lỗi (thống kê không được làm hỏng chính việc nó đếm). File lớn quá MAX_BYTES
+thì được cắt lại còn KEEP dòng cuối."""
 
 from __future__ import annotations
 
@@ -26,6 +26,28 @@ def path(brain_root: str) -> Path:
     return Path(brain_root) / 'Naota' / FILE
 
 
+def _entry(kind, ref, title, status, seconds, mode, ts) -> dict:
+    entry = {
+        'ts': round(float(ts or time.time()), 1),
+        'kind': kind,
+        'ref': str(ref or '')[:80],
+        'title': str(title or '')[:160],
+        'status': status,
+        'seconds': round(float(seconds or 0), 1),
+    }
+    if mode:
+        entry['mode'] = mode
+    return entry
+
+
+def _trim(log: Path) -> None:
+    """Giữ KEEP dòng cuối; ghi qua file tạm rồi thay, để không bao giờ còn nửa file."""
+    tail = log.read_text(encoding='utf-8').splitlines()[-KEEP:]
+    scratch = log.with_suffix('.tmp')
+    scratch.write_text('\n'.join(tail) + '\n', encoding='utf-8')
+    scratch.replace(log)
+
+
 def append(
     brain_root: str,
     kind: str,
@@ -37,43 +59,35 @@ def append(
     ts: float = 0,
 ) -> None:
     try:
-        p = path(brain_root)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        row = {
-            'ts': round(float(ts or time.time()), 1),
-            'kind': kind,
-            'ref': str(ref or '')[:80],
-            'title': str(title or '')[:160],
-            'status': status,
-            'seconds': round(float(seconds or 0), 1),
-        }
-        if mode:
-            row['mode'] = mode
-        with p.open('a', encoding='utf-8') as f:
-            f.write(json.dumps(row, ensure_ascii=False) + '\n')
-        if p.stat().st_size > MAX_BYTES:
-            lines = p.read_text(encoding='utf-8').splitlines()[-KEEP:]
-            tmp = p.with_suffix('.tmp')
-            tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-            tmp.replace(p)
-    except Exception as e:  # noqa: BLE001
-        print(f'[work-log] not written: {type(e).__name__}: {e}')
+        log = path(brain_root)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(_entry(kind, ref, title, status, seconds, mode, ts), ensure_ascii=False)
+        with log.open('a', encoding='utf-8') as handle:
+            handle.write(line + '\n')
+        if log.stat().st_size > MAX_BYTES:
+            _trim(log)
+    except Exception as error:  # noqa: BLE001
+        print(f'[work-log] not written: {type(error).__name__}: {error}')
+
+
+def _parsed(handle):
+    """Các dòng đọc được thành dict; dòng hỏng bị bỏ qua."""
+    for raw in handle:
+        try:
+            yield json.loads(raw)
+        except Exception:
+            continue
 
 
 def read(brain_root: str, since: float = 0, until: float = float('inf')) -> list:
-    out = []
+    found = []
     try:
-        with path(brain_root).open(encoding='utf-8') as f:
-            for line in f:
-                try:
-                    row = json.loads(line)
-                except Exception:
-                    continue
-                ts = float(row.get('ts') or 0)
-                if since <= ts < until:
-                    out.append(row)
+        with path(brain_root).open(encoding='utf-8') as handle:
+            for entry in _parsed(handle):
+                if since <= float(entry.get('ts') or 0) < until:
+                    found.append(entry)
     except FileNotFoundError:
-        pass
-    except Exception as e:  # noqa: BLE001
-        print(f'[work-log] unreadable: {type(e).__name__}: {e}')
-    return out
+        return []
+    except Exception as error:  # noqa: BLE001
+        print(f'[work-log] unreadable: {type(error).__name__}: {error}')
+    return found

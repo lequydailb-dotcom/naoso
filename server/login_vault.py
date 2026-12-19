@@ -38,7 +38,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Body, Request
@@ -92,28 +92,21 @@ def _bilingual(vietnamese: str, english: str) -> str:
 def _hostname(site_hint: str) -> str:
     """Host part of what the owner typed as the website ("shopee.vn", "https://x.y/z")."""
     hint = str(site_hint or '').strip()
-    if not hint:
-        return ''
     url = hint if '://' in hint else f'https://{hint}'
-    return (urlparse(url).hostname or '').lower()
+    return (urlparse(url).hostname or '').lower() if hint else ''
 
 
-def _normalise_domain(raw_domain: str, host_only: Optional[bool]) -> str:
+def _normalise_domain(raw_domain: str, host_only: bool | None) -> str:
     """Lowercase domain with the leading dot set as the cookie needs it; '' when unusable.
 
     host_only None keeps whatever the export said; True drops the dot (exact host only), False
     adds it (host and all its subdomains)."""
-    text = str(raw_domain or '').strip().lower()
-    if not text:
-        return ''
-    had_dot = text.startswith('.')
-    bare = text.lstrip('.')
+    written = str(raw_domain or '').strip().lower()
+    bare = written.lstrip('.')
+    # An empty or dotless name is no cookie domain; neither is one with stray characters.
     if '.' not in bare or not _DOMAIN_CHARS.fullmatch(bare):
         return ''
-    if host_only is None:
-        wants_dot = had_dot
-    else:
-        wants_dot = not host_only
+    wants_dot = written.startswith('.') if host_only is None else not host_only
     return '.' + bare if wants_dot else bare
 
 
@@ -139,7 +132,7 @@ def _cookie(
     secure=False,
     same_site='Lax',
     host_only=None,
-) -> Optional[dict]:
+) -> dict | None:
     """One cookie in the Playwright shape the store keeps, or None when it must be rejected.
 
     Rejected: an empty name, control characters (header injection), ';' or '=' in the name, and
@@ -262,7 +255,7 @@ def _local_storage_origins(origins: list) -> list:
 
 def _read_json_paste(text: str) -> tuple[list, list]:
     try:
-        data = json.loads(text)
+        parsed = json.loads(text)
     except ValueError as exc:
         raise VaultError(
             _bilingual(
@@ -270,12 +263,12 @@ def _read_json_paste(text: str) -> tuple[list, list]:
                 'The JSON is broken; export the cookies again and paste them as is',
             )
         ) from exc
-    if isinstance(data, list):
-        return _cookies_from_json(data), []
-    if isinstance(data, dict):
-        cookies = _cookies_from_json(data.get('cookies') or [])
-        return cookies, _local_storage_origins(data.get('origins') or [])
-    return [], []
+    if isinstance(parsed, list):
+        return _cookies_from_json(parsed), []
+    if not isinstance(parsed, dict):
+        return [], []
+    jar = _cookies_from_json(parsed.get('cookies') or [])
+    return jar, _local_storage_origins(parsed.get('origins') or [])
 
 
 def _last_one_wins(cookies) -> list:
@@ -288,7 +281,9 @@ def _last_one_wins(cookies) -> list:
 
 
 def parse_cookies(text: str, site: str = '') -> tuple[list, list]:
-    """Pasted text -> (cookies in Playwright shape, localStorage origins). Raises VaultError."""
+    """Read a paste into (cookies shaped for Playwright, localStorage origins).
+
+    Raises VaultError with a message for the owner when nothing usable is in it."""
     pasted = str(text or '').strip()
     if not pasted:
         raise VaultError(_bilingual('Chưa dán cookie nào', 'Nothing pasted yet'))
@@ -327,11 +322,11 @@ def parse_cookies(text: str, site: str = '') -> tuple[list, list]:
     return _last_one_wins(cookies), origins
 
 
-def domains_of(cookies: list) -> list:
+def domains_of(cookies: list[dict]) -> list[str]:
     return sorted({cookie['domain'].lstrip('.') for cookie in cookies})
 
 
-def last_expiry(cookies: list) -> float:
+def last_expiry(cookies: list[dict]) -> float:
     """Expiry of the longest lived cookie (0 when all are session cookies). After that moment the
     sign-in cannot still be valid."""
     expiries = [cookie['expires'] for cookie in cookies if cookie.get('expires', -1) > 0]
@@ -351,17 +346,16 @@ def _path_fits(cookie_path: str, request_path: str) -> bool:
     return request_path.startswith(cookie_path.rstrip('/') + '/')
 
 
-def cookie_header(cookies: list, url: str, now: Optional[float] = None) -> str:
+def cookie_header(cookies: list[dict], url: str, now: float | None = None) -> str:
     """Cookie header a browser would send to `url` under RFC 6265 domain, path, secure and
     expiry rules; '' when nothing applies."""
     parsed = urlparse(str(url or ''))
     host = (parsed.hostname or '').lower()
-    if not host:
+    if host == '':
         return ''
     request_path = parsed.path or '/'
     over_https = parsed.scheme == 'https'
-    if now is None:
-        now = time.time()
+    clock = time.time() if now is None else now
 
     def applies(cookie):
         if not _domain_fits(cookie['domain'], host):
@@ -371,7 +365,7 @@ def cookie_header(cookies: list, url: str, now: Optional[float] = None) -> str:
         if cookie.get('secure') and not over_https:
             return False
         expiry = cookie.get('expires', -1)
-        return not (expiry > 0 and cookie['expires'] <= now)
+        return not (expiry > 0 and cookie['expires'] <= clock)
 
     chosen = [cookie for cookie in cookies if applies(cookie)]
     # Longer (more specific) paths first, as browsers order them.
@@ -379,7 +373,7 @@ def cookie_header(cookies: list, url: str, now: Optional[float] = None) -> str:
     return '; '.join(f'{cookie["name"]}={cookie["value"]}' for cookie in chosen)
 
 
-def matches(cookies: list, url: str) -> bool:
+def matches(cookies: list[dict], url: str) -> bool:
     return cookie_header(cookies, url) != ''
 
 
@@ -405,26 +399,25 @@ def site_of(host: str) -> str:
     return '.'.join(labels[-keep:])
 
 
-def sites_of(cookies: list) -> list:
+def sites_of(cookies: list[dict]) -> list[str]:
     return sorted({site_of(cookie['domain']) for cookie in cookies if cookie.get('domain')})
 
 
-def from_browser(cookies: list, now: Optional[float] = None) -> list:
+def from_browser(cookies: list[dict], now: float | None = None) -> list[dict]:
     """Chromium cookies (CDP Storage.getCookies) -> the shape stored here.
 
     Extra CDP fields (size, priority, sourceScheme, sourcePort) are not kept. Partitioned (CHIPS)
     cookies are skipped: without their partition they would turn into ordinary cookies of the
     embedded site and could mask the real sign-in cookie of the same name. Expired ones are
     skipped too."""
-    if now is None:
-        now = time.time()
+    clock = time.time() if now is None else now
     converted = []
     for raw in cookies or ():
         if not isinstance(raw, dict) or raw.get('partitionKey'):
             continue
         expiry = -1 if raw.get('session') else raw.get('expires', -1)
         try:
-            if 0 < float(expiry) <= now:
+            if 0 < float(expiry) <= clock:
                 continue
         except (TypeError, ValueError):
             expiry = -1
@@ -443,7 +436,7 @@ def from_browser(cookies: list, now: Optional[float] = None) -> list:
     return _last_one_wins(converted)
 
 
-def to_browser(cookies: list) -> list:
+def to_browser(cookies: list[dict]) -> list[dict]:
     """Stored cookies -> CDP Network.CookieParam list for Storage.setCookies.
 
     A host-only cookie (domain without a leading dot) is given by `url`, because passing
@@ -534,7 +527,7 @@ def _create_sql() -> str:
     )
 
 
-def _as_dict(row) -> Optional[dict]:
+def _as_dict(row) -> dict | None:
     return dict(row) if row else None
 
 
@@ -591,25 +584,27 @@ class Store:
         )
         return self.get(row['id'])
 
-    def get(self, lid: str) -> Optional[dict]:
-        return _as_dict(self._one('SELECT * FROM logins WHERE id=?', (str(lid or ''),)))
+    def get(self, login_id: str) -> dict | None:
+        return _as_dict(self._one('SELECT * FROM logins WHERE id=?', (str(login_id or ''),)))
 
-    def update(self, lid: str, **cols) -> Optional[dict]:
+    def update(self, login_id: str, **cols) -> dict | None:
         changes = {key: val for key, val in cols.items() if key != 'id' and key in _COLUMN_NAMES}
         if changes:
             assignments = ', '.join(f'{key}=?' for key in changes)
-            self._write(f'UPDATE logins SET {assignments} WHERE id=?', [*changes.values(), lid])
-        return self.get(lid)
+            self._write(
+                f'UPDATE logins SET {assignments} WHERE id=?', [*changes.values(), login_id]
+            )
+        return self.get(login_id)
 
-    def delete(self, lid: str) -> bool:
-        return bool(self._write('DELETE FROM logins WHERE id=?', (lid,)))
+    def delete(self, login_id: str) -> bool:
+        return bool(self._write('DELETE FROM logins WHERE id=?', (login_id,)))
 
-    def list(self) -> list:
+    def list(self) -> list[dict]:
         with self._lock:
             found = self._db.execute('SELECT * FROM logins ORDER BY name COLLATE NOCASE').fetchall()
         return [dict(item) for item in found]
 
-    def find_name(self, name: str) -> Optional[dict]:
+    def find_name(self, name: str) -> dict | None:
         wanted = str(name or '').strip()
         return _as_dict(self._one('SELECT * FROM logins WHERE lower(name)=lower(?)', (wanted,)))
 
@@ -635,9 +630,9 @@ class LoginVaultDeps:
     # True only for a genuine dashboard session; API tokens get False.
     has_session: Callable[[Request], bool]
     # async (url, cookies) -> (final_url, title, text); raises web_watch.FetchError.
-    fetch: Optional[Callable] = None
+    fetch: Callable | None = None
     # async (domains) -> '' when the browser no longer holds those sites' cookies, else the reason.
-    forget_browser: Optional[Callable] = None
+    forget_browser: Callable | None = None
 
 
 def _encrypt(payload) -> str:
@@ -724,15 +719,15 @@ class LoginVault:
         shown['updated_at'] = row.get('updated_at') or 0
         return shown
 
-    def cookies(self, lid: str) -> list:
-        stored = self.store.get(lid)
+    def cookies(self, login_id: str) -> list[dict]:
+        stored = self.store.get(login_id)
         if stored is None:
             return []
         return _decrypt(stored['cookies_enc'])
 
     def pick(
         self, url: str, login: str = '', only_allowed: bool = True, act: bool = False
-    ) -> tuple[Optional[dict], list, str]:
+    ) -> tuple[dict | None, list, str]:
         """(row, cookies, error) to open `url` with. `login` is an id or a name; left empty, the
         best fitting sign-in is chosen. With `act` the caller will click and fill forms, so the
         sign-in's own "act" switch has to be on as well."""
@@ -892,16 +887,18 @@ class LoginVault:
         }
         return self.view(self.store.add(row))
 
-    def replace(self, lid: str, text: str, site: str = '') -> dict:
-        if self.store.get(lid) is None:
+    def replace(self, login_id: str, text: str, site: str = '') -> dict:
+        if self.store.get(login_id) is None:
             raise _not_found()
         jar, storage = parse_cookies(text, site)
-        return self._store_new_jar(lid, jar, storage)
+        return self._store_new_jar(login_id, jar, storage)
 
-    def replace_from_cookies(self, lid: str, cookies: list, sites: Optional[set] = None) -> dict:
+    def replace_from_cookies(
+        self, login_id: str, cookies: list[dict], sites: set[str] | None = None
+    ) -> dict:
         """Refresh a sign-in from the Browser page ("Update <name>"). Given `sites`, only those
         sites' cookies are swapped; the sign-in keeps what it holds for its other sites."""
-        row = self.store.get(lid)
+        row = self.store.get(login_id)
         if not row:
             raise _not_found()
         # Validate first, before other sites are merged in: a choice with no cookies is refused
@@ -919,10 +916,10 @@ class LoginVault:
                     'Save it as a new sign-in.',
                 )
             )
-        return self._store_new_jar(lid, combined, [])
+        return self._store_new_jar(login_id, combined, [])
 
     @staticmethod
-    def _merge_other_sites(row: dict, browser_jar: list, sites: Optional[set]) -> list:
+    def _merge_other_sites(row: dict, browser_jar: list, sites: set | None) -> list:
         """`browser_jar` (the browser's copy for `sites`) followed by the row's stored cookies of
         every site outside `sites`. With sites=None the browser copy stands alone."""
         merged = list(browser_jar)
@@ -948,37 +945,39 @@ class LoginVault:
         own: the browser profile outlives a deleted row, so customer bots stay away for good."""
         return self._browser_ever_used
 
-    def claim_browser(self, lid: str) -> bool:
+    def claim_browser(self, login_id: str) -> bool:
         """Note that the browser now holds this sign-in for its sites. Another account sharing a
         site is no longer there (a site has one cookie jar). True the very first time any
         sign-in is loaded."""
-        row = self.store.get(lid)
+        row = self.store.get(login_id)
         if not row:
             return False
         own_domains = set(_domain_list(row))
         for other in self.store.list():
-            if other['id'] == lid or not other.get('browser_at'):
+            if other['id'] == login_id or not other.get('browser_at'):
                 continue
             if own_domains & set(_domain_list(other)):
                 self.store.update(other['id'], browser_at=0)
-        self.store.update(lid, browser_at=time.time())
+        self.store.update(login_id, browser_at=time.time())
         if self._browser_ever_used:
             return False
         self.store.set_meta(META_BROWSER, str(int(time.time())))
         self._browser_ever_used = True
         return True
 
-    def release_browser(self, lid: str) -> None:
-        self.store.update(lid, browser_at=0)
+    def release_browser(self, login_id: str) -> None:
+        self.store.update(login_id, browser_at=0)
 
-    def save_browser_cookies(self, lid: str, cookies: list, sites: Optional[set] = None) -> bool:
+    def save_browser_cookies(
+        self, login_id: str, cookies: list[dict], sites: set[str] | None = None
+    ) -> bool:
         """Keep the browser's copy after a signed-in page load. Sites renew session cookies as
         they are used, so the stored copy would otherwise expire before the browser's.
 
         With `sites` (the Browser page) only those sites are replaced and the others kept; if
         that would exceed MAX_COOKIES nothing is written, because the stored copy still works and
         trimming would lose another site's cookies. Returns True when something was written."""
-        row = self.store.get(lid)
+        row = self.store.get(login_id)
         if not row or not cookies:
             return False
         if sites is None:
@@ -987,7 +986,7 @@ class LoginVault:
             jar = self._merge_other_sites(row, cookies, sites)
             if len(jar) > MAX_COOKIES:
                 return False
-        self.store.update(lid, **_encrypted_cookie_columns(jar))
+        self.store.update(login_id, **_encrypted_cookie_columns(jar))
         return True
 
     @staticmethod
@@ -1008,9 +1007,9 @@ class LoginVault:
             )
         return given[:500]
 
-    def control(self, lid: str, action: str, payload: Optional[dict] = None) -> dict:
+    def control(self, login_id: str, action: str, payload: dict | None = None) -> dict:
         options = payload or {}
-        if not self.store.get(lid):
+        if not self.store.get(login_id):
             raise _not_found()
         verb = str(action or '').strip().lower()
         switches = {
@@ -1022,20 +1021,20 @@ class LoginVault:
         if verb in switches:
             column, value = switches[verb]
             changes = {column: value, 'updated_at': time.time()}
-            return self.view(self.store.update(lid, **changes))
+            return self.view(self.store.update(login_id, **changes))
         if verb == 'rename':
-            return self._rename(lid, options.get('name'))
+            return self._rename(login_id, options.get('name'))
         if verb == 'test_url':
-            page = self._check_page_for(options.get('test_url'), self.cookies(lid))
+            page = self._check_page_for(options.get('test_url'), self.cookies(login_id))
             updated = self.store.update(
-                lid, test_url=page, status='unknown', status_note='', updated_at=time.time()
+                login_id, test_url=page, status='unknown', status_note='', updated_at=time.time()
             )
             return self.view(updated)
         if verb == 'replace':
-            return self.replace(lid, options.get('text', ''), options.get('site', ''))
+            return self.replace(login_id, options.get('text', ''), options.get('site', ''))
         if verb == 'delete':
-            self.store.delete(lid)
-            return {'id': lid, 'deleted': True}
+            self.store.delete(login_id)
+            return {'id': login_id, 'deleted': True}
         raise VaultError(
             _bilingual(
                 'Thao tác chỉ nhận: allow, deny, allow_act, deny_act, rename, test_url, replace, '
@@ -1045,18 +1044,18 @@ class LoginVault:
             )
         )
 
-    def _rename(self, lid: str, new_name) -> dict:
+    def _rename(self, login_id: str, new_name) -> dict:
         label = str(new_name or '').strip()[:MAX_NAME]
         if not label:
             raise VaultError(_bilingual('Tên không được trống', 'The name cannot be empty'))
         holder = self.store.find_name(label)
-        if holder and holder['id'] != lid:
+        if holder and holder['id'] != login_id:
             raise VaultError(
                 _bilingual(f"Đã có đăng nhập tên '{label}'", f"A sign-in named '{label}' exists")
             )
-        return self.view(self.store.update(lid, name=label, updated_at=time.time()))
+        return self.view(self.store.update(login_id, name=label, updated_at=time.time()))
 
-    async def leave_browser(self, row: Optional[dict]) -> str:
+    async def leave_browser(self, row: dict | None) -> str:
         """Also pull a sign-in the owner just switched off or deleted out of the browser.
 
         '' when the browser no longer holds it. Otherwise a sentence for the owner: the switch
@@ -1080,8 +1079,8 @@ class LoginVault:
 
     # ---- using ----
 
-    def mark(self, lid: str, status: str, note: str = '', used: bool = False) -> None:
-        row = self.store.get(lid)
+    def mark(self, login_id: str, status: str, note: str = '', used: bool = False) -> None:
+        row = self.store.get(login_id)
         if not row:
             return
         stamp = time.time()
@@ -1093,7 +1092,7 @@ class LoginVault:
         if used:
             changes['used_at'] = time.time()
             changes['uses'] = (row.get('uses') or 0) + 1
-        self.store.update(lid, **changes)
+        self.store.update(login_id, **changes)
 
     async def open(
         self, url: str, login: str = '', only_allowed: bool = True, check_only: bool = False
@@ -1134,14 +1133,14 @@ class LoginVault:
         outcome.update(final_url=final_url, title=title, text=text)
         return outcome
 
-    async def check(self, lid: str) -> dict:
-        row = await asyncio.to_thread(self.store.get, lid)
+    async def check(self, login_id: str) -> dict:
+        row = await asyncio.to_thread(self.store.get, login_id)
         if not row:
             raise _not_found()
         if not row.get('test_url'):
             raise VaultError(_bilingual('Chưa có trang kiểm tra', 'No test page set'))
-        await self.open(row['test_url'], lid, only_allowed=False, check_only=True)
-        return self.view(await asyncio.to_thread(self.store.get, lid))
+        await self.open(row['test_url'], login_id, only_allowed=False, check_only=True)
+        return self.view(await asyncio.to_thread(self.store.get, login_id))
 
     # ---- HTTP routes ----
 
@@ -1186,14 +1185,14 @@ class LoginVault:
                 return unauthorised()
             form = payload or {}
             verb = str(form.get('action') or '').strip().lower()
-            lid = str(form.get('id') or '')
+            login_id = str(form.get('id') or '')
             try:
                 if verb == 'check':
-                    return {'ok': True, 'login': await self.check(lid)}
+                    return {'ok': True, 'login': await self.check(login_id)}
 
                 def apply_change():
                     # Read the row before the change: leave_browser needs its old state.
-                    return self.store.get(lid), self.control(lid, verb, form)
+                    return self.store.get(login_id), self.control(login_id, verb, form)
 
                 previous, login = await asyncio.to_thread(apply_change)
                 answer = {'ok': True, 'login': login}
@@ -1203,7 +1202,7 @@ class LoginVault:
                 if warning:
                     answer['warning'] = warning
                 elif verb != 'delete':
-                    refreshed = await asyncio.to_thread(self.store.get, lid)
+                    refreshed = await asyncio.to_thread(self.store.get, login_id)
                     answer['login'] = self.view(refreshed)
                 return answer
             except VaultError as exc:
@@ -1212,10 +1211,10 @@ class LoginVault:
         return router
 
 
-_CURRENT: Optional[LoginVault] = None
+_CURRENT: LoginVault | None = None
 
 
-def current() -> Optional[LoginVault]:
+def current() -> LoginVault | None:
     return _CURRENT
 
 

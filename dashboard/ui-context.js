@@ -1,47 +1,55 @@
-/* ui-context.js - khối [NGỮ CẢNH GIAO DIỆN: ...] dashboard chèn trước câu hỏi (Voice V1, spec mục 5).
+/* ui-context.js: the [NGỮ CẢNH GIAO DIỆN: ...] block the dashboard puts before a question
+   (Voice V1, spec section 5).
 
-   Naota cần biết người dùng ĐANG NHÌN gì để "cái này", "đoạn này", "cuộn xuống" có nghĩa mà
-   không phải hỏi lại. Ba thứ được gửi: trang đang mở (trừ chat/home, mặc định không mang tin),
-   đoạn đang bôi đen (cắt 600 ký tự), và câu Naota bị ngắt lời lúc đọc (để nó không đọc lại từ
-   đầu). Không có gì thì trả chuỗi RỖNG: đừng tốn token cho một khối trống.
+   Naota has to know what the user is LOOKING AT so that "this", "this part" or "scroll down"
+   make sense without a follow-up question. Three things travel: the open page (except chat and
+   home, which say nothing), the highlighted text (cut to 600 characters), and the sentence
+   Naota was reading when it got interrupted (so it does not start over). With nothing to say
+   the result is an EMPTY string, so no tokens go to an empty block.
 
-   Khối này bị lột khỏi bong bóng hiển thị (app.js chuNguoiGo) và khỏi tiêu đề hội thoại
-   (sessions.py), cùng cách với khối FILE ĐANG MỞ. Thuần, test bằng node được.
-   Ghi chú: KHÔNG dùng ký tự em dash. */
-(function () {
-  "use strict";
+   The block is stripped from the shown bubble (app.js chuNguoiGo) and from the chat title
+   (sessions.py), the same way as the open-file block. Pure code, testable under node. */
+(() => {
+	'use strict';
 
-  var PREFIX = "[NGỮ CẢNH GIAO DIỆN:";
-  var MAX_SEL = 600;
-  var MAX_INT = 240;
+	const PREFIX = '[NGỮ CẢNH GIAO DIỆN:';
+	const MAX_SEL = 600;
+	const MAX_INTERRUPTED = 240;
+	const SILENT_PAGES = new Set(['chat', 'home']);
 
-  function clip(s, n) {
-    s = String(s == null ? "" : s).replace(/\s+/g, " ").trim();
-    return s.length > n ? s.slice(0, n - 1) + "…" : s;
-  }
+	const asText = (value) => String(value ?? '');
 
-  // Ngoặc vuông và xuống dòng trong dữ liệu người dùng làm hỏng ranh giới khối -> thay đi.
-  function safe(s) {
-    return String(s == null ? "" : s).replace(/[\[\]]/g, " ").replace(/[\r\n]+/g, " ");
-  }
+	// Collapse whitespace and cut to `limit` characters, ending with an ellipsis when cut.
+	function shorten(value, limit) {
+		const flat = asText(value).replace(/\s+/g, ' ').trim();
+		return flat.length <= limit ? flat : `${flat.slice(0, limit - 1)}…`;
+	}
 
-  function build(ctx) {
-    ctx = ctx || {};
-    var parts = [];
-    var page = String(ctx.page || "").trim();
-    if (page && page !== "chat" && page !== "home") parts.push("trang=" + safe(page));
-    var sel = clip(ctx.selection, MAX_SEL);
-    if (sel) parts.push('chọn="' + safe(sel) + '"');
-    var it = clip(ctx.interruptedAt, MAX_INT);
-    if (it) parts.push('ngắt_lời="' + safe(it) + '"');
-    // Đang nói chuyện bằng giọng (mic bật, câu trả lời sẽ ĐỌC ra loa): model phải trả lời như
-    // người đang nói, ngắn và không dàn trang (V3). channel_context.py giải thích khoá này.
-    if (ctx.voice) parts.push("kênh=giọng");
-    if (!parts.length) return "";
-    return PREFIX + " " + parts.join("; ") + "]";
-  }
+	// Brackets and line breaks inside user data would break the block's edges: blank them out.
+	const neutralize = (value) =>
+		asText(value)
+			.replace(/[[\]]/g, ' ')
+			.replace(/[\r\n]+/g, ' ');
 
-  var api = { build: build, PREFIX: PREFIX, MAX_SEL: MAX_SEL };
-  if (typeof window !== "undefined") window.NaotaUiContext = api;
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+	function build(ctx) {
+		const input = ctx || {};
+		const fields = [];
+		const page = asText(input.page || '').trim();
+		if (page && !SILENT_PAGES.has(page)) fields.push(`trang=${neutralize(page)}`);
+		const quoted = [
+			['chọn', shorten(input.selection, MAX_SEL)],
+			['ngắt_lời', shorten(input.interruptedAt, MAX_INTERRUPTED)],
+		];
+		for (const [name, text] of quoted) {
+			if (text) fields.push(`${name}="${neutralize(text)}"`);
+		}
+		// Speaking by voice (mic on, the answer will be READ aloud): the model should answer like
+		// someone talking, short and without layout (V3). channel_context.py explains this key.
+		if (input.voice) fields.push('kênh=giọng');
+		return fields.length ? `${PREFIX} ${fields.join('; ')}]` : '';
+	}
+
+	const api = { build, PREFIX, MAX_SEL };
+	if (typeof window !== 'undefined') window.NaotaUiContext = api;
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

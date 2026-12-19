@@ -1,94 +1,114 @@
-/* Probe cho tests/python/test_agent_tags.py (không phải test chạy riêng): đọc danh sách agent đúng như
-   GET /agents trả (stdin, JSON), chạy MÃ THẬT phần tag của trang Cộng sự (workspace.js) và trang Studio
-   (studio.js), in kết quả JSON để test Python so với cách server so trùng tag.
+/* Helper for tests/python/test_agent_tags.py, not a test on its own. It reads the agent
+   list exactly as GET /agents returns it (JSON on stdin), runs the REAL tag code of the
+   Cộng sự page (workspace.js) and of the Studio page (studio.js), and prints the result
+   as JSON so the Python test can compare it with how the server matches tags.
 
        node tests/js/agent_tags_ui_probe.js < agents.json
 
-   Không trình duyệt, không server, không model. */
+   No browser, no server, no model involved. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const input = JSON.parse(fs.readFileSync(0, 'utf8'));
-const agents = input.agents;
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const { agents } = JSON.parse(fs.readFileSync(0, 'utf8'));
 
+const sortedSlugs = (agentList) => agentList.map((agent) => agent.slug).sort();
+const bucketSummary = (bucket) => ({ ten: bucket.ten, key: bucket.key, n: bucket.n });
+// Results are keyed by arbitrary tag names, and "__proto__" is a valid tag, so these
+// maps must have no prototype.
+const bareMap = () => Object.create(null);
+
+// workspace.js runs as a plain script that only needs a few browser globals.
+const noopClassList = { add() {}, remove() {} };
 global.window = {
-  t: (k) => k,
+  t: (key) => key,
   ic: () => '',
+  matchMedia: () => ({ matches: false }),
   addEventListener() {},
   removeEventListener() {},
-  matchMedia: () => ({ matches: false }),
 };
 global.document = {
+  body: { classList: noopClassList },
   getElementById: () => null,
-  createElement: () => ({ classList: { add() {}, remove() {} }, appendChild() {} }),
-  body: { classList: { add() {}, remove() {} } },
+  createElement: () => ({ classList: noopClassList, appendChild() {} }),
 };
 global.localStorage = { getItem: () => null, setItem() {} };
-require(path.join(ROOT, 'dashboard', 'workspace.js'));
-const W = window.NaotaWorkspace;
+require(path.join(dashboardDir, 'workspace.js'));
+const workspace = window.NaotaWorkspace;
 
-// Studio: bóc khối tag (từ TAG_NONE tới hết filterByGroup) và chạy trong vm với đúng các phụ thuộc của nó.
-const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'studio.js'), 'utf8');
-const a = SRC.indexOf("\tconst TAG_NONE = ' none';");
-const b = SRC.indexOf('\t// ---------- Frame wiring ----------');
-const ctx = {
-  DEFAULT_GROUP: 'Chung',
-  groupOf: (x) => (x && String(x.group || '').trim()) || 'Chung',
-  uiLocale: () => 'vi',
-  t: (k) => k,
-  escHtml: (s) => String(s),
-  foldAccents: (s) => String(s).toLowerCase(),
-  countGroups: () => ({}),
-};
-vm.createContext(ctx);
-vm.runInContext(
-  SRC.slice(a, b) +
-    '\nthis.__S = { demTag: countTags, locTheoNhom: filterByGroup, tagCap: tagPairs };',
-  ctx,
-);
-const S = ctx.__S;
-
-// Bảng kết quả không có prototype: khoá là tên tag tuỳ ý ("__proto__" là tag hợp lệ).
-const out = { workspace: {}, studio: {} };
-// demTag ném lỗi (mã cũ gặp tag "__proto__") thì ghi lỗi vào kết quả, đếm như rỗng, chạy tiếp các phần khác.
-let wd;
-try {
-  wd = W.demTag(agents);
-} catch (e) {
-  out.workspace.error = e.message;
-  wd = { tags: [], khong: 0 };
+// studio.js: cut out the tag section (from TAG_NONE to the end of filterByGroup) and run
+// it in a VM context that supplies exactly the helpers it depends on.
+function loadStudioTagCode() {
+  const studioSource = fs.readFileSync(path.join(dashboardDir, 'studio.js'), 'utf8');
+  const sectionStart = studioSource.indexOf("\tconst TAG_NONE = ' none';");
+  const sectionEnd = studioSource.indexOf('\t// ---------- Frame wiring ----------');
+  const sandbox = vm.createContext({
+    DEFAULT_GROUP: 'Chung',
+    groupOf: (item) => (item && String(item.group || '').trim()) || 'Chung',
+    uiLocale: () => 'vi',
+    t: (key) => key,
+    escHtml: (text) => String(text),
+    foldAccents: (text) => String(text).toLowerCase(),
+    countGroups: () => ({}),
+  });
+  const exportLine = '\nthis.__S = { demTag: countTags, locTheoNhom: filterByGroup, tagCap: tagPairs };';
+  vm.runInContext(studioSource.slice(sectionStart, sectionEnd) + exportLine, sandbox);
+  return sandbox.__S;
 }
-out.workspace.buckets = wd.tags.map((g) => ({ ten: g.ten, key: g.key, n: g.n }));
-out.workspace.khong = wd.khong;
-out.workspace.filter = Object.create(null);
-for (const g of wd.tags)
-  out.workspace.filter[g.key] = W.loc(agents, '', g.key, true)
-    .map((x) => x.slug)
-    .sort();
-// Lọc bằng TÊN hiển thị (đúng cách trang cũ hay test cũ truyền vào) phải ra cùng kết quả với lọc bằng khoá.
-out.workspace.filterByName = Object.create(null);
-for (const x of agents)
-  for (const ten of x.tags || [])
-    out.workspace.filterByName[ten] = W.loc(agents, '', ten, true)
-      .map((y) => y.slug)
-      .sort();
-// Mã cũ chưa có dongChonTag (bộ chọn dựng thẳng trong DOM): báo null, test Python tính là hỏng, không sập.
-out.workspace.ticks = W.dongChonTag ? Object.create(null) : null;
-if (W.dongChonTag)
-  for (const x of agents)
-    out.workspace.ticks[x.slug] = W.dongChonTag(x, agents)
-      .filter((r) => r.on)
-      .map((r) => r.key)
-      .sort();
+const studio = loadStudioTagCode();
 
-const sd = S.demTag(agents);
-out.studio.buckets = sd.tags.map((g) => ({ ten: g.ten, key: g.key, n: g.n }));
-out.studio.filter = Object.create(null);
-for (const g of sd.tags)
-  out.studio.filter[g.key] = S.locTheoNhom(agents, { cat: g.key, q: '' }, () => '', true)
-    .map((x) => x.slug)
-    .sort();
-out.prototypeClean = {}.n === undefined && Object.prototype.n === undefined;
-process.stdout.write(JSON.stringify(out));
+function probeWorkspace() {
+  const report = {};
+  // If demTag throws (older code broke on a "__proto__" tag), record the error, treat
+  // the tag list as empty and keep probing the rest.
+  let counted;
+  try {
+    counted = workspace.demTag(agents);
+  } catch (err) {
+    report.error = err.message;
+    counted = { tags: [], khong: 0 };
+  }
+  report.buckets = counted.tags.map(bucketSummary);
+  report.khong = counted.khong;
+
+  report.filter = bareMap();
+  for (const bucket of counted.tags) {
+    report.filter[bucket.key] = sortedSlugs(workspace.loc(agents, '', bucket.key, true));
+  }
+
+  // Filtering by the DISPLAY name (what the older page and tests passed in) must give the
+  // same result as filtering by key.
+  report.filterByName = bareMap();
+  for (const agent of agents) {
+    for (const tagName of agent.tags || []) {
+      report.filterByName[tagName] = sortedSlugs(workspace.loc(agents, '', tagName, true));
+    }
+  }
+
+  // Older code had no dongChonTag (the picker was built straight into the DOM): report
+  // null so the Python side counts it as broken instead of crashing here.
+  const pickerRows = workspace.dongChonTag;
+  report.ticks = pickerRows ? bareMap() : null;
+  if (pickerRows) {
+    for (const agent of agents) {
+      const tickedRows = workspace.dongChonTag(agent, agents).filter((row) => row.on);
+      report.ticks[agent.slug] = tickedRows.map((row) => row.key).sort();
+    }
+  }
+  return report;
+}
+
+function probeStudio() {
+  const counted = studio.demTag(agents);
+  const report = { buckets: counted.tags.map(bucketSummary), filter: bareMap() };
+  for (const bucket of counted.tags) {
+    const matches = studio.locTheoNhom(agents, { cat: bucket.key, q: '' }, () => '', true);
+    report.filter[bucket.key] = sortedSlugs(matches);
+  }
+  return report;
+}
+
+const result = { workspace: probeWorkspace(), studio: probeStudio() };
+result.prototypeClean = {}.n === undefined && Object.prototype.n === undefined;
+process.stdout.write(JSON.stringify(result));

@@ -1,275 +1,387 @@
-/* star-nudge.js - mời tặng Naota một ngôi sao trên GitHub.
+// star-nudge.js: asks the user to give Naota a star on GitHub.
+//
+// The server decides WHETHER to ask (server/star_nudge.py holds the usage threshold, the wait
+// between asks and one shared state for every device). This file does three things:
+//
+// 1. Tells the server about a happy moment, at a time the user's hands are free:
+//    - heart: a reply just got a heart or a like (chat-reactions.js fires `naota:react-positive`).
+//      The first heart is when people say yes most easily.
+//    - work: background work just returned a result, or a multi-step Naota turn just finished
+//      (app.js calls NaotaStar.moment('work')).
+//    - load: the app opened (the server checks for a new milestone or a fresh update).
+//    - manual: the user pressed a star button, bottom left or on the Updates page.
+// 2. Draws the card for people who do NOT know what GitHub is: a mascot, a warm invitation, the
+//    real star count with the next milestone, and a sketch showing exactly where the Star button
+//    is (desktop and phone versions).
+// 3. Records the choice: Gave a star / Later / Don't ask again / closed (X).
+//
+// It never pops up while the user is typing or the tab is hidden: it waits until they are free,
+// and gives up after a while (the next happy moment will come).
+(() => {
+	'use strict';
 
-   Server quyết định CÓ MỜI KHÔNG (server/star_nudge.py: ngưỡng dùng, thời gian chờ, trạng thái
-   chung cho mọi thiết bị). File này chỉ lo ba việc:
+	// How long after each kind of moment to wait before asking the server.
+	const DELAYS = { heart: 1200, work: 8000, load: 15000, manual: 0 };
+	// When the server says "not now", the same reason is not asked again for 30 minutes.
+	const ASK_PAUSE_MS = 30 * 60 * 1000;
+	const BUSY_RETRY_MS = 15000;
+	const BUSY_MAX_TRIES = 20;
+	const THANKS_CLOSE_MS = 6000;
+	const LEAVE_MS = 260;
+	const REPO_URL = 'https://github.com/vuongtex/naota';
+	const lastNo = {};
+	let card = null; // the open card
+	let waiting = null; // the timer of a moment waiting to show
 
-   1. Báo khoảnh khắc vui cho server, đúng lúc người dùng rảnh tay:
-      - heart: vừa thả tim / like một câu trả lời (chat-reactions.js phát `naota:react-positive`).
-        Lần đầu thả tim là lúc dễ nhận sao nhất.
-      - work: việc nền vừa trả kết quả, hay một lượt Naota làm nhiều bước vừa xong (app.js gọi
-        NaotaStar.moment("work")).
-      - load: mở app (server tự xem có cột mốc mới hay bản vừa cập nhật không).
-      - manual: người dùng tự bấm nút sao ở góc trái hay trên trang Cập nhật.
-   2. Vẽ thẻ mời cho người KHÔNG biết GitHub là gì: một linh vật ngôi sao, lời mời ấm áp, số sao
-      thật kèm mốc kế tiếp, và hình minh hoạ chỉ đúng chỗ nút Star (bản máy tính và điện thoại).
-   3. Ghi lại lựa chọn: Đã tặng / Để sau / Đừng hỏi nữa / đóng (X).
+	const t = (key, vars) => (window.t ? window.t(key, vars) : key);
+	const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const esc = (value) =>
+		String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]);
+	// Dictionary text made safe: escape the HTML first, then turn **bold** into <b>. The
+	// dictionary holds no HTML tags (tests/js/test_i18n.mjs), so emphasis is written with two
+	// asterisks on each side.
+	const rich = (key, vars) => esc(t(key, vars)).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+	const pretty = (n) => {
+		try {
+			return Number(n).toLocaleString(document.documentElement.lang || 'vi');
+		} catch (err) {
+			return String(n);
+		}
+	};
+	const icon = (name) => (window.ic ? window.ic(name) : '');
+	const isPhone = () => {
+		try {
+			return window.matchMedia('(max-width: 700px)').matches;
+		} catch (err) {
+			return false;
+		}
+	};
+	// A hand-drawn mouse pointer: the app's Lucide set has no pointer icon, and emoji are banned in
+	// the interface (tests/python/test_icons.py) because they ignore the light and dark themes.
+	const POINTER =
+		'<svg class="sn-gh-tro" viewBox="0 0 24 24" aria-hidden="true">' +
+		'<path d="M5 3l14 7.5-6.2 1.7L9.6 18z"/></svg>';
 
-   Không bao giờ bung lên khi người dùng đang gõ dở hay tab đang ẩn: đợi họ rảnh rồi mới hiện,
-   quá lâu thì thôi (lần vui sau sẽ tới).
-*/
-(function () {
-  "use strict";
-  var DOI = { heart: 1200, work: 8000, load: 15000, manual: 0 };
-  var NGHI_HOI = 30 * 60 * 1000;      // server bảo "chưa" thì 30 phút không hỏi lại cùng lý do
-  var lanHoi = {};
-  var the = null;                     // thẻ đang mở
-  var cho = null;                     // hẹn giờ đang chờ hiện
+	const post = (url, body) =>
+		fetch(url, {
+			method: 'POST',
+			credentials: 'same-origin',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(body || {}),
+		})
+			.then((res) => res.json())
+			.catch(() => null);
+	const sendAction = (action) => post('/star-nudge/action', { action });
 
-  function t(k, v) { return window.t ? window.t(k, v) : k; }
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
-  /** Chữ từ từ điển, an toàn: thoát HTML rồi mới đổi **đậm** thành <b>. Từ điển không chứa thẻ
-   *  HTML (tests/js/test_i18n.mjs), nên chỗ cần nhấn mạnh viết bằng hai dấu sao. */
-  function dam(k, v) { return esc(t(k, v)).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>"); }
-  function soDep(n) {
-    try { return Number(n).toLocaleString(document.documentElement.lang || "vi"); } catch (e) { return String(n); }
-  }
-  function ic(ten) { return window.ic ? window.ic(ten) : ""; }
-  // Con trỏ chuột vẽ tay: bộ Lucide của app không có icon con trỏ, và emoji thì bị cấm trong
-  // giao diện (tests/python/test_icons.py) vì không đổi màu theo tông sáng/tối.
-  var CON_TRO = '<svg class="sn-gh-tro" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3l14 7.5-6.2 1.7L9.6 18z"/></svg>';
-  function laDienThoai() {
-    try { return window.matchMedia("(max-width: 700px)").matches; } catch (e) { return false; }
-  }
+	// The user is busy: halfway through typing in the chat box (or any input), or not looking at
+	// this tab.
+	const isBusy = () => {
+		if (document.hidden) return true;
+		const focus = document.activeElement;
+		const typing =
+			!!focus &&
+			(focus.tagName === 'TEXTAREA' || focus.tagName === 'INPUT' || focus.isContentEditable);
+		return typing && !!String(focus.value || focus.textContent || '').trim();
+	};
 
-  function post(url, body) {
-    return fetch(url, {
-      method: "POST", credentials: "same-origin",
-      headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}),
-    }).then(function (r) { return r.json(); }).catch(function () { return null; });
-  }
+	// The mascot: NAOTA's yellow rounded square, the same shape as the logo (dashboard/logo.svg)
+	// and the pet.js mascot. Since 1.60.0 it replaces the star of the source's old logo. Only the
+	// face changes per screen:
+	//   happy: smiling ^^ eyes (the invitation);
+	//   hope: tall round eyes like the live mascot, looking up and waiting ("done yet?");
+	//   love: heart eyes (the thank-you screen).
+	// When the square changes shape in pet.js (SHAPES.square), change it here too.
+	const MASCOT_PATH =
+		'M111 85 H209 Q235 85 235 111 V209 Q235 235 209 235 H111 Q85 235 85 209 V111 Q85 85 111 85 Z';
+	const heartAt = (x, y) =>
+		`<path class="sn-tim" transform="translate(${x} ${y}) scale(1.25)" ` +
+		'd="M0 9C-3-1-15-1-13 -7C-11.5-12-4-12 0-5C4-12 11.5-12 13-7C15-1 3-1 0 9Z"/>';
+	const FACES = {
+		love: () => heartAt(134.5, 163) + heartAt(185.2, 163),
+		hope: () =>
+			'<g class="sn-mat"><ellipse cx="141" cy="152" rx="7.2" ry="15"/>' +
+			'<ellipse cx="179" cy="152" rx="7.2" ry="15"/></g>',
+		happy: () =>
+			'<path class="sn-cuoi" ' +
+			'd="M119.5 168.7 Q134.5 147.1 149.6 168.7 M170.2 168.7 Q185.2 147.1 200.1 168.7"/>',
+	};
+	const SPARKLES =
+		'<g class="sn-lap"><path d="M60 70l5 12 12 5-12 5-5 12-5-12-12-5 12-5z"/>' +
+		'<path d="M262 56l4 9 9 4-9 4-4 9-4-9-9-4 9-4z"/>' +
+		'<path d="M268 214l3.5 8 8 3.5-8 3.5-3.5 8-3.5-8-8-3.5 8-3.5z"/></g>';
+	const mascot = (face) =>
+		'<svg class="sn-sao" viewBox="36 30 248 248" aria-hidden="true">' +
+		SPARKLES +
+		'<g class="sn-than">' +
+		`<path class="sn-vien" d="${MASCOT_PATH}" ` +
+		'transform="translate(160 160) scale(1.12) translate(-160 -160)"/>' +
+		`<path class="sn-hinh" d="${MASCOT_PATH}"/>` +
+		(FACES[face] || FACES.happy)() +
+		'</g></svg>';
 
-  /** Người dùng đang bận: gõ dở trong ô chat (hay ô nhập nào đó), hoặc không nhìn tab này. */
-  function dangBan() {
-    if (document.hidden) return true;
-    var a = document.activeElement;
-    if (a && (a.tagName === "TEXTAREA" || a.tagName === "INPUT" || a.isContentEditable)) {
-      if (String(a.value || a.textContent || "").trim()) return true;
-    }
-    return false;
-  }
+	// The sketch: exactly where the Star button sits on the GitHub page.
+	const githubSketch = (stars) => {
+		const phone = isPhone();
+		const count = stars != null ? `<span class="sn-gh-so">${esc(pretty(stars))}</span>` : '';
+		const tap = phone ? '<span class="sn-gh-cham" aria-hidden="true"></span>' : POINTER;
+		const star = `<span class="sn-gh-star">${icon('star')} Star${count}${tap}</span>`;
+		const fork = `<span class="sn-gh-nut">${icon('git-branch')} Fork</span>`;
+		const owner = '<span class="sn-gh-ava"></span>vuongtex / <b>naota</b>';
+		if (phone) {
+			return (
+				'<div class="sn-gh sn-gh-dt" aria-hidden="true">' +
+				`<div class="sn-gh-ten">${owner}</div>` +
+				'<div class="sn-gh-mota">NAOTA</div>' +
+				`<div class="sn-gh-hang">${star}${fork}</div></div>`
+			);
+		}
+		const watch = `<span class="sn-gh-nut">${icon('eye')} Watch</span>`;
+		return (
+			'<div class="sn-gh" aria-hidden="true">' +
+			`<div class="sn-gh-ten">${owner} <span class="sn-gh-pub">Public</span></div>` +
+			`<div class="sn-gh-hang">${watch}${fork}${star}</div></div>`
+		);
+	};
 
-  // ── Linh vật: ô vuông bo góc vàng NAOTA, cùng dáng logo (dashboard/logo.svg) và linh vật pet.js ─────
-  // Từ 1.60.0 thay ngôi sao của logo cũ bản nguồn. Chỉ đổi nét mặt theo từng màn:
-  //   vui   - mắt cười ^^ (màn mời);
-  //   mong  - mắt tròn dài như linh vật đang sống, ngước lên chờ (màn "tặng xong chưa");
-  //   thuong - mắt hình tim (màn cảm ơn).
-  // Sửa dáng ô vuông ở pet.js (SHAPES.square) thì sửa luôn ở đây.
-  var SAO_NAOTA = "M111 85 H209 Q235 85 235 111 V209 Q235 235 209 235 H111 Q85 235 85 209 V111 Q85 85 111 85 Z";
-  function timTai(x, y) {
-    return '<path class="sn-tim" transform="translate(' + x + " " + y + ') scale(1.25)" '
-      + 'd="M0 9C-3-1-15-1-13 -7C-11.5-12-4-12 0-5C4-12 11.5-12 13-7C15-1 3-1 0 9Z"/>';
-  }
-  function linhVat(mat) {
-    var mat_ = mat === "thuong"
-      ? timTai(134.5, 163) + timTai(185.2, 163)
-      : mat === "mong"
-        ? '<g class="sn-mat"><ellipse cx="141" cy="152" rx="7.2" ry="15"/><ellipse cx="179" cy="152" rx="7.2" ry="15"/></g>'
-        : '<path class="sn-cuoi" d="M119.5 168.7 Q134.5 147.1 149.6 168.7 M170.2 168.7 Q185.2 147.1 200.1 168.7"/>';
-    return '<svg class="sn-sao" viewBox="36 30 248 248" aria-hidden="true">'
-      + '<g class="sn-lap"><path d="M60 70l5 12 12 5-12 5-5 12-5-12-12-5 12-5z"/>'
-      + '<path d="M262 56l4 9 9 4-9 4-4 9-4-9-9-4 9-4z"/><path d="M268 214l3.5 8 8 3.5-8 3.5-3.5 8-3.5-8-8-3.5 8-3.5z"/></g>'
-      + '<g class="sn-than">'
-      + '<path class="sn-vien" d="' + SAO_NAOTA + '" transform="translate(160 160) scale(1.12) translate(-160 -160)"/>'
-      + '<path class="sn-hinh" d="' + SAO_NAOTA + '"/>' + mat_ + "</g></svg>";
-  }
+	// Keys are written WHOLE (never glued together) so the i18n checker can read every key in use.
+	const GREETINGS = {
+		heart: 'star.hi_heart',
+		work: 'star.hi_work',
+		update: 'star.hi_update',
+		manual: 'star.hi_manual',
+	};
+	const ANNIVERSARIES = {
+		30: 'star.d30',
+		100: 'star.d100',
+		365: 'star.d365',
+		730: 'star.d730',
+		1095: 'star.d1095',
+	};
+	const greeting = (offer) => {
+		if (offer.kind === 'milestone') return t('star.hi_milestone', { n: pretty(offer.n) });
+		if (offer.kind === 'anniversary') {
+			return t('star.hi_anniv', { thoi: t(ANNIVERSARIES[offer.n] || 'star.d30') });
+		}
+		return t(GREETINGS[offer.kind] || 'star.hi_manual');
+	};
 
-  // ── Hình minh hoạ: đúng chỗ nút Star trên trang GitHub ───────────────────────────────────
-  function minhHoa(n) {
-    var so = n != null ? '<span class="sn-gh-so">' + esc(soDep(n)) + "</span>" : "";
-    var nutStar = '<span class="sn-gh-star">' + ic("star") + " Star" + so
-      + (laDienThoai() ? '<span class="sn-gh-cham" aria-hidden="true"></span>' : CON_TRO) + "</span>";
-    if (laDienThoai()) {
-      return '<div class="sn-gh sn-gh-dt" aria-hidden="true">'
-        + '<div class="sn-gh-ten"><span class="sn-gh-ava"></span>vuongtex / <b>naota</b></div>'
-        + '<div class="sn-gh-mota">NAOTA</div>'
-        + '<div class="sn-gh-hang">' + nutStar + '<span class="sn-gh-nut">' + ic("git-branch") + " Fork</span></div></div>";
-    }
-    return '<div class="sn-gh" aria-hidden="true">'
-      + '<div class="sn-gh-ten"><span class="sn-gh-ava"></span>vuongtex / <b>naota</b> <span class="sn-gh-pub">Public</span></div>'
-      + '<div class="sn-gh-hang"><span class="sn-gh-nut">' + ic("eye") + ' Watch</span><span class="sn-gh-nut">' + ic("git-branch")
-      + " Fork</span>" + nutStar + "</div></div>";
-  }
+	// The size of the step that leads up to a milestone.
+	const stepBefore = (milestone) => {
+		if (milestone <= 1000) return 100;
+		if (milestone <= 5000) return 500;
+		return milestone <= 20000 ? 1000 : 5000;
+	};
 
-  // Khoá viết TRỌN (không ghép chuỗi) để bộ kiểm i18n đọc được từng khoá đang dùng.
-  var CHAO = { heart: "star.hi_heart", work: "star.hi_work", update: "star.hi_update", manual: "star.hi_manual" };
-  var KY_NIEM = { 30: "star.d30", 100: "star.d100", 365: "star.d365", 730: "star.d730", 1095: "star.d1095" };
-  function loiChao(d) {
-    if (d.kind === "milestone") return t("star.hi_milestone", { n: soDep(d.n) });
-    if (d.kind === "anniversary") return t("star.hi_anniv", { thoi: t(KY_NIEM[d.n] || "star.d30") });
-    return t(CHAO[d.kind] || "star.hi_manual");
-  }
+	// The real star count, how many are left to the next milestone and a progress bar.
+	const countBlock = (count) => {
+		if (!count || typeof count.stars !== 'number') return '';
+		const goal = count.milestone;
+		const from = goal - stepBefore(goal);
+		const share = Math.round(((count.stars - from) / (goal - from)) * 100);
+		const pct = Math.max(4, Math.min(100, share));
+		const strong = (n) => '**' + pretty(n) + '**';
+		const words = rich('star.count', {
+			n: strong(count.stars),
+			con: strong(count.remaining),
+			moc: strong(count.milestone),
+		});
+		return (
+			`<div class="sn-so"><div class="sn-so-chu">${words}</div>` +
+			'<div class="sn-thanh" role="progressbar" aria-valuemin="0" aria-valuemax="100" ' +
+			`aria-valuenow="${pct}"><span style="width:${pct}%"></span></div></div>`
+		);
+	};
 
+	const close = (action) => {
+		if (!card) return;
+		const leaving = card;
+		card = null;
+		if (action) sendAction(action);
+		leaving.classList.add('sn-di');
+		setTimeout(() => leaving.parentNode && leaving.parentNode.removeChild(leaving), LEAVE_MS);
+	};
 
-  function phanSo(c) {
-    if (!c || typeof c.stars !== "number") return "";
-    var moc = c.milestone, buocTruoc = moc - (moc <= 1000 ? 100 : moc <= 5000 ? 500 : moc <= 20000 ? 1000 : 5000);
-    var pt = Math.max(4, Math.min(100, Math.round((c.stars - buocTruoc) / (moc - buocTruoc) * 100)));
-    return '<div class="sn-so">'
-      + '<div class="sn-so-chu">' + dam("star.count", { n: "**" + soDep(c.stars) + "**", con: "**" + soDep(c.remaining) + "**",
-        moc: "**" + soDep(c.milestone) + "**" }) + "</div>"
-      + '<div class="sn-thanh" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pt + '">'
-      + '<span style="width:' + pt + '%"></span></div></div>';
-  }
+	const button = (cls, body) => `<button type="button" class="${cls}">${body}</button>`;
+	const starButton = (cls, key) => button(cls, icon('star') + ' ' + esc(t(key)));
+	const head = (face, inner) =>
+		`<div class="sn-dau"><div class="sn-lv">${mascot(face)}</div><div>${inner}</div></div>`;
+	const para = (body, extra) => `<p class="sn-p${extra || ''}">${body}</p>`;
 
-  function dong(hanhDong) {
-    if (!the) return;
-    var el = the;
-    the = null;
-    if (hanhDong) post("/star-nudge/action", { action: hanhDong });
-    el.classList.add("sn-di");
-    setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 260);
-  }
+	// Screen 1: the invitation.
+	const invitePage = (offer) => {
+		const phone = isPhone();
+		const steps = ['star.step1', phone ? 'star.step2_dt' : 'star.step2', 'star.step3'].map(
+			(key) => `<li>${rich(key)}</li>`,
+		);
+		return (
+			'<div class="sn-trang sn-moi">' +
+			head(
+				'happy',
+				`<div class="sn-chao">${esc(greeting(offer))}</div>` +
+					`<h3 class="sn-tieude" id="snTitle">${esc(t('star.title'))}</h3>`,
+			) +
+			para(rich('star.body1')) +
+			para(rich('star.body2')) +
+			countBlock(offer.count) +
+			starButton('sn-go', 'star.go') +
+			`<details class="sn-cach"${phone ? '' : ' open'}><summary>${esc(t('star.how'))}</summary>` +
+			githubSketch(offer.count && offer.count.stars) +
+			`<ol class="sn-buoc">${steps.join('')}</ol></details>` +
+			`<p class="sn-cuoi">${esc(t('star.thanks_line'))}</p>` +
+			'<div class="sn-chan">' +
+			button('sn-sau', esc(t('star.later'))) +
+			button('sn-thoi', esc(t('star.never'))) +
+			'</div></div>'
+		);
+	};
 
-  function veThe(d) {
-    if (the) return;
-    var el = document.createElement("div");
-    el.className = "sn-wrap";
-    el.setAttribute("role", "dialog");
-    el.setAttribute("aria-labelledby", "snTitle");
-    var dt = laDienThoai();
-    el.innerHTML =
-      '<div class="sn-the">'
-      + '<button type="button" class="sn-x" aria-label="' + esc(t("star.close")) + '">' + ic("x") + "</button>"
-      + '<div class="sn-trang sn-moi">'
-      + '  <div class="sn-dau"><div class="sn-lv">' + linhVat("vui") + "</div>"
-      + '    <div><div class="sn-chao">' + esc(loiChao(d)) + "</div>"
-      + '    <h3 class="sn-tieude" id="snTitle">' + esc(t("star.title")) + "</h3></div></div>"
-      + '  <p class="sn-p">' + dam("star.body1") + "</p>"
-      + '  <p class="sn-p">' + dam("star.body2") + "</p>"
-      + phanSo(d.count)
-      + '  <button type="button" class="sn-go">' + ic("star") + " " + esc(t("star.go")) + "</button>"
-      + '  <details class="sn-cach"' + (dt ? "" : " open") + "><summary>" + esc(t("star.how")) + "</summary>"
-      + minhHoa(d.count && d.count.stars)
-      + '    <ol class="sn-buoc"><li>' + dam("star.step1") + "</li><li>" + dam(dt ? "star.step2_dt" : "star.step2") + "</li><li>" + dam("star.step3") + "</li></ol>"
-      + "  </details>"
-      + '  <p class="sn-cuoi">' + esc(t("star.thanks_line")) + "</p>"
-      + '  <div class="sn-chan"><button type="button" class="sn-sau">' + esc(t("star.later")) + "</button>"
-      + '    <button type="button" class="sn-thoi">' + esc(t("star.never")) + "</button></div>"
-      + "</div>"
-      + '<div class="sn-trang sn-cho" hidden>'
-      + '  <div class="sn-dau"><div class="sn-lv">' + linhVat("mong") + "</div>"
-      + '    <div><h3 class="sn-tieude">' + esc(t("star.wait_title")) + "</h3></div></div>"
-      + '  <p class="sn-p">' + dam("star.wait_body") + "</p>"
-      + '  <button type="button" class="sn-xong">' + ic("star") + " " + esc(t("star.done")) + "</button>"
-      + '  <div class="sn-chan"><button type="button" class="sn-molai">' + esc(t("star.reopen")) + "</button>"
-      + '    <button type="button" class="sn-sau">' + esc(t("star.later")) + "</button></div>"
-      + "</div>"
-      + '<div class="sn-trang sn-cam" hidden>'
-      + '  <div class="sn-phao" aria-hidden="true">' + new Array(13).join("<i>" + ic("star") + "</i>") + "</div>"
-      + '  <div class="sn-lv sn-lv-to">' + linhVat("thuong") + "</div>"
-      + '  <h3 class="sn-tieude sn-giua">' + esc(t("star.thanks_title")) + "</h3>"
-      + '  <p class="sn-p sn-giua">' + esc(t("star.thanks_body")) + "</p>"
-      + "</div>"
-      + "</div>";
-    document.body.appendChild(el);
-    the = el;
+	// Screen 2: GitHub is open in another tab; did it work?
+	const waitPage = () =>
+		'<div class="sn-trang sn-cho" hidden>' +
+		head('hope', `<h3 class="sn-tieude">${esc(t('star.wait_title'))}</h3>`) +
+		para(rich('star.wait_body')) +
+		starButton('sn-xong', 'star.done') +
+		'<div class="sn-chan">' +
+		button('sn-molai', esc(t('star.reopen'))) +
+		button('sn-sau', esc(t('star.later'))) +
+		'</div></div>';
 
-    var mo = function () {
-      try { window.open(d.url || "https://github.com/vuongtex/naota", "_blank", "noopener"); } catch (e) {}
-      post("/star-nudge/action", { action: "opened" });
-      el.querySelector(".sn-moi").hidden = true;
-      el.querySelector(".sn-cho").hidden = false;
-    };
-    el.querySelector(".sn-go").onclick = mo;
-    el.querySelector(".sn-molai").onclick = function () {
-      try { window.open(d.url || "https://github.com/vuongtex/naota", "_blank", "noopener"); } catch (e) {}
-    };
-    el.querySelector(".sn-xong").onclick = function () {
-      post("/star-nudge/action", { action: "done" });
-      el.querySelector(".sn-cho").hidden = true;
-      el.querySelector(".sn-cam").hidden = false;
-      el.classList.add("sn-vui");
-      var hc = the;
-      setTimeout(function () { if (the === hc) dong(null); }, 6000);
-    };
-    el.querySelectorAll(".sn-sau").forEach(function (b) { b.onclick = function () { dong("later"); }; });
-    el.querySelector(".sn-thoi").onclick = function () { dong("never"); };
-    el.querySelector(".sn-x").onclick = function () {
-      // Đóng ở màn cảm ơn là xong việc rồi; ở hai màn kia là "chưa phải lúc" (hỏi lại sau 3 ngày).
-      dong(el.querySelector(".sn-cam").hidden ? (d.kind === "manual" ? null : "dismiss") : null);
-    };
-    requestAnimationFrame(function () { el.classList.add("sn-hien"); });
-  }
+	// Screen 3: thank you, with a little burst of stars.
+	const thanksPage = () =>
+		'<div class="sn-trang sn-cam" hidden>' +
+		`<div class="sn-phao" aria-hidden="true">${`<i>${icon('star')}</i>`.repeat(12)}</div>` +
+		`<div class="sn-lv sn-lv-to">${mascot('love')}</div>` +
+		`<h3 class="sn-tieude sn-giua">${esc(t('star.thanks_title'))}</h3>` +
+		para(esc(t('star.thanks_body')), ' sn-giua') +
+		'</div>';
 
-  function hoi(lyDo) {
-    return post("/star-nudge/check", { reason: lyDo }).then(function (d) {
-      if (d && d.ok && d.show) veThe(d);
-      else lanHoi[lyDo] = Date.now();
-    });
-  }
+	const openRepo = (offer) => {
+		try {
+			window.open(offer.url || REPO_URL, '_blank', 'noopener');
+		} catch (err) {
+			// A blocked pop-up still moves on to the next screen.
+		}
+	};
 
-  /** Một khoảnh khắc vui vừa tới. Đợi một nhịp cho người dùng đọc xong, rồi mới hỏi server. */
-  function moment(lyDo) {
-    if (!DOI.hasOwnProperty(lyDo) || the) return;
-    if (lyDo === "manual") { clearTimeout(cho); return hoi("manual"); }
-    if (lanHoi[lyDo] && Date.now() - lanHoi[lyDo] < NGHI_HOI) return;
-    if (cho) return;                       // đã có một khoảnh khắc đang chờ hiện
-    var thu = 0;
-    var cb = function () {
-      if (the) { cho = null; return; }
-      if (dangBan()) {
-        if (++thu > 20) { cho = null; return; }    // bận quá lâu (~5 phút): thôi, đợi lần vui sau
-        cho = setTimeout(cb, 15000);
-        return;
-      }
-      cho = null;
-      hoi(lyDo);
-    };
-    cho = setTimeout(cb, DOI[lyDo]);
-  }
+	const showCard = (offer) => {
+		if (card) return;
+		const box = document.createElement('div');
+		box.className = 'sn-wrap';
+		box.setAttribute('role', 'dialog');
+		box.setAttribute('aria-labelledby', 'snTitle');
+		box.innerHTML =
+			'<div class="sn-the">' +
+			`<button type="button" class="sn-x" aria-label="${esc(t('star.close'))}">${icon('x')}</button>` +
+			invitePage(offer) +
+			waitPage() +
+			thanksPage() +
+			'</div>';
+		document.body.appendChild(box);
+		card = box;
+		const part = (sel) => box.querySelector(sel);
+		const swap = (from, to) => {
+			part(from).hidden = true;
+			part(to).hidden = false;
+		};
 
-  window.addEventListener("naota:react-positive", function () { moment("heart"); });
-  document.addEventListener("keydown", function (e) { if (e.key === "Escape" && the && the.querySelector(".sn-x")) the.querySelector(".sn-x").click(); });
+		part('.sn-go').onclick = () => {
+			openRepo(offer);
+			sendAction('opened');
+			swap('.sn-moi', '.sn-cho');
+		};
+		part('.sn-molai').onclick = () => openRepo(offer);
+		part('.sn-xong').onclick = () => {
+			sendAction('done');
+			swap('.sn-cho', '.sn-cam');
+			box.classList.add('sn-vui');
+			const shown = card;
+			setTimeout(() => card === shown && close(null), THANKS_CLOSE_MS);
+		};
+		box.querySelectorAll('.sn-sau').forEach((later) => {
+			later.onclick = () => close('later');
+		});
+		part('.sn-thoi').onclick = () => close('never');
+		part('.sn-x').onclick = () => {
+			// Closing on the thank-you screen means the job is done. On the other two it means "not
+			// now", and the server asks again in 3 days; a card the user opened by hand just closes.
+			const thanked = !part('.sn-cam').hidden;
+			close(thanked || offer.kind === 'manual' ? null : 'dismiss');
+		};
+		requestAnimationFrame(() => box.classList.add('sn-hien'));
+	};
 
-  // Nút "Tặng sao" luôn có sẵn ở chân thanh bên trái: ai muốn tặng sao lúc nào cũng tìm được.
-  // Là một HÀNG RIÊNG trải hết bề ngang dưới số phiên bản và nút thu/mở (nhét
-  // vào cột phiên bản thì chữ "Give a star" bị gãy làm hai dòng). Thanh thu gọn chỉ còn ngôi sao.
-  function ganNutGoc() {
-    var chan = document.querySelector(".rail-foot");
-    if (!chan || chan.querySelector(".rf-star")) return;
-    var b = document.createElement("button");
-    b.type = "button";
-    b.className = "rf-star";
-    veNutGoc(b);
-    b.onclick = function () { moment("manual"); };
-    chan.appendChild(b);
-  }
-  function veNutGoc(b) {
-    b.innerHTML = ic("star") + '<span class="rf-star-chu">' + esc(t("star.rail")) + "</span>";
-    b.title = t("star.go");
-    b.setAttribute("aria-label", t("star.go"));
-  }
-  function batDau() {
-    ganNutGoc();
-    moment("load");
-  }
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", batDau);
-  else batDau();
-  window.addEventListener("naota:i18n", function () {
-    var b = document.querySelector(".rf-star");
-    if (b) veNutGoc(b);
-  });
+	const ask = (reason) =>
+		post('/star-nudge/check', { reason }).then((offer) => {
+			if (offer && offer.ok && offer.show) showCard(offer);
+			else lastNo[reason] = Date.now();
+		});
 
-  /** Thẻ "Ủng hộ Naota" cố định trên trang Cập nhật (console.js gắn nút bấm). */
-  function theUngHo() {
-    return '<div class="sn-ho"><div class="sn-lv">' + linhVat("vui") + "</div>"
-      + '<div class="sn-ho-chu"><b>' + esc(t("star.support_title")) + "</b><span>" + esc(t("star.support_body")) + "</span></div>"
-      + '<button type="button" class="sn-go">' + ic("star") + " " + esc(t("star.go")) + "</button></div>";
-  }
+	// A happy moment just came. Give the user a beat to finish reading, then ask the server.
+	const moment = (reason) => {
+		if (!Object.prototype.hasOwnProperty.call(DELAYS, reason) || card) return;
+		if (reason === 'manual') {
+			clearTimeout(waiting);
+			return ask('manual');
+		}
+		if (lastNo[reason] && Date.now() - lastNo[reason] < ASK_PAUSE_MS) return;
+		// One moment is already waiting to show.
+		if (waiting) return;
+		let tries = 0;
+		const attempt = () => {
+			waiting = null;
+			if (card) return;
+			if (!isBusy()) return ask(reason);
+			// Still busy: look again shortly. After about 5 minutes give up and wait for the next
+			// happy moment.
+			tries += 1;
+			if (tries <= BUSY_MAX_TRIES) waiting = setTimeout(attempt, BUSY_RETRY_MS);
+		};
+		waiting = setTimeout(attempt, DELAYS[reason]);
+	};
 
-  window.NaotaStar = { moment: moment, open: function () { moment("manual"); }, theUngHo: theUngHo };
+	window.addEventListener('naota:react-positive', () => moment('heart'));
+	document.addEventListener('keydown', (event) => {
+		const closer = card && card.querySelector('.sn-x');
+		if (event.key === 'Escape' && closer) closer.click();
+	});
+
+	// The "Give a star" button always waits at the foot of the left rail, so anyone who wants to
+	// give a star can find it. It is a row OF ITS OWN across the full width, under the version
+	// number and the collapse button (squeezed into the version column, "Give a star" broke onto
+	// two lines). The collapsed rail shows only the star.
+	const paintRailButton = (btn) => {
+		btn.innerHTML = icon('star') + `<span class="rf-star-chu">${esc(t('star.rail'))}</span>`;
+		btn.title = t('star.go');
+		btn.setAttribute('aria-label', t('star.go'));
+	};
+	const mountRailButton = () => {
+		const foot = document.querySelector('.rail-foot');
+		if (!foot || foot.querySelector('.rf-star')) return;
+		const btn = document.createElement('button');
+		btn.type = 'button';
+		btn.className = 'rf-star';
+		paintRailButton(btn);
+		btn.onclick = () => moment('manual');
+		foot.appendChild(btn);
+	};
+	const start = () => {
+		mountRailButton();
+		moment('load');
+	};
+	if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+	else start();
+	window.addEventListener('naota:i18n', () => {
+		const btn = document.querySelector('.rf-star');
+		if (btn) paintRailButton(btn);
+	});
+
+	// The fixed "Support Naota" card on the Updates page (console.js wires up its button).
+	const supportCard = () =>
+		`<div class="sn-ho"><div class="sn-lv">${mascot('happy')}</div>` +
+		`<div class="sn-ho-chu"><b>${esc(t('star.support_title'))}</b>` +
+		`<span>${esc(t('star.support_body'))}</span></div>` +
+		starButton('sn-go', 'star.go') +
+		'</div>';
+
+	window.NaotaStar = { moment, open: () => moment('manual'), theUngHo: supportCard };
 })();

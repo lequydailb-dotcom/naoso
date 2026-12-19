@@ -1,146 +1,232 @@
-/* Newer Claude Code and Codex on the Models page.
+/* New versions of Claude Code and Codex, shown on the Models page.
 
-   The Models page asks GET /cli/updates each time it opens. With a CLI's switch on and a newer version on npm, the
-   server starts the update itself and answers `running`; this file then asks again every few seconds and has the
-   cloud tab drawn anew when it is done, so the new models show without a reload. With the switch off, the card says
-   the version is out and its update button becomes the main one. The ChatGPT card's Codex box (version, switch,
-   update button) is drawn here; the Claude Code card keeps its own box in console.js and hands it to `claude`.
+   Every time the Models page opens it asks GET /cli/updates. When a CLI's switch is on and npm has
+   a newer version, the server starts the update by itself and answers `running`; this file then
+   asks again every few seconds and has the cloud tab redrawn once it finishes, so the new models
+   appear without a reload. With the switch off the card says a version is out and its update button
+   becomes the main one. The Codex box of the ChatGPT card (version, switch, update button) is drawn
+   here; the Claude Code card keeps its own box in console.js and passes it to `claude`.
 
-   Why a separate file loaded later (nap-cham.js group "models"): the code loaded when the app opens may only shrink
-   (tests/js/test_startup_bundle_single_page.js), and only the Models page uses this.
+   It is a separate, later file (nap-cham.js group "models") because the code loaded at app start may
+   only shrink (tests/js/test_startup_bundle_single_page.js) and only the Models page needs this.
 
-   The result of a check is kept on the tab element (`el._cliUpd`), where console.js reads it for the Claude card. */
+   The last check result lives on the tab element (`el._cliUpd`), where console.js reads it for the
+   Claude card. */
 (function () {
-  "use strict";
-  var NEWS_S = 10 * 60;   // an automatic update's result stays on the card this long
-  var esc = function (s) {
-    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  };
-  var t = function (k, v) { return window.t ? window.t(k, v) : k; };
-  var ic = function (n, o) { return window.ic ? window.ic(n, o) : ""; };
-  var warn = function (s) { return window.Icons ? window.Icons.warn(s) : esc(s); };
-  var check = function () { return ic("check", { cls: "ic-ok" }); };
-  var infoBtn = function () { return window.NaotaInfo ? window.NaotaInfo.btn(t("info.more")) : ""; };
-  var infoBody = function (h) { return window.NaotaInfo ? window.NaotaInfo.body(h) : '<div class="info-body" hidden>' + h + "</div>"; };
-  var busy = function (x) { return !!(x && x.running); };
-  var recent = function (ts) { return ts && Date.now() / 1000 - ts < NEWS_S; };
+	'use strict';
 
-  // `redraw` draws the whole cloud tab again (console.js); the Claude card redraws through el._ccDraw.
-  async function load(el, auto, redraw) {
-    clearTimeout(el._cliUpdTimer);
-    var r;
-    try { r = await (await fetch("/cli/updates" + (auto ? "?auto=1" : ""))).json(); }
-    catch (e) { return; }
-    if (!r || typeof r !== "object" || !el.isConnected) return;
-    var was = el._cliUpd || {};
-    el._cliUpd = r;
-    if ((busy(was.claude) && !busy(r.claude)) || (busy(was.codex) && !busy(r.codex))) {
-      // Done: the model lists may have changed, so the whole tab is drawn again (counts, pickers, the result line).
-      redraw();
-      return;
-    }
-    drawCodex(el, redraw);
-    if (el._ccDraw) el._ccDraw();
-    if (busy(r.claude) || busy(r.codex)) el._cliUpdTimer = setTimeout(function () { load(el, false, redraw); }, 4000);
-  }
+	// How long the result of an automatic update stays on the card, in seconds.
+	const NEWS_S = 10 * 60;
+	const POLL_MS = 4000;
+	const REDRAW_AFTER_MS = 2500;
 
-  // The line under a CLI's version: an update running by itself, a newer version out, or what the last automatic
-  // update did (for a few minutes after it ran).
-  function news(up, last) {
-    if (up.running) return "<div>" + esc(t("models.cli_upd_auto_running", { v: up.latest || "" })) + "</div>";
-    if (last && recent(last.ts) && last.changed)
-      return "<div>" + check() + " " + esc(t("models.cli_upd_auto_done", { truoc: last.from || "?", sau: last.to || "" })) + "</div>";
-    if (up.newer)
-      return '<div class="cli-upd-new">' + ic("arrow-up") + " <b>" + esc(t("models.cli_upd_newer", { v: up.latest })) + "</b></div>";
-    return "";
-  }
+	const ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const esc = (value) =>
+		String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ENTITIES[ch]);
+	const t = (key, vars) => (window.t ? window.t(key, vars) : key);
+	const ic = (name, opts) => (window.ic ? window.ic(name, opts) : '');
+	const warn = (text) => (window.Icons ? window.Icons.warn(text) : esc(text));
+	const tick = () => ic('check', { cls: 'ic-ok' });
+	const infoBtn = () => (window.NaotaInfo ? window.NaotaInfo.btn(t('info.more')) : '');
+	const infoBody = (html) =>
+		window.NaotaInfo
+			? window.NaotaInfo.body(html)
+			: '<div class="info-body" hidden>' + html + '</div>';
+	const isRunning = (cli) => !!(cli && cli.running);
+	const isRecent = (ts) => ts && Date.now() / 1000 - ts < NEWS_S;
+	const line = (html) => '<div>' + html + '</div>';
 
-  // The update button: the card's main button when a newer version is out, a quiet one otherwise.
-  function button(id, up, labelKey) {
-    var label = up.newer ? t("models.cli_upd_to", { v: up.latest }) : t(labelKey);
-    return '<button class="gcard-btn' + (up.newer ? "" : " ghost") + '" id="' + id + '"' + (up.running ? " disabled" : "")
-      + ">" + esc(label) + "</button>";
-  }
+	const fetchJson = async (url, init) => (await fetch(url, init)).json();
 
-  function manual(cmd) {
-    return cmd ? "<div>" + esc(t("models.cx_upd_manual")) + '</div><div class="prov-cmd"><code>' + esc(cmd) + "</code></div>" : "";
-  }
+	/* Ask the server, then either redraw the whole cloud tab (an update just finished) or refresh
+	   the boxes and keep polling while something runs. `redraw` is console.js's tab painter; the
+	   Claude card repaints itself through el._ccDraw. */
+	const paintBoxes = (el, redraw) => {
+		drawCodex(el, redraw);
+		if (el._ccDraw) el._ccDraw();
+	};
 
-  async function saveSwitch(on) {
-    var fd = new FormData();
-    fd.append("section", "model");
-    fd.append("data", JSON.stringify({ codex_auto_update: on }));
-    try { return await (await fetch("/settings", { method: "POST", body: fd })).json(); }
-    catch (e) { return { ok: false }; }
-  }
+	const load = async (el, auto, redraw) => {
+		clearTimeout(el._cliUpdTimer);
+		// A failed request leaves everything as it was.
+		const state = await fetchJson('/cli/updates' + (auto ? '?auto=1' : '')).catch(() => null);
+		if (!state || typeof state !== 'object' || !el.isConnected) return;
+		const before = el._cliUpd || {};
+		el._cliUpd = state;
+		const finished = ['claude', 'codex'].some(
+			(cli) => isRunning(before[cli]) && !isRunning(state[cli]),
+		);
+		if (finished) {
+			// The model lists may have changed: draw the whole tab again (counts, pickers, result line).
+			redraw();
+		} else {
+			paintBoxes(el, redraw);
+			const anyRunning = isRunning(state.claude) || isRunning(state.codex);
+			if (anyRunning) el._cliUpdTimer = setTimeout(() => load(el, false, redraw), POLL_MS);
+		}
+	};
 
-  function drawCodex(el, redraw) {
-    var box = el.querySelector("#codexUpd");
-    if (!box) return;
-    var c = (el._cliUpd && el._cliUpd.codex) || {};
-    if (!c.found) { box.style.display = "none"; box.innerHTML = ""; return; }
-    box.style.display = "";
-    var envOff = !!c.auto_env_off, autoOn = c.auto !== false && !envOff;
-    var last = c.last || {};
-    var auto = last.reason === "page_open" || last.reason === "auto";
-    // An automatic try that failed: say so, with the one command to type, so the owner is not left waiting.
-    var failed = recent(last.ts) && auto && last.ok === false && !c.running
-      ? "<div>" + warn(t("models.cc_upd_fail") + " " + (last.error || "")) + "</div>" + manual(last.manual) : "";
-    box.innerHTML = (c.installed ? "<div>" + esc(t("models.cx_upd_ver", { v: c.installed })) + "</div>" : "")
-      + news(c, auto ? last : null) + failed
-      + '<div class="cc-auto-row" style="display:flex;align-items:center;gap:10px;margin-top:8px;font-size:16px">'
-      + '<label for="codexAutoUpd" style="flex:1;cursor:pointer">' + esc(t("models.cx_auto_label")) + infoBtn() + "</label>"
-      + '<label class="toggle"><input type="checkbox" id="codexAutoUpd"' + (autoOn ? " checked" : "") + (envOff ? " disabled" : "")
-      + "><span></span></label></div>"
-      + infoBody(esc(t("models.cx_auto_info")))
-      + (envOff ? "<div>" + esc(t("models.cx_auto_env_off")) + "</div>" : "")
-      + '<div class="prov-action">' + button("codexUpdBtn", c, "models.cx_upd_btn") + "</div>"
-      + '<div id="codexUpdMsg" class="prov-msg"></div>';
-    var btn = box.querySelector("#codexUpdBtn"), msg = box.querySelector("#codexUpdMsg");
-    var sw = box.querySelector("#codexAutoUpd");
-    if (sw) sw.onchange = async function () {
-      var want = !!sw.checked;
-      sw.disabled = true;
-      var r = await saveSwitch(want);
-      sw.disabled = false;
-      if (!r || r.ok === false) {
-        sw.checked = !want;   // not saved: put the switch back so it shows the real state
-        msg.innerHTML = warn(t("models.cc_auto_save_fail"));
-        return;
-      }
-      c.auto = want;
-      msg.textContent = t(want ? "models.cc_auto_on_done" : "models.cc_auto_off_done");
-    };
-    btn.onclick = async function () {
-      btn.disabled = true;
-      msg.textContent = t("models.cc_upd_running");
-      var r;
-      try { r = await (await fetch("/codex/update", { method: "POST" })).json(); }
-      catch (e) { btn.disabled = false; msg.textContent = t("common.net_err"); return; }
-      btn.disabled = false;
-      if (!r.ok) { msg.innerHTML = warn(t("models.cc_upd_fail") + " " + (r.error || "")) + manual(r.manual); return; }
-      if (!r.changed && !r.models) { msg.textContent = t("models.cc_upd_same", { v: r.to || "" }); return; }
-      var newModels = (r.new_models || []).join(", ");
-      msg.innerHTML = check() + " " + esc((r.changed ? t("models.cc_upd_done", { truoc: r.from || "?", sau: r.to })
-        : t("models.cc_upd_same", { v: r.to || "" })) + (newModels ? " " + t("models.cc_upd_new", { ds: newModels }) : ""));
-      c.installed = r.to; c.newer = false;
-      // The model list was read again on the server: draw the tab anew so "0 model" becomes the real count.
-      setTimeout(function () { if (el.isConnected) redraw(); }, 2500);
-    };
-  }
+	/* The line under a CLI's version: an update running on its own, a newer version available, or,
+	   for a few minutes afterwards, what the last automatic update did. */
+	const news = (up, last) => {
+		if (up.running) return line(esc(t('models.cli_upd_auto_running', { v: up.latest || '' })));
+		if (last && isRecent(last.ts) && last.changed) {
+			const done = t('models.cli_upd_auto_done', { truoc: last.from || '?', sau: last.to || '' });
+			return line(tick() + ' ' + esc(done));
+		}
+		if (!up.newer) return '';
+		const label = esc(t('models.cli_upd_newer', { v: up.latest }));
+		return '<div class="cli-upd-new">' + ic('arrow-up') + ' <b>' + label + '</b></div>';
+	};
 
-  // The Claude Code card (console.js, veCapNhatClaude) draws its own box, then hands it here: the new-version line goes
-  // above its switch and its update button becomes the main one, before console.js wires that button.
-  function claude(el, box, cn) {
-    var up = (el._cliUpd && el._cliUpd.claude) || {};
-    var row = box.querySelector(".cc-auto-row"), b = box.querySelector("#cliUpdBtn");
-    if (!up.found || !row || !b) return;
-    var auto = cn.ly_do === "page_open" || cn.ly_do === "tu_dong";
-    row.insertAdjacentHTML("beforebegin", news(up, auto ? { from: cn.truoc, to: cn.sau, changed: cn.doi, ts: cn.ts } : null));
-    if (up.newer) { b.className = "gcard-btn"; b.textContent = t("models.cli_upd_to", { v: up.latest }); }
-    b.disabled = !!up.running;
-  }
+	/* The update button: the card's main button while a newer version is out, a quiet one otherwise. */
+	const button = (id, up, labelKey) => {
+		const label = up.newer ? t('models.cli_upd_to', { v: up.latest }) : t(labelKey);
+		const kind = up.newer ? 'gcard-btn' : 'gcard-btn ghost';
+		const off = up.running ? ' disabled' : '';
+		return '<button class="' + kind + '" id="' + id + '"' + off + '>' + esc(label) + '</button>';
+	};
 
-  window.NaotaCliUpdates = { load: load, news: news, button: button, drawCodex: drawCodex, claude: claude };
+	const manual = (cmd) => {
+		if (!cmd) return '';
+		const intro = line(esc(t('models.cx_upd_manual')));
+		return intro + '<div class="prov-cmd"><code>' + esc(cmd) + '</code></div>';
+	};
+
+	const saveSwitch = async (on) => {
+		const form = new FormData();
+		form.append('section', 'model');
+		form.append('data', JSON.stringify({ codex_auto_update: on }));
+		const failed = { ok: false };
+		return fetchJson('/settings', { method: 'POST', body: form }).catch(() => failed);
+	};
+
+	const codexBoxHtml = (codex, autoOn, envOff, failed, last, wasAuto) => {
+		const version = codex.installed
+			? line(esc(t('models.cx_upd_ver', { v: codex.installed })))
+			: '';
+		const rowStyle = 'display:flex;align-items:center;gap:10px;margin-top:8px;font-size:16px';
+		const toggle =
+			'<input type="checkbox" id="codexAutoUpd"' +
+			(autoOn ? ' checked' : '') +
+			(envOff ? ' disabled' : '') +
+			'>';
+		return [
+			version,
+			news(codex, wasAuto ? last : null),
+			failed,
+			'<div class="cc-auto-row" style="' + rowStyle + '">',
+			'<label for="codexAutoUpd" style="flex:1;cursor:pointer">',
+			esc(t('models.cx_auto_label')) + infoBtn() + '</label>',
+			'<label class="toggle">' + toggle + '<span></span></label></div>',
+			infoBody(esc(t('models.cx_auto_info'))),
+			envOff ? line(esc(t('models.cx_auto_env_off'))) : '',
+			'<div class="prov-action">' + button('codexUpdBtn', codex, 'models.cx_upd_btn') + '</div>',
+			'<div id="codexUpdMsg" class="prov-msg"></div>',
+		].join('');
+	};
+
+	/* The reply line after the owner pressed Update. */
+	const updateResultHtml = (reply) => {
+		const fresh = (reply.new_models || []).join(', ');
+		const same = t('models.cc_upd_same', { v: reply.to || '' });
+		const head = reply.changed
+			? t('models.cc_upd_done', { truoc: reply.from || '?', sau: reply.to })
+			: same;
+		const extra = fresh ? ' ' + t('models.cc_upd_new', { ds: fresh }) : '';
+		return tick() + ' ' + esc(head + extra);
+	};
+
+	const hideBox = (box) => {
+		box.style.display = 'none';
+		box.innerHTML = '';
+	};
+
+	const drawCodex = (el, redraw) => {
+		const box = el.querySelector('#codexUpd');
+		if (box) fillCodexBox(el, box, redraw);
+	};
+
+	const fillCodexBox = (el, box, redraw) => {
+		const codex = (el._cliUpd && el._cliUpd.codex) || {};
+		if (!codex.found) return hideBox(box);
+		box.style.display = '';
+		const envOff = !!codex.auto_env_off;
+		const autoOn = codex.auto !== false && !envOff;
+		const last = codex.last || {};
+		const wasAuto = last.reason === 'page_open' || last.reason === 'auto';
+		// A failed automatic try says so, with the single command to type, so nobody waits for it.
+		const showFailure = isRecent(last.ts) && wasAuto && last.ok === false && !codex.running;
+		const failed = showFailure
+			? line(warn(t('models.cc_upd_fail') + ' ' + (last.error || ''))) + manual(last.manual)
+			: '';
+		box.innerHTML = codexBoxHtml(codex, autoOn, envOff, failed, last, wasAuto);
+
+		const updateButton = box.querySelector('#codexUpdBtn');
+		const note = box.querySelector('#codexUpdMsg');
+		const autoSwitch = box.querySelector('#codexAutoUpd');
+		if (autoSwitch) {
+			autoSwitch.onchange = async () => {
+				const wanted = !!autoSwitch.checked;
+				autoSwitch.disabled = true;
+				const saved = await saveSwitch(wanted);
+				autoSwitch.disabled = false;
+				if (saved && saved.ok !== false) {
+					codex.auto = wanted;
+					note.textContent = t(wanted ? 'models.cc_auto_on_done' : 'models.cc_auto_off_done');
+				} else {
+					// Not saved: flip the switch back so it shows what is really stored.
+					autoSwitch.checked = !wanted;
+					note.innerHTML = warn(t('models.cc_auto_save_fail'));
+				}
+			};
+		}
+		updateButton.onclick = async () => {
+			updateButton.disabled = true;
+			note.textContent = t('models.cc_upd_running');
+			const offline = Symbol('offline');
+			const reply = await fetchJson('/codex/update', { method: 'POST' }).catch(() => offline);
+			updateButton.disabled = false;
+			if (reply === offline) {
+				note.textContent = t('common.net_err');
+				return;
+			}
+			if (!reply.ok) {
+				note.innerHTML =
+					warn(t('models.cc_upd_fail') + ' ' + (reply.error || '')) + manual(reply.manual);
+				return;
+			}
+			if (!reply.changed && !reply.models) {
+				note.textContent = t('models.cc_upd_same', { v: reply.to || '' });
+				return;
+			}
+			note.innerHTML = updateResultHtml(reply);
+			codex.installed = reply.to;
+			codex.newer = false;
+			// The server re-read the model list: repaint the tab so "0 model" turns into the real count.
+			setTimeout(() => {
+				if (el.isConnected) redraw();
+			}, REDRAW_AFTER_MS);
+		};
+	};
+
+	/* The Claude Code card (console.js, veCapNhatClaude) draws its own box and hands it over: the
+	   new-version line goes above its switch and the update button turns main, before console.js
+	   wires that button. */
+	const claude = (el, box, cn) => {
+		const up = (el._cliUpd && el._cliUpd.claude) || {};
+		const switchRow = box.querySelector('.cc-auto-row');
+		const updateButton = box.querySelector('#cliUpdBtn');
+		if (!up.found || !switchRow || !updateButton) return;
+		const wasAuto = cn.ly_do === 'page_open' || cn.ly_do === 'tu_dong';
+		const last = wasAuto ? { from: cn.truoc, to: cn.sau, changed: cn.doi, ts: cn.ts } : null;
+		switchRow.insertAdjacentHTML('beforebegin', news(up, last));
+		if (up.newer) {
+			updateButton.className = 'gcard-btn';
+			updateButton.textContent = t('models.cli_upd_to', { v: up.latest });
+		}
+		updateButton.disabled = !!up.running;
+	};
+
+	window.NaotaCliUpdates = { load, news, button, drawCodex, claude };
 })();

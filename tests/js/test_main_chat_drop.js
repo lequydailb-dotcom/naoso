@@ -1,98 +1,111 @@
-/* Dropping a file on the main chat.
+/* Dragging a file from the computer onto the main chat.
 
-   Seen before: dragging a file from the computer onto the main chat did nothing, no overlay, no attachment.
-   Cause: the Teams page marks #cviewBody data-localdrop (its own drop zone), and renderPage swaps #cviewBody for
-   cloneNode(false), which keeps every attribute. The Chat page borrows the chat into that same node, so after one visit
-   to Teams the main chat's drop handler treated the whole chat as someone else's drop zone and ignored the file.
+   The bug: the drop did nothing at all, no overlay and no attachment. The Teams page
+   tags #cviewBody with data-localdrop to claim its own drop zone, and renderPage
+   replaces #cviewBody with cloneNode(false), which copies every attribute. The Chat page
+   then borrows that very node, so after a single visit to Teams the main chat's drop
+   handler took the whole chat for another page's drop zone and ignored the file.
 
-   This test guards both halves: the document-level drop handler in app.js still exists and attaches the files, and a
-   page swap clears the data-localdrop mark.
+   Two halves are guarded here: the window-level drop handler in app.js is still there
+   and still attaches files, and a page swap strips the data-localdrop tag.
 
    Run: node tests/js/test_main_chat_drop.js */
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const root = path.join(__dirname, '..', '..');
-const read = (f) => fs.readFileSync(path.join(root, 'dashboard', f), 'utf8');
-const app = read('app.js');
-const consoleJs = read('console.js');
-const html = read('index.html');
 
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-}
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const readDashboard = (fileName) => fs.readFileSync(path.join(dashboardDir, fileName), 'utf8');
+const appJs = readDashboard('app.js');
+const consoleJs = readDashboard('console.js');
+const indexHtml = readDashboard('index.html');
 
-// ---- 1. The main chat's drop handler is wired ----
-check('index.html still has the drop overlay', /id="dropOverlay"/.test(html));
-check('app.js reads the overlay', /document\.getElementById\('dropOverlay'\)/.test(app));
-for (const ev of ['dragenter', 'dragover', 'dragleave', 'drop']) {
-  check(
-    'app.js listens for ' + ev + ' on the window',
-    new RegExp("window\\.addEventListener\\('" + ev + "'").test(app),
-  );
+const failedChecks = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedChecks.push(label);
 }
-const dropSrc = (app.match(/window\.addEventListener\('drop', \(ev\) => \{[\s\S]*?\n\}\);/) || [
-  '',
-])[0];
-check(
-  'the drop handler leaves data-localdrop zones alone',
-  /if \(isLocalDrop\(ev\)\) return;/.test(dropSrc),
+const firstMatch = (source, pattern) => (source.match(pattern) || [''])[0];
+
+// Part 1: the main chat's own drop wiring.
+check('index.html keeps the drop overlay element', /id="dropOverlay"/.test(indexHtml));
+check('app.js looks up the overlay', /document\.getElementById\('dropOverlay'\)/.test(appJs));
+for (const dragEvent of ['dragenter', 'dragover', 'dragleave', 'drop']) {
+  const listener = new RegExp("window\\.addEventListener\\('" + dragEvent + "'");
+  check('app.js has a window listener for ' + dragEvent, listener.test(appJs));
+}
+const dropHandler = firstMatch(
+  appJs,
+  /window\.addEventListener\('drop', \(ev\) => \{[\s\S]*?\n\}\);/,
 );
-check('the drop handler attaches the files like the paperclip', /sendFile\(fileObj\)/.test(dropSrc));
-
-// ---- 2. A page swap does not carry the Teams page's drop mark ----
-const renderSrc = (consoleJs.match(/async function renderPage\(key\) \{[\s\S]*?\n\t\}\n/) || [
-  '',
-])[0];
-check('found renderPage', renderSrc.length > 0);
-const cloneAt = renderSrc.indexOf('node.cloneNode(false)');
-const clearAt = renderSrc.indexOf("node.removeAttribute('data-localdrop')");
-check('renderPage clears data-localdrop on the fresh #cviewBody', clearAt > 0);
 check(
-  '... right after the clone, before any page renders',
-  cloneAt > 0 && clearAt > cloneAt && renderSrc.indexOf("if (key === 'chat')") > clearAt,
+  'drop handler stays out of data-localdrop zones',
+  /if \(isLocalDrop\(ev\)\) return;/.test(dropHandler),
+);
+check(
+  'drop handler attaches files the way the paperclip does',
+  /sendFile\(fileObj\)/.test(dropHandler),
 );
 
-// ---- 3. Run the swap on a stub DOM: the mark does not survive ----
-if (cloneAt > 0 && clearAt > cloneAt) {
-  const attrs = new Map([
+// Part 2: swapping pages must not carry the Teams drop tag along.
+const renderPageSource = firstMatch(
+  consoleJs,
+  /async function renderPage\(key\) \{[\s\S]*?\n\t\}\n/,
+);
+check('renderPage was found', renderPageSource.length > 0);
+const cloneOffset = renderPageSource.indexOf('node.cloneNode(false)');
+const stripOffset = renderPageSource.indexOf("node.removeAttribute('data-localdrop')");
+check('renderPage strips data-localdrop from the new #cviewBody', stripOffset > 0);
+check(
+  '... straight after cloning, before any page draws',
+  cloneOffset > 0 &&
+    stripOffset > cloneOffset &&
+    renderPageSource.indexOf("if (key === 'chat')") > stripOffset,
+);
+
+// Part 3: replay the swap on a tiny fake DOM node and confirm the tag is gone.
+function makeFakeNode(attributeEntries) {
+  return {
+    attrs: new Map(attributeEntries),
+    cloneNode() {
+      return makeFakeNode(this.attrs);
+    },
+    removeAttribute(name) {
+      this.attrs.delete(name);
+    },
+    hasAttribute(name) {
+      return this.attrs.has(name);
+    },
+    parentNode: { replaceChild() {} },
+  };
+}
+if (cloneOffset > 0 && stripOffset > cloneOffset) {
+  const teamsTaggedBody = makeFakeNode([
     ['id', 'cviewBody'],
     ['class', 'cview-body'],
     ['data-localdrop', ''],
   ]);
-  const node = (a) => ({
-    attrs: new Map(a),
-    cloneNode() {
-      return node(this.attrs);
-    },
-    removeAttribute(k) {
-      this.attrs.delete(k);
-    },
-    hasAttribute(k) {
-      return this.attrs.has(k);
-    },
-    parentNode: { replaceChild() {} },
-  });
-  let el = node(attrs);
-  // The exact lines from renderPage, between the clone and the clear.
-  const lines =
-    renderSrc.slice(renderSrc.indexOf('const latest'), clearAt) +
+  // Run renderPage's own lines from the clone up to and including the strip.
+  const swapCode =
+    renderPageSource.slice(renderPageSource.indexOf('const latest'), stripOffset) +
     "node.removeAttribute('data-localdrop');";
-  el = new Function('node', lines.replace(/\/\/[^\n]*/g, '') + '\nreturn node;')(el);
-  check('after a swap the new node keeps its id', el.hasAttribute('id'));
-  check('after a swap the new node has no data-localdrop', !el.hasAttribute('data-localdrop'));
+  const runSwap = new Function('node', swapCode.replace(/\/\/[^\n]*/g, '') + '\nreturn node;');
+  const swappedBody = runSwap(teamsTaggedBody);
+  check('swapped node still carries its id', swappedBody.hasAttribute('id'));
+  check(
+    'swapped node no longer carries data-localdrop',
+    !swappedBody.hasAttribute('data-localdrop'),
+  );
 }
 
-// ---- 4. The Teams page still marks itself, so its own drop keeps working ----
+// Part 4: Teams still tags itself, so drops on that page keep working.
 check(
-  'teams.js still marks its page data-localdrop while it renders',
-  /node\.setAttribute\('data-localdrop', ''\)/.test(read('teams.js')),
+  'teams.js still tags its page data-localdrop while rendering',
+  /node\.setAttribute\('data-localdrop', ''\)/.test(readDashboard('teams.js')),
 );
 
-if (fails.length) {
-  console.log('\n' + fails.length + ' FAIL');
+if (failedChecks.length) {
+  console.log('\n' + failedChecks.length + ' FAIL');
   process.exit(1);
 }
-console.log('\nAll passed.');
+console.log('\nEverything passed.');

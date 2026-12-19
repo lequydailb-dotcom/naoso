@@ -1,155 +1,190 @@
-/* Ảnh dán vào khung chat phải xem lại được, hết hạn thì nói thẳng là hết hạn.
+/* An image pasted into the chat box must stay viewable afterwards, and say plainly when it has expired.
 
        node tests/js/test_anh_dinh_kem_trong_chat.js
 
-   Lỗi đã gặp: "gửi ảnh vào naota để naota đọc thì sẽ không lưu lại tấm ảnh đó ở đoạn
-   chat, và khi dán ảnh vào cũng không zoom lên được".
+   The report: an image sent to Naota for reading was not kept in the chat thread, and a pasted image
+   could not be zoomed either.
 
-   Bong bóng tin của người dùng vẽ ảnh bằng `URL.createObjectURL(file)` - một URL chỉ sống
-   trong tab đang mở, mà `clearAttachments()` thu hồi nó NGAY sau khi gửi. Thêm nữa lịch sử
-   chỉ lưu `{name, kind}`, không lưu chỗ nào để trỏ tới. Nên ảnh vừa gửi đã hỏng, F5 một cái
-   là mất hẳn, chỉ còn trơ cái tên file - và cũng chẳng bấm phóng to được vì nó là thẻ <img>
-   trần, không nằm trong `a.nt-img-link` mà lightbox lắng nghe.
+   The user's bubble drew the image with `URL.createObjectURL(file)`, a URL that lives only in the open
+   tab, and `clearAttachments()` revoked it RIGHT after sending. On top of that, history stored only
+   `{name, kind}`, nothing to point back at. So a freshly sent image was already broken, a reload lost
+   it for good leaving only the file name, and it could not be zoomed since it was a bare <img>, outside
+   the `a.nt-img-link` the lightbox listens for.
 
-   File này chạy CHÍNH `attachHtml` lấy từ source, vì đây là loại lỗi đọc code không thấy:
-   nhìn vào chỗ cũ thì "có hiện ảnh mà", chỉ khi soi ra ảnh trỏ vào đâu mới thấy vấn đề. */
+   This file runs the real `attachHtml` taken from the source, because this kind of bug cannot be seen
+   by reading: the old code "does show an image", and only checking where that image points reveals the
+   problem. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const APP = D('app.js');
-const CSS = D('style.css');
-const HTML = D('index.html');
-const RENDER = D('chat-render.js');
-const VI = JSON.parse(D(path.join('i18n', 'vi.json')));
+const repoRoot = path.join(__dirname, '..', '..');
+const readDashboard = (file) => fs.readFileSync(path.join(repoRoot, 'dashboard', file), 'utf8');
+const appJs = readDashboard('app.js');
+const styleCss = readDashboard('style.css');
+const indexHtml = readDashboard('index.html');
+const renderJs = readDashboard('chat-render.js');
+const viDictionary = JSON.parse(readDashboard(path.join('i18n', 'vi.json')));
 
-const fails = [];
-const check = (name, cond, them) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (!cond && them ? '  [' + them + ']' : ''));
-  if (!cond) fails.push(name);
-};
-
-// ---- Lấy đúng hai hàm dựng HTML ra khỏi app.js rồi chạy thật ----
-function catHam(ten) {
-  const i = APP.indexOf('function ' + ten + '(');
-  if (i < 0) throw new Error('không thấy hàm ' + ten + ' trong app.js');
-  // Cắt tới dòng "}" ở cột 0 đầu tiên - app.js thụt lề chuẩn nên đó là đúng cuối hàm.
-  const j = APP.indexOf('\n}\n', i);
-  return APP.slice(i, j + 3);
+const failed = [];
+function check(label, passed, detail) {
+  const note = !passed && detail ? '  [' + detail + ']' : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
 }
-const fn = new Function(
+
+// ---------- lift the two HTML builders out of app.js and run them ----------
+function topLevelFunction(name) {
+  const start = appJs.indexOf('function ' + name + '(');
+  if (start < 0) throw new Error('không thấy hàm ' + name + ' trong app.js');
+  // app.js is consistently indented, so the first "}" alone in column 0 closes the function.
+  return appJs.slice(start, appJs.indexOf('\n}\n', start) + 3);
+}
+const escapeHtml = (value) =>
+  String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+const iconStub = (name) => '<svg data-ic="' + name + '"></svg>';
+const translate = (key) => (viDictionary[key] === undefined ? key : viDictionary[key]);
+const builders = new Function(
   'escapeHtml',
   'ic',
   't',
-  catHam('attachmentsMarkup') +
-    catHam('isImageExpired') +
+  topLevelFunction('attachmentsMarkup') +
+    topLevelFunction('isImageExpired') +
     '\nreturn { attachHtml: attachmentsMarkup, anhHetHan: isImageExpired };',
-)(
-  (s) =>
-    String(s == null ? '' : s)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;'),
-  (n) => '<svg data-ic="' + n + '"></svg>',
-  (k) => (VI[k] === undefined ? k : VI[k]),
-);
+)(escapeHtml, iconStub, translate);
+const { attachHtml } = builders;
 
-// ============================================================
-// 1. Ảnh CÓ url trên máy chủ: hiện được, và bấm phóng to được
-// ============================================================
-const co = fn.attachHtml([{ name: 'anh.png', kind: 'image', url: '/upload/raw?name=anh.png' }]);
-check('ảnh hiện bằng thẻ <img>', /<img [^>]*src="\/upload\/raw\?name=anh\.png"/.test(co), co);
-check('KHÔNG dùng blob: URL nữa (thứ chết ngay sau khi gửi)', !/blob:/.test(co), co);
+// ---------- 1. image WITH a server url: shown, and zoomable ----------
+const servedImage = attachHtml([
+  { name: 'anh.png', kind: 'image', url: '/upload/raw?name=anh.png' },
+]);
 check(
-  'bọc trong a.nt-img-link -> dùng chung lightbox với mọi ảnh khác',
-  /<a class="nt-img-link att-img"/.test(co),
-  co,
-);
-check('mang theo tên thật cho lightbox (data-img-ten)', /data-img-ten="anh\.png"/.test(co), co);
-
-// ============================================================
-// 2. Ảnh KHÔNG còn url: khung "không còn xem lại được", không phải ô vỡ
-// ============================================================
-const mat = fn.attachHtml([{ name: 'cu.png', kind: 'image' }]);
-check('tin cũ (chỉ có tên + loại) KHÔNG dựng thẻ <img> rỗng', !/<img/.test(mat), mat);
-check('mà dựng khung .att-mat', /class="att-mat"/.test(mat), mat);
-check('khung đó nói rõ là không xem lại được', mat.indexOf(VI['chat.att_gone']) !== -1, mat);
-check(
-  'vẫn giữ tên file để người dùng biết đó là ảnh nào',
-  /class="att-mat-ten">cu\.png</.test(mat),
-  mat,
+  'the image is drawn with an <img> tag',
+  /<img [^>]*src="\/upload\/raw\?name=anh\.png"/.test(servedImage),
+  servedImage,
 );
 check(
-  'và KHÔNG rơi xuống nhánh file-tag (ảnh không phải file đính kèm thường)',
-  !/file-tag/.test(mat),
-  mat,
+  'NO blob: URL any more (that dies right after sending)',
+  !/blob:/.test(servedImage),
+  servedImage,
+);
+check(
+  'wrapped in a.nt-img-link -> same lightbox as every other image',
+  /<a class="nt-img-link att-img"/.test(servedImage),
+  servedImage,
+);
+check(
+  'carries the real name for the lightbox (data-img-ten)',
+  /data-img-ten="anh\.png"/.test(servedImage),
+  servedImage,
 );
 
-// ============================================================
-// 3. File thường vẫn y như cũ
-// ============================================================
-const tep = fn.attachHtml([{ name: 'bao-cao.pdf', kind: 'file', url: '/upload/raw?name=b.pdf' }]);
-check('file không phải ảnh vẫn là thẻ tên file', /class="file-tag"/.test(tep), tep);
-check('và KHÔNG bị dựng thành <img> (pdf nhét vào <img> là một ô vỡ)', !/<img/.test(tep), tep);
-check('không có đính kèm -> chuỗi rỗng', fn.attachHtml([]) === '' && fn.attachHtml(null) === '');
-
-// ============================================================
-// 4. Tên file là chữ NGƯỜI DÙNG đặt -> phải escape
-// ============================================================
-const xss = fn.attachHtml([{ name: '"><img src=x onerror=alert(1)>', kind: 'image' }]);
-// Chuỗi "onerror=alert(1)" CÒN trong kết quả là bình thường - nó đã thành chữ hiển thị. Thứ
-// phải chết là dấu ngoặc: không còn thẻ nào mọc ra từ tên file.
-check('tên file có HTML bị escape ở khung mất ảnh', !/<img src=x/.test(xss), xss);
-const xss2 = fn.attachHtml([{ name: '"><b>x</b>', kind: 'image', url: '/upload/raw?name=a.png' }]);
-check('tên file có HTML bị escape ở thẻ ảnh', !/<b>/.test(xss2), xss2);
-
-// ============================================================
-// 5. Hợp đồng với phần còn lại của dashboard
-// ============================================================
+// ---------- 2. image WITHOUT a url: a "can no longer be viewed" frame, not a broken box ----------
+const goneImage = attachHtml([{ name: 'cu.png', kind: 'image' }]);
 check(
-  'lịch sử lưu cả url (thiếu nó thì F5 xong ảnh không còn gì để trỏ tới)',
+  'an old message (name + kind only) builds NO empty <img>',
+  !/<img/.test(goneImage),
+  goneImage,
+);
+check('it builds an .att-mat frame instead', /class="att-mat"/.test(goneImage), goneImage);
+check(
+  'the frame says it can no longer be viewed',
+  goneImage.indexOf(viDictionary['chat.att_gone']) !== -1,
+  goneImage,
+);
+check(
+  'the file name is kept so the user knows which image it was',
+  /class="att-mat-ten">cu\.png</.test(goneImage),
+  goneImage,
+);
+check(
+  'and it does NOT fall into the file-tag branch (an image is not a plain attachment)',
+  !/file-tag/.test(goneImage),
+  goneImage,
+);
+
+// ---------- 3. ordinary files unchanged ----------
+const pdfFile = attachHtml([{ name: 'bao-cao.pdf', kind: 'file', url: '/upload/raw?name=b.pdf' }]);
+check('a non-image file is still a file-name tag', /class="file-tag"/.test(pdfFile), pdfFile);
+check(
+  'and is NOT turned into an <img> (a pdf in an <img> is a broken box)',
+  !/<img/.test(pdfFile),
+  pdfFile,
+);
+check('no attachments -> empty string', attachHtml([]) === '' && attachHtml(null) === '');
+
+// ---------- 4. the file name is USER text, so it must be escaped ----------
+const hostileGone = attachHtml([{ name: '"><img src=x onerror=alert(1)>', kind: 'image' }]);
+// "onerror=alert(1)" may still appear in the output; it is plain display text by then. What must be
+// gone are the angle brackets: no tag may sprout from a file name.
+check(
+  'HTML in the file name is escaped in the missing-image frame',
+  !/<img src=x/.test(hostileGone),
+  hostileGone,
+);
+const hostileServed = attachHtml([
+  { name: '"><b>x</b>', kind: 'image', url: '/upload/raw?name=a.png' },
+]);
+check(
+  'HTML in the file name is escaped on the image tag',
+  !/<b>/.test(hostileServed),
+  hostileServed,
+);
+
+// ---------- 5. contract with the rest of the dashboard ----------
+check(
+  'history stores the url too (without it a reload leaves the image nothing to point at)',
   /logTurn\(\s*'user',\s*note,\s*files\.map\(\(item\) => \(\{ name: item\.name, kind: item\.kind, url: item\.url/.test(
-    APP,
+    appJs,
   ),
 );
-check('sendFile nhận url từ máy chủ', /attEntry\.url = upper\.url/.test(APP));
-check('bong bóng gắn xử lý ảnh 404 (patchBrokenImages)', /patchBrokenImages\(elem\)/.test(APP));
-check('ô ảnh ở thanh đính kèm cũng bấm phóng to được', /nt-img-link chip-thumb/.test(APP));
+check('sendFile takes the url from the server', /attEntry\.url = upper\.url/.test(appJs));
 check(
-  'lightbox đọc data-img-ten thay vì đoán tên từ đường dẫn',
-  /getAttribute\('data-img-ten'\)/.test(RENDER),
+  'the bubble attaches the 404 image handler (patchBrokenImages)',
+  /patchBrokenImages\(elem\)/.test(appJs),
+);
+check('the attachment bar thumbnail can be zoomed too', /nt-img-link chip-thumb/.test(appJs));
+check(
+  'the lightbox reads data-img-ten instead of guessing the name from the path',
+  /getAttribute\('data-img-ten'\)/.test(renderJs),
 );
 check(
-  'nút Tải về của lightbox biết cả /upload/raw',
-  /\(files\|upload\)\\\/raw/.test(RENDER),
-  (RENDER.match(/link\.href = .*/) || [''])[0],
+  "the lightbox's Download button also knows /upload/raw",
+  /\(files\|upload\)\\\/raw/.test(renderJs),
+  (renderJs.match(/link\.href = .*/) || [''])[0],
 );
-check('CSS có khung .att-mat', /\.msg-attach \.att-mat\b/.test(CSS));
-check('CSS cho ảnh đính kèm con trỏ zoom-in', /\.att-img\s*\{[^}]*zoom-in/.test(CSS));
+check('CSS styles the .att-mat frame', /\.msg-attach \.att-mat\b/.test(styleCss));
+check('CSS gives attached images a zoom-in cursor', /\.att-img\s*\{[^}]*zoom-in/.test(styleCss));
 
-// ============================================================
-// 6. Chữ mới phải có trong từ điển, và sống được khi từ điển về muộn
-// ============================================================
-['chat.att_zoom', 'chat.att_gone', 'chat.att_gone_hint'].forEach((k) =>
-  check('vi.json có khoá ' + k, typeof VI[k] === 'string' && VI[k].length > 0),
+// ---------- 6. new text is in the dictionary and survives a late dictionary ----------
+for (const key of ['chat.att_zoom', 'chat.att_gone', 'chat.att_gone_hint']) {
+  check(
+    'vi.json has key ' + key,
+    typeof viDictionary[key] === 'string' && viDictionary[key].length > 0,
+  );
+}
+check(
+  'the missing-image frame carries data-i18n so applyDom fixes it when the dictionary arrives late',
+  /data-i18n="chat\.att_gone"/.test(goneImage),
+  goneImage,
 );
 check(
-  'khung mất ảnh gắn data-i18n để applyDom chữa lại khi từ điển về muộn',
-  /data-i18n="chat\.att_gone"/.test(mat),
-  mat,
+  'so does the zoom tooltip',
+  /data-i18n-title="chat\.att_zoom"/.test(servedImage),
+  servedImage,
 );
-check('tooltip phóng to cũng vậy', /data-i18n-title="chat\.att_zoom"/.test(co), co);
 check(
-  'index.html bump app.js để trình duyệt không giữ bản cũ',
-  /app\.js\?v=(9[89]|\d{3,})/.test(HTML),
-  (HTML.match(/app\.js\?v=\d+/) || [])[0],
+  'index.html bumps app.js so the browser drops the old copy',
+  /app\.js\?v=(9[89]|\d{3,})/.test(indexHtml),
+  (indexHtml.match(/app\.js\?v=\d+/) || [])[0],
 );
 
 console.log();
-if (fails.length) {
-  console.log('FAIL ' + fails.length + ': ' + fails.join('; '));
+if (failed.length) {
+  console.log('FAIL ' + failed.length + ': ' + failed.join('; '));
   process.exit(1);
 }
 console.log('Tất cả xanh.');

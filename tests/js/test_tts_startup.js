@@ -1,71 +1,86 @@
-/* Loa khởi động TẮT và chỉ mic bật được nó (dashboard/quick-settings.js).
-
-       node tests/js/test_tts_startup.js
-
-   Chạy với cả ba giá trị từng lưu trong localStorage để chốt: lựa chọn cũ KHÔNG còn ảnh
-   hưởng gì nữa. Và công tắc trong Cài đặt nhanh phải KHOÁ khi mic tắt, kèm câu giải thích -
-   để nó bấm được rồi tự nảy về là người dùng tưởng nút hỏng. */
+/*
+ * Speech starts OFF and only the microphone can turn it on (dashboard/quick-settings.js).
+ *
+ *   node tests/js/test_tts_startup.js
+ *
+ * Runs once for each value ever stored in localStorage, to prove an old preference has no effect
+ * any more. While the mic is off the Quick Settings switch must be LOCKED with an explanation: a
+ * switch that can be flipped and then springs back looks broken.
+ */
 const assert = require('assert');
 const fs = require('fs');
 const vm = require('vm');
 const path = require('path');
-const code = fs.readFileSync(path.join(__dirname, '../../dashboard/quick-settings.js'), 'utf8');
-for (const saved of ['1', '0', null]) {
-  let stored = saved,
-    stopped = 0,
-    mic = false;
-  const toggle = {
+
+const quickSettingsSource = fs.readFileSync(
+  path.join(__dirname, '../../dashboard/quick-settings.js'),
+  'utf8',
+);
+
+// Load quick-settings.js into a fresh fake page whose stored preference is `storedValue`.
+function loadPage(storedValue) {
+  const page = { stored: storedValue, stopCount: 0, micOn: false };
+  page.toggle = {
     checked: true,
     disabled: false,
     title: '',
-    addEventListener(name, fn) {
-      this.change = fn;
+    addEventListener(eventName, handler) {
+      this.onChange = handler;
     },
-    removeAttribute(k) {
-      if (k === 'title') this.title = '';
+    removeAttribute(attribute) {
+      if (attribute === 'title') this.title = '';
     },
   };
-  const context = {
-    window: { t: (k) => 'T:' + k },
+  page.globals = {
+    window: { t: (key) => 'T:' + key },
     voice: {
       ttsEnabled: false,
       stopSpeaking() {
-        stopped++;
+        page.stopCount++;
       },
     },
-    handsFreeActive: () => mic,
+    handsFreeActive: () => page.micOn,
     localStorage: {
-      getItem: () => stored,
-      setItem(k, v) {
-        stored = v;
+      getItem: () => page.stored,
+      setItem(key, value) {
+        page.stored = value;
       },
     },
-    document: { readyState: 'complete', getElementById: () => toggle },
+    document: { readyState: 'complete', getElementById: () => page.toggle },
   };
-  vm.runInNewContext(code, context);
-  assert.strictEqual(context.voice.ttsEnabled, false);
+  vm.runInNewContext(quickSettingsSource, page.globals);
+  return page;
+}
+
+for (const storedValue of ['1', '0', null]) {
+  const page = loadPage(storedValue);
+  const { toggle } = page;
+  const { voice, window: pageWindow } = page.globals;
+
+  assert.strictEqual(voice.ttsEnabled, false);
   assert.strictEqual(toggle.checked, false);
-  // Mic đang tắt: công tắc khoá và nói rõ vì sao, chứ không im lặng nảy về.
+
+  // Mic off: the switch is locked and says why, instead of springing back without a word.
   assert.strictEqual(toggle.disabled, true, 'switch is locked while the mic is off');
   assert.strictEqual(toggle.title, 'T:qs.tts_can_mic');
   toggle.checked = true;
-  toggle.change();
-  assert.strictEqual(
-    context.voice.ttsEnabled,
-    false,
-    'settings cannot enable speech while mic is off',
-  );
+  toggle.onChange();
+  assert.strictEqual(voice.ttsEnabled, false, 'settings cannot enable speech while mic is off');
   assert.strictEqual(toggle.disabled, true);
-  mic = true;
-  context.window.NaotaTts.set(true);
-  assert.strictEqual(context.voice.ttsEnabled, true);
+
+  // Mic on: speech follows it and the switch unlocks.
+  page.micOn = true;
+  pageWindow.NaotaTts.set(true);
+  assert.strictEqual(voice.ttsEnabled, true);
   assert.strictEqual(toggle.disabled, false, 'mic on unlocks the manual mute switch');
   assert.strictEqual(toggle.title, '');
-  context.window.NaotaTts.set(false);
-  assert.strictEqual(context.voice.ttsEnabled, false);
-  assert.ok(stopped > 0);
-  // Tắt tiếng thủ công trong lúc mic vẫn mở: bấm lại được ngay, không bị khoá.
+
+  // Muting by hand with the mic still open stops speech, and the switch stays usable.
+  pageWindow.NaotaTts.set(false);
+  assert.strictEqual(voice.ttsEnabled, false);
+  assert.ok(page.stopCount > 0);
   assert.strictEqual(toggle.disabled, false);
-  assert.strictEqual(stored, saved, 'no longer writes the old preference key');
+
+  assert.strictEqual(page.stored, storedValue, 'no longer writes the old preference key');
 }
 console.log('TTS starts off even with a saved enabled preference; follows mic activation.');

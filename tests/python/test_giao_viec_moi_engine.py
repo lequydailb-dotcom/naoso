@@ -1,37 +1,30 @@
-"""Giao việc Kanban phải làm được từ MỌI bộ não, không chỉ hai engine chạy lệnh
-máy.
+"""Queuing Kanban work must work from EVERY brain, not only the two engines that run shell commands.
 
-    python tests/run.py giao_viec_moi_engine
+Run with: python tests/run.py giao_viec_moi_engine
 
-Lỗi thật, phát hiện khi kiểm xem engine API có thao tác được như Claude Code
-với Codex không.
+A real bug, found while checking whether the API engines could act the way Claude Code and Codex do.
 
-`CLAUDE.md` và `docs/10-models-va-engine.md` đều hứa mọi bộ não được cấp cùng bộ đồ nghề, trong
-đó có "giao việc Kanban", và khác biệt DUY NHẤT là chạy được lệnh máy hay
-không. Lời hứa đó sai: đường duy nhất để giao việc là `POST /kanban/task`,
-mà gọi được nó thì phải có Bash và curl - tức là chỉ Claude Code với Codex.
-Năm engine API đứng ngoài.
+`CLAUDE.md` and `docs/10-models-va-engine.md` both promise every brain the same toolkit, "queue
+Kanban work" included, with the ONLY difference being whether shell commands run. That promise was
+false: the only way to queue work was `POST /kanban/task`, and calling it needs Bash and curl, so
+only Claude Code and Codex could. Five API engines were left out.
 
-Tệ hơn cả việc thiếu: `CLAUDE.md` còn dặn Naota "đừng bao giờ nói mình không
-làm task được, sai sự thật". Nên engine API sẽ TỰ TIN nhận lời rồi im lặng
-không làm gì. Người dùng ngồi đợi một việc không bao giờ chạy, và không có
-một dòng lỗi nào ở đâu cả.
+Worse than the gap: `CLAUDE.md` also tells Naota "never say you cannot do tasks, that is untrue".
+So an API engine would CONFIDENTLY accept the job and then silently do nothing. The user waits for
+work that never runs, with no error line anywhere.
 
-Người dùng chọn sửa MÃ chứ không hạ tài liệu. File này canh cái sửa đó đứng
-vững, theo đúng thứ tự rủi ro:
+The user chose to fix the CODE rather than lower the documentation. This file keeps that fix
+standing, ordered by risk:
 
-1. **Tool phải tới được tay engine API.** Đây là toàn bộ lý do tính năng tồn
-   tại. Đường đi thật là qua MCP Hub, và hiện lazy đang bật nên nó nằm sau
-   `naota_search_tools`/`naota_run_tool` - test phải đi đúng đường đó chứ
-   không gọi tắt vào hàm.
-2. **Mức quyền mặc định là `full`** (đổi, khi người dùng bỏ luật "không giao
-   tự động tiền/đơn/đăng bài/nhắn khách"). Trước đó tool từ chối thẳng mức
-   full và mặc định `suggest`; nay việc tự thao tác ra ngoài như lúc chat,
-   và mode lạ kẹp về full chứ không trôi lung tung.
-3. **Không được im lặng nuốt các thiếu sót** làm việc chạy vào hư không: sai
-   brain, mất người nhận kết quả.
-4. **Tài liệu phải khớp mã.** Đây là lỗi gốc, nên nó cũng phải có canary
-   riêng.
+1. **The tool must reach the API engine.** That is the whole reason the feature exists. The real
+   path runs through the MCP Hub, and with lazy mode on it sits behind
+   `naota_search_tools`/`naota_run_tool`, so the test must take that path, not call the function.
+2. **The default permission level is `full`** (changed when the user dropped the rule "never queue
+   money/orders/posting/customer messages automatically"). The tool used to refuse full outright and
+   default to `suggest`; now it acts outward as chat does, and an unknown mode clamps to full instead
+   of drifting.
+3. **Gaps that send work into the void must not be swallowed**: the wrong brain, a lost recipient.
+4. **The docs must match the code.** That was the original bug, so it gets canaries of its own.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -46,336 +39,317 @@ import mcp_hub  # noqa: E402
 import plugins_host  # noqa: E402
 import tasks as tasks_mod  # noqa: E402
 
-_failures = []
+failed_checks = []
 
 
-def expect(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _failures.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_checks.append(label)
 
 
-_VAULT = pathlib.Path(tempfile.mkdtemp(prefix='naota-vault-'))
-(_VAULT / 'Naota').mkdir(parents=True, exist_ok=True)
+VAULT = pathlib.Path(tempfile.mkdtemp(prefix='naota-vault-'))
+(VAULT / 'Naota').mkdir(parents=True, exist_ok=True)
+REPLY_TO = 'web:phien123'
 
 
-# ============================================================
-# 0. Plugin nạp được và khai đúng
-# ============================================================
-_mo_ta = {p.get('slug'): p for p in plugins_host.describe(None)}
-_pl = _mo_ta.get('naota-task') or {}
-expect('có plugin naota-task', bool(_pl))
-expect('plugin nạp không lỗi', not _pl.get('error'))
-expect('plugin bật sẵn (nếu tắt thì lời hứa vẫn thủng)', _pl.get('enabled') is True)
-expect('đi theo app, không phải bản người dùng tự cài', _pl.get('source') == 'bundled')
-expect('khai đúng tool', _pl.get('tools') == ['naota_task'])
-# Hai chỗ khai min_mode: manifest (thứ trang Plugins HIỆN cho người dùng) và
-# register_tool (thứ thật sự ENFORCE). Gate chỉ đọc cái thứ hai. Lệch nhau
-# là trang Plugins nói dối về quyền của chính nó - người dùng đọc "chỉ đọc"
-# rồi yên tâm, trong khi tool vẫn ghi được.
-expect(
-    'CANARY: min_mode hiện ra khớp min_mode enforce thật',
-    _pl.get('min_mode') == 'safe'
-    and 'min_mode="safe"'
-    in (ROOT / 'system' / 'plugins' / 'naota-task' / 'plugin.py').read_text(encoding='utf-8'),
+# Part 0: the plugin loads and declares itself correctly.
+plugin = {entry.get('slug'): entry for entry in plugins_host.describe(None)}.get('naota-task') or {}
+check('the naota-task plugin exists', bool(plugin))
+check('the plugin loads without error', not plugin.get('error'))
+check(
+    'the plugin is on by default (off would still break the promise)', plugin.get('enabled') is True
+)
+check('it ships with the app, not as a user-installed copy', plugin.get('source') == 'bundled')
+check('it declares the right tool', plugin.get('tools') == ['naota_task'])
+# min_mode is declared in two places: the manifest (what the Plugins page SHOWS the user) and
+# register_tool (what is actually ENFORCED). The gate only reads the second. If they diverge, the
+# Plugins page lies about its own permissions: the user reads "read only" and relaxes while the tool
+# can still write.
+plugin_source = (ROOT / 'system' / 'plugins' / 'naota-task' / 'plugin.py').read_text(
+    encoding='utf-8'
+)
+check(
+    'CANARY: the min_mode shown matches the min_mode really enforced',
+    plugin.get('min_mode') == 'safe' and 'min_mode="safe"' in plugin_source,
 )
 
 
-async def _chay():
-    # ============================================================
-    # 1. Tool tới được tay engine API, qua ĐÚNG đường hub
-    # ============================================================
-    tools, route = await mcp_hub.discover_all('full', vault_root=str(_VAULT))
-    label = [t.get('fn') or t.get('name') for t in tools]
+def all_tasks(feature):
+    columns = feature.board_view(str(VAULT)).get('columns') or {}
+    return [task for column in columns.values() for task in column]
 
-    if 'naota_search_tools' in label:
-        # Lazy bật: mọi tool trừ nhóm hạt nhân nằm sau meta-tool. Đây là
-        # đường đi THẬT của engine API khi đã đấu nhiều nguồn, nên phải test
-        # đúng nó chứ không gọi tắt vào hàm.
-        tim = await route['naota_search_tools']['call']({'query': 'giao việc chạy nền kanban'})
-        expect('CANARY: engine API tìm ra được tool giao việc', 'naota_task' in tim)
-        _run = route['naota_run_tool']['call']
 
-        async def goi(a):
-            return await _run({'name': 'naota_task', 'args': a})
+async def tool_caller(mode, vault_root):
+    """The naota_task call as an API engine reaches it through the hub, lazy mode or not."""
+    tools, routes = await mcp_hub.discover_all(mode, vault_root=vault_root)
+    if 'naota_search_tools' in [tool.get('fn') for tool in tools]:
+        run_tool = routes['naota_run_tool']['call']
+
+        async def call(args):
+            return await run_tool({'name': 'naota_task', 'args': args})
+
+        return call
+    return (routes.get('naota_task') or {}).get('call')
+
+
+async def scenario():
+    # Part 1: the tool reaches an API engine through the REAL hub path.
+    tools, routes = await mcp_hub.discover_all('full', vault_root=str(VAULT))
+    names = [tool.get('fn') or tool.get('name') for tool in tools]
+
+    if 'naota_search_tools' in names:
+        # Lazy mode on: everything outside the core group hides behind the meta-tools. That is the
+        # REAL path of an API engine once many sources are connected, so test it rather than
+        # calling the function directly.
+        found = await routes['naota_search_tools']['call']({'query': 'giao việc chạy nền kanban'})
+        check('CANARY: an API engine can find the queue-work tool', 'naota_task' in found)
+        run_tool = routes['naota_run_tool']['call']
+
+        async def queue(args):
+            return await run_tool({'name': 'naota_task', 'args': args})
     else:
-        expect('CANARY: engine API thấy tool giao việc', 'naota_task' in label)
-        _c = (route.get('naota_task') or {}).get('call')
+        check('CANARY: an API engine sees the queue-work tool', 'naota_task' in names)
+        direct = (routes.get('naota_task') or {}).get('call')
 
-        async def goi(a):
-            return await _c(a)
+        async def queue(args):
+            return await direct(args)
 
-    # ============================================================
-    # 2. Chưa có hàng đợi thì phải báo rõ - kiểm TRƯỚC khi dựng hàng đợi
-    # ============================================================ Hàng đợi
-    # chưa dựng (máy chủ đang khởi động) thì phải báo rõ chứ không nổ ra
-    # traceback: tool call nổ giữa lượt chat là engine thấy một đống stack
-    # trace thay vì lời giải thích.
-    output = await goi({'op': 'list'})
-    expect('chưa có hàng đợi thì báo rõ, không nổ', 'ERROR' in output and 'hàng đợi' in output)
-
-    # Kèm title hẳn hoi: nếu op lạ bị đối xử như `add` thì nó sẽ THÀNH CÔNG
-    # chứ không lỗi, và một test chỉ soi chữ "ERROR" trên lời gọi thiếu
-    # title sẽ xanh trong khi tool đang giao việc cho mọi op nó không hiểu.
-    output = await goi({'op': 'xoa-sach-moi-thu', 'title': 'việc lọt cửa'})
-    expect(
-        'CANARY: op lạ bị từ chối, KHÔNG bị hiểu thành giao việc',
-        'ERROR' in output and 'op phải là' in output,
+    # Part 2: no queue yet must be reported plainly. Checked BEFORE the queue is built.
+    # A queue not built yet (the server still starting) must give a clear message rather than a
+    # traceback: a tool call blowing up mid-turn shows the engine a stack trace instead of a reason.
+    reply = await queue({'op': 'list'})
+    check(
+        'no queue yet is reported clearly, without blowing up',
+        'ERROR' in reply and 'hàng đợi' in reply,
     )
 
-    # ============================================================
-    # 3. Dựng hàng đợi thật rồi giao việc thật
-    # ============================================================
+    # With a real title: if an unknown op were treated as `add` it would SUCCEED instead of failing,
+    # and a test that only looked for "ERROR" on a call without a title would stay green while the
+    # tool queued work for every op it did not understand.
+    reply = await queue({'op': 'xoa-sach-moi-thu', 'title': 'việc lọt cửa'})
+    check(
+        'CANARY: an unknown op is refused, NOT taken as queuing work',
+        'ERROR' in reply and 'op phải là' in reply,
+    )
+
+    # Part 3: build the real queue and queue real work.
     from fastapi import FastAPI
 
-    feat = tasks_mod.register(
-        FastAPI(),
-        tasks_mod.TasksDeps(
-            brain_root=lambda b: b if os.path.isdir(b) else str(_VAULT),
-            atomic_write_text=lambda p, s: pathlib.Path(p).write_text(s, encoding='utf-8'),
-            execute_workflow=None,
-            workflows_dir=lambda b: str(_VAULT / 'Naota' / 'workflows'),
-            build_system_prompt=lambda *a, **k: '',
-            aux_model=lambda *a, **k: ('', ''),
-            aux_swap=None,
-            safe_tools=[],
-            state_dir=pathlib.Path(os.environ['NAOTA_STATE_DIR']),
-            scheduler_brains=lambda: [str(_VAULT)],
-            apply_mcp=None,
-            mcp_allow_patterns=lambda *a, **k: [],
-            report=None,
-        ),
+    deps = tasks_mod.TasksDeps(
+        brain_root=lambda brain: brain if os.path.isdir(brain) else str(VAULT),
+        atomic_write_text=lambda path, text: pathlib.Path(path).write_text(text, encoding='utf-8'),
+        execute_workflow=None,
+        workflows_dir=lambda brain: str(VAULT / 'Naota' / 'workflows'),
+        build_system_prompt=lambda *args, **kwargs: '',
+        aux_model=lambda *args, **kwargs: ('', ''),
+        aux_swap=None,
+        safe_tools=[],
+        state_dir=pathlib.Path(os.environ['NAOTA_STATE_DIR']),
+        scheduler_brains=lambda: [str(VAULT)],
+        apply_mcp=None,
+        mcp_allow_patterns=lambda *args, **kwargs: [],
+        report=None,
     )
-    expect('tasks.current() trả đúng hàng đợi đang chạy', tasks_mod.current() is feat)
+    feature = tasks_mod.register(FastAPI(), deps)
+    check('tasks.current() returns the running queue', tasks_mod.current() is feature)
 
-    output = await goi({'op': 'add', 'title': 'soạn báo cáo tuần', 'chat_id': 'web:phien123'})
-    expect('giao được việc', 'Đã giao việc' in output)
-    expect('trả mã việc để theo dõi tiếp', 'Mã việc:' in output)
-    expect('CANARY: mặc định là full (Naota tự thao tác, luật cũ đã bỏ)', 'full' in output)
+    reply = await queue({'op': 'add', 'title': 'soạn báo cáo tuần', 'chat_id': REPLY_TO})
+    check('work can be queued', 'Đã giao việc' in reply)
+    check('a job id comes back for follow-up', 'Mã việc:' in reply)
+    check('CANARY: the default is full (Naota acts itself; the old rule is gone)', 'full' in reply)
+    first_reply = reply
 
-    # Mức full truyền tường minh cũng được nhận, không còn bị từ chối như
-    # trước.
-    output_full = await goi(
-        {'op': 'add', 'title': 'chạy quảng cáo hộ anh', 'mode': 'full', 'chat_id': 'web:phien123'}
+    # An explicit full is accepted too, no longer refused as before.
+    full_reply = await queue(
+        {'op': 'add', 'title': 'chạy quảng cáo hộ anh', 'mode': 'full', 'chat_id': REPLY_TO}
     )
-    expect(
-        'mode=full được nhận, không còn ERROR',
-        'Đã giao việc' in output_full and 'full' in output_full,
+    check(
+        'mode=full is accepted, no ERROR any more',
+        'Đã giao việc' in full_reply and 'full' in full_reply,
     )
 
-    # Nói thẳng rằng lượt trả lời này KHÔNG đợi việc chạy xong. Luật
-    # CLAUDE.md, và là hiểu nhầm số một của người dùng khi giao việc lần
-    # đầu.
+    # Say plainly that this answer does NOT wait for the job to finish. A CLAUDE.md rule, and the
+    # number one misunderstanding of users queuing work for the first time.
     #
-    # Câu này PHỤ THUỘC mức điều phối, và đó mới là sự thật: brain mới mặc
-    # định
-    # `orchestration="off"` nên không có dispatcher nào lấy việc ra chạy. Nói "việc chạy nền,
-    # kết quả tự về" ở trạng thái đó là hứa hộ một thứ sẽ không xảy ra, rồi
-    # model chuyển tiếp nguyên văn cho người dùng - đúng lỗi "giao việc xong
-    # không thấy gì, không chạy luôn".
-    expect(
-        'CANARY: điều phối TẮT thì KHÔNG được hứa việc đang chạy',
-        'KHÔNG tự chạy' in output and 'chạy nền' not in output,
+    # The wording DEPENDS on the orchestration level, which is the truth: a new brain defaults to
+    # `orchestration="off"`, so no dispatcher picks the work up. Saying "running in the background,
+    # the result comes back on its own" in that state promises something that will not happen, and the
+    # model passes it on word for word: the "queued it, nothing happened, never ran" bug.
+    check(
+        'CANARY: with orchestration OFF it must NOT promise the job is running',
+        'KHÔNG tự chạy' in first_reply and 'chạy nền' not in first_reply,
     )
-    expect('nói luôn cách bật cho người dùng', 'AI tự vận hành' in output)
+    check('it also tells the user how to turn it on', 'AI tự vận hành' in first_reply)
 
-    # ============================================================
-    # 4. Không nuốt thiếu sót
-    # ============================================================
-    output = await goi({'op': 'add', 'title': 'việc mồ côi'})
-    expect('CANARY: thiếu người nhận thì CẢNH BÁO, không nuốt', 'CẢNH BÁO' in output)
-    expect('cảnh báo nói rõ hậu quả', 'mất hút' in output)
+    # Part 4: gaps are not swallowed.
+    reply = await queue({'op': 'add', 'title': 'việc mồ côi'})
+    check('CANARY: a missing recipient is a WARNING, not swallowed', 'CẢNH BÁO' in reply)
+    check('the warning spells out the consequence', 'mất hút' in reply)
 
-    output = await goi({'op': 'add'})
-    expect('thiếu title bị từ chối', 'ERROR' in output)
+    reply = await queue({'op': 'add'})
+    check('a missing title is refused', 'ERROR' in reply)
 
-    # Mode lạ (model gõ sai, hoặc bịa ra tên mức) phải KẸP VỀ mặc định
-    # (full), không để enqueue tự xử thành "auto" - một mức không ai chọn.
-    output = await goi(
-        {'op': 'add', 'title': 'việc mode lạ', 'mode': 'sieu-cap', 'chat_id': 'web:phien123'}
+    # An unknown mode (a typo, or a made-up level name) must CLAMP to the default (full), not be left
+    # for enqueue to turn into "auto", a level nobody chose.
+    reply = await queue(
+        {'op': 'add', 'title': 'việc mode lạ', 'mode': 'sieu-cap', 'chat_id': REPLY_TO}
     )
-    expect(
-        'CANARY: mode lạ kẹp về full (mặc định), không trôi thành auto',
-        'Đã giao việc' in output and 'Mức quyền: full' in output,
+    check(
+        'CANARY: an unknown mode clamps to full (the default), it does not drift to auto',
+        'Đã giao việc' in reply and 'Mức quyền: full' in reply,
     )
 
-    # Hạ mức tường minh vẫn được: người dùng muốn việc chỉ đọc thì model
-    # truyền suggest.
-    output = await goi(
-        {'op': 'add', 'title': 'chỉ đọc rồi đề xuất', 'mode': 'suggest', 'chat_id': 'web:phien123'}
+    # Lowering the level explicitly still works: for a read-only job the model passes suggest.
+    reply = await queue(
+        {'op': 'add', 'title': 'chỉ đọc rồi đề xuất', 'mode': 'suggest', 'chat_id': REPLY_TO}
     )
-    expect(
-        'mode=suggest hạ được xuống chỉ đọc',
-        'Đã giao việc' in output and 'Mức quyền: suggest' in output,
-    )
-
-    # ============================================================
-    # 5. Việc nằm THẬT trong kho, đúng thuộc tính
-    # ============================================================
-    output = await goi({'op': 'list'})
-    expect('liệt kê thấy việc vừa giao', 'soạn báo cáo tuần' in output)
-
-    board = feat.board_view(str(_VAULT))
-    fresh = [t for c in (board.get('columns') or {}).values() for t in c]
-    expect('việc vào thật trong kho, không phải chỉ in ra chữ', len(fresh) == 5)
-    _modes = sorted(t.get('execution_mode') for t in fresh)
-    expect(
-        'CANARY: execution_mode lưu đúng mức đã giao (4 full, 1 suggest): ' + ','.join(_modes),
-        _modes == ['full', 'full', 'full', 'full', 'suggest'],
-    )
-    expect(
-        'CANARY: chat_id lưu đúng để kết quả về đúng người',
-        any(t.get('chat_id') == 'web:phien123' for t in fresh),
-    )
-    expect('việc ghi nhận do chat tạo', all(t.get('created_by') == 'chat' for t in fresh))
-
-    # ============================================================
-    # 6. Hai rào phụ thuộc NGỮ CẢNH, phải thử ở đúng ngữ cảnh đó
-    # ============================================================ Chế độ
-    # suggest (chỉ đọc): giao việc là hành động ghi, phải bị chặn ở TẦNG
-    # QUYỀN chứ không phải trông vào tự giác của tool. Đây là lý do plugin
-    # khai min_mode=safe.
-    _t2, _r2 = await mcp_hub.discover_all('suggest', vault_root=str(_VAULT))
-    if 'naota_search_tools' in [x.get('fn') for x in _t2]:
-        output = await _r2['naota_run_tool']['call'](
-            {'name': 'naota_task', 'args': {'op': 'add', 'title': 'lén giao việc'}}
-        )
-    else:
-        output = await (_r2.get('naota_task') or {}).get('call')(
-            {'op': 'add', 'title': 'lén giao việc'}
-        )
-    expect(
-        'CANARY: chế độ chỉ-đọc CHẶN giao việc ở tầng quyền',
-        'ERROR' in output and 'quyền' in output,
-    )
-    expect(
-        'số việc trong kho không đổi sau lần bị chặn',
-        len([t for c in (feat.board_view(str(_VAULT)).get('columns') or {}).values() for t in c])
-        == 5,
+    check(
+        'mode=suggest lowers it to read only',
+        'Đã giao việc' in reply and 'Mức quyền: suggest' in reply,
     )
 
-    # Không biết brain nào thì PHẢI từ chối, không được âm thầm rơi về Brain
-    # Default - giao việc nhầm brain là việc chạy trên dữ liệu của người
-    # khác. (Đúng lỗi image_gen từng dính.)
-    _t3, _r3 = await mcp_hub.discover_all('full', vault_root=None)
-    if 'naota_search_tools' in [x.get('fn') for x in _t3]:
-        output = await _r3['naota_run_tool']['call'](
+    # Part 5: the work REALLY sits in the store, with the right attributes.
+    reply = await queue({'op': 'list'})
+    check('the list shows the work just queued', 'soạn báo cáo tuần' in reply)
+
+    queued = all_tasks(feature)
+    check('the work is really in the store, not just printed', len(queued) == 5)
+    modes = sorted(task.get('execution_mode') for task in queued)
+    check(
+        'CANARY: execution_mode stores the level given (4 full, 1 suggest): ' + ','.join(modes),
+        modes == ['full', 'full', 'full', 'full', 'suggest'],
+    )
+    check(
+        'CANARY: chat_id is stored so the result reaches the right person',
+        any(task.get('chat_id') == REPLY_TO for task in queued),
+    )
+    check(
+        'the work is recorded as created by chat',
+        all(task.get('created_by') == 'chat' for task in queued),
+    )
+
+    # Part 6: two barriers depend on CONTEXT and must be tried in that context.
+    # Suggest mode (read only): queuing work is a write, so it must be blocked at the PERMISSION LAYER,
+    # not left to the tool's good manners. That is why the plugin declares min_mode=safe.
+    read_only_call = await tool_caller('suggest', str(VAULT))
+    reply = await read_only_call({'op': 'add', 'title': 'lén giao việc'})
+    check(
+        'CANARY: read-only mode BLOCKS queuing work at the permission layer',
+        'ERROR' in reply and 'quyền' in reply,
+    )
+    check('the store count is unchanged after the blocked attempt', len(all_tasks(feature)) == 5)
+
+    # With no known brain it MUST refuse rather than quietly fall back to Brain Default: work queued
+    # on the wrong brain runs on someone else's data. (The very bug image_gen once had.)
+    no_brain_tools, no_brain_routes = await mcp_hub.discover_all('full', vault_root=None)
+    if 'naota_search_tools' in [tool.get('fn') for tool in no_brain_tools]:
+        reply = await no_brain_routes['naota_run_tool']['call'](
             {'name': 'naota_task', 'args': {'op': 'add', 'title': 'việc lạc brain'}}
         )
-        expect(
-            'CANARY: không biết brain thì TỪ CHỐI, không rơi về brain mặc định',
-            'ERROR' in output and 'brain' in output,
+        check(
+            'CANARY: no known brain means REFUSE, never fall back to the default brain',
+            'ERROR' in reply and 'brain' in reply,
         )
-        expect(
-            'việc lạc brain không lọt vào kho nào',
-            len(
-                [t for c in (feat.board_view(str(_VAULT)).get('columns') or {}).values() for t in c]
-            )
-            == 5,
-        )
+        check('the stray work lands in no store', len(all_tasks(feature)) == 5)
 
-    # ============================================================ 6b. Mặt
-    # kia của cổng điều phối - đặt CUỐI vì nó đẻ thêm một việc vào kho
-    # ============================================================ Bật "AI
-    # tự vận hành" rồi thì câu "việc chạy nền, kết quả tự về" mới là sự
-    # thật, và tool phải nói đúng như vậy. Kiểm cả hai chiều mới chứng minh
-    # được cổng đang ĐỌC mức điều phối chứ không phải cứ dán cứng một câu
-    # (bản trước dán cứng, nên nó sai ở mức off suốt).
-    feat.store.set_orchestration(str(_VAULT), 'auto')
-    output_auto = await goi(
-        {'op': 'add', 'title': 'việc khi đã bật điều phối', 'chat_id': 'web:phien123'}
+    # Part 6b: the other side of the orchestration gate. LAST, since it adds one more job to the store.
+    # Once "AI tự vận hành" is on, "running in the background, the result comes back" is the truth, and
+    # the tool must say so. Checking both directions proves the gate READS the orchestration level
+    # instead of pasting a fixed line (the earlier version did, and so was wrong at off all along).
+    feature.store.set_orchestration(str(VAULT), 'auto')
+    reply = await queue({'op': 'add', 'title': 'việc khi đã bật điều phối', 'chat_id': REPLY_TO})
+    check(
+        'only with AI tự vận hành on does it say the work runs in the background',
+        'chạy nền' in reply,
     )
-    expect('bật AI tự vận hành rồi thì mới nói việc chạy nền', 'chạy nền' in output_auto)
-    feat.store.set_orchestration(str(_VAULT), 'off')
+    feature.store.set_orchestration(str(VAULT), 'off')
 
-    # Cảnh báo ở op=list cũng vậy. Trước đây cổng viết là `not
-    # view.get("orchestration")`, mà giá trị là CHUỖI "off" nên luôn truthy
-    # - dòng cảnh báo đó chưa từng in ra lần nào.
-    expect(
-        'CANARY: op=list cảnh báo khi điều phối tắt', 'KHÔNG tự chạy' in await goi({'op': 'list'})
+    # Same for the warning on op=list. The gate used to read `not view.get("orchestration")`, but the
+    # value is the STRING "off", always truthy, so that warning had never been printed once.
+    check(
+        'CANARY: op=list warns while orchestration is off',
+        'KHÔNG tự chạy' in await queue({'op': 'list'}),
     )
 
-    # ============================================================ 6c.
-    # Cancel from chat, through the same hub path
-    # ============================================================
-    output = await goi({'op': 'add', 'title': 'job to cancel from chat', 'chat_id': 'web:phien123'})
-    _tid = output.split('Mã việc: ', 1)[-1].split('\n', 1)[0].strip()
-    output = await goi({'op': 'cancel', 'id': _tid, 'reason': 'owner changed plans'})
-    expect(
+    # Part 6c: cancelling from chat, through the same hub path.
+    reply = await queue({'op': 'add', 'title': 'job to cancel from chat', 'chat_id': REPLY_TO})
+    task_id = reply.split('Mã việc: ', 1)[-1].split('\n', 1)[0].strip()
+    reply = await queue({'op': 'cancel', 'id': task_id, 'reason': 'owner changed plans'})
+    check(
         'op=cancel through the hub cancels a queued job',
-        output.startswith('Đã huỷ việc ' + _tid)
-        and feat.store.get_task(_tid)['status'] == 'cancelled',
+        reply.startswith('Đã huỷ việc ' + task_id)
+        and feature.store.get_task(task_id)['status'] == 'cancelled',
     )
-    output = await goi({'op': 'cancel', 'id': 'no-such-job'})
-    expect(
-        'op=cancel with an unknown id is a clear error',
-        'ERROR' in output and 'no-such-job' in output,
+    reply = await queue({'op': 'cancel', 'id': 'no-such-job'})
+    check(
+        'op=cancel with an unknown id is a clear error', 'ERROR' in reply and 'no-such-job' in reply
     )
 
 
-asyncio.run(_chay())
+asyncio.run(scenario())
 
 
-# ============================================================
-# 7. Cả BA đường nạp tool, không chỉ đường engine API
-# ============================================================ "Mọi bộ não"
-# là ba đường khác nhau, không phải một:
-#   - engine API   -> mcp_hub.discover_all() in-process   (mục 1 ở trên đã
-#     canh)
-#   - Codex        -> hub qua HTTP, có header X-Naota-Vault
-#   - Claude Code  -> plugins_host.plugin_tools() nạp THẲNG vào SDK, KHÔNG
-#     qua hub
-# Đường Claude đi riêng hẳn (nó gửi X-Naota-No-Plugins để hub bỏ nhóm
-# plugin, rồi tự nạp in-process), nên một thay đổi làm hỏng đúng đường đó sẽ
-# không bị mục 1 phát hiện.
-_pt, _pr = plugins_host.plugin_tools('full', str(_VAULT), scope_vault=False)
-expect('CANARY: đường Claude Code cũng có tool giao việc', 'naota_task' in [x['fn'] for x in _pt])
-expect(
-    'mức full giao được trên cả đường đó',
-    'Đã giao việc'
-    in asyncio.run(
-        _pr['naota_task']['call'](
-            {'op': 'add', 'title': 'chạy quảng cáo', 'mode': 'full', 'chat_id': 'web:x'}
-        )
-    ),
+# Part 7: all THREE tool-loading paths, not only the API engine one.
+# "Every brain" means three different paths, not one:
+#   - API engines -> mcp_hub.discover_all() in-process   (covered by part 1 above)
+#   - Codex       -> the hub over HTTP, with an X-Naota-Vault header
+#   - Claude Code -> plugins_host.plugin_tools() loaded STRAIGHT into the SDK, NOT through the hub
+# The Claude path is separate (it sends X-Naota-No-Plugins so the hub drops the plugin group, then
+# loads them in-process), so a change breaking exactly that path would slip past part 1.
+claude_tools, claude_routes = plugins_host.plugin_tools('full', str(VAULT), scope_vault=False)
+check(
+    'CANARY: the Claude Code path has the queue-work tool too',
+    'naota_task' in [tool['fn'] for tool in claude_tools],
 )
+claude_reply = asyncio.run(
+    claude_routes['naota_task']['call'](
+        {'op': 'add', 'title': 'chạy quảng cáo', 'mode': 'full', 'chat_id': 'web:x'}
+    )
+)
+check('full level can queue work on that path as well', 'Đã giao việc' in claude_reply)
 
-# Chế độ chỉ-đọc phải chặn ở đường này nữa - min_mode nằm trong route của
-# plugin_tools(mode).
-_pt2, _pr2 = plugins_host.plugin_tools('suggest', str(_VAULT), scope_vault=False)
-if 'naota_task' in _pr2:
-    expect(
-        'CANARY: đường Claude Code cũng chặn giao việc ở chế độ chỉ-đọc',
-        'ERROR' in asyncio.run(_pr2['naota_task']['call']({'op': 'add', 'title': 'lén'})),
+# Read-only mode must block on this path too: min_mode sits in the route of plugin_tools(mode).
+_read_only_tools, read_only_routes = plugins_host.plugin_tools(
+    'suggest', str(VAULT), scope_vault=False
+)
+if 'naota_task' in read_only_routes:
+    check(
+        'CANARY: the Claude Code path also blocks queuing work in read-only mode',
+        'ERROR'
+        in asyncio.run(read_only_routes['naota_task']['call']({'op': 'add', 'title': 'lén'})),
     )
 else:
-    expect('chế độ chỉ-đọc thì tool giao việc không lộ ra ở đường Claude Code', True)
+    check('in read-only mode the queue-work tool does not appear on the Claude Code path', True)
 
 
-# ============================================================
-# 6. Tài liệu khớp mã
-# ============================================================ Đây là lỗi
-# GỐC: tài liệu hứa một thứ mã không làm được, suốt nhiều bản. Nay mã đã làm
-# được thì canary đổi chiều - nó canh tài liệu đừng lại nói THIẾU đi so với
-# thực tế, và canh cái câu "khác biệt duy nhất là Bash" đừng quay lại, vì nó
-# vẫn sai: WebFetch/WebSearch/Task cũng là của riêng hai engine CLI.
-_CALLER = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
-_DOC = (ROOT / 'docs' / '10-models-va-engine.md').read_text(encoding='utf-8')
+# Part 8: the docs match the code.
+# This was the ORIGINAL bug: the docs promised something the code could not do, for several releases.
+# Now that the code can, the canaries face the other way: they keep the docs from claiming LESS than
+# reality, and keep "the only difference is Bash" from coming back, since it is still false:
+# WebFetch/WebSearch/Task also belong to the two CLI engines alone.
+claude_md = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
+engines_doc = (ROOT / 'docs' / '10-models-va-engine.md').read_text(encoding='utf-8')
 
-expect('CLAUDE.md vẫn hứa mọi bộ não giao được việc Kanban', 'queue Kanban work' in _CALLER)
-expect(
-    'CANARY: CLAUDE.md không còn nói khác biệt DUY NHẤT là lệnh máy',
-    'Khác biệt DUY NHẤT' not in _CALLER,
+check(
+    'CLAUDE.md still promises every brain can queue Kanban work', 'queue Kanban work' in claude_md
 )
-expect('CANARY: CLAUDE.md kể cả WebFetch/WebSearch là của riêng engine CLI', 'WebFetch' in _CALLER)
-expect(
-    'CANARY: docs/10 không còn nói khác biệt duy nhất là chạy lệnh máy',
-    'Khác biệt **duy nhất** là chạy được lệnh máy hay không' not in _DOC,
+check(
+    'CANARY: CLAUDE.md no longer says the ONLY difference is shell commands',
+    'Khác biệt DUY NHẤT' not in claude_md,
 )
-expect('docs/10 có nhắc tool giao việc cho engine API', 'naota_task' in _DOC)
+check(
+    'CANARY: CLAUDE.md lists WebFetch/WebSearch as belonging to the CLI engines',
+    'WebFetch' in claude_md,
+)
+check(
+    'CANARY: docs/10 no longer says the only difference is running shell commands',
+    'Khác biệt **duy nhất** là chạy được lệnh máy hay không' not in engines_doc,
+)
+check('docs/10 mentions the queue-work tool for API engines', 'naota_task' in engines_doc)
 
 print()
-if _failures:
-    print(f'THẤT BẠI {len(_failures)}: {_failures}')
+if failed_checks:
+    print(f'THẤT BẠI {len(failed_checks)}: {failed_checks}')
     raise SystemExit(1)
 print('OK - test_giao_viec_moi_engine: tất cả pass')

@@ -1,29 +1,23 @@
-"""Naota không được TỰ đẻ việc nền từ kế hoạch của chính mình.
+"""Naota must not invent background jobs out of a plan it proposed itself.
 
     python tests/run.py khong_tu_de_viec
 
-Lỗi đã gặp: đang bàn kế hoạch trong khung chat thì Naota tự giao
-một loạt việc Kanban ("Áp dụng kế hoạch ramp ... vào Funnel
-Tripwire", "Cập nhật timeline dự án ..."), rồi mỗi việc xong
-hoặc kẹt lại bắn một thông báo về chuông và về đúng khung chat
-đang nói chuyện. Việc thì không ai yêu cầu, mà tiếng ồn thì
-thật.
+The incident: while the owner and Naota were only discussing a plan in chat, Naota queued a
+batch of Kanban jobs on its own ("Áp dụng kế hoạch ramp ... vào Funnel Tripwire", "Cập nhật
+timeline dự án ..."). Each job then rang the bell and posted into that same chat when it
+finished or got stuck. Nobody had asked for the work, yet the noise was very real.
 
-Vì sao model làm vậy: prompt kênh dạy nó chỉ có HAI lối đúng khi
-không làm xong trong lượt ("làm luôn" hoặc "giao việc nền"),
-cộng bộ dò lời hứa dán đính chính khi hứa mà không tạo việc. Hai
-thứ đó đúng cho một YÊU CẦU CỦA NGƯỜI DÙNG, nhưng chúng không hề
-nói rằng một kế hoạch do chính Naota vừa nghĩ ra thì KHÔNG phải
-là yêu cầu. Thiếu vế đó, đường an toàn nhất với model là cứ giao
-việc cho chắc.
+Root cause: the channel prompt told the model there were only two honest ways out of an
+unfinished turn (do it now, or queue it), and the empty-promise detector added a correction
+whenever a promise had no job behind it. Both are right for a request FROM THE USER, but
+neither said that a plan Naota just made up is not such a request, so queuing felt safest.
 
-Test canh cái vế vừa thêm, ở cả BA nơi model thật sự đọc:
-  1. Khối prompt kênh (`channel_context`) - mọi lượt chat đều
-     được chèn.
-  2. Mô tả tool `naota_task` - thứ engine API đọc ngay lúc quyết
-     định gọi hay không.
-  3. `CLAUDE.md` - system prompt gốc. Thiếu một trong ba thì
-     luật hở đúng ở engine đi qua đường đó."""
+The missing clause is guarded in every place a model actually reads it:
+  1. the channel block (`channel_context`), injected into every chat turn;
+  2. the `naota_task` tool description, read by API engines right when they pick a tool;
+  3. `CLAUDE.md`, the base system prompt.
+If one of them loses the clause, the engines that take that route get the old behaviour back.
+"""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import pathlib
@@ -31,100 +25,99 @@ import sys
 
 import channel_context  # noqa: E402
 
-_loi = []
+failed_labels = []
 
 
-def verify(ten, dieu_kien, chi_tiet=''):
-    print(
-        f"       {'ok  ' if dieu_kien else 'FAIL'} {ten}"
-        + (f'  [{chi_tiet}]' if not dieu_kien and chi_tiet else '')
-    )
-    if not dieu_kien:
-        _loi.append(ten)
+def check(label, passed, detail=''):
+    """Print one result line and remember the label when it fails."""
+    mark = 'ok  ' if passed else 'FAIL'
+    suffix = f'  [{detail}]' if detail and not passed else ''
+    print(f'       {mark} {label}{suffix}')
+    if not passed:
+        failed_labels.append(label)
 
 
-# ------------------------------------ 1. Khối prompt kênh: chèn vào MỌI lượt
-# chat, mọi engine ------------------------------------
-khoi = channel_context.build_channel_block('dashboard', {'session_id': 's-test'}, port=8765)
-verify('khối kênh dựng được', bool(khoi), repr(khoi)[:80])
-verify(
-    "có cổng 'chỉ giao việc khi người dùng bảo làm'",
-    'QUEUE BACKGROUND WORK ONLY WHEN THE USER ASKS FOR IT' in khoi,
+def capture_tool_descriptions(plugin_dir):
+    """Load a system plugin and collect the description of every tool it registers."""
+    descriptions = {}
+
+    class RecordingContext:
+        vault_root = ''
+
+        @staticmethod
+        def register_tool(name, desc, fn, schema=None, **kw):
+            descriptions[name] = desc
+
+    sys.path.insert(0, str(plugin_dir))
+    import plugin as task_plugin  # noqa: E402
+
+    try:
+        task_plugin.register(RecordingContext())
+    except TypeError:
+        # The register_tool signature moved on: fall back to the plugin source so the
+        # checks below still look at the real wording instead of going blind.
+        descriptions['naota_task'] = (plugin_dir / 'plugin.py').read_text(encoding='utf-8')
+    return descriptions
+
+
+# --- 1. Channel block: added to every chat turn on every engine ---------------------------
+block = channel_context.build_channel_block('dashboard', {'session_id': 's-test'}, port=8765)
+check('the channel block is built', bool(block), repr(block)[:80])
+check(
+    'it gates background work on the user asking for it',
+    'QUEUE BACKGROUND WORK ONLY WHEN THE USER ASKS FOR IT' in block,
 )
-verify(
-    'nói rõ kế hoạch của chính Naota chưa được user gật thì vẫn là đề xuất',
-    'they are still proposals' in khoi,
+check(
+    'a plan the user has not approved is called a proposal',
+    'they are still proposals' in block,
 )
-verify(
-    'nêu đúng mấy cái tên việc tự đẻ hay gặp',
-    'apply the plan above' in khoi and 'update the timeline' in khoi,
+check(
+    'it names the self-made job titles seen in the incident',
+    'apply the plan above' in block and 'update the timeline' in block,
 )
-verify('nói thẳng một lượt bàn bạc bình thường tạo KHÔNG việc nào', 'creates NO new job' in khoi)
-verify(
-    'giải thích HẬU QUẢ (mỗi việc bắn thông báo về chuông và khung chat)',
-    'bell' in khoi and 'notification' in khoi,
+check('an ordinary planning turn creates no job', 'creates NO new job' in block)
+check(
+    'it explains the cost: every job notifies the bell and the chat',
+    'bell' in block and 'notification' in block,
 )
-verify('không chắc thì HỎI trước khi tạo', 'ASK ONE QUESTION' in khoi)
+check('when unsure it asks before creating', 'ASK ONE QUESTION' in block)
 
-verify(
-    'VẪN cấm hứa suông (luật cũ không bị cuốn theo)', 'DO NOT PROMISE WHAT YOU CANNOT DO' in khoi
+# The older rule must survive: dropping it brings back the empty-promise bug of 0.9.x,
+# which is worse than the one fixed here.
+check('the ban on empty promises is still there', 'DO NOT PROMISE WHAT YOU CANNOT DO' in block)
+check('a real user request can still be queued', 'naota_task' in block)
+
+# --- 2. Tool description: what API engines read when deciding -----------------------------
+tool_docs = capture_tool_descriptions(ROOT / 'system' / 'plugins' / 'naota-task')
+task_doc = tool_docs.get('naota_task', '')
+check('naota_task has a description', bool(task_doc))
+check(
+    'the description only allows op=add when the user asks',
+    'CHỈ op=add khi NGƯỜI DÙNG bảo làm' in task_doc,
 )
-verify('VẪN còn lối giao việc nền cho yêu cầu thật của user', 'naota_task' in khoi)
-
-# ------------------------------------ 2. Mô tả tool - đường mà engine API đọc
-# lúc quyết định ------------------------------------
-mo_ta = {}
-
-
-class _Ctx:
-    vault_root = ''
-
-    @staticmethod
-    def register_tool(ten, desc, fn, schema=None, **kw):
-        mo_ta[ten] = desc
-
-
-sys.path.insert(0, str(ROOT / 'system' / 'plugins' / 'naota-task'))
-import plugin as naota_task_plugin  # noqa: E402
-
-try:
-    naota_task_plugin.register(_Ctx())
-except TypeError:
-    mo_ta['naota_task'] = (ROOT / 'system' / 'plugins' / 'naota-task' / 'plugin.py').read_text(
-        encoding='utf-8'
-    )
-
-desc = mo_ta.get('naota_task', '')
-verify('tool naota_task có mô tả', bool(desc))
-verify(
-    "mô tả tool nêu cổng 'chỉ khi NGƯỜI DÙNG bảo làm'", 'CHỈ op=add khi NGƯỜI DÙNG bảo làm' in desc
+check(
+    'the description forbids queuing a "next step" Naota thought up',
+    'bước tiếp theo' in task_doc and 'chưa' in task_doc,
 )
-verify(
-    "mô tả tool cấm giao việc cho 'bước tiếp theo' tự nghĩ ra",
-    'bước tiếp theo' in desc and 'chưa' in desc,
-)
-verify('mô tả tool vẫn dạy kèm chat_id (đường kết quả về đúng người)', 'chat_id' in desc)
+check('the description still teaches chat_id so results reach the asker', 'chat_id' in task_doc)
 
-# ------------------------------------ 3. CLAUDE.md - system prompt gốc
-# ------------------------------------
-claude_md = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
-# Trần 33.600 ký tự của `test_prompt_budget` chỉ còn vài chục ký
-# tự dư, nên luật ở đây phải NGẮN: CLAUDE.md giữ điều luật, còn
-# ví dụ và lý do nằm ở khối kênh (mục 1) vốn không bị trần này.
-verify(
-    'CLAUDE.md: việc nền chỉ cho việc USER yêu cầu', 'a ONE-OFF job THE USER ASKED FOR' in claude_md
+# --- 3. CLAUDE.md: the base system prompt -------------------------------------------------
+# test_prompt_budget caps CLAUDE.md at 33,600 characters with only a few dozen to spare, so
+# the rule there stays terse; examples and reasons live in the channel block, which has no cap.
+base_prompt = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
+check(
+    'CLAUDE.md: background work is for jobs the user asked for',
+    'a ONE-OFF job THE USER ASKED FOR' in base_prompt,
 )
-verify(
-    'CLAUDE.md: kế hoạch do Naota đề xuất KHÔNG phải mệnh lệnh',
-    'is not an order' in claude_md and 'never queue it' in claude_md,
+check(
+    'CLAUDE.md: a plan Naota proposed is not an order',
+    'is not an order' in base_prompt and 'never queue it' in base_prompt,
 )
-verify('CLAUDE.md nói rõ hội thoại lập kế hoạch tạo ZERO việc', 'ZERO tasks' in claude_md)
-verify(
-    'CLAUDE.md vẫn giữ bậc thang cũ (trả lời thẳng là đủ cho 80%)', 'Answer directly' in claude_md
-)
+check('CLAUDE.md: a planning chat creates zero tasks', 'ZERO tasks' in base_prompt)
+check('CLAUDE.md keeps the old ladder (answer directly first)', 'Answer directly' in base_prompt)
 
 print()
-if _loi:
-    print(f'ĐỎ {len(_loi)} mục: ' + '; '.join(_loi[:4]))
+if failed_labels:
+    print(f'ĐỎ {len(failed_labels)} mục: ' + '; '.join(failed_labels[:4]))
     sys.exit(1)
 print('Tất cả xanh.')

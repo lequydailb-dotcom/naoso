@@ -1,83 +1,86 @@
-"""ssl_shared.py - one SSL context for every httpx client the server makes.
+"""ssl_shared.py: một SSL context dùng chung cho mọi client httpx server tạo ra.
 
-Why. httpx 0.27 builds a brand-new SSL context for EACH client: `ssl.create_default_context()` plus loading the whole
-certifi bundle, all of it on the thread that creates the client. The server creates clients in about 130 places, most
-of them inside `async def` code, so that work ran on the event loop. On the owner's VPS, with the GIL busy, one of them
-froze every request for 1.8 s (/health/loop: main.py `_load_community_announcements`, inside
-`httpx.AsyncClient(timeout=8)` -> `create_ssl_context`).
+Vì sao. httpx 0.27 dựng một SSL context MỚI cho TỪNG client: `ssl.create_default_context()` cộng với
+nạp cả bộ certifi, tất cả chạy trên luồng tạo client. Server tạo client ở khoảng 130 chỗ, phần lớn
+nằm trong code `async def`, nên việc đó chạy trên event loop. Trên VPS của chủ, lúc GIL bận, một lần
+như thế làm mọi request đứng 1,8 giây (/health/loop: main.py `_load_community_announcements`, bên
+trong `httpx.AsyncClient(timeout=8)` -> `create_ssl_context`).
 
-What. `install()` wraps httpx's `create_ssl_context` so the DEFAULT case (verify=True, no client certificate), which is
-what nearly every call site uses, returns one context built once and then shared. httpx itself recommends reusing a
-context; an `ssl.SSLContext` is safe to share between connections and threads. Anything else (verify=False, a custom
-CA path or context, a client certificate) goes to httpx untouched. The key includes trust_env, http2 and the
-SSL_CERT_FILE / SSL_CERT_DIR variables, so a change to any of them gets its own context. `warm()` builds the shared
-context, and is called on a worker thread at start-up so even the first client does not pay on the loop.
+Làm gì. `install()` bọc `create_ssl_context` của httpx để trường hợp MẶC ĐỊNH (verify=True, không có
+chứng chỉ client), cũng là cách gần như mọi chỗ gọi dùng, trả về một context dựng một lần rồi dùng
+chung. Chính httpx khuyên dùng lại context; một `ssl.SSLContext` chia sẻ an toàn giữa các kết nối và
+luồng. Mọi trường hợp khác (verify=False, đường dẫn CA hay context riêng, chứng chỉ client) chuyển
+nguyên cho httpx. Khoá gồm trust_env, http2 và hai biến SSL_CERT_FILE / SSL_CERT_DIR, nên đổi cái
+nào cũng ra context riêng. `warm()` dựng sẵn context chung, được gọi trên luồng phụ lúc khởi động để
+cả client đầu tiên cũng không phải trả giá trên loop.
 
-If httpx changes its internals (the hook is not found, or its signature moves), `install()` does nothing and httpx
-keeps working as before.
-"""
+Nếu httpx đổi phần bên trong (không thấy hàm cần bọc, hay chữ ký của nó đổi), `install()` không làm
+gì và httpx vẫn chạy như cũ."""
 
 from __future__ import annotations
 
 import os
 import threading
 
-_CACHE: dict = {}
-_LOCK = threading.Lock()
-_installed = False
+_contexts: dict = {}
+_build_lock = threading.Lock()
+_state = {'installed': False}
+_MARK = '_naota_shared'
 
 
 def _key(trust_env, http2):
-    return (
-        bool(trust_env),
-        bool(http2),
-        os.environ.get('SSL_CERT_FILE'),
-        os.environ.get('SSL_CERT_DIR'),
-    )
+    env = os.environ
+    return bool(trust_env), bool(http2), env.get('SSL_CERT_FILE'), env.get('SSL_CERT_DIR')
+
+
+def _shared_context(build, trust_env, http2):
+    """Context chung cho khoá này; chỉ dựng khi chưa có, và chỉ một luồng dựng."""
+    key = _key(trust_env, http2)
+    cached = _contexts.get(key)
+    if cached is not None:
+        return cached
+    with _build_lock:
+        if key not in _contexts:
+            _contexts[key] = build(cert=None, verify=True, trust_env=trust_env, http2=http2)
+        return _contexts[key]
 
 
 def install() -> bool:
-    """Wrap httpx's context factory once. Returns True when the shared context is in use."""
-    global _installed
-    if _installed:
+    """Bọc hàm dựng context của httpx một lần. True khi context chung đang được dùng."""
+    if _state['installed']:
         return True
     try:
-        import httpx._config as cfg
-        import httpx._transports.default as transports
+        from httpx import _config as httpx_config
+        from httpx._transports import default as httpx_default
     except Exception:  # noqa: BLE001
         return False
-    original = getattr(transports, 'create_ssl_context', None)
-    if original is None or getattr(original, '_naota_shared', False):
-        return bool(original)
+    upstream = getattr(httpx_default, 'create_ssl_context', None)
+    if upstream is None:
+        return False
+    if getattr(upstream, _MARK, False):
+        return True
 
     def create_ssl_context(cert=None, verify=True, trust_env=True, http2=False, *args, **kwargs):
-        if args or kwargs or cert is not None or verify is not True:
-            return original(cert, verify, trust_env, http2, *args, **kwargs)
-        key = _key(trust_env, http2)
-        ctx = _CACHE.get(key)
-        if ctx is None:
-            with _LOCK:
-                ctx = _CACHE.get(key)
-                if ctx is None:
-                    ctx = original(cert=None, verify=True, trust_env=trust_env, http2=http2)
-                    _CACHE[key] = ctx
-        return ctx
+        default_case = cert is None and verify is True and not args and not kwargs
+        if not default_case:
+            return upstream(cert, verify, trust_env, http2, *args, **kwargs)
+        return _shared_context(upstream, trust_env, http2)
 
-    create_ssl_context._naota_shared = True
-    transports.create_ssl_context = create_ssl_context
-    if getattr(cfg, 'create_ssl_context', None) is original:
-        cfg.create_ssl_context = create_ssl_context
-    _installed = True
+    setattr(create_ssl_context, _MARK, True)
+    httpx_default.create_ssl_context = create_ssl_context
+    # httpx._config có bản tham chiếu riêng tới cùng hàm; chỉ thay khi nó vẫn trỏ về bản gốc.
+    if getattr(httpx_config, 'create_ssl_context', None) is upstream:
+        httpx_config.create_ssl_context = create_ssl_context
+    _state['installed'] = True
     return True
 
 
 def warm() -> None:
-    """Build the shared context now (call on a worker thread at start-up)."""
-    if not install():
-        return
-    try:
-        import httpx._transports.default as transports
+    """Dựng context chung ngay bây giờ (gọi trên luồng phụ lúc khởi động)."""
+    if install():
+        try:
+            from httpx._transports import default as httpx_default
 
-        transports.create_ssl_context()
-    except Exception:  # noqa: BLE001 - a failure here only means the first client builds it instead
-        pass
+            httpx_default.create_ssl_context()
+        except Exception:  # noqa: BLE001 - hỏng ở đây chỉ có nghĩa client đầu tiên sẽ tự dựng
+            return

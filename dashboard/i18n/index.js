@@ -1,339 +1,458 @@
-/* i18n cho dashboard - KHÔNG có bước build, KHÔNG có thư viện ngoài.
- *
- * Dashboard của Naota là JS thuần phục vụ qua StaticFiles: không webpack, không vite, không
- * bundler. Nên mọi giải pháp i18n "chuẩn công nghiệp" đều không lắp vào được, và đó là chuyện
- * tốt: cái vừa vặn ở đây nhỏ hơn nhiều so với một khung nặng.
- *
- * BA LUẬT, và mỗi luật đều để tránh một tai nạn cụ thể:
- *
- * 1. KEY LÀ ASCII CÓ PHÂN CẤP, không phải chính chuỗi tiếng Việt.
- *    Lấy chuỗi làm key thì sửa một lỗi chính tả trong bản tiếng Việt là hỏng luôn bản dịch
- *    của mọi ngôn ngữ khác - một kiểu hỏng không đáng có và rất khó truy.
- *
- * 2. SUY BIẾN <ngôn ngữ đã chọn> -> en -> vi -> chính key.
- *    `vi.json` đủ 100% key theo định nghĩa vì nó được rút ra từ mã đang chạy. Nhờ vậy một
- *    bản dịch làm dở KHÔNG bao giờ để lại ô chữ trống hay một key trần trên màn hình.
- *    Tiếng Anh đứng TRƯỚC tiếng Việt trong chuỗi này: người đọc tiếng Nhật gặp một
- *    chỗ chưa dịch thì tiếng Anh đọc được, còn tiếng Việt thì không.
- *
- * Chưa ai chọn ngôn ngữ trên máy này thì theo NGÔN NGỮ TRÌNH DUYỆT (thứ tự navigator.languages,
- * lấy cái đầu tiên có từ điển), không khớp cái nào thì tiếng Anh. Máy đã chọn rồi (localStorage)
- * thì giữ nguyên. Người dùng cũ mà trình duyệt để tiếng Anh vẫn không bị đổi ngôn ngữ trong im
- * lặng: console.js đọc `ui_lang` đã lưu trên server và áp lại (xem `daChon()`).
- *
- * 3. TỪ ĐIỂN LÀ DỮ LIỆU, KHÔNG PHẢI HTML.
- *    Không nhận thẻ trong giá trị. Cần in đậm một phần thì tách chuỗi ra. Cho HTML vào từ
- *    điển là mở một cửa XSS mà vài tháng sau không ai còn nhớ để đóng.
- */
+// Dashboard translations, with NO build step and NO outside library.
+//
+// Naota's dashboard is plain JS served through StaticFiles: no webpack, no vite, no bundler. So
+// none of the "industry standard" i18n kits fit, which is fine: what this needs is far smaller
+// than a heavy framework.
+//
+// THREE RULES, each one there to prevent a specific accident:
+//
+// 1. KEYS ARE NESTED ASCII NAMES, never the Vietnamese sentence itself.
+//    With the sentence as the key, fixing one typo in the Vietnamese text breaks the
+//    translation in every other language, a needless breakage that is hard to trace.
+//
+// 2. FALLBACK GOES <chosen language> -> en -> vi -> the key itself.
+//    `vi.json` holds 100% of the keys by definition, since it is extracted from the running
+//    code. So a half-finished translation NEVER leaves an empty label or a bare key on screen.
+//    English comes BEFORE Vietnamese in that chain: a Japanese reader who meets an untranslated
+//    spot can read English, not Vietnamese.
+//
+// When nobody has picked a language on this device, the BROWSER LANGUAGE decides (in the order of
+// navigator.languages, the first one that has a dictionary), and English when none matches. A
+// choice already made (localStorage) is kept. An existing user whose browser is set to English is
+// not switched silently either: console.js reads the `ui_lang` saved on the server and applies it
+// (see `daChon()`).
+//
+// 3. DICTIONARIES ARE DATA, NOT HTML.
+//    Values never carry tags. To bold part of a sentence, split the string. HTML in a dictionary
+//    opens an XSS hole that nobody remembers to close a few months later.
 (function () {
-  "use strict";
+	'use strict';
 
-  // GOC là từ điển ĐỦ key (rút từ mã), DU_PHONG là ngôn ngữ cho người chưa chọn gì và trình
-  // duyệt cũng không khớp từ điển nào. Hai vai khác nhau nên hai hằng, đừng gộp.
-  var GOC = "vi";
-  var DU_PHONG = "en";
-  var KHOA_LUU = "naota.ui_lang";
-  var _lang = DU_PHONG;
-  var _tu = {};        // ngôn ngữ đang chọn
-  var _en = {};        // tiếng Anh, nấc suy biến đầu (rỗng khi đang chọn vi: không cần)
-  var _goc = {};       // vi, luôn nạp, nấc suy biến cuối
-  var _san_sang = false;
-  var _da_chon = false;   // true = ngôn ngữ do người dùng chọn, không phải đoán từ trình duyệt
-  var _luot = 0;          // init() gọi chồng nhau thì chỉ lượt MỚI NHẤT được ghi kết quả
-  var _cache = {};        // mã -> Promise<từ điển | null>, để dò trình duyệt không tải hai lần
-  var _batDau = Date.now();
-  var _hoiHen = 0;        // hẹn giờ thử lại khi từ điển gốc không về (xem _choMayChu)
-  var KHOA_HOI_SUC = "naota.i18n_reload_at";
+	// BASE is the dictionary that has EVERY key (extracted from the code); FALLBACK is the language for
+	// someone who chose nothing and whose browser matches no dictionary. Two different jobs, so two
+	// constants: do not merge them.
+	var BASE = 'vi';
+	var FALLBACK = 'en';
+	var STORAGE_KEY = 'naota.ui_lang';
+	var RELOAD_MARK_KEY = 'naota.i18n_reload_at';
+	var LANG_CODE = /^[a-z]{2,3}$/;
+	var COOKIE_MAX_AGE = 31536000; // one year, in seconds
 
-  function _doc_luu() {
-    try { return localStorage.getItem(KHOA_LUU) || ""; } catch (e) { return ""; }
-  }
-  function _ghi_luu(ma) {
-    try { localStorage.setItem(KHOA_LUU, ma); } catch (e) { /* chế độ riêng tư */ }
-  }
+	var current = FALLBACK;
+	var chosenDict = {}; // the language in use
+	var englishDict = {}; // English, the first fallback (empty while vi is chosen: not needed)
+	var baseDict = {}; // vi, always loaded, the last fallback
+	var ready = false;
+	var userChose = false; // true = the user picked the language, it was not guessed from the browser
+	var generation = 0; // when init() calls overlap, only the NEWEST one may store its result
+	var pending = {}; // code -> Promise<dictionary | null>, so probing the browser never loads twice
+	var openedAt = Date.now();
+	var retryTimer = 0; // retry while the base dictionary does not arrive (see waitForServer)
 
-  /* Tra một key. `bien` là object thay chỗ {ten}.
-   *
-   * `count` được đối xử riêng: ngôn ngữ có chia số nhiều (tiếng Anh) khai `key.one` và
-   * `key.other`, ngôn ngữ không chia (tiếng Việt) chỉ khai `key.other`. Cố ý KHÔNG kéo cả
-   * ICU MessageFormat vào cho đúng một việc này. */
-  function t(key, bien) {
-    var k = String(key || "");
-    var val = null;
-    if (bien && typeof bien.count === "number") {
-      var hau = bien.count === 1 ? ".one" : ".other";
-      val = _tu[k + hau];
-      if (val == null) val = _en[k + hau];
-      if (val == null) val = _goc[k + hau];
-      if (val == null) val = _tu[k + ".other"];
-      if (val == null) val = _en[k + ".other"];
-      if (val == null) val = _goc[k + ".other"];
-    }
-    if (val == null) val = _tu[k];
-    if (val == null) val = _en[k];
-    if (val == null) val = _goc[k];
-    if (val == null) return k;   // chỉ tới đây khi CẢ vi.json cũng thiếu key - đó là lỗi thật
-    return String(val).replace(/\{(\w+)\}/g, function (m, ten) {
-      return (bien && bien[ten] != null) ? String(bien[ten]) : m;
-    });
-  }
+	// Run `work` and hand back its result, or `fallback` when it throws: storage switched off in
+	// private mode, a blocked cookie, a browser too old for an API. None of those may break the page.
+	function quietly(work, fallback) {
+		try {
+			return work();
+		} catch (e) {
+			return fallback;
+		}
+	}
 
-  /* Quét DOM tĩnh trong index.html. Các thuộc tính, đủ cho mọi chỗ chữ hiện ra:
-   *   data-i18n        -> nội dung chữ
-   *   data-i18n-title  -> tooltip
-   *   data-i18n-aria   -> nhãn cho trình đọc màn hình
-   *   data-i18n-ph     -> placeholder của ô nhập
- *   data-i18n-empty  -> data-empty-hint, câu CSS vẽ khi khung còn trống
-   * Cố ý dùng textContent chứ không innerHTML: xem luật 3 ở đầu file. */
-  function applyDom(goc) {
-    var root = goc || document;
-    // t() trả về CHÍNH cái khoá khi cả từ điển gốc cũng thiếu nó. Lúc đó ĐỪNG ghi đè: chữ
-    // tiếng Việt có sẵn trong HTML còn đọc được, còn ghi đè là màn hình đầy `bar.input_ph`.
-    // Ca này có thật chứ không phải phòng hờ: từ điển cũ bị cache qua bản cập nhật.
-    var tra = function (el, attr) {
-      var v = t(el.getAttribute(attr));
-      return v === el.getAttribute(attr) ? null : v;
-    };
-    root.querySelectorAll("[data-i18n]").forEach(function (el) {
-      var v = tra(el, "data-i18n");
-      if (v !== null) el.textContent = v;
-    });
-    root.querySelectorAll("[data-i18n-title]").forEach(function (el) {
-      var v = tra(el, "data-i18n-title");
-      if (v !== null) el.setAttribute("title", v);
-    });
-    root.querySelectorAll("[data-i18n-aria]").forEach(function (el) {
-      var v = tra(el, "data-i18n-aria");
-      if (v !== null) el.setAttribute("aria-label", v);
-    });
-    root.querySelectorAll("[data-i18n-ph]").forEach(function (el) {
-      var v = tra(el, "data-i18n-ph");
-      if (v !== null) el.setAttribute("placeholder", v);
-    });
-    // Câu hiện khi khung còn TRỐNG, do CSS vẽ bằng `content: attr(data-empty-hint)`.
-    root.querySelectorAll("[data-i18n-empty]").forEach(function (el) {
-      var v = tra(el, "data-i18n-empty");
-      if (v !== null) el.setAttribute("data-empty-hint", v);
-    });
-  }
+	function readSaved() {
+		return quietly(function () {
+			return localStorage.getItem(STORAGE_KEY) || '';
+		}, '');
+	}
+	// In private mode nothing is kept, and the guess simply runs again next time.
+	function save(code) {
+		quietly(function () {
+			localStorage.setItem(STORAGE_KEY, code);
+		});
+	}
 
-  /* Tải một từ điển. Trả `null` khi KHÔNG có file (404, mất mạng), để phần dò trình duyệt
-   * phân biệt được "ngôn ngữ này chưa có bản dịch" với "từ điển rỗng". */
-  function _thu(ma) {
-    if (!/^[a-z]{2,3}$/.test(String(ma || ""))) return Promise.resolve(null);
-    if (_cache[ma]) return _cache[ma];
-    // cache: "no-cache" = LUÔN hỏi lại server (304 nếu chưa đổi, rẻ). URL này không có `?v=`
-    // nên thiếu nó là trình duyệt cache theo heuristic và giữ từ điển CŨ qua cả bản cập nhật -
-    // code mới gọi khoá mới, từ điển cũ không có, cả trang in nguyên mã khoá kiểu
-    // `models.st_connected`.
-    var p = fetch("/static/i18n/" + ma + ".json", { cache: "no-cache" })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .catch(function () { return null; });
-    // Hỏng thì bỏ khỏi cache: lần sau (mạng đã về) còn được thử lại.
-    _cache[ma] = p.then(function (d) { if (!d) delete _cache[ma]; return d; });
-    return _cache[ma];
-  }
-  function _tai(ma) {
-    return _thu(ma).then(function (d) { return d || {}; });
-  }
+	// The first value found for `name` in the chosen language, then English, then Vietnamese.
+	function lookup(name) {
+		var layers = [chosenDict, englishDict, baseDict];
+		for (var i = 0; i < layers.length; i++) {
+			var value = layers[i][name];
+			if (value != null) return value;
+		}
+		return null;
+	}
 
-  /* Mã ngôn ngữ trình duyệt, đã rút về mã gọn ("en-US" -> "en"), giữ thứ tự ưu tiên. */
-  function _ngon_ngu_trinh_duyet() {
-    var ds = [];
-    try {
-      var nav = (typeof navigator !== "undefined") ? navigator : null;
-      var goc = (nav && (nav.languages && nav.languages.length ? nav.languages : [nav.language])) || [];
-      for (var i = 0; i < goc.length; i++) {
-        var ma = String(goc[i] || "").toLowerCase().split(/[-_]/)[0];
-        if (ma && ds.indexOf(ma) < 0) ds.push(ma);
-      }
-    } catch (e) { /* trình duyệt lạ: coi như không biết */ }
-    return ds;
-  }
+	// Look up a key. `vars` is an object whose fields fill the {name} slots.
+	//
+	// `count` is special: a language with plural forms (English) defines `key.one` and
+	// `key.other`, one without them (Vietnamese) only `key.other`. ICU MessageFormat is
+	// deliberately NOT pulled in for this single job.
+	function t(key, vars) {
+		var name = String(key || '');
+		var value = null;
+		if (vars && typeof vars.count === 'number') {
+			value = lookup(name + (vars.count === 1 ? '.one' : '.other'));
+			if (value == null) value = lookup(name + '.other');
+		}
+		if (value == null) value = lookup(name);
+		// Only reached when even vi.json lacks the key, which is a real bug.
+		if (value == null) return name;
+		return String(value).replace(/\{(\w+)\}/g, function (slot, field) {
+			return vars && vars[field] != null ? String(vars[field]) : slot;
+		});
+	}
 
-  /* Ngôn ngữ đầu tiên trong danh sách trình duyệt CÓ từ điển. Không cái nào có thì DU_PHONG.
-   * Không khai danh sách ngôn ngữ ở client: hỏi thẳng file, thêm `xx.json` là tự được nhận. */
-  function _doan_tu_trinh_duyet() {
-    var ds = _ngon_ngu_trinh_duyet();
-    function thu(i) {
-      if (i >= ds.length) return Promise.resolve(DU_PHONG);
-      if (ds[i] === GOC || ds[i] === DU_PHONG) return Promise.resolve(ds[i]);
-      return _thu(ds[i]).then(function (d) { return d ? ds[i] : thu(i + 1); });
-    }
-    return thu(0);
-  }
+	// Attribute -> what it fills. Together they cover every place text shows up in index.html:
+	//   data-i18n        -> the text content
+	//   data-i18n-title  -> the tooltip
+	//   data-i18n-aria   -> the screen reader label
+	//   data-i18n-ph     -> an input's placeholder
+	//   data-i18n-empty  -> data-empty-hint, the sentence CSS draws while a box is empty
+	//                       (`content: attr(data-empty-hint)`)
+	var DOM_TARGETS = [
+		['data-i18n', null],
+		['data-i18n-title', 'title'],
+		['data-i18n-aria', 'aria-label'],
+		['data-i18n-ph', 'placeholder'],
+		['data-i18n-empty', 'data-empty-hint'],
+	];
 
-  /* Nạp từ điển. Gọi MỘT lần lúc khởi động, TRƯỚC khi vẽ.
-   *
-   * Luôn nạp `vi` kể cả khi đang chọn ngôn ngữ khác: nó là lưới an toàn của luật suy biến, và
-   * không có nó thì một key thiếu sẽ hiện ra màn hình dưới dạng chuỗi kỹ thuật. Nạp thêm `en`
-   * khi đang chọn một thứ tiếng thứ ba (nấc suy biến giữa). */
-  function init(ma) {
-    var luot = ++_luot;
-    var luu = ma || _doc_luu();
-    _da_chon = !!luu;
-    var chon = luu ? Promise.resolve(luu) : _doan_tu_trinh_duyet();
-    return chon.then(function (lang) {
-      var cho = [_tai(GOC), lang !== GOC ? _tai(DU_PHONG) : Promise.resolve({})];
-      if (lang !== GOC && lang !== DU_PHONG) cho.push(_thu(lang));   // null = no such dictionary
-      return Promise.all(cho).then(function (kq) { return [lang, kq]; });
-    }).then(function (x) {
-      if (luot !== _luot) return _lang;   // đã có lượt init mới hơn, đừng ghi đè nó
-      var lang = x[0], kq = x[1];
-      // A saved language whose dictionary is gone: show English, and tell the
-      // server English too, instead of a page tagged "de" with English text. The saved choice is left alone, so a
-      // dictionary that only failed to load this time comes back on the next load.
-      if (lang !== GOC && lang !== DU_PHONG && !kq[2]) lang = DU_PHONG;
-      // Từ điển gốc rỗng = không tải được (vi.json không bao giờ rỗng): chờ máy chủ rồi hồi lại, xem _choMayChu.
-      if (!kq[0] || !Object.keys(kq[0]).length) _choMayChu(ma, 0);
-      _lang = lang;
-      _goc = kq[0] || {};
-      _en = kq[1] || {};
-      _tu = (lang === GOC) ? _goc : (lang === DU_PHONG ? _en : (kq[2] || {}));
-      _san_sang = true;
-      try { document.documentElement.setAttribute("lang", _lang); } catch (e) { /* noop */ }
-      // Báo cho SERVER biết thiết bị này đọc tiếng gì: mọi request sau đó (fetch, ảnh, SSE)
-      // tự mang cookie theo, và localefmt.chu() phía server trả chữ đúng thứ tiếng. Cookie chứ
-      // không header: không phải sửa hàng trăm lời gọi fetch rải khắp dashboard.
-      try {
-        document.cookie = "naota_lang=" + encodeURIComponent(_lang) + "; path=/; max-age=31536000; SameSite=Lax";
-      } catch (e) { /* trình duyệt chặn cookie: server rơi về ui_lang của cả máy */ }
-      applyDom();
-      // Báo cho phần còn lại của dashboard biết từ điển đã về. Alpine không theo dõi được
-      // một object thuần, nên nơi nào vẽ nhãn từ `t()` phải nghe sự kiện này rồi vẽ lại.
-      try {
-        window.dispatchEvent(new CustomEvent("naota:i18n", { detail: { lang: _lang } }));
-      } catch (e) { /* trình duyệt quá cũ - giao diện vẫn dùng được, chỉ là không tự vẽ lại */ }
-      _quetHenGio();
-      return _lang;
-    });
-  }
+	/* Translate the static DOM of index.html. Text goes in through textContent, never innerHTML:
+	 * see rule 3 at the top of this file. */
+	function applyDom(scope) {
+		var root = scope || document;
+		// t() hands back the key ITSELF when even the base dictionary lacks it. Do NOT write then:
+		// the Vietnamese text already in the HTML is readable, while writing fills the screen with
+		// `bar.input_ph`. This really happens: an old dictionary cached across an update.
+		var translated = function (el, attr) {
+			var name = el.getAttribute(attr);
+			var text = t(name);
+			return text === name ? null : text;
+		};
+		DOM_TARGETS.forEach(function (pair) {
+			var source = pair[0];
+			var target = pair[1];
+			root.querySelectorAll('[' + source + ']').forEach(function (el) {
+				var text = translated(el, source);
+				if (text === null) return;
+				if (target) el.setAttribute(target, text);
+				else el.textContent = text;
+			});
+		});
+	}
 
-  /* Lưới an toàn cho chữ vẽ TRƯỚC khi từ điển về. Nhiều phần (chú thích menu trái, nút trong cây file, dòng dưới
-   * file đang ghim) gọi t() lúc từ điển chưa tới, nhận về nguyên mã khoá (`page.chat.label`, `app.pin_meta`) và
-   * không vẽ lại khi nghe "naota:i18n". Từ điển về thì rà cả trang một lượt: chữ hay thuộc tính nào ĐÚNG BẰNG một
-   * khoá có trong từ điển thì thay bằng bản dịch. Khoá cần tham số (bản dịch có "{") thì bỏ qua, vì không biết
-   * giá trị để điền. Rà thêm hai lần sau đó cho phần vẽ ngay sau sự kiện. */
-  var MA_KHOA = /^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/;
-  var THUOC_TINH = ["title", "aria-label", "placeholder"];
-  function _dichKhoa(s) {
-    var k = String(s || "").trim();
-    if (!MA_KHOA.test(k)) return null;
-    if (!Object.prototype.hasOwnProperty.call(_tu, k) && !Object.prototype.hasOwnProperty.call(_goc, k)) return null;
-    var v = t(k);
-    if (!v || v === k || v.indexOf("{") >= 0) return null;
-    return v;
-  }
-  function quetMaSot(root) {
-    root = root || (typeof document !== "undefined" ? document.body : null);
-    if (!root || !root.querySelectorAll) return 0;
-    var n = 0;
-    var ds = root.querySelectorAll("[title],[aria-label],[placeholder]");
-    for (var i = 0; i < ds.length; i++) {
-      for (var j = 0; j < THUOC_TINH.length; j++) {
-        var cu = ds[i].getAttribute(THUOC_TINH[j]);
-        var moi = cu && _dichKhoa(cu);
-        if (moi) { ds[i].setAttribute(THUOC_TINH[j], moi); n++; }
-      }
-    }
-    if (typeof document !== "undefined" && document.createTreeWalker) {
-      var w = document.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */, null);
-      var nut;
-      while ((nut = w.nextNode())) {
-        var chu = _dichKhoa(nut.nodeValue);
-        if (chu) { nut.nodeValue = chu; n++; }
-      }
-    }
-    return n;
-  }
-  function _quetHenGio() {
-    if (typeof document === "undefined") return;
-    [0, 1000, 4000].forEach(function (ms) {
-      setTimeout(function () { try { quetMaSot(); } catch (e) { /* không để lưới an toàn làm hỏng trang */ } }, ms);
-    });
-  }
+	/* Fetch one dictionary. Resolves to `null` when there is NO file (404, offline), so the browser
+	 * probe can tell "no translation for this language" apart from "an empty dictionary". */
+	function fetchDict(code) {
+		if (!LANG_CODE.test(String(code || ''))) return Promise.resolve(null);
+		if (pending[code]) return pending[code];
+		// cache: 'no-cache' means ALWAYS ask the server again (a cheap 304 when unchanged). This URL
+		// has no `?v=`, so without it the browser caches by heuristic and keeps the OLD dictionary
+		// across an update: new code asks for new keys, the old dictionary lacks them, and the whole
+		// page prints raw keys such as `models.st_connected`.
+		var request = fetch('/static/i18n/' + code + '.json', { cache: 'no-cache' })
+			.then(function (res) {
+				return res.ok ? res.json() : null;
+			})
+			.catch(function () {
+				return null;
+			});
+		// A failure leaves the cache, so the next attempt (once the network is back) tries again.
+		pending[code] = request.then(function (dict) {
+			if (!dict) delete pending[code];
+			return dict;
+		});
+		return pending[code];
+	}
+	function fetchDictOrEmpty(code) {
+		return fetchDict(code).then(function (dict) {
+			return dict || {};
+		});
+	}
 
-  /* từ điển GỐC không về được (iPhone). Bấm cập nhật xong trang tải lại đúng lúc
-   * máy chủ (hay đường hầm Cloudflare trước nó) còn đang khởi động: vi.json, /version, /settings đều nhận về trang lỗi
-   * HTML thay vì JSON. Cả màn hình in mã khoá (`nav.group.bo_nao`), phiên bản kẹt ở số dự phòng, và Safari báo
-   * "The string did not match the expected pattern" (câu của nó khi JSON.parse gặp HTML). Không gì thử lại nên trang kẹt
-   * như vậy mãi, kể cả khi máy chủ đã lên. Giờ thử lại vi.json (1, 2, 4, 8 giây rồi đều 8 giây); về được thì:
-   * - trang vừa mở (dưới 2 phút) và ô chat còn trống: TẢI LẠI một lần, vì mọi dữ liệu khác lúc mở trang cũng đã hỏng;
-   * - còn lại (người dùng đang gõ dở): chỉ nạp lại từ điển và vẽ lại chữ, không cướp trang của họ.
-   * Mốc tải lại lưu trong sessionStorage nên không bao giờ thành vòng tải lại liên tục. */
-  function _nenTaiLai() {
-    if (Date.now() - _batDau > 120000) return false;
-    try {
-      var o = document.getElementById("chatInput");
-      if (o && o.value.trim()) return false;
-      var luc = Number(sessionStorage.getItem(KHOA_HOI_SUC) || 0);
-      if (Date.now() - luc < 30000) return false;
-      sessionStorage.setItem(KHOA_HOI_SUC, String(Date.now()));
-    } catch (e) { return false; }
-    return true;
-  }
-  function _choMayChu(ma, lan) {
-    if (_hoiHen) return;
-    _hoiHen = setTimeout(function () {
-      _hoiHen = 0;
-      _thu(GOC).then(function (d) {
-        if (!d) { _choMayChu(ma, lan + 1); return; }
-        if (_nenTaiLai()) { location.reload(); return; }
-        init(ma);
-      });
-    }, Math.min(1000 * Math.pow(2, lan), 8000));
-  }
+	/* The browser's language codes, shortened ("en-US" -> "en"), in its order of preference. */
+	function browserLanguages() {
+		var codes = [];
+		try {
+			var nav = typeof navigator !== 'undefined' ? navigator : null;
+			var listed = nav
+				? nav.languages && nav.languages.length
+					? nav.languages
+					: [nav.language]
+				: [];
+			listed = listed || [];
+			for (var i = 0; i < listed.length; i++) {
+				var code = String(listed[i] || '')
+					.toLowerCase()
+					.split(/[-_]/)[0];
+				if (code && codes.indexOf(code) < 0) codes.push(code);
+			}
+		} catch (e) {
+			// An unusual browser: treat its language as unknown.
+		}
+		return codes;
+	}
 
-  function setLang(ma) {
-    if (!ma) return Promise.resolve(_lang);
-    _ghi_luu(ma);
-    // Chọn ĐÚNG ngôn ngữ đang đoán theo trình duyệt vẫn là một lựa chọn: ghi lại để lần sau
-    // không đoán nữa, nhưng khỏi tải lại từ điển.
-    if (ma === _lang && _san_sang) { _da_chon = true; return Promise.resolve(_lang); }
-    return init(ma);
-  }
+	/* The first browser language that HAS a dictionary, else FALLBACK. The client keeps no list of
+	 * languages: it asks for the file directly, so adding `xx.json` is all it takes. */
+	function guessFromBrowser() {
+		var codes = browserLanguages();
+		function tryFrom(i) {
+			if (i >= codes.length) return Promise.resolve(FALLBACK);
+			var code = codes[i];
+			if (code === BASE || code === FALLBACK) return Promise.resolve(code);
+			return fetchDict(code).then(function (dict) {
+				return dict ? code : tryFrom(i + 1);
+			});
+		}
+		return tryFrom(0);
+	}
 
-  // Nhãn hiển thị cho tên NHÓM / DANH MỤC do DỮ LIỆU mang tới (kho Kết nối, Naota Store).
-  // Giá trị gốc là tiếng Việt và đang làm KHOÁ lọc (`data-cat`, `data-kho-nhom`), nên không
-  // đổi ở nguồn - chỉ đổi lúc VẼ. Cách tra: tìm khoá `cat.*` nào có bản tiếng Việt đúng bằng
-  // tên gốc rồi lấy bản dịch của khoá đó, nên mã này không phải viết chuỗi Việt nào. Tên lạ
-  // (gói cộng đồng tự đặt) thì giữ nguyên. Mã máy `ban-hang` của kho là ngoại lệ ASCII.
-  var NHOM_MA_MAY = { "ban-hang": "cat.ban_hang" };
-  function catLabel(raw) {
-    var goc = String(raw == null ? "" : raw).trim();
-    if (!goc) return "";
-    var khoa = NHOM_MA_MAY[goc] || "";
-    if (!khoa) {
-      for (var k in _goc) {
-        if (k.indexOf("cat.") === 0 && _goc[k] === goc) { khoa = k; break; }
-      }
-    }
-    if (!khoa) return goc;
-    var v = t(khoa);
-    return v === khoa ? goc : v;
-  }
+	// The language that ends up shown, the base, English and its own dictionary already in hand.
+	function settle(lang, dicts) {
+		// A saved language whose dictionary is gone shows English, and the server is told English too,
+		// rather than a page tagged "de" full of English text. The saved choice itself stays, so a
+		// dictionary that merely failed to load this time is back on the next load.
+		var third = lang !== BASE && lang !== FALLBACK;
+		var shown = third && !dicts[2] ? FALLBACK : lang;
+		baseDict = dicts[0] || {};
+		englishDict = dicts[1] || {};
+		if (shown === BASE) chosenDict = baseDict;
+		else if (shown === FALLBACK) chosenDict = englishDict;
+		else chosenDict = dicts[2] || {};
+		return shown;
+	}
 
-  window.NaotaI18n = {
-    t: t,
-    catLabel: catLabel,
-    init: init,
-    setLang: setLang,
-    applyDom: applyDom,
-    quetMaSot: quetMaSot,
-    lang: function () { return _lang; },
-    ready: function () { return _san_sang; },
-    /* true = máy này đã CHỌN ngôn ngữ (lưu trong localStorage), false = đang đoán theo trình
-     * duyệt. console.js dựa vào đây để quyết định có áp `ui_lang` của server hay không. */
-    daChon: function () { return _da_chon; },
-    /* Locale cho toLocaleString/toLocaleDateString. Dashboard KHÔNG được viết cứng "vi-VN"
-     * nữa - đó đúng là kiểu rải rác đã làm việc thêm ngôn ngữ trở nên đắt. */
-    locale: function () { return t("_meta.number_locale") || "vi-VN"; },
-  };
-  // Bí danh ngắn: `t("nav.viec")` đọc dễ hơn `NaotaI18n.t("nav.viec")` ở chỗ dựng HTML.
-  window.t = t;
+	// Tell the server which language this device reads: every later request (fetch, images, SSE)
+	// carries the cookie on its own, and localefmt.chu() on the server answers in that language. A
+	// cookie rather than a header, so the hundreds of fetch calls across the dashboard stay as they
+	// are.
+	function tellServer() {
+		// With cookies blocked the server falls back to the whole machine's ui_lang.
+		var cookie =
+			'naota_lang=' +
+			encodeURIComponent(current) +
+			'; path=/; max-age=' +
+			COOKIE_MAX_AGE +
+			'; SameSite=Lax';
+		quietly(function () {
+			document.cookie = cookie;
+		});
+	}
 
-  // Nạp NGAY, không chờ ai gọi. Script này đứng đầu danh sách trong index.html nên nó khởi
-  // động sớm nhất có thể; các script sau vẫn chạy ngay (fetch là bất đồng bộ) và tự vẽ lại
-  // khi nghe "naota:i18n".
-  init();
+	// Load the dictionaries. Called ONCE at start-up, BEFORE drawing.
+	//
+	// `vi` is always loaded, even when another language is chosen: it is the safety net of the
+	// fallback rule, and without it a missing key would reach the screen as a technical string.
+	// `en` is added when a third language is chosen (the middle step of the fallback).
+	function init(code) {
+		var mine = ++generation;
+		var saved = code || readSaved();
+		userChose = !!saved;
+		var picking = saved ? Promise.resolve(saved) : guessFromBrowser();
+		return picking
+			.then(function (lang) {
+				var loads = [
+					fetchDictOrEmpty(BASE),
+					lang !== BASE ? fetchDictOrEmpty(FALLBACK) : Promise.resolve({}),
+				];
+				// null = no such dictionary
+				if (lang !== BASE && lang !== FALLBACK) loads.push(fetchDict(lang));
+				return Promise.all(loads).then(function (dicts) {
+					return [lang, dicts];
+				});
+			})
+			.then(function (loaded) {
+				// A newer init() has started since: do not overwrite what it will store.
+				if (mine !== generation) return current;
+				var dicts = loaded[1];
+				// An empty base dictionary means it did not load (vi.json is never empty): wait for the
+				// server, then recover (see waitForServer).
+				if (!dicts[0] || !Object.keys(dicts[0]).length) waitForServer(code, 0);
+				current = settle(loaded[0], dicts);
+				ready = true;
+				quietly(function () {
+					document.documentElement.setAttribute('lang', current);
+				});
+				tellServer();
+				applyDom();
+				// Let the rest of the dashboard know the dictionary is here. Alpine cannot watch a plain
+				// object, so anything that draws labels through `t()` listens for this event and redraws.
+				// A very old browser without CustomEvent still works; it just does not redraw by itself.
+				quietly(function () {
+					window.dispatchEvent(new CustomEvent('naota:i18n', { detail: { lang: current } }));
+				});
+				scheduleSweeps();
+				return current;
+			});
+	}
+
+	/* A safety net for text drawn BEFORE the dictionary arrived. Several parts (the left menu's
+	 * captions, buttons in the file tree, the line under a pinned file) call t() before the
+	 * dictionary is in, get the raw key back (`page.chat.label`, `app.pin_meta`) and never redraw on
+	 * "naota:i18n". Once the dictionary is here the whole page is swept: any text or attribute that
+	 * is EXACTLY a key the dictionary has gets its translation. A key that needs values (its
+	 * translation holds a "{") is skipped, since the values are unknown. Two more sweeps follow for
+	 * whatever is drawn right after the event. */
+	var KEY_SHAPE = /^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/;
+	var SWEPT_ATTRIBUTES = ['title', 'aria-label', 'placeholder'];
+	var SHOW_TEXT = 4; // NodeFilter.SHOW_TEXT
+	var SWEEP_DELAYS = [0, 1000, 4000];
+	var owns = Object.prototype.hasOwnProperty;
+
+	// The translation of `text` when it is exactly a known key without slots; null otherwise.
+	function translateLeftover(text) {
+		var name = String(text || '').trim();
+		if (!KEY_SHAPE.test(name)) return null;
+		if (!owns.call(chosenDict, name) && !owns.call(baseDict, name)) return null;
+		var value = t(name);
+		return value && value !== name && value.indexOf('{') < 0 ? value : null;
+	}
+
+	function quetMaSot(root) {
+		var scope = root || (typeof document !== 'undefined' ? document.body : null);
+		if (!scope || !scope.querySelectorAll) return 0;
+		var fixed = 0;
+		var tagged = scope.querySelectorAll('[title],[aria-label],[placeholder]');
+		for (var i = 0; i < tagged.length; i++) {
+			SWEPT_ATTRIBUTES.forEach(function (attr) {
+				var before = tagged[i].getAttribute(attr);
+				var after = before && translateLeftover(before);
+				if (after) {
+					tagged[i].setAttribute(attr, after);
+					fixed++;
+				}
+			});
+		}
+		if (typeof document !== 'undefined' && document.createTreeWalker) {
+			var walker = document.createTreeWalker(scope, SHOW_TEXT, null);
+			for (var node = walker.nextNode(); node; node = walker.nextNode()) {
+				var text = translateLeftover(node.nodeValue);
+				if (text) {
+					node.nodeValue = text;
+					fixed++;
+				}
+			}
+		}
+		return fixed;
+	}
+
+	function scheduleSweeps() {
+		if (typeof document === 'undefined') return;
+		SWEEP_DELAYS.forEach(function (delay) {
+			setTimeout(function () {
+				// The safety net must never break the page.
+				quietly(quetMaSot);
+			}, delay);
+		});
+	}
+
+	/* The BASE dictionary did not arrive (seen on iPhone). Right after pressing Update the page
+	 * reloads while the server (or the Cloudflare tunnel in front of it) is still starting: vi.json,
+	 * /version and /settings all get an HTML error page instead of JSON. The whole screen prints keys
+	 * (`nav.group.bo_nao`), the version is stuck on its placeholder, and Safari says "The string did
+	 * not match the expected pattern" (its words for JSON.parse meeting HTML). Nothing retried, so
+	 * the page stayed like that even once the server was up. Now vi.json is retried (after 1, 2, 4,
+	 * 8 seconds, then every 8 seconds); once it arrives:
+	 * - a page opened in the last 2 minutes with an empty chat box RELOADS once, since everything
+	 *   else it loaded at open broke as well;
+	 * - otherwise (the user is typing) only the dictionaries are loaded again and the text redrawn,
+	 *   without taking the page away from them.
+	 * The reload time is kept in sessionStorage, so it can never become a reload loop. */
+	var FRESH_PAGE_MS = 120000;
+	var RELOAD_GAP_MS = 30000;
+	var MAX_RETRY_MS = 8000;
+
+	function shouldReload() {
+		if (Date.now() - openedAt > FRESH_PAGE_MS) return false;
+		return quietly(function () {
+			var input = document.getElementById('chatInput');
+			if (input && input.value.trim()) return false;
+			var lastReload = Number(sessionStorage.getItem(RELOAD_MARK_KEY) || 0);
+			var reloadedLately = Date.now() - lastReload < RELOAD_GAP_MS;
+			if (!reloadedLately) sessionStorage.setItem(RELOAD_MARK_KEY, String(Date.now()));
+			return !reloadedLately;
+		}, false);
+	}
+
+	function waitForServer(code, attempt) {
+		if (retryTimer) return;
+		var delay = Math.min(1000 * Math.pow(2, attempt), MAX_RETRY_MS);
+		retryTimer = setTimeout(function () {
+			retryTimer = 0;
+			fetchDict(BASE).then(function (dict) {
+				if (!dict) waitForServer(code, attempt + 1);
+				else if (shouldReload()) location.reload();
+				else init(code);
+			});
+		}, delay);
+	}
+
+	function setLang(code) {
+		if (!code) return Promise.resolve(current);
+		save(code);
+		// Picking EXACTLY the language guessed from the browser is still a choice: it is stored so the
+		// next visit does not guess, but the dictionaries need no reload.
+		if (code === current && ready) {
+			userChose = true;
+			return Promise.resolve(current);
+		}
+		return init(code);
+	}
+
+	// The shown name of a GROUP / CATEGORY that DATA brings in (the Connections catalogue, Naota
+	// Store). The original value is Vietnamese and serves as the filter KEY (`data-cat`,
+	// `data-kho-nhom`), so it is not changed at the source, only when DRAWN. It finds the `cat.*`
+	// key whose Vietnamese text equals the original name and uses that key's translation, so this
+	// code holds no Vietnamese string. An unknown name (set by a community pack) stays as it is. The
+	// catalogue's machine code `ban-hang` is the one ASCII exception.
+	var MACHINE_GROUPS = { 'ban-hang': 'cat.ban_hang' };
+
+	function categoryKey(name) {
+		if (MACHINE_GROUPS[name]) return MACHINE_GROUPS[name];
+		for (var key in baseDict) {
+			if (key.indexOf('cat.') === 0 && baseDict[key] === name) return key;
+		}
+		return '';
+	}
+
+	function catLabel(value) {
+		var name = String(value == null ? '' : value).trim();
+		if (!name) return '';
+		var key = categoryKey(name);
+		if (!key) return name;
+		var label = t(key);
+		return label === key ? name : label;
+	}
+
+	window.NaotaI18n = {
+		t,
+		catLabel,
+		init,
+		setLang,
+		applyDom,
+		quetMaSot,
+		lang: function () {
+			return current;
+		},
+		ready: function () {
+			return ready;
+		},
+		/* true = this device CHOSE a language (kept in localStorage), false = it is guessed from the
+		 * browser. console.js uses this to decide whether to apply the server's `ui_lang`. */
+		daChon: function () {
+			return userChose;
+		},
+		/* The locale for toLocaleString/toLocaleDateString. The dashboard must NOT hard-code "vi-VN"
+		 * anywhere any more: that kind of scattering is exactly what made adding a language costly. */
+		locale: function () {
+			return t('_meta.number_locale') || 'vi-VN';
+		},
+	};
+	// Short alias: `t('nav.viec')` reads better than `NaotaI18n.t('nav.viec')` where HTML is built.
+	window.t = t;
+
+	// Load RIGHT AWAY, without waiting to be called. This script is first in index.html's list, so
+	// it starts as early as possible; the scripts after it still run at once (fetch is async) and
+	// redraw by themselves when they hear "naota:i18n".
+	init();
 })();

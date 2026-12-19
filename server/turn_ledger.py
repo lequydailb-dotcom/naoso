@@ -1,183 +1,236 @@
-"""Chat turns in flight, kept on disk so a restart does not lose them (16/11/2026).
+"""On-disk record of chat turns that are still running, so a restart does not lose them (16/11/2026).
 
-Why this file exists
-====================
-Owner, 16/11/2026: "Những việc nào đang dang dở kể cả ở cộng sự, ở chat hay team và workflow, khởi động lại server sau
-khi update cũng phải khởi động lại tất cả các tiến trình". Before this a chat turn that was still answering when the
-server stopped left nothing behind: the question was stored, the answer was not, no marker said a turn had been running,
-and after the restart the question sat there with no answer and no notice. The book of running turns
-(`luot_dang_chay`, `chat_runtime`) lives in memory only.
+Why
+===
+The owner asked on 16/11/2026: "Những việc nào đang dang dở kể cả ở cộng sự, ở chat hay team và
+workflow, khởi động lại server sau khi update cũng phải khởi động lại tất cả các tiến trình".
+Until then a chat turn still answering when the server stopped left no trace: the question was
+saved, the answer was not, nothing recorded that a turn had been running, and after the restart
+the question just sat there unanswered and unexplained. The list of running turns
+(`luot_dang_chay`, `chat_runtime`) exists only in memory.
 
-What it does
-============
-One row per chat session whose turn is running: which stored user message it answers, the exact text the turn was
-given, the brain. `begin` writes it when the turn starts, `end` removes it when the turn ends in any way the process
-lives to see (answer, error, the owner's Stop). A row that carries the id of an EARLIER process is a turn the restart
-cut short. `take_cut` hands those rows out once; the chat host (main.py) runs each one again as an ordinary chat job.
+How
+===
+Each chat session with a running turn has one row: the stored user message it answers, the exact
+text handed to the turn, and the brain. `begin` writes the row when the turn starts; `end` deletes
+it when the turn finishes in any way this process witnesses (answer, error, the owner pressing
+Stop). A row stamped with an EARLIER process id is therefore a turn the restart interrupted.
+`take_cut` gives those rows out exactly once, and the chat host (main.py) reruns each as a normal
+chat job.
 
-Two guards, the same two the team runner uses (team_runner.RESTART_RESUME_MAX, once_ledger.py):
+The two safety checks match the team runner's (team_runner.RESTART_RESUME_MAX, once_ledger.py):
 
-- `acted`: the turn already called a tool that does something outside (send, post, order: every hub call that is not a
-  read). Running it again could do that twice, so such a turn is NOT run again; the chat gets a line saying so.
-- `resumes`: how many times a restart already cut this same question. Past MAX_RESUMES it is not run again: a server
-  that keeps dying on one question must not burn the plan's quota for ever.
+- `acted`: the turn already called a tool with an outside effect (send, post, order: any hub call
+  that is not a read). A rerun might repeat it, so such a turn is NOT rerun; the chat gets a line
+  explaining why.
+- `resumes`: how often a restart has already interrupted this same question. Beyond MAX_RESUMES
+  it is left alone, so a server that keeps crashing on one question cannot drain the plan's
+  quota forever.
 
-A clean stop cancels the running turns, and a cancelled turn ends like any other. `closing` is set by the server's
-shutdown hook first, so those rows stay for the next process.
+A clean shutdown cancels the running turns and a cancelled turn ends like any other, so the
+shutdown hook sets `closing` first and those rows survive for the next process.
 
-No FastAPI and no main import: sqlite3 only, so a bare test can drive it.
-"""
+Plain sqlite3, no FastAPI and no import of main, so a bare test can drive it."""
+
 from __future__ import annotations
 
-import os
-import secrets
 import sqlite3
-import threading
 import time
+from contextlib import suppress
+from os import environ
 from pathlib import Path
-from typing import Optional
+from secrets import token_hex
+from threading import Lock
 
-# One id per process: a row with another id belongs to a process that is gone.
-BOOT = secrets.token_hex(8)
+# Id of this process. A row with any other id was written by a process that no longer exists.
+BOOT = token_hex(8)
 MAX_RESUMES = 2
-# A cut turn older than this is not run again: the owner has long since moved on, and an answer that pops up a day
-# later reads like a new message out of nowhere.
-MAX_AGE_S = 6 * 3600
-_TEXT_MAX = 200_000
+# Interrupted turns older than this are not rerun: the owner has moved on long ago, and an
+# answer turning up a day later looks like a message out of nowhere.
+MAX_AGE_S = 6 * 60 * 60
+_MAX_TEXT_CHARS = 200_000
 
+# Set by the server's shutdown hook: from then on `end` keeps rows for the next process.
 closing = False
 
-_lock = threading.Lock()
-_db: Optional[sqlite3.Connection] = None
-_path: Optional[Path] = None
+_lock = Lock()
+
+
+class _Handle:
+    """The ledger file and its connection, both unset until configured or first used."""
+
+    path: Path | None = None
+    db: sqlite3.Connection | None = None
+
+
+_handle = _Handle()
+
+_COLUMNS = (
+    'session_id TEXT PRIMARY KEY',
+    'user_mid INTEGER NOT NULL DEFAULT 0',
+    "user_message TEXT NOT NULL DEFAULT ''",
+    'user_text TEXT',
+    "brain TEXT NOT NULL DEFAULT ''",
+    "boot TEXT NOT NULL DEFAULT ''",
+    'acted INTEGER NOT NULL DEFAULT 0',
+    'resumes INTEGER NOT NULL DEFAULT 0',
+    'started_at REAL NOT NULL',
+)
+_SCHEMA = 'CREATE TABLE IF NOT EXISTS turns (' + ', '.join(_COLUMNS) + ');'
+
+# A restart of the same question keeps its resume count; anything else starts again from zero.
+_UPSERT = (
+    'INSERT INTO turns'
+    '(session_id, user_mid, user_message, user_text, brain, boot, acted, resumes, started_at) '
+    'VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?) '
+    'ON CONFLICT(session_id) DO UPDATE SET '
+    'resumes = CASE WHEN turns.user_mid = excluded.user_mid AND excluded.user_mid <> 0 '
+    'THEN turns.resumes ELSE 0 END, '
+    'user_mid = excluded.user_mid, user_message = excluded.user_message, '
+    'user_text = excluded.user_text, brain = excluded.brain, boot = excluded.boot, '
+    'acted = 0, started_at = excluded.started_at'
+)
+
+_OFF_VALUES = frozenset(('0', 'false', 'off', 'no'))
 
 
 def resume_on() -> bool:
-    """NAOTA_RESUME_AFTER_RESTART=0 gives the old behaviour back (the same switch as the team runner's)."""
-    return str(os.environ.get("NAOTA_RESUME_AFTER_RESTART", "1")).strip().lower() not in ("0", "false", "off", "no")
+    """False when NAOTA_RESUME_AFTER_RESTART=0 restores the old behaviour (same switch as teams)."""
+    setting = str(environ.get('NAOTA_RESUME_AFTER_RESTART', '1'))
+    return setting.strip().lower() not in _OFF_VALUES
 
 
 def configure(path) -> None:
-    """Point the ledger at a file (tests, or a state dir chosen by the host). Closes the file open before."""
-    global _db, _path
+    """Use this file for the ledger (tests, or a state dir the host picks); closes any open one."""
     with _lock:
-        if _db is not None:
-            try:
-                _db.close()
-            except Exception:  # noqa: BLE001
-                pass
-        _db = None
-        _path = Path(path)
+        previous, _handle.db = _handle.db, None
+        if previous is not None:
+            with suppress(Exception):
+                previous.close()
+        _handle.path = Path(path)
+
+
+def _prepare(connection: sqlite3.Connection) -> None:
+    connection.row_factory = sqlite3.Row
+    connection.execute('PRAGMA journal_mode=WAL')
+    connection.execute('PRAGMA busy_timeout=5000')
+    connection.executescript(_SCHEMA)
+    connection.commit()
 
 
 def _conn() -> sqlite3.Connection:
-    global _db, _path
-    if _db is None:
-        if _path is None:
-            from config import STATE_DIR
-            _path = Path(STATE_DIR) / "turn_ledger.sqlite3"
-        _path.parent.mkdir(parents=True, exist_ok=True)
-        _db = sqlite3.connect(str(_path), check_same_thread=False)
-        _db.row_factory = sqlite3.Row
-        _db.execute("PRAGMA journal_mode=WAL")
-        _db.execute("PRAGMA busy_timeout=5000")
-        _db.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS turns (
-                session_id TEXT PRIMARY KEY,
-                user_mid INTEGER NOT NULL DEFAULT 0,
-                user_message TEXT NOT NULL DEFAULT '',
-                user_text TEXT,
-                brain TEXT NOT NULL DEFAULT '',
-                boot TEXT NOT NULL DEFAULT '',
-                acted INTEGER NOT NULL DEFAULT 0,
-                resumes INTEGER NOT NULL DEFAULT 0,
-                started_at REAL NOT NULL
-            );
-            """
-        )
-        _db.commit()
-    return _db
+    """The shared connection, opened on first use (default file: STATE_DIR/turn_ledger.sqlite3)."""
+    if _handle.db is None:
+        if _handle.path is None:
+            import config
+
+            _handle.path = Path(config.STATE_DIR) / 'turn_ledger.sqlite3'
+        _handle.path.parent.mkdir(parents=True, exist_ok=True)
+        _handle.db = sqlite3.connect(str(_handle.path), check_same_thread=False)
+        _prepare(_handle.db)
+    return _handle.db
 
 
-def begin(session_id: str, user_mid: int, user_message: str, user_text: Optional[str], brain: str) -> None:
-    """A turn of this session starts. The same question running again (after a cut) keeps its count of resumes."""
-    sid = str(session_id or "")
-    if not sid:
-        return
+def _locked(work, fallback=None):
+    """work(connection) under the lock. The ledger must never get in a turn's way, so any error
+    (bad argument or database trouble) gives `fallback` instead."""
     try:
         with _lock:
-            _conn().execute(
-                """INSERT INTO turns(session_id, user_mid, user_message, user_text, brain, boot, acted, resumes, started_at)
-                   VALUES (?,?,?,?,?,?,0,0,?)
-                   ON CONFLICT(session_id) DO UPDATE SET
-                     resumes=CASE WHEN turns.user_mid=excluded.user_mid AND excluded.user_mid<>0 THEN turns.resumes ELSE 0 END,
-                     user_mid=excluded.user_mid, user_message=excluded.user_message, user_text=excluded.user_text,
-                     brain=excluded.brain, boot=excluded.boot, acted=0, started_at=excluded.started_at""",
-                (sid, int(user_mid or 0), str(user_message or "")[:_TEXT_MAX],
-                 None if user_text is None else str(user_text)[:_TEXT_MAX], str(brain or ""), BOOT, time.time()))
-            _conn().commit()
-    except Exception:  # noqa: BLE001 - the ledger must never stop a turn from running
-        pass
+            return work(_conn())
+    except Exception:
+        return fallback
+
+
+def _commit(connection: sqlite3.Connection, sql: str, params: tuple) -> None:
+    connection.execute(sql, params)
+    connection.commit()
+
+
+def _clip(value) -> str:
+    return str(value)[:_MAX_TEXT_CHARS]
+
+
+def begin(
+    session_id: str, user_mid: int, user_message: str, user_text: str | None, brain: str
+) -> None:
+    """A turn of this session starts. Rerunning the same question after a cut keeps its resumes."""
+    sid = str(session_id or '')
+
+    def record(connection):
+        params = (
+            sid,
+            int(user_mid or 0),
+            _clip(user_message or ''),
+            None if user_text is None else _clip(user_text),
+            str(brain or ''),
+            BOOT,
+            time.time(),
+        )
+        _commit(connection, _UPSERT, params)
+
+    if sid:
+        _locked(record)
 
 
 def end(session_id: str) -> None:
-    """The turn ended while the process lives: nothing to resume. Kept during shutdown (see `closing`)."""
-    if closing or not session_id:
-        return
-    try:
-        with _lock:
-            _conn().execute("DELETE FROM turns WHERE session_id=? AND boot=?", (str(session_id), BOOT))
-            _conn().commit()
-    except Exception:  # noqa: BLE001
-        pass
+    """The turn finished while this process lives: nothing to resume. Skipped during shutdown."""
+    if session_id and not closing:
+        query = 'DELETE FROM turns WHERE session_id = ? AND boot = ?'
+        _locked(lambda connection: _commit(connection, query, (str(session_id), BOOT)))
 
 
 def mark_acted(session_id: str) -> None:
-    """The running turn of this session just called a tool that acts outside. No row (not a chat turn): nothing."""
-    if not session_id:
-        return
-    try:
-        with _lock:
-            _conn().execute("UPDATE turns SET acted=1 WHERE session_id=? AND boot=? AND acted=0",
-                            (str(session_id), BOOT))
-            _conn().commit()
-    except Exception:  # noqa: BLE001
-        pass
+    """This session's running turn just used a tool with an outside effect (no row: no-op)."""
+    if session_id:
+        query = 'UPDATE turns SET acted = 1 WHERE session_id = ? AND boot = ? AND acted = 0'
+        _locked(lambda connection: _commit(connection, query, (str(session_id), BOOT)))
+
+
+def _claim_orphans(connection: sqlite3.Connection) -> list[dict]:
+    """Rows of earlier processes; they move to this process with one more resume counted."""
+    found = [
+        dict(row)
+        for row in connection.execute(
+            'SELECT * FROM turns WHERE boot <> ? ORDER BY started_at', (BOOT,)
+        ).fetchall()
+    ]
+    if found:
+        stale_before = time.time() - MAX_AGE_S
+        connection.execute(
+            'DELETE FROM turns WHERE boot <> ? AND started_at < ?', (BOOT, stale_before)
+        )
+        _commit(
+            connection,
+            'UPDATE turns SET boot = ?, resumes = resumes + 1 WHERE boot <> ?',
+            (BOOT, BOOT),
+        )
+    return found
 
 
 def take_cut() -> list[dict]:
-    """Turns a restart cut short, each handed out ONCE: the row moves to this process and its count of resumes goes
-    up, so a second page connecting right after gets nothing, and a turn that keeps getting cut is counted. `resumes`
-    in the returned row is the count BEFORE this one. Rows too old to answer are dropped here."""
-    try:
-        with _lock:
-            c = _conn()
-            rows = [dict(r) for r in c.execute("SELECT * FROM turns WHERE boot<>? ORDER BY started_at", (BOOT,)).fetchall()]
-            if rows:
-                c.execute("DELETE FROM turns WHERE boot<>? AND started_at<?", (BOOT, time.time() - MAX_AGE_S))
-                c.execute("UPDATE turns SET boot=?, resumes=resumes+1 WHERE boot<>?", (BOOT, BOOT))
-                c.commit()
-        cut = time.time() - MAX_AGE_S
-        return [r for r in rows if float(r.get("started_at") or 0) >= cut]
-    except Exception:  # noqa: BLE001
-        return []
+    """Turns a restart interrupted, each handed out ONCE.
+
+    Taking a row moves it to this process and bumps its resume count, so a second page that
+    connects right after gets nothing and a turn that keeps being interrupted is counted. The
+    `resumes` value returned is the count BEFORE this take. Rows too old to answer are deleted."""
+    claimed = _locked(_claim_orphans)
+    fresh = []
+    with suppress(Exception):
+        oldest_allowed = time.time() - MAX_AGE_S
+        fresh = [row for row in claimed if float(row.get('started_at') or 0) >= oldest_allowed]
+    return fresh
 
 
 def drop(session_id: str) -> None:
-    """Forget this session's row whatever process wrote it (the cut turn is not going to run again)."""
-    try:
-        with _lock:
-            _conn().execute("DELETE FROM turns WHERE session_id=?", (str(session_id or ""),))
-            _conn().commit()
-    except Exception:  # noqa: BLE001
-        pass
+    """Delete this session's row whichever process wrote it (the cut turn will not be rerun)."""
+    query = 'DELETE FROM turns WHERE session_id = ?'
+    _locked(lambda connection: _commit(connection, query, (str(session_id or ''),)))
 
 
 def rows() -> list[dict]:
-    """Every row, for tests and the health page."""
-    try:
-        with _lock:
-            return [dict(r) for r in _conn().execute("SELECT * FROM turns ORDER BY started_at").fetchall()]
-    except Exception:  # noqa: BLE001
-        return []
+    """All rows, oldest first, for tests and the health page."""
+
+    def listing(connection):
+        return [dict(row) for row in connection.execute('SELECT * FROM turns ORDER BY started_at')]
+
+    return _locked(listing, [])

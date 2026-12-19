@@ -1,58 +1,73 @@
-/* Test phần thuần của task-suggest.js (gợi ý task kiểu obsidian-tasks). Chạy tay / CI:
-     node dashboard/test_task_suggest.js
-   KHÔNG cần trình duyệt: chỉ test tsTaskStart (nhận diện khung "- [ ]") và
-   tsDateOptions (tính ngày Hôm nay / Ngày mai / Cuối tuần / Tuần sau). */
+/*
+ * The pure parts of dashboard/task-suggest.js, the obsidian-tasks style suggestions.
+ *
+ *   node tests/js/test_task_suggest.js
+ *
+ * No browser needed: tsTaskStart recognises an empty "- [ ]" line, and tsDateOptions computes
+ * the quick dates (today, tomorrow, the weekend, next week).
+ */
 const { tsDateOptions, tsTaskStart } = require('../../dashboard/task-suggest.js');
 
-let fails = 0;
-function check(name, cond) {
-  console.log((cond ? 'ok  ' : 'FAIL ') + name);
-  if (!cond) fails++;
+let failureCount = 0;
+function check(label, passed) {
+  console.log(`${passed ? 'ok  ' : 'FAIL '}${label}`);
+  if (!passed) failureCount++;
 }
 
-// ---- tsTaskStart ----
-check("start: '- [ ]' chuẩn", tsTaskStart('- [ ] '));
-check("start: '- []' thiếu cách trong ngoặc vẫn nhận", tsTaskStart('- []'));
-check("start: '- [x]' đã tick", tsTaskStart('- [x] '));
-check("start: '* [ ]' dấu sao", tsTaskStart('* [ ]'));
-check('start: nbsp của contenteditable', tsTaskStart('- [ ] '));
-check('start: thiếu cách sau gạch -> không nhận', !tsTaskStart('-[ ]'));
-check('start: có chữ phía sau -> không nhận (đã thành task rồi)', !tsTaskStart('- [ ] mua sữa'));
-check('start: câu thường -> không nhận', !tsTaskStart('hello world'));
-
-// ---- tsDateOptions (2026-07-28 là thứ 3) ----
-const opts = tsDateOptions(new Date(2026, 6, 28));
-const by = {};
-opts.forEach((o) => {
-  by[o.label] = o;
-});
-check('date: hôm nay', by['Hôm nay'].date === '2026-07-28');
-check('date: ngày mai', by['Ngày mai'].date === '2026-07-29');
-check('date: cuối tuần = thứ 7 gần nhất', by['Cuối tuần (thứ 7)'].date === '2026-08-01');
-check('date: tuần sau = thứ 2 kế tiếp', by['Tuần sau (thứ 2)'].date === '2026-08-03');
+// tsTaskStart: only a bare checkbox opener counts.
+const NBSP = '\u00a0';
+check("start: a standard '- [ ]'", tsTaskStart('- [ ] '));
+check("start: '- []' without the inner space still counts", tsTaskStart('- []'));
+check("start: a ticked '- [x]'", tsTaskStart('- [x] '));
+check("start: '* [ ]' with a star", tsTaskStart('* [ ]'));
 check(
-  'date: có mục chọn ngày tay',
-  opts.some((o) => o.pick),
+  'start: the non-breaking spaces contenteditable produces',
+  tsTaskStart(`-${NBSP}[${NBSP}]${NBSP}`),
+);
+check('start: no space after the dash -> no', !tsTaskStart('-[ ]'));
+check('start: text after the box -> no (it is already a task)', !tsTaskStart('- [ ] mua sữa'));
+check('start: an ordinary sentence -> no', !tsTaskStart('hello world'));
+
+// The quick-date options for a day, keyed by their label.
+function datesFrom(year, monthIndex, day) {
+  const options = tsDateOptions(new Date(year, monthIndex, day));
+  const byLabel = Object.fromEntries(options.map((option) => [option.label, option]));
+  return { options, byLabel };
+}
+
+// 2026-07-28 is a Tuesday.
+const tuesday = datesFrom(2026, 6, 28);
+check('date: today', tuesday.byLabel['Hôm nay'].date === '2026-07-28');
+check('date: tomorrow', tuesday.byLabel['Ngày mai'].date === '2026-07-29');
+check(
+  'date: the weekend is the coming Saturday',
+  tuesday.byLabel['Cuối tuần (thứ 7)'].date === '2026-08-01',
+);
+check(
+  'date: next week is the following Monday',
+  tuesday.byLabel['Tuần sau (thứ 2)'].date === '2026-08-03',
+);
+check(
+  'date: there is an entry to pick a date by hand',
+  tuesday.options.some((option) => option.pick),
 );
 
-// đứng ĐÚNG thứ 7 thì "cuối tuần" phải là thứ 7 TUẦN SAU (không phải hôm nay)
-const sat = tsDateOptions(new Date(2026, 7, 1)); // 2026-08-01 là thứ 7
-const sby = {};
-sat.forEach((o) => {
-  sby[o.label] = o;
-});
-check('date: đứng thứ 7 -> cuối tuần nhảy tuần kế', sby['Cuối tuần (thứ 7)'].date === '2026-08-08');
-// đứng thứ 2 -> "tuần sau" là thứ 2 tuần kế
-const mon = tsDateOptions(new Date(2026, 7, 3)); // 2026-08-03 là thứ 2
-const mby = {};
-mon.forEach((o) => {
-  mby[o.label] = o;
-});
-check('date: đứng thứ 2 -> tuần sau nhảy tuần kế', mby['Tuần sau (thứ 2)'].date === '2026-08-10');
+// On a Saturday (2026-08-01) "the weekend" means NEXT Saturday, not today.
+const saturday = datesFrom(2026, 7, 1);
+check(
+  'date: on a Saturday the weekend jumps a week',
+  saturday.byLabel['Cuối tuần (thứ 7)'].date === '2026-08-08',
+);
+// On a Monday (2026-08-03) "next week" is the Monday after.
+const monday = datesFrom(2026, 7, 3);
+check(
+  'date: on a Monday next week jumps a week',
+  monday.byLabel['Tuần sau (thứ 2)'].date === '2026-08-10',
+);
 
 console.log('');
-if (fails) {
-  console.log(fails + ' test FAIL');
+if (failureCount) {
+  console.log(`${failureCount} test FAIL`);
   process.exit(1);
 }
 console.log('Tất cả test task-suggest OK');

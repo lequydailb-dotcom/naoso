@@ -43,7 +43,7 @@ check(
 );
 check(
   'the + menu marks panel items with a chevron like submenus',
-  /sub: !!\(it\.submenu \|\| it\.panel\)/.test(plus),
+  /sub: !!\(entry\.submenu \|\| entry\.panel\)/.test(plus),
 );
 check('chip label keeps short names', F.chipLabel('shop', 18) === 'shop');
 check(
@@ -124,7 +124,7 @@ check('pin fires naota:pinned-folder-changed', src.indexOf("'naota:pinned-folder
 check('browse row opens the shared folder picker', src.indexOf('NaotaFolderPicker.open(') !== -1);
 check(
   'composer-plus supports panel items and opening one item',
-  /item\.panel/.test(plus) && /openItem:/.test(plus),
+  /entry\.panel/.test(plus) && /\bopenItem,/.test(plus),
 );
 [
   'cp.pin_folder',

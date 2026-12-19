@@ -1,159 +1,166 @@
-/* Khung xem mã (artifact) là HỘP THOẠI GIỮA MÀN HÌNH, và mã XUỐNG DÒNG.
+/* The code viewer (artifact) is a DIALOG IN THE MIDDLE OF THE SCREEN, and code WRAPS.
  *
  *       node tests/js/test_khung_xem_ma.js
  *
- * Lỗi đã gặp: mở một khối mã trong file .md thì khung dính mép phải màn hình, chữ
- * chạy thẳng sang phải vô hạn, phải kéo ngang từng dòng mới đọc được, và bấm ra ngoài không
- * đóng được.
+ * The bug: opening a code block from a .md file stuck the panel to the right edge of the screen, text
+ * ran off to the right forever so every line had to be scrolled sideways, and clicking outside did
+ * not close it.
  *
- * Ba tính chất được canh ở đây, vì cả ba đều dễ bị một lần dọn CSS sau này làm hỏng lặng lẽ:
+ * Three properties are guarded here because a later CSS tidy-up could easily break any of them
+ * without anyone noticing:
  *
- *   1. GIỮA MÀN HÌNH: lớp phủ căn giữa, hộp thật nằm trong. Không phải "ngăn kéo rộng hơn".
- *   2. XUỐNG DÒNG MẶC ĐỊNH, kèm `overflow-wrap` - thiếu vế sau thì một chuỗi dài không có dấu
- *      cách (URL, base64, đường dẫn) vẫn đẩy ngang một dòng duy nhất ra khỏi hộp, tức là
- *      "đã xuống dòng" mà vẫn phải kéo ngang.
- *   3. BẤM RA NGOÀI LÀ ĐÓNG - chỉ đúng vì khung này thuần để XEM; ở một hộp xác nhận thì bấm
- *      nhầm ra ngoài mà coi là đồng ý sẽ là chuyện khác hẳn.
+ *   1. CENTRED: the overlay centres, the real box sits inside. Not just "a wider drawer".
+ *   2. WRAPS BY DEFAULT, together with `overflow-wrap`. Without the latter a long string with no
+ *      spaces (a URL, base64, a path) still pushes one line out of the box, so it "wraps" yet still
+ *      needs sideways scrolling.
+ *   3. CLICKING OUTSIDE CLOSES IT. That is right only because this panel is purely for VIEWING; on a
+ *      confirmation box, treating a stray outside click as consent would be a different matter.
  *
- * Thứ tự tầng (z-index) so với trình sửa phóng to do test_phong_to_md_che_het_rail.js canh. */
+ * Stacking (z-index) against the maximised editor is covered by test_phong_to_md_che_het_rail.js. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const JS = fs.readFileSync(path.join(ROOT, 'dashboard', 'chat-render.js'), 'utf8');
-const CSS = fs.readFileSync(path.join(ROOT, 'dashboard', 'style.css'), 'utf8');
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
-const EN = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'en.json'), 'utf8'));
+const repoRoot = path.join(__dirname, '..', '..');
+const readDashboard = (...parts) =>
+  fs.readFileSync(path.join(repoRoot, 'dashboard', ...parts), 'utf8');
+const renderJs = readDashboard('chat-render.js');
+const styleCss = readDashboard('style.css');
+const viDictionary = JSON.parse(readDashboard('i18n', 'vi.json'));
+const enDictionary = JSON.parse(readDashboard('i18n', 'en.json'));
 
-const fails = [];
-const check = (ten, ok, them) => {
-  console.log(
-    (ok ? 'ok   ' : 'FAIL ') + ten + (ok || them === undefined ? '' : '  [' + them + ']'),
-  );
-  if (!ok) fails.push(ten);
-};
-/** Thân của luật CSS đầu tiên khớp selector (so đúng chuỗi selector + " {"). */
-function luat(sel) {
-  const i = CSS.indexOf(sel + ' {');
-  return i === -1 ? '' : CSS.slice(i, CSS.indexOf('}', i));
+const failed = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
 }
 
-// ============================================================
-// 1. Giữa màn hình, không còn là ngăn kéo mép phải
-// ============================================================
-const lop = luat('.nt-artpanel');
-check('lớp phủ phủ kín màn hình', /position:\s*fixed/.test(lop) && /inset:\s*0/.test(lop), lop);
+/** Body of the first CSS rule written exactly as `selector {`, or '' if absent. */
+function cssRule(selector) {
+  const start = styleCss.indexOf(selector + ' {');
+  if (start === -1) return '';
+  return styleCss.slice(start, styleCss.indexOf('}', start));
+}
+
+// ---------- 1. centred, no longer a drawer on the right edge ----------
+const overlay = cssRule('.nt-artpanel');
 check(
-  'và căn GIỮA',
-  /align-items:\s*center/.test(lop) && /justify-content:\s*center/.test(lop),
-  lop,
-);
-check('có màn che mờ phía sau', /background:\s*var\(--scrim\)/.test(lop), lop);
-// CANARY: đúng ba thứ làm nên cái ngăn kéo cũ. Còn sót là nó lại dính mép phải.
-check(
-  'CANARY: không còn dính mép phải (right/bottom/border-left của ngăn kéo cũ)',
-  !/right:\s*0/.test(lop) && !/border-left/.test(lop),
-  lop,
-);
-const hop = luat('.nt-ap-box');
-check(
-  'hộp thật là .nt-ap-box, có bo góc và trần chiều cao',
-  /border-radius/.test(hop) && /max-height/.test(hop),
-  hop,
-);
-check('hộp dựng trong JS đúng lớp đó', /class="nt-ap-box"/.test(JS));
-check(
-  'và khai báo là hộp thoại cho trình đọc màn hình',
-  /role="dialog" aria-modal="true"/.test(JS),
-);
-// Đoạn mã ngắn nằm trong hộp cao 84% màn hình thì chín phần mười hộp trống trơn; nhưng tab
-// xem trước chứa <iframe> cao 100%, mà iframe trong hộp cao-theo-nội-dung thì xẹp còn 0.
-check(
-  'xem mã thì hộp ôm nội dung, xem trước thì cao đủ cho iframe',
-  /\.nt-artpanel:not\(\.nt-ap-oncode\) \.nt-ap-box \{[^}]*height:/.test(CSS),
+  'the overlay covers the whole screen',
+  /position:\s*fixed/.test(overlay) && /inset:\s*0/.test(overlay),
+  overlay,
 );
 check(
-  'khoá cuộn nền khi hộp đang mở',
-  /body\.nt-artpanel-open \{[^}]*overflow:\s*hidden/.test(CSS),
+  'and centres its content',
+  /align-items:\s*center/.test(overlay) && /justify-content:\s*center/.test(overlay),
+  overlay,
+);
+check('with a dimmed scrim behind', /background:\s*var\(--scrim\)/.test(overlay), overlay);
+// CANARY: exactly what made up the old drawer. Any of it left and the panel hugs the right edge again.
+check(
+  'CANARY: no longer pinned to the right edge (old drawer right/bottom/border-left)',
+  !/right:\s*0/.test(overlay) && !/border-left/.test(overlay),
+  overlay,
+);
+const dialogBox = cssRule('.nt-ap-box');
+check(
+  'the real box is .nt-ap-box, with rounded corners and a height cap',
+  /border-radius/.test(dialogBox) && /max-height/.test(dialogBox),
+  dialogBox,
+);
+check('the JS builds the box with that class', /class="nt-ap-box"/.test(renderJs));
+check(
+  'and marks it as a dialog for screen readers',
+  /role="dialog" aria-modal="true"/.test(renderJs),
+);
+// A short snippet in a box 84% of the screen tall leaves it nine tenths empty; but the preview tab holds
+// a 100%-tall <iframe>, and inside a content-sized box that iframe collapses to zero.
+check(
+  'viewing code the box hugs its content, previewing it is tall enough for the iframe',
+  /\.nt-artpanel:not\(\.nt-ap-oncode\) \.nt-ap-box \{[^}]*height:/.test(styleCss),
+);
+check(
+  'background scrolling is locked while the box is open',
+  /body\.nt-artpanel-open \{[^}]*overflow:\s*hidden/.test(styleCss),
 );
 
-// ============================================================
-// 2. Xuống dòng
-// ============================================================
-const ma = luat('.nt-ap-code');
-check('mã XUỐNG DÒNG mặc định', /white-space:\s*pre-wrap/.test(ma), ma);
-check('và chuỗi dài không dấu cách cũng ngắt được', /overflow-wrap:\s*anywhere/.test(ma), ma);
-// Luật chung .code-block đặt `white-space: pre`, nên luật của khung này phải đứng SAU nó
-// trong file mới thắng (hai bên cùng độ ưu tiên 0,1,0).
+// ---------- 2. wrapping ----------
+const codeRule = cssRule('.nt-ap-code');
+check('code WRAPS by default', /white-space:\s*pre-wrap/.test(codeRule), codeRule);
 check(
-  'luật của khung đứng sau .code-block nên thắng được luật chung',
-  CSS.indexOf('.nt-ap-code {') > CSS.indexOf('.code-block {'),
+  'and long strings without spaces can break too',
+  /overflow-wrap:\s*anywhere/.test(codeRule),
+  codeRule,
 );
-// Nút "Xuống dòng" đã bỏ (không rõ để làm gì). Canary: đừng ai dựng lại nửa vời.
+// The shared .code-block rule sets `white-space: pre`, so this panel's rule must come AFTER it in the
+// file to win (both have specificity 0,1,0).
 check(
-  'CANARY: không còn nút bật/tắt xuống dòng',
-  !/data-act="wrap"/.test(JS) && !/wrapMa/.test(JS) && !/nt-ap-tog|nt-ap-nowrap/.test(CSS),
+  "the panel's rule comes after .code-block so it overrides the shared one",
+  styleCss.indexOf('.nt-ap-code {') > styleCss.indexOf('.code-block {'),
 );
-check('khoá i18n của nút cũ đã dọn', !VI['crender.ap_wrap'] && !EN['crender.ap_wrap']);
+// The "Wrap" toggle was removed (nobody knew what it was for). Canary: nobody half-rebuilds it.
 check(
-  'dòng nhắc dưới khung chỉ hiện khi xem mã',
-  /\.nt-artpanel\.nt-ap-oncode \.nt-ap-foot \{[^}]*display:\s*block/.test(CSS) &&
-    /\.nt-ap-foot \{[^}]*display:\s*none/.test(CSS) &&
-    /classList\.toggle\('nt-ap-oncode', onCode\)/.test(JS),
+  'CANARY: the wrap on/off button is gone',
+  !/data-act="wrap"/.test(renderJs) &&
+    !/wrapMa/.test(renderJs) &&
+    !/nt-ap-tog|nt-ap-nowrap/.test(styleCss),
 );
-['crender.ap_edit_hint', 'crender.art_lines_n'].forEach((k) => {
-  check('khoá ' + k + ' có ở cả vi và en', !!VI[k] && !!EN[k]);
-});
+check(
+  "the old button's i18n key was cleaned up",
+  !viDictionary['crender.ap_wrap'] && !enDictionary['crender.ap_wrap'],
+);
+check(
+  'the hint under the panel shows only while viewing code',
+  /\.nt-artpanel\.nt-ap-oncode \.nt-ap-foot \{[^}]*display:\s*block/.test(styleCss) &&
+    /\.nt-ap-foot \{[^}]*display:\s*none/.test(styleCss) &&
+    /classList\.toggle\('nt-ap-oncode', onCode\)/.test(renderJs),
+);
+for (const key of ['crender.ap_edit_hint', 'crender.art_lines_n']) {
+  check('key ' + key + ' exists in both vi and en', !!viDictionary[key] && !!enDictionary[key]);
+}
 
-// ============================================================
-// 2b. Mã SỬA ĐƯỢC ngay trong khung (lỗi đã gặp: "mở file không có chỗ edit")
-// ============================================================
+// ---------- 2b. code is EDITABLE inside the panel (bug: "opened the file, nowhere to edit") ----------
 check(
-  'khối mã trong khung là contenteditable',
-  /setAttribute\('contenteditable', 'plaintext-only'\)/.test(JS),
+  'the code block in the panel is contenteditable',
+  /setAttribute\('contenteditable', 'plaintext-only'\)/.test(renderJs),
 );
 check(
-  'sửa xong thì đọc lại bằng textContent (span tô màu bị xẻ lẻ không ảnh hưởng)',
-  /item\.code = codeEl\.textContent/.test(JS),
+  'edits are read back through textContent (split highlight spans do not matter)',
+  /item\.code = codeEl\.textContent/.test(renderJs),
 );
 check(
-  'khung làm việc trên BẢN SAO, không đụng registry (tin nhắn gốc và lần mở sau giữ nguyên)',
-  /shownArtifact = \{ type: item\.type, lang: item\.lang, code: item\.code \};/.test(JS),
+  'the panel works on a COPY, the registry is untouched (original message and later opens stay)',
+  /shownArtifact = \{ type: item\.type, lang: item\.lang, code: item\.code \};/.test(renderJs),
 );
 check(
-  'Copy và Tải xuống đọc curArt.code nên lấy đúng bản đã sửa',
-  /copyWithTick\(shownArtifact\.code, control\)/.test(JS) &&
-    /saveArtifact\(shownArtifact\)/.test(JS),
-);
-
-// ============================================================
-// 3. Bấm ra ngoài là đóng
-// ============================================================
-check(
-  'bấm trúng LỚP PHỦ (không phải hộp) thì đóng',
-  /if \(event\.target === viewer\) return hideViewer\(\);/.test(JS),
-);
-check(
-  'Esc vẫn đóng được như cũ',
-  /event\.key !== 'Escape' \|\| !viewer \|\| !viewer\.classList\.contains\('open'\)\) return;\s*event\.stopPropagation\(\);\s*hideViewer\(\);/.test(
-    JS,
-  ),
-);
-check(
-  'mở hộp thì tiêu điểm vào trong hộp (Tab không lạc ra trang bị che)',
-  /querySelector\('\.nt-ap-close'\)[\s\S]{0,60}\.focus\(\)/.test(JS),
+  'Copy and Download read curArt.code, so they take the edited version',
+  /copyWithTick\(shownArtifact\.code, control\)/.test(renderJs) &&
+    /saveArtifact\(shownArtifact\)/.test(renderJs),
 );
 
-// Nút Copy đổi thành icon SVG, mà textContent của icon là chuỗi rỗng: nhớ lại bằng
-// textContent thì sau một giây nút trống không, không còn gì để bấm.
+// ---------- 3. clicking outside closes it ----------
 check(
-  'nút Copy khôi phục bằng innerHTML chứ không phải textContent',
-  /var before = button\.innerHTML;[\s\S]{0,140}button\.innerHTML = before;/.test(JS) &&
-    !/button\.textContent = before;\s*\}, 1000\)/.test(JS),
+  'a click on the OVERLAY (not the box) closes it',
+  /if \(event\.target === viewer\) return hideViewer\(\);/.test(renderJs),
+);
+check(
+  'Esc still closes it as before',
+  /event\.key !== 'Escape' \|\| !viewer \|\| !viewer\.classList\.contains\('open'\)\) return;\s*event\.stopPropagation\(\);\s*hideViewer\(\);/.test(renderJs),
+);
+check(
+  'opening moves focus into the box (Tab does not wander onto the covered page)',
+  /querySelector\('\.nt-ap-close'\)[\s\S]{0,60}\.focus\(\)/.test(renderJs),
 );
 
-if (fails.length) {
-  console.log(`\nFAIL ${fails.length} muc: ` + fails.join(', '));
+// The Copy button became an SVG icon whose textContent is empty: restoring it from textContent would
+// leave a blank button after one second, with nothing to click.
+check(
+  'the Copy button is restored through innerHTML, not textContent',
+  /var before = button\.innerHTML;[\s\S]{0,140}button\.innerHTML = before;/.test(renderJs) &&
+    !/button\.textContent = before;\s*\}, 1000\)/.test(renderJs),
+);
+
+if (failed.length) {
+  console.log(`\nFAIL ${failed.length} muc: ` + failed.join(', '));
   process.exit(1);
 }
 console.log('\nOK - test_khung_xem_ma: tat ca pass');

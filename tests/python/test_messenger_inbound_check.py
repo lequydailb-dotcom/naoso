@@ -1,25 +1,29 @@
-"""Messenger: customers' messages that never reach Naota while the checklist
-stays green.
+"""Messenger: customer messages that never arrive in Naota while the checklist still shows green.
 
-    python tests/run.py messenger_inbound_check      (no network: Graph is faked, the inbox is a temp store)
+    python tests/run.py messenger_inbound_check      (offline: Graph is faked, the inbox is a temp store)
 
-Field report: two customer DMs showed in the Page inbox but never in Naota, and
-`messenger_check` passed. The checklist only read settings; `DeliveryWatch` only
-sees the Page's own echoes. Guarded:
+Where this came from: two customer DMs were visible in the Page inbox but never in Naota, and
+`messenger_check` still passed, because the checklist only looked at settings and `DeliveryWatch`
+only sees the Page's own echoes. What is covered now:
 
-  1. `standby` events (another app or the Page inbox holds the chat) are no longer dropped: the customer's message is
-     filed in the inbox with no bot turn, the Page's echo is recorded as staff, the card says why, and the Page and
-     app webhook subscribe `standby` (optional, never at the cost of `messages`).
-  2. A webhook delivered an hour or more after the customer wrote is filed, not answered. A message already in the
-     inbox (Meta delivering it again after a restart) gets no second answer.
-  3. `inbound_check` reads the Page's own inbox and turns red when it holds customer messages Naota never got; a
-     message still on its way, one stored under its id, one a quiet wait filed with a later one, or a deleted chat is
-     no miss. Repair files the missed ones in the inbox at their real time, unread, with no bot answer.
-  4. Meta unreachable when the bot starts: it tries again instead of staying deaf until the next restart.
-     The same after a Meta error, for as long as the bot is on, and its Page's messages are filed in the meantime.
-  5. A server clock hours fast no longer makes every customer message "late" (filed, never answered): the arrival time
-     is moved onto Meta's clock, read from the `Date` header of Graph answers. A real redelivery hours later is still
-     filed, and an offset past 5 minutes shows on the bot card and the delivery row, asking for time sync (NTP)."""
+  1. `standby` events (the chat is held by another app or by the Page inbox) are no longer thrown
+     away. The customer's message is filed in the inbox without a bot turn, the Page's echo is
+     stored as a staff message, the bot card explains why, and both the Page and the app webhook
+     subscribe to `standby` (optional, never at the expense of `messages`).
+  2. A webhook that arrives an hour or more after the customer wrote is filed, not answered. A
+     message already in the inbox (Meta resending it after a restart) is not answered twice.
+  3. `inbound_check` reads the Page's own inbox and goes red when it holds customer messages Naota
+     never received. A message still in transit, one stored under its id, one a quiet wait merged
+     into a later one, or a chat that was deleted does not count as missed. Repair files the missed
+     ones in the inbox at their real time, unread, without a bot answer.
+  4. If Meta cannot be reached when the bot starts, it retries instead of staying deaf until the
+     next restart. Same after a Meta error, for as long as the bot is on, and the Page's messages
+     are filed while it waits.
+  5. A server clock running hours fast no longer turns every customer message into "late" (filed,
+     never answered): arrival times are shifted onto Meta's clock, taken from the `Date` header of
+     Graph responses. A genuine redelivery hours later is still filed, and an offset above 5
+     minutes shows on the bot card and on the delivery row, asking for time sync (NTP).
+"""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -42,758 +46,766 @@ import conversations  # noqa: E402
 import messenger_bot as mb  # noqa: E402
 import messenger_setup  # noqa: E402
 
-_failures = []
+failures = []
 
 
-def check(label, passed, note=''):
-    print(('ok   ' if passed else 'FAIL ') + label + ('' if passed else f'  [{note}]'))
-    if not passed:
-        _failures.append(label)
+def check(name, ok, detail=''):
+    tail = '' if ok else f'  [{detail}]'
+    print(('ok   ' if ok else 'FAIL ') + name + tail)
+    if not ok:
+        failures.append(name)
 
 
-PAGE = '1234567890123'
-ACC = 'acc-inbound'
-TOKEN = 'EAA' + 'x' * 60
-CUST = ['24000000000301', '24000000000302', '24000000000303', '24000000000304', '24000000000305']
+PAGE_ID = '1234567890123'
+ACCOUNT = 'acc-inbound'
+PAGE_TOKEN = 'EAA' + 'x' * 60
+APP_SECRET = 'a' * 32
+CUSTOMERS = [f'2400000000030{n}' for n in range(1, 6)]
+DASHES = (chr(0x2014), chr(0x2013))
+HOUR = 3600
 
 
-def make_bot(account_id=ACC):
-    answered, dispatched, staff = [], [], []
+class BotRig:
+    """A MessengerBot with Graph and dispatch stubbed, recording what it would have done."""
 
-    async def answer(text, meta, progress):
-        answered.append((text, dict(meta)))
+    def __init__(self, account_id=ACCOUNT):
+        self.answered = []  # (text, meta) handed to the answer function
+        self.dispatched = []  # (chat, text) that would have produced a bot reply
+        self.staff = []  # (kind, payload) staff events
+        creds = {'page_id': PAGE_ID, 'access_token': PAGE_TOKEN, 'app_secret': APP_SECRET}
+        self.bot = mb.MessengerBot(
+            creds, '', self._answer, giau_trang_thai=True, event_fn=self._staff_event
+        )
+        self.bot.account_id = account_id
+        self.bot._name_of = self._name_of
+        self.bot._post_json = self._post_json
+        self.bot._client = object()
+        self.bot._dispatch = self._dispatch
+
+    async def _answer(self, text, meta, progress):
+        self.answered.append((text, dict(meta)))
         return {'text': '', 'files': [], 'im_lang': True}
 
-    async def name(client, psid, instagram=False):
+    async def _name_of(self, client, psid, instagram=False):
         return 'Khách'
 
-    async def post(client, path, payload):
+    async def _post_json(self, client, path, payload):
         return {'ok': True}
 
-    async def event_fn(kind, tt):
-        staff.append((kind, tt))
+    async def _staff_event(self, kind, payload):
+        self.staff.append((kind, payload))
 
-    bot = mb.MessengerBot(
-        {'page_id': PAGE, 'access_token': TOKEN, 'app_secret': 'a' * 32},
-        '',
-        answer,
-        giau_trang_thai=True,
-        event_fn=event_fn,
-    )
-    bot.account_id = account_id
-    bot._name_of, bot._post_json, bot._client = name, post, object()
+    async def _dispatch(self, client, chat, text, meta=None):
+        self.dispatched.append((chat, text))
 
-    async def dispatch(client, chat, text, meta=None):
-        dispatched.append((chat, text))
-
-    bot._dispatch = dispatch
-    return bot, answered, dispatched, staff
+    def only_filed(self, text):
+        """Exactly one message was filed (log only) with this text, and nothing was answered."""
+        return (
+            len(self.answered) == 1
+            and self.answered[0][1].get('log_only') is True
+            and self.answered[0][0] == text
+            and self.dispatched == []
+        )
 
 
-def msg_ev(psid, mid, text='alo shop', ts=None):
+def customer_event(psid, mid, text='alo shop', ts=None):
+    sent_at = ts or time.time()
     return {
         'sender': {'id': psid},
-        'recipient': {'id': PAGE},
-        'timestamp': int((ts or time.time()) * 1000),
+        'recipient': {'id': PAGE_ID},
+        'timestamp': int(sent_at * 1000),
         'message': {'mid': mid, 'text': text},
     }
 
 
-async def settle(until):
-    for _ in range(200):
-        if until():
+def page_echo(customer, mid, text):
+    return {
+        'sender': {'id': PAGE_ID},
+        'recipient': {'id': customer},
+        'timestamp': int(time.time() * 1000),
+        'message': {'mid': mid, 'is_echo': True, 'text': text},
+    }
+
+
+def store_customer_message(chat_id, mid, text, **extra):
+    conversations.ghi_su_kien(
+        {
+            'channel': 'messenger',
+            'account_id': ACCOUNT,
+            'external_chat_id': chat_id,
+            'sender_type': 'customer',
+            'sender_id': chat_id,
+            'text': text,
+            'external_message_id': mid,
+            **extra,
+        }
+    )
+
+
+async def settle(condition):
+    for _attempt in range(200):
+        if condition():
             return
         await asyncio.sleep(0.01)
 
 
-# ============================================================
-# 1. standby events
-# ============================================================
-async def standby_case():
-    bot, answered, dispatched, staff = make_bot()
-    mb._REGISTRY[PAGE] = bot
+class patched:
+    """Set attributes on an object for the duration of a with block, then put the old values back."""
+
+    def __init__(self, target, **values):
+        self.target = target
+        self.values = values
+        self.saved = {}
+
+    def __enter__(self):
+        for name, value in self.values.items():
+            self.saved[name] = getattr(self.target, name)
+            setattr(self.target, name, value)
+        return self
+
+    def __exit__(self, *exc):
+        for name, value in self.saved.items():
+            setattr(self.target, name, value)
+        return False
+
+
+def staff_kinds(rig):
+    return [kind for kind, _payload in rig.staff]
+
+
+# ---- 1. standby events ----
+
+
+async def deliver_standby():
+    rig = BotRig()
+    mb._REGISTRY[PAGE_ID] = rig.bot
     try:
-        echo = {
-            'sender': {'id': PAGE},
-            'recipient': {'id': CUST[0]},
-            'timestamp': int(time.time() * 1000),
-            'message': {'mid': 'm.sb.echo', 'is_echo': True, 'text': 'Dạ shop đây ạ'},
-        }
-        n = await mb.handle_webhook(
-            {
-                'object': 'page',
-                'entry': [
-                    {'id': PAGE, 'standby': [msg_ev(CUST[0], 'm.sb.1', 'cho em hỏi giá'), echo]}
-                ],
-            }
-        )
-        await settle(lambda: answered and staff)
+        held_message = customer_event(CUSTOMERS[0], 'm.sb.1', 'cho em hỏi giá')
+        echo = page_echo(CUSTOMERS[0], 'm.sb.echo', 'Dạ shop đây ạ')
+        payload = {'object': 'page', 'entry': [{'id': PAGE_ID, 'standby': [held_message, echo]}]}
+        accepted = await mb.handle_webhook(payload)
+        await settle(lambda: rig.answered and rig.staff)
         await asyncio.sleep(0.02)
     finally:
-        mb._REGISTRY.pop(PAGE, None)
-    return n, answered, dispatched, staff, bot.loi_danh_tinh
+        mb._REGISTRY.pop(PAGE_ID, None)
+    return accepted, rig
 
 
-n, answered, dispatched, staff, card = asyncio.run(standby_case())
-check('a standby message is handed over, not dropped', n == 2, n)
+accepted, rig = asyncio.run(deliver_standby())
+card = rig.bot.loi_danh_tinh
+check('a standby message is passed on instead of dropped', accepted == 2, accepted)
 check(
-    'it is filed in the inbox with no bot turn',
-    len(answered) == 1
-    and answered[0][1].get('log_only') is True
-    and answered[0][0] == 'cho em hỏi giá'
-    and dispatched == [],
-    (answered, dispatched),
+    'it is filed in the inbox without a bot turn',
+    rig.only_filed('cho em hỏi giá'),
+    (rig.answered, rig.dispatched),
 )
 check(
-    "the Page's standby echo is recorded as a staff message",
-    [k for k, _t in staff] == ['staff_sent'],
-    staff,
+    "the Page's standby echo is stored as a staff message",
+    staff_kinds(rig) == ['staff_sent'],
+    rig.staff,
 )
 check(
-    'the bot card says another app holds some chats',
+    'the bot card says another app is holding some chats',
     'Tin nhắn nâng cao' in card or 'Advanced messaging' in card,
     card,
 )
-check(
-    'no em dash or en dash in the card note',
-    not any(ch in card for ch in (chr(0x2014), chr(0x2013))),
-    card,
-)
+check('the card note has no em dash or en dash', not any(dash in card for dash in DASHES), card)
 
 
-async def subscribe(refuse):
-    asked = []
+async def subscribe_with_refused(refused_fields):
+    requested = []
 
-    def graph(req):
-        f = dict(req.url.params).get('subscribed_fields', '')
-        asked.append(f)
-        if any(x in f.split(',') for x in refuse):
+    def graph(request):
+        fields = dict(request.url.params).get('subscribed_fields', '')
+        requested.append(fields)
+        if any(field in fields.split(',') for field in refused_fields):
             return httpx.Response(200, json={'error': {'code': 100, 'message': 'invalid field'}})
         return httpx.Response(200, json={'success': True})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(graph)) as c:
-        return await mb.subscribe_page(c, PAGE, TOKEN), asked
+    async with httpx.AsyncClient(transport=httpx.MockTransport(graph)) as client:
+        result = await mb.subscribe_page(client, PAGE_ID, PAGE_TOKEN)
+    return result, requested
 
 
-r, asked = asyncio.run(subscribe(()))
-check('the Page subscribes standby', r.get('ok') and 'standby' in asked[0].split(','), asked)
-r, asked = asyncio.run(subscribe(('standby',)))
+result, requested = asyncio.run(subscribe_with_refused(()))
 check(
-    'standby refused: messages, echoes and referrals are still subscribed',
-    r.get('ok') and asked[-1] == 'messages,messaging_postbacks,message_echoes,messaging_referrals',
-    (r, asked),
+    'the Page subscribes to standby',
+    result.get('ok') and 'standby' in requested[0].split(','),
+    requested,
+)
+result, requested = asyncio.run(subscribe_with_refused(('standby',)))
+check(
+    'when standby is refused, messages, echoes and referrals are still subscribed',
+    result.get('ok')
+    and requested[-1] == 'messages,messaging_postbacks,message_echoes,messaging_referrals',
+    (result, requested),
 )
 
-# ============================================================
-# 2. Late and repeated webhooks
-# ============================================================
+# ---- 2. Late and repeated webhooks ----
 
 
-async def late_case():
-    bot, answered, dispatched, _s = make_bot()
-    await bot._on_event(msg_ev(CUST[1], 'm.late.1', 'còn hàng không', ts=time.time() - 3 * 3600))
-    await bot._on_event(msg_ev(CUST[1], 'm.fresh.1', 'alo', ts=time.time() - 30))
-    return answered, dispatched
-
-
-answered, dispatched = asyncio.run(late_case())
-check(
-    'a webhook 3 hours late is filed, not answered',
-    [a[0] for a in answered] == ['còn hàng không'] and answered[0][1].get('log_only') is True,
-    answered,
-)
-check('a fresh message is still answered', dispatched == [(CUST[1], 'alo')], dispatched)
-
-
-async def redelivered_case():
-    conversations.ghi_su_kien(
-        {
-            'channel': 'messenger',
-            'account_id': ACC,
-            'external_chat_id': CUST[2],
-            'sender_type': 'customer',
-            'sender_id': CUST[2],
-            'text': 'ship về Huế bao lâu',
-            'external_message_id': 'm.dup.1',
-        }
+async def late_then_fresh():
+    rig = BotRig()
+    await rig.bot._on_event(
+        customer_event(CUSTOMERS[1], 'm.late.1', 'còn hàng không', ts=time.time() - 3 * HOUR)
     )
-    bot, answered, dispatched, _s = make_bot()  # a restart: `_seen` is empty
-    await bot._on_event(msg_ev(CUST[2], 'm.dup.1', 'ship về Huế bao lâu'))
-    return answered, dispatched
+    await rig.bot._on_event(customer_event(CUSTOMERS[1], 'm.fresh.1', 'alo', ts=time.time() - 30))
+    return rig
 
 
-answered, dispatched = asyncio.run(redelivered_case())
+rig = asyncio.run(late_then_fresh())
 check(
-    'a message already in the inbox gets no second answer after a restart',
-    answered == [] and dispatched == [],
-    (answered, dispatched),
+    'a webhook three hours late is filed, not answered',
+    [text for text, _meta in rig.answered] == ['còn hàng không']
+    and rig.answered[0][1].get('log_only') is True,
+    rig.answered,
+)
+check(
+    'a fresh message is still answered', rig.dispatched == [(CUSTOMERS[1], 'alo')], rig.dispatched
 )
 
 
-async def owner_channel_case():
-    bot, answered, dispatched, _s = make_bot(account_id='')
-    await bot._on_event(msg_ev(CUST[3], 'm.own.late', 'cũ', ts=time.time() - 3 * 3600))
-    await bot._on_event(msg_ev(CUST[3], 'm.own.sb', 'giữ', ts=time.time()), standby=True)
-    return answered, dispatched
+async def resent_after_restart():
+    store_customer_message(CUSTOMERS[2], 'm.dup.1', 'ship về Huế bao lâu')
+    rig = BotRig()  # a fresh bot after a restart, so its `_seen` set is empty
+    await rig.bot._on_event(customer_event(CUSTOMERS[2], 'm.dup.1', 'ship về Huế bao lâu'))
+    return rig
 
 
-answered, dispatched = asyncio.run(owner_channel_case())
+rig = asyncio.run(resent_after_restart())
 check(
-    "the owner's own channel still answers its owner late, and never answers a standby message",
-    answered == [] and dispatched == [(CUST[3], 'cũ')],
-    (answered, dispatched),
+    'after a restart, a message already in the inbox is not answered again',
+    rig.answered == [] and rig.dispatched == [],
+    (rig.answered, rig.dispatched),
 )
 
-# ============================================================
-# 3. inbound_check: the Page's inbox against Naota's
-# ============================================================
+
+async def owner_own_channel():
+    rig = BotRig(account_id='')
+    await rig.bot._on_event(
+        customer_event(CUSTOMERS[3], 'm.own.late', 'cũ', ts=time.time() - 3 * HOUR)
+    )
+    await rig.bot._on_event(
+        customer_event(CUSTOMERS[3], 'm.own.sb', 'giữ', ts=time.time()), standby=True
+    )
+    return rig
+
+
+rig = asyncio.run(owner_own_channel())
+check(
+    "the owner's own channel still answers the owner when late, and never answers a standby message",
+    rig.answered == [] and rig.dispatched == [(CUSTOMERS[3], 'cũ')],
+    (rig.answered, rig.dispatched),
+)
+
+# ---- 3. inbound_check: the Page's inbox compared with Naota's ----
 NOW = time.time()
 
 
-def gtime(ts):
+def graph_time(ts):
     return datetime.fromtimestamp(ts, timezone.utc).strftime('%Y-%m-%dT%H:%M:%S+0000')
 
 
-def page_inbox(convs, error=None):
-    calls = []
+def graph_conversation(index, messages):
+    """One Graph conversation; messages are (mid, sender, sent_at, text)."""
+    entries = [
+        {
+            'id': mid,
+            'created_time': graph_time(sent_at),
+            'message': text,
+            'from': {'id': sender, 'name': 'Shop' if sender == PAGE_ID else 'Chị Lan'},
+        }
+        for mid, sender, sent_at, text in messages
+    ]
+    latest = max(sent_at for _mid, _sender, sent_at, _text in messages)
+    return {'id': f't_{index}', 'updated_time': graph_time(latest), 'messages': {'data': entries}}
 
-    def graph(req):
-        calls.append((req.url.path, dict(req.url.params)))
-        if req.url.path.endswith(f'/{PAGE}/conversations'):
-            if error:
-                return httpx.Response(200, json={'error': {'code': 10, 'message': error}})
-            return httpx.Response(
-                200,
-                json={
-                    'data': [
-                        {
-                            'id': f't_{i}',
-                            'updated_time': gtime(max(m[2] for m in msgs)),
-                            'messages': {
-                                'data': [
-                                    {
-                                        'id': mid,
-                                        'created_time': gtime(at),
-                                        'message': text,
-                                        'from': {
-                                            'id': who,
-                                            'name': 'Chị Lan' if who != PAGE else 'Shop',
-                                        },
-                                    }
-                                    for mid, who, at, text in msgs
-                                ]
-                            },
-                        }
-                        for i, msgs in enumerate(convs)
-                    ]
-                },
-            )
-        return httpx.Response(404, json={'error': {'message': 'unexpected'}})
 
-    return graph, calls
+def fake_page_inbox(conversation_list, error=None):
+    """Graph handler serving the Page's conversations; returns (handler, list of requests seen)."""
+    requests = []
+
+    def graph(request):
+        path = request.url.path
+        requests.append((path, dict(request.url.params)))
+        if not path.endswith(f'/{PAGE_ID}/conversations'):
+            return httpx.Response(404, json={'error': {'message': 'unexpected'}})
+        if error:
+            return httpx.Response(200, json={'error': {'code': 10, 'message': error}})
+        data = [graph_conversation(i, messages) for i, messages in enumerate(conversation_list)]
+        return httpx.Response(200, json={'data': data})
+
+    return graph, requests
 
 
 async def inbound(graph, repair=False):
-    async with httpx.AsyncClient(transport=httpx.MockTransport(graph)) as c:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(graph)) as client:
         return await messenger_setup.inbound_check(
-            c, ACC, PAGE, TOKEN, 'a' * 32, repair=repair, now=NOW
+            client, ACCOUNT, PAGE_ID, PAGE_TOKEN, APP_SECRET, repair=repair, now=NOW
         )
 
 
-# Stored in Naota's inbox: a message by id, and one gathered turn filed under its last message's id.
-conversations.ghi_su_kien(
-    {
-        'channel': 'messenger',
-        'account_id': ACC,
-        'external_chat_id': CUST[3],
-        'sender_type': 'customer',
-        'sender_id': CUST[3],
-        'text': 'ok',
-        'external_message_id': 'm.k1',
-        'created_at': NOW - 5 * 3600,
-    }
-)
-conversations.ghi_su_kien(
-    {
-        'channel': 'messenger',
-        'account_id': ACC,
-        'external_chat_id': CUST[4],
-        'sender_type': 'customer',
-        'sender_id': CUST[4],
-        'text': 'a\nb',
-        'external_message_id': 'm.g2',
-        'created_at': NOW - 2 * 3600 + 20,
-    }
-)
-convs = [
+def run_inbound(conversation_list, **options):
+    return asyncio.run(inbound(fake_page_inbox(conversation_list)[0], **options))
+
+
+def missed_ids(result):
+    return [message['id'] for message in result['missed']]
+
+
+# Already in Naota's inbox: one message by its id, and one merged turn stored under the id of its
+# last message.
+store_customer_message(CUSTOMERS[3], 'm.k1', 'ok', created_at=NOW - 5 * HOUR)
+store_customer_message(CUSTOMERS[4], 'm.g2', 'a\nb', created_at=NOW - 2 * HOUR + 20)
+page_conversations = [
     [
-        ('m.miss.1', CUST[0], NOW - 3 * 3600, 'giá bao nhiêu ạ'),
-        ('m.page.1', PAGE, NOW - 3 * 3600 + 60, 'Dạ'),
+        ('m.miss.1', CUSTOMERS[0], NOW - 3 * HOUR, 'giá bao nhiêu ạ'),
+        ('m.page.1', PAGE_ID, NOW - 3 * HOUR + 60, 'Dạ'),
     ],
-    [('m.miss.2', CUST[1], NOW - 1 * 3600, '')],  # a photo: no text in Graph
-    [('m.k1', CUST[3], NOW - 5 * 3600, 'ok')],  # stored under its id
+    [('m.miss.2', CUSTOMERS[1], NOW - 1 * HOUR, '')],  # a photo, so Graph has no text
+    [('m.k1', CUSTOMERS[3], NOW - 5 * HOUR, 'ok')],  # stored under its own id
     [
-        ('m.g1', CUST[4], NOW - 2 * 3600, 'a'),
-        ('m.g2', CUST[4], NOW - 2 * 3600 + 10, 'b'),
-    ],  # one gathered turn
-    [('m.new.1', CUST[2], NOW - 60, 'vừa nhắn')],  # still on its way
-    [('m.old.1', '24000000000399', NOW - 30 * 3600, 'hôm kia')],  # older than the window
+        ('m.g1', CUSTOMERS[4], NOW - 2 * HOUR, 'a'),
+        ('m.g2', CUSTOMERS[4], NOW - 2 * HOUR + 10, 'b'),
+    ],  # merged into one turn
+    [('m.new.1', CUSTOMERS[2], NOW - 60, 'vừa nhắn')],  # still in transit
+    [('m.old.1', '24000000000399', NOW - 30 * HOUR, 'hôm kia')],  # outside the window
 ]
-graph, calls = page_inbox(convs)
+graph, graph_requests = fake_page_inbox(page_conversations)
 result = asyncio.run(inbound(graph))
 row = result['item']
+first_params = graph_requests[0][1] if graph_requests else {}
 check(
-    "the check reads the Page's own Messenger inbox with the Page token",
-    calls
-    and calls[0][1].get('platform') == 'messenger'
-    and calls[0][1].get('access_token') == TOKEN
-    and calls[0][1].get('appsecret_proof'),
-    calls[:1],
+    "the check reads the Page's own Messenger inbox using the Page token",
+    graph_requests
+    and first_params.get('platform') == 'messenger'
+    and first_params.get('access_token') == PAGE_TOKEN
+    and first_params.get('appsecret_proof'),
+    graph_requests[:1],
 )
 check(
-    'two customer messages on the Page that never reached Naota turn the row red',
+    'two customer messages on the Page that Naota never got make the row red',
     row['id'] == 'inbound'
     and row['ok'] is False
-    and [m['id'] for m in result['missed']] == ['m.miss.1', 'm.miss.2'],
+    and missed_ids(result) == ['m.miss.1', 'm.miss.2'],
     (row, result['missed']),
 )
 check(
-    'the row names how many, and the fix names Repair and the likely causes',
+    'the row gives the count, and the fix mentions Repair and the likely causes',
     row['detail'].startswith('2 ') and 'pages_messaging' in row['fix'] and row['auto'] is True,
     row,
 )
+not_missed = {'m.page.1', 'm.k1', 'm.g1', 'm.g2', 'm.new.1', 'm.old.1'}
 check(
-    "the Page's own message, one stored by id, a gathered turn, a fresh one and an old one are no miss",
-    not {'m.page.1', 'm.k1', 'm.g1', 'm.g2', 'm.new.1', 'm.old.1'}
-    & {m['id'] for m in result['missed']},
+    "the Page's own message, one stored by id, a merged turn, a fresh one and an old one are not misses",
+    not not_missed & set(missed_ids(result)),
     result['missed'],
 )
 
-seen_bot, *_ = make_bot()
-seen_bot._seen.add('m.miss.2')
-mb._REGISTRY[PAGE] = seen_bot
+queued_rig = BotRig()
+queued_rig.bot._seen.add('m.miss.2')
+mb._REGISTRY[PAGE_ID] = queued_rig.bot
 try:
-    result = asyncio.run(inbound(page_inbox(convs)[0]))
+    result = run_inbound(page_conversations)
 finally:
-    mb._REGISTRY.pop(PAGE, None)
+    mb._REGISTRY.pop(PAGE_ID, None)
 check(
-    'a message the running bot already received (still in its queue) is no miss',
-    [m['id'] for m in result['missed']] == ['m.miss.1'],
+    'a message the running bot has already received (still queued) is not a miss',
+    missed_ids(result) == ['m.miss.1'],
     result['missed'],
 )
 
-result = asyncio.run(inbound(page_inbox(convs)[0], repair=True))
+result = run_inbound(page_conversations, repair=True)
 check(
     'Repair files the missed messages in the inbox',
     result['caught_up'] == 2 and result['item']['ok'] is None,
     (result['caught_up'], result['item']),
 )
-got = conversations.tin_theo_id('messenger', ACC, CUST[0], 'm.miss.1')
+recovered = conversations.tin_theo_id('messenger', ACCOUNT, CUSTOMERS[0], 'm.miss.1')
 check(
-    'at the time the customer wrote, as a customer message',
-    got.get('sender_type') == 'customer'
-    and abs(float(got.get('created_at') or 0) - (NOW - 3 * 3600)) < 2
-    and got.get('text') == 'giá bao nhiêu ạ',
-    got,
+    'it is filed at the time the customer wrote, as a customer message',
+    recovered.get('sender_type') == 'customer'
+    and abs(float(recovered.get('created_at') or 0) - (NOW - 3 * HOUR)) < 2
+    and recovered.get('text') == 'giá bao nhiêu ạ',
+    recovered,
 )
-photo = conversations.tin_theo_id('messenger', ACC, CUST[1], 'm.miss.2')
-check('a message with no text still gets a line', bool(photo.get('text')), photo)
-result = asyncio.run(inbound(page_inbox(convs)[0]))
+photo = conversations.tin_theo_id('messenger', ACCOUNT, CUSTOMERS[1], 'm.miss.2')
+check('a message without text still gets a line', bool(photo.get('text')), photo)
+result = run_inbound(page_conversations)
 check(
-    'checked again: green, and the row shows the latest customer message Naota got',
+    'checked again: green, and the row shows the latest customer message Naota received',
     result['item']['ok'] is True and result['missed'] == [] and ':' in result['item']['detail'],
     result['item'],
 )
 
 
-async def caught_up_then_webhook():
-    bot, answered, dispatched, _s = make_bot()
-    await bot._on_event(msg_ev(CUST[0], 'm.miss.1', 'giá bao nhiêu ạ', ts=NOW - 3 * 3600))
-    return answered, dispatched
+async def webhook_after_repair():
+    rig = BotRig()
+    await rig.bot._on_event(
+        customer_event(CUSTOMERS[0], 'm.miss.1', 'giá bao nhiêu ạ', ts=NOW - 3 * HOUR)
+    )
+    return rig
 
 
-answered, dispatched = asyncio.run(caught_up_then_webhook())
+rig = asyncio.run(webhook_after_repair())
 check(
-    'Meta delivering a caught-up message late gets no bot answer',
-    answered == [] and dispatched == [],
-    (answered, dispatched),
+    'when Meta finally delivers a message Repair already filed, the bot does not answer it',
+    rig.answered == [] and rig.dispatched == [],
+    (rig.answered, rig.dispatched),
 )
 
-conversations.ghi_su_kien(
-    {
-        'channel': 'messenger',
-        'account_id': ACC,
-        'external_chat_id': '24000000000777',
-        'sender_type': 'customer',
-        'sender_id': '24000000000777',
-        'text': 'x',
-        'external_message_id': 'm.del.0',
-        'created_at': NOW - 9 * 3600,
-    }
-)
-cid = conversations.tin_theo_id('messenger', ACC, '24000000000777', 'm.del.0')['conversation_id']
-conversations.delete_conversation(cid)
-deleted = [[('m.del.1', '24000000000777', NOW - 8 * 3600, 'x')]]
-result = asyncio.run(inbound(page_inbox(deleted)[0]))
+DELETED_CHAT = '24000000000777'
+store_customer_message(DELETED_CHAT, 'm.del.0', 'x', created_at=NOW - 9 * HOUR)
+deleted_id = conversations.tin_theo_id('messenger', ACCOUNT, DELETED_CHAT, 'm.del.0')[
+    'conversation_id'
+]
+conversations.delete_conversation(deleted_id)
+result = run_inbound([[('m.del.1', DELETED_CHAT, NOW - 8 * HOUR, 'x')]])
 check(
-    'a chat the owner deleted is no miss',
+    'a chat the owner deleted is not a miss',
     result['item']['ok'] is True and result['missed'] == [],
     result,
 )
 
-result = asyncio.run(inbound(page_inbox(convs, error='Requires pages_messaging permission')[0]))
+refusing = fake_page_inbox(page_conversations, error='Requires pages_messaging permission')[0]
+result = asyncio.run(inbound(refusing))
 check(
-    'Graph refusing the read is a warning, never red',
+    'Graph refusing the read gives a warning, never red',
     result['item']['ok'] is None and result['missed'] == [],
     result,
 )
 
 
-async def broken_graph():
-    def graph(req):
-        raise httpx.ConnectError('no route')
-
-    return await inbound(graph)
+def unreachable_graph(request):
+    raise httpx.ConnectError('no route')
 
 
-result = asyncio.run(broken_graph())
-check('no network to Meta: a warning, never an exception', result['item']['ok'] is None, result)
+result = asyncio.run(inbound(unreachable_graph))
+check('Meta unreachable: a warning, never an exception', result['item']['ok'] is None, result)
 
-# ============================================================
-# 4. Meta unreachable at start
-# ============================================================
+# ---- 4. Meta unreachable at start ----
 
 
-async def start_retry():
-    calls = []
+async def stub_subscribe(c, page_id, token):
+    return {'ok': True, 'feed': True}
+
+
+async def start_while_meta_unreachable():
+    attempts = []
 
     async def whoami(c, page_id, token, secret=''):
-        calls.append(1)
-        if len(calls) == 1:
+        attempts.append(1)
+        if len(attempts) == 1:
             return {'ok': False, 'net': True, 'error': 'Could not reach Meta'}
-        return {'ok': True, 'username': PAGE, 'bot_name': 'Shop'}
+        return {'ok': True, 'username': PAGE_ID, 'bot_name': 'Shop'}
 
-    async def subscribe(c, page_id, token):
-        return {'ok': True, 'feed': True}
-
-    real = mb.whoami, mb.subscribe_page, mb.START_RETRY_S
-    mb.whoami, mb.subscribe_page, mb.START_RETRY_S = whoami, subscribe, (0,)
-    bot, *_ = make_bot(account_id='')
-    try:
-        bot.start()
-        await settle(lambda: PAGE in mb.registered())
-        return len(calls), PAGE in mb.registered(), bot.status
-    finally:
-        bot.stop()
-        mb.whoami, mb.subscribe_page, mb.START_RETRY_S = real
+    with patched(mb, whoami=whoami, subscribe_page=stub_subscribe, START_RETRY_S=(0,)):
+        bot = BotRig(account_id='').bot
+        try:
+            bot.start()
+            await settle(lambda: PAGE_ID in mb.registered())
+            return len(attempts), PAGE_ID in mb.registered(), bot.status
+        finally:
+            bot.stop()
 
 
-n_calls, listening, status = asyncio.run(start_retry())
+attempt_count, listening, status = asyncio.run(start_while_meta_unreachable())
 check(
-    'Meta unreachable at start: the bot tries again and listens',
-    n_calls == 2 and listening and status == 'polling',
-    (n_calls, listening, status),
+    'Meta unreachable at start: the bot retries and ends up listening',
+    attempt_count == 2 and listening and status == 'polling',
+    (attempt_count, listening, status),
 )
 
-# ============================================================
-# 4b. A Meta error at start no longer leaves the Page deaf
-# ============================================================
-# Field report: three Pages stopped getting customer messages from 01:20 one
-# night while two others kept working, and the repair kept pulling the missed
-# ones in. A start check that failed on a Meta error (not the network) used to
-# end the bot for good: nothing registered for the Page, every webhook dropped
-# with one log line, until the next restart.
+# ---- 4b. A Meta error at start no longer leaves the Page deaf ----
+# Field report: from 01:20 one night three Pages stopped receiving customer messages while two others
+# carried on, and Repair kept pulling in the missed ones. A start check that failed on a Meta error
+# (as opposed to the network) used to end the bot for good: nothing registered for the Page, each
+# webhook dropped with a single log line, until the next restart.
 
 
-async def start_after_meta_error():
-    calls, waits = [], []
-
-    async def whoami(c, page_id, token, secret=''):
-        calls.append(1)
-        if len(calls) <= 3:
-            return {'ok': False, 'error': '(4) Application request limit reached'}
-        return {'ok': True, 'username': PAGE, 'bot_name': 'Shop'}
-
-    async def subscribe(c, page_id, token):
-        return {'ok': True, 'feed': True}
-
+async def start_after_meta_errors():
+    attempts = []
+    retry_waits = []
+    waiting_flags = []
     real_sleep = asyncio.sleep
 
-    async def no_wait(t):
-        if t:
-            waits.append(t)
+    async def whoami(c, page_id, token, secret=''):
+        attempts.append(1)
+        if len(attempts) <= 3:
+            return {'ok': False, 'error': '(4) Application request limit reached'}
+        return {'ok': True, 'username': PAGE_ID, 'bot_name': 'Shop'}
+
+    async def instant_sleep(seconds):
+        if seconds:
+            retry_waits.append(seconds)
         await real_sleep(0)
 
-    real = mb.whoami, mb.subscribe_page, mb.START_RETRY_S, mb.asyncio.sleep
-    mb.whoami, mb.subscribe_page, mb.START_RETRY_S = whoami, subscribe, (5, 7)
-    bot, answered, dispatched, _staff = make_bot()
-    waiting_seen = []
-    try:
-        mb.asyncio.sleep = no_wait
-        bot.start()
-        await settle(
-            lambda: PAGE in mb.registered()
-            or (waiting_seen.append(mb._WAITING.get(PAGE) is bot) and False)
-        )
-        return (
-            len(calls),
-            waits,
-            PAGE in mb.registered(),
-            bot.status,
-            any(waiting_seen),
-            PAGE in mb._WAITING,
-        )
-    finally:
-        mb.asyncio.sleep = real[3]
-        bot.stop()
-        mb.whoami, mb.subscribe_page, mb.START_RETRY_S = real[:3]
+    with patched(mb, whoami=whoami, subscribe_page=stub_subscribe, START_RETRY_S=(5, 7)):
+        bot = BotRig().bot
+
+        def now_listening():
+            if PAGE_ID in mb.registered():
+                return True
+            waiting_flags.append(mb._WAITING.get(PAGE_ID) is bot)
+            return False
+
+        try:
+            with patched(mb.asyncio, sleep=instant_sleep):
+                bot.start()
+                await settle(now_listening)
+                return (
+                    len(attempts),
+                    retry_waits,
+                    PAGE_ID in mb.registered(),
+                    bot.status,
+                    any(waiting_flags),
+                    PAGE_ID in mb._WAITING,
+                )
+        finally:
+            bot.stop()
 
 
-n_calls, waits, listening, status, was_waiting, still_waiting = asyncio.run(
-    start_after_meta_error()
+attempt_count, retry_waits, listening, status, was_waiting, still_waiting = asyncio.run(
+    start_after_meta_errors()
 )
 check(
-    'a Meta error at start: the bot tries again and listens',
-    n_calls == 4 and listening and status == 'polling',
-    (n_calls, listening, status),
+    'a Meta error at start: the bot retries and ends up listening',
+    attempt_count == 4 and listening and status == 'polling',
+    (attempt_count, listening, status),
 )
 check(
-    'past the last step it keeps trying at the longest one',
-    [w for w in waits if w in (5, 7)] == [5, 7, 7],
-    waits,
+    'after the last step it keeps retrying at the longest delay',
+    [wait for wait in retry_waits if wait in (5, 7)] == [5, 7, 7],
+    retry_waits,
 )
 check(
-    'waiting while it tries, no longer waiting once it listens',
+    'marked as waiting while it retries, and no longer once it listens',
     was_waiting and not still_waiting,
     (was_waiting, still_waiting),
 )
 
 
-async def filed_while_waiting():
-    bot, answered, dispatched, staff = make_bot()
-    mb._WAITING[PAGE] = bot
+async def deliver_while_starting():
+    rig = BotRig()
+    mb._WAITING[PAGE_ID] = rig.bot
     try:
-        echo = {
-            'sender': {'id': PAGE},
-            'recipient': {'id': CUST[4]},
-            'timestamp': int(time.time() * 1000),
-            'message': {'mid': 'm.wait.echo', 'is_echo': True, 'text': 'Dạ shop nghe ạ'},
+        read_receipt = {
+            'sender': {'id': CUSTOMERS[4]},
+            'recipient': {'id': PAGE_ID},
+            'read': {'watermark': 1},
         }
-        n = await mb.handle_webhook(
-            {
-                'object': 'page',
-                'entry': [
-                    {
-                        'id': PAGE,
-                        'messaging': [
-                            msg_ev(CUST[4], 'm.wait.1', 'shop còn hàng không'),
-                            echo,
-                            {
-                                'sender': {'id': CUST[4]},
-                                'recipient': {'id': PAGE},
-                                'read': {'watermark': 1},
-                            },
-                        ],
-                    }
-                ],
-            }
+        events = [
+            customer_event(CUSTOMERS[4], 'm.wait.1', 'shop còn hàng không'),
+            page_echo(CUSTOMERS[4], 'm.wait.echo', 'Dạ shop nghe ạ'),
+            read_receipt,
+        ]
+        accepted = await mb.handle_webhook(
+            {'object': 'page', 'entry': [{'id': PAGE_ID, 'messaging': events}]}
         )
-        await settle(lambda: answered and staff)
+        await settle(lambda: rig.answered and rig.staff)
         await asyncio.sleep(0.02)
     finally:
-        mb._WAITING.pop(PAGE, None)
-    return n, answered, dispatched, staff, bot.loi_danh_tinh
+        mb._WAITING.pop(PAGE_ID, None)
+    return accepted, rig
 
 
-n, answered, dispatched, staff, card = asyncio.run(filed_while_waiting())
-check('a message for a Page whose bot is still starting is handed over, not dropped', n == 2, n)
+accepted, rig = asyncio.run(deliver_while_starting())
+card = rig.bot.loi_danh_tinh
 check(
-    'it is filed in the inbox with no bot turn',
-    len(answered) == 1
-    and answered[0][1].get('log_only') is True
-    and answered[0][0] == 'shop còn hàng không'
-    and dispatched == [],
-    (answered, dispatched),
+    'a message for a Page whose bot is still starting is passed on, not dropped',
+    accepted == 2,
+    accepted,
 )
 check(
-    "the Page's own send is still recorded as staff",
-    [k for k, _t in staff] == ['staff_sent'],
-    staff,
+    'it is filed in the inbox without a bot turn',
+    rig.only_filed('shop còn hàng không'),
+    (rig.answered, rig.dispatched),
 )
 check(
-    "no 'another app holds the chat' note for it",
+    "the Page's own message is still stored as staff", staff_kinds(rig) == ['staff_sent'], rig.staff
+)
+check(
+    "there is no 'another app holds the chat' note for it",
     'Advanced messaging' not in card and 'nâng cao' not in card,
     card,
 )
 
 
-async def wrong_secret_does_not_loop():
-    calls = []
+async def foreign_app_secret():
+    attempts = []
 
     async def whoami(c, page_id, token, secret=''):
-        calls.append(1)
+        attempts.append(1)
         return {'ok': False, 'config': True, 'error': 'App secret'}
 
-    real = mb.whoami, mb.START_RETRY_S
-    mb.whoami, mb.START_RETRY_S = whoami, (0,)
-    bot, *_ = make_bot()
-    try:
-        bot.start()
-        await settle(lambda: bot._task.done())
-        return len(calls), bot._task.done(), PAGE in mb._WAITING
-    finally:
-        bot.stop()
-        mb.whoami, mb.START_RETRY_S = real
+    with patched(mb, whoami=whoami, START_RETRY_S=(0,)):
+        bot = BotRig().bot
+        try:
+            bot.start()
+            await settle(lambda: bot._task.done())
+            return len(attempts), bot._task.done(), PAGE_ID in mb._WAITING
+        finally:
+            bot.stop()
 
 
-n_calls, done, waiting = asyncio.run(wrong_secret_does_not_loop())
+attempt_count, finished, waiting = asyncio.run(foreign_app_secret())
 check(
-    'an App secret from another app stops at once (only the owner can fix it)',
-    n_calls == 1 and done and not waiting,
-    (n_calls, done, waiting),
+    'an App secret from a different app stops right away (only the owner can fix that)',
+    attempt_count == 1 and finished and not waiting,
+    (attempt_count, finished, waiting),
 )
-stopped_bot, *_ = make_bot()
-mb._WAITING[PAGE] = stopped_bot
+stopped_bot = BotRig().bot
+mb._WAITING[PAGE_ID] = stopped_bot
 stopped_bot.stop()
-check('switching the bot off ends the wait', PAGE not in mb._WAITING)
+check('turning the bot off ends its wait', PAGE_ID not in mb._WAITING)
 
-# ============================================================
-# 5. The server clock against Meta's
-# ============================================================
+# ---- 5. The server clock compared with Meta's ----
 from email.utils import formatdate  # noqa: E402
 
-AHEAD = 2 * 3600
+CLOCK_OFFSET = 2 * HOUR
 
 
-def reset_clock():
+def forget_clock_readings():
     clock = getattr(mb, 'META_CLOCK', None)
     if clock is not None:
         clock.samples.clear()
 
 
-def dated(meta_now, body):
-    """A Graph answer stamped with Meta's clock at `meta_now`."""
+def stamped_graph(meta_now, body):
+    """Graph handler whose answers carry Meta's clock reading `meta_now` in the Date header."""
 
-    def graph(req):
+    def graph(request):
         return httpx.Response(200, json=body, headers={'Date': formatdate(meta_now, usegmt=True)})
 
     return graph
 
 
-async def skewed_case(ahead):
-    """The server clock runs `ahead` seconds fast: Meta's clock reads
-    `time.time() - ahead`."""
-    reset_clock()
-    meta_now = time.time() - ahead
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(dated(meta_now, {'id': PAGE, 'name': 'Shop'}))
-    ) as c:
-        who = await mb.whoami(c, PAGE, TOKEN, 'a' * 32)  # the bot's own call at start
-    bot, answered, dispatched, _s = make_bot()
-    await bot._on_event(msg_ev(CUST[0], f'm.skew.{ahead}', 'còn size M không', ts=meta_now - 30))
-    bot._show_notes()
-    return who, answered, dispatched, bot.loi_danh_tinh
+async def take_reading(meta_now):
+    """The whoami call the bot makes at start, which also records Meta's clock."""
+    transport = httpx.MockTransport(stamped_graph(meta_now, {'id': PAGE_ID, 'name': 'Shop'}))
+    async with httpx.AsyncClient(transport=transport) as client:
+        return await mb.whoami(client, PAGE_ID, PAGE_TOKEN, APP_SECRET)
 
 
-who, answered, dispatched, card = asyncio.run(skewed_case(AHEAD))
+async def clock_ahead_by(offset):
+    """Server clock `offset` seconds fast, so Meta reads `time.time() - offset`."""
+    forget_clock_readings()
+    meta_now = time.time() - offset
+    identity = await take_reading(meta_now)
+    rig = BotRig()
+    await rig.bot._on_event(
+        customer_event(CUSTOMERS[0], f'm.skew.{offset}', 'còn size M không', ts=meta_now - 30)
+    )
+    rig.bot._show_notes()
+    return identity, rig
+
+
+identity, rig = asyncio.run(clock_ahead_by(CLOCK_OFFSET))
+card = rig.bot.loi_danh_tinh
 check(
-    'server clock 2 hours fast: a fresh customer message is answered, not filed late',
-    who.get('ok') and dispatched == [(CUST[0], 'còn size M không')] and answered == [],
-    (who, answered, dispatched),
+    'server clock two hours fast: a fresh customer message is answered, not filed as late',
+    identity.get('ok')
+    and rig.dispatched == [(CUSTOMERS[0], 'còn size M không')]
+    and rig.answered == [],
+    (identity, rig.answered, rig.dispatched),
 )
 check(
-    'the bot card says the server clock is about 2 hours off and asks for time sync',
+    'the bot card says the server clock is about two hours off and asks for time sync',
     'NTP' in card and ('2 tiếng' in card or '2 hours' in card),
     card,
 )
+check('the clock note has no em dash or en dash', not any(dash in card for dash in DASHES), card)
+identity, rig = asyncio.run(clock_ahead_by(-CLOCK_OFFSET))
+card = rig.bot.loi_danh_tinh
 check(
-    'no em dash or en dash in the clock note',
-    not any(ch in card for ch in (chr(0x2014), chr(0x2013))),
-    card,
-)
-who, answered, dispatched, card = asyncio.run(skewed_case(-AHEAD))
-check(
-    'server clock 2 hours slow: a fresh message is answered, and the card says so',
-    dispatched == [(CUST[0], 'còn size M không')] and 'NTP' in card,
-    (dispatched, card),
+    'server clock two hours slow: a fresh message is answered, and the card mentions it',
+    rig.dispatched == [(CUSTOMERS[0], 'còn size M không')] and 'NTP' in card,
+    (rig.dispatched, card),
 )
 
 
-async def true_redelivery():
-    """A correct clock (Meta's `Date` matches it) and a message Meta delivers 2
-    hours after it was written."""
-    reset_clock()
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(dated(time.time(), {'id': PAGE, 'name': 'Shop'}))
-    ) as c:
-        await mb.whoami(c, PAGE, TOKEN, 'a' * 32)
-    bot, answered, dispatched, _s = make_bot()
-    await bot._on_event(msg_ev(CUST[1], 'm.redeliver.1', 'shop ơi', ts=time.time() - AHEAD))
-    bot._show_notes()
-    return answered, dispatched, bot.loi_danh_tinh
+async def genuine_redelivery():
+    """Correct clock (Meta's Date agrees) and a message Meta delivers two hours after it was written."""
+    forget_clock_readings()
+    await take_reading(time.time())
+    rig = BotRig()
+    await rig.bot._on_event(
+        customer_event(CUSTOMERS[1], 'm.redeliver.1', 'shop ơi', ts=time.time() - CLOCK_OFFSET)
+    )
+    rig.bot._show_notes()
+    return rig
 
 
-answered, dispatched, card = asyncio.run(true_redelivery())
+rig = asyncio.run(genuine_redelivery())
 check(
-    'a correct clock and a real redelivery 2 hours late: still filed, not answered',
-    [a[0] for a in answered] == ['shop ơi']
-    and answered[0][1].get('log_only') is True
-    and dispatched == [],
-    (answered, dispatched),
+    'correct clock and a real redelivery two hours late: filed, not answered',
+    [text for text, _meta in rig.answered] == ['shop ơi']
+    and rig.answered[0][1].get('log_only') is True
+    and rig.dispatched == [],
+    (rig.answered, rig.dispatched),
 )
-check('a correct clock shows no clock note', 'NTP' not in card, card)
+check(
+    'a correct clock shows no clock note', 'NTP' not in rig.bot.loi_danh_tinh, rig.bot.loi_danh_tinh
+)
 
 
-async def stale_reading():
-    """No recent reading, and the server clock was set 2 hours fast since: a
-    message that looks late takes a reading from Graph before it is judged."""
-    reset_clock()
-    meta_now = time.time() - AHEAD
-    bot, answered, dispatched, _s = make_bot()
-    reads = []
+async def outdated_reading():
+    """No recent reading and the server clock has since jumped two hours ahead: a message that looks
+    late triggers a fresh Graph reading before it is judged."""
+    forget_clock_readings()
+    meta_now = time.time() - CLOCK_OFFSET
+    rig = BotRig()
+    paths_read = []
+    stamped = stamped_graph(meta_now, {'id': PAGE_ID})
 
-    def graph(req):
-        reads.append(req.url.path)
-        return dated(meta_now, {'id': PAGE})(req)
+    def graph(request):
+        paths_read.append(request.url.path)
+        return stamped(request)
 
-    bot._client = httpx.AsyncClient(transport=httpx.MockTransport(graph))
+    rig.bot._client = httpx.AsyncClient(transport=httpx.MockTransport(graph))
     try:
-        await bot._on_event(msg_ev(CUST[2], 'm.stale.1', 'alo', ts=meta_now - 30))
-        await bot._on_event(msg_ev(CUST[2], 'm.stale.2', 'alo nữa', ts=meta_now - 20))
+        await rig.bot._on_event(customer_event(CUSTOMERS[2], 'm.stale.1', 'alo', ts=meta_now - 30))
+        await rig.bot._on_event(
+            customer_event(CUSTOMERS[2], 'm.stale.2', 'alo nữa', ts=meta_now - 20)
+        )
     finally:
-        await bot._client.aclose()
-    return reads, answered, dispatched
+        await rig.bot._client.aclose()
+    return paths_read, rig
 
 
-reads, answered, dispatched = asyncio.run(stale_reading())
+paths_read, rig = asyncio.run(outdated_reading())
 check(
-    'no recent reading: one Graph read sets the clock, and both messages are answered',
-    reads == [f'/{mb.GRAPH_VERSION}/{PAGE}']
-    and [d[1] for d in dispatched] == ['alo', 'alo nữa']
-    and answered == [],
-    (reads, answered, dispatched),
+    'no recent reading: a single Graph read sets the clock, and both messages are answered',
+    paths_read == [f'/{mb.GRAPH_VERSION}/{PAGE_ID}']
+    and [text for _chat, text in rig.dispatched] == ['alo', 'alo nữa']
+    and rig.answered == [],
+    (paths_read, rig.answered, rig.dispatched),
 )
 
 
-async def inbound_with_skew(ahead):
-    reset_clock()
-    meta_now = NOW - ahead
-    async with httpx.AsyncClient(transport=httpx.MockTransport(dated(meta_now, {'data': []}))) as c:
-        return await messenger_setup.inbound_check(c, ACC, PAGE, TOKEN, 'a' * 32, now=NOW)
+async def delivery_check_with_offset(offset):
+    forget_clock_readings()
+    transport = httpx.MockTransport(stamped_graph(NOW - offset, {'data': []}))
+    async with httpx.AsyncClient(transport=transport) as client:
+        return await messenger_setup.inbound_check(
+            client, ACCOUNT, PAGE_ID, PAGE_TOKEN, APP_SECRET, now=NOW
+        )
 
 
-row = asyncio.run(inbound_with_skew(AHEAD))['item']
+row = asyncio.run(delivery_check_with_offset(CLOCK_OFFSET))['item']
 check(
-    'the delivery check reads the clock from the Page inbox answer and warns about it',
+    'the delivery check reads the clock from the Page inbox response and warns about it',
     row['ok'] is None and 'NTP' in row['detail'] and 'NTP' in row['fix'],
     row,
 )
-row = asyncio.run(inbound_with_skew(2))['item']
+row = asyncio.run(delivery_check_with_offset(2))['item']
 check(
-    'a clock a few seconds off is no warning', row['ok'] is True and 'NTP' not in row['detail'], row
+    'a clock a few seconds off is not a warning',
+    row['ok'] is True and 'NTP' not in row['detail'],
+    row,
 )
-reset_clock()
+forget_clock_readings()
 
 print()
-print('ALL OK' if not _failures else f'{len(_failures)} FAILED: {_failures}')
-sys.exit(1 if _failures else 0)
+print('ALL OK' if not failures else f'{len(failures)} FAILED: {failures}')
+sys.exit(1 if failures else 0)

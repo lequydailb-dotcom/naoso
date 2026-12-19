@@ -21,23 +21,23 @@ function check(name, cond) {
   if (!cond) fails++;
 }
 
-const play = snd.slice(snd.indexOf('function sfxPlay('), snd.indexOf('function on()'));
+const play = snd.slice(snd.indexOf('const SOUNDS = {'), snd.indexOf('function isEnabled()'));
 for (const k of ['tick', 'star', 'lit', 'thaw', 'cel'])
-  check('a sound for ' + k, play.indexOf('kind === "' + k + '"') >= 0);
+  check('a sound for ' + k, new RegExp('\\n\\s*' + k + '\\(ac, out, dest, at\\) \\{').test(play));
 check('no sound file: everything is synthesized', !/new Audio\(|\.mp3|\.wav|\.ogg/.test(play));
 check(
   "thawing ends on the habit's flame sound",
-  /kind === "thaw"[\s\S]*sfxPlay\(ac, dest, "lit"/.test(play),
+  /thaw\(ac, out, dest, at\) \{[\s\S]*schedule\(ac, dest, 'lit'/.test(play),
 );
 
-const pl = snd.slice(snd.indexOf('function play(kind)'), snd.indexOf('function sync()'));
+const pl = snd.slice(snd.indexOf('function play(kind)'), snd.indexOf('function refreshButton()'));
 check(
   'silent when switched off or on a hidden tab',
-  /if \(!on\(\) \|\| document\.hidden\) return/.test(pl),
+  /if \(!isEnabled\(\) \|\| document\.hidden\) return/.test(pl),
 );
 check(
   'a browser without Web Audio stays silent, no error',
-  /AC_ = false/.test(snd) && /catch \(e\) \{ \/\* no sound is fine \*\/ \}/.test(pl),
+  /context = false/.test(snd) && /catch \(err\) \{\s*\/\* no sound is fine \*\/\s*\}/.test(pl),
 );
 check(
   'tasks.js plays through the shared switch',
@@ -68,7 +68,7 @@ check(
 );
 check(
   'the setting is one key on this device, default on',
-  /KEY = "naota\.sound"/.test(snd) && /getItem\(KEY\) !== "off"/.test(snd),
+  /STORAGE_KEY = 'naota\.sound'/.test(snd) && /getItem\(STORAGE_KEY\) !== 'off'/.test(snd),
 );
 check(
   'tooltips in vi and en',

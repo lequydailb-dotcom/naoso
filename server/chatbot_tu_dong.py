@@ -1,116 +1,135 @@
-"""Chế độ "Tự đánh giá" của Bot chuyên trách trong NHÓM.
+"""The "Tự đánh giá" (self-judging) mode of a dedicated bot inside a GROUP chat.
 
-Bot vốn chỉ mở miệng trong nhóm khi được gọi tên (tag hoặc reply vào nó). Chủ muốn thêm một chế
-độ nữa: không cần tag, bot tự xem tin nào đáng trả lời, nghĩa là một CÂU HỎI mà tài liệu của nó
-trả lời được, rồi mới lên tiếng. Còn khách trò chuyện với nhau thì bot im.
+Normally a bot only speaks in a group when someone calls it (a tag, or a reply to one of its
+messages). The owner wanted one more mode: nobody needs to tag it, the bot itself spots a message
+worth answering, meaning a QUESTION its documents can answer, and only then speaks up. Members
+chatting among themselves get silence.
 
-Đánh giá đi từ rẻ tới đắt, tầng nào loại là dừng và KHÔNG tốn một lượt model:
+The checks run cheapest first, and any check that rejects stops there without spending a model turn:
 
-  1. `nhin_nhu_cau_hoi` (file này, mã thuần): tin có giống một câu hỏi/lời nhờ giúp không.
-     Cố ý dễ tính, vì việc nặng đã có tầng sau; ở đây chỉ vứt thứ hiển nhiên không phải.
-  2. Tra tài liệu (`chatbot_grounding.thu_thap`, làm ở `chatbot_runtime._answer`): brain của bot
-     có phần nào khớp câu hỏi không. Đây là định nghĩa của "chủ đề Agent trả lời được": có căn
-     cứ trong tài liệu chủ đã đưa, không phải kiến thức chung của model. Trả lời công khai trước
-     cả nhóm bằng trí nhớ chung là cách nhanh nhất để bot bịa một câu về khoá học thay chủ.
-  3. Một lượt model, kèm chỉ dẫn "không ai gọi tên bạn": Agent vẫn được quyền viết `[IM_LANG]`
-     nếu đọc xong thấy không nên chen vào.
+  1. `nhin_nhu_cau_hoi` (here, plain code): does the message look like a question or a request for
+     help? Deliberately lenient, because the heavy lifting comes later; it only drops the obvious.
+  2. Document lookup (`chatbot_grounding.thu_thap`, run in `chatbot_runtime._answer`): does any part
+     of the bot's brain match the question? That is what "a topic the Agent can answer" means:
+     backed by the owner's documents, not by the model's general knowledge. Answering a whole
+     group from general memory is the quickest way for a bot to invent something about a course.
+  3. One model turn, told that "nobody called you": the Agent may still answer `[IM_LANG]` if, on
+     reading, it should stay out of it.
 
-Không còn hạn mức số lần tự trả lời (mỗi nhóm, mỗi người, khoảng nghỉ giữa hai lần): đã gỡ để bộ phán xử và mô hình tự quyết nói hay im. Việc NHƯỜNG khi có người đang nhắn
-tay bằng nick này vẫn giữ, ở lớp vận chuyển vì chỉ nó biết ai đang nói trong cuộc chat.
+The old caps on self-replies (per group, per person, a pause between two) are gone: the judge and
+the model decide when to speak. Stepping aside while someone types by hand on this account remains,
+in the transport layer, since only it knows who is talking in the chat.
 
-Tag/reply thì KHÔNG qua bộ đánh giá: gọi tên là một lời nhờ rõ ràng, bot trả lời như chat riêng.
-"""
-from __future__ import annotations
+A tag or a reply skips all this: being called by name is a clear request, answered as in a private chat."""
 
 import re
-from typing import Tuple
 
 import chatbot_grounding
 
-MIN_CHU = 8
-MIN_TU = 3
+_MIN_CHARS = 8
+_MIN_WORDS = 3
 
-_URL = re.compile(r"(?:https?://|www\.)\S+", re.I)
-# Chữ báo hiệu một lời hỏi/nhờ giúp, đã BỎ DẤU (khách gõ không dấu nhiều). Đây chỉ là cửa thô.
-_HOI = re.compile(
-    r"\b(?:sao|nao|dau|gi|bao nhieu|bao gio|khi nao|luc nao|the nao|tai sao|vi sao|"
-    r"cach|huong dan|giup|hoi|loi|khong duoc|khong chay|khong vao|khong thay|khong mo|"
-    r"ai biet|ai co|chi giup|nho)\b"
-    r"|\bco\b.*\bkhong\b\s*$")
+_LINK_RE = re.compile(r'(?:https?://|www\.)\S+', re.I)
+# Words that signal a question or a plea for help, WITHOUT diacritics (many customers type without
+# them). This is only the rough first gate.
+_ASKING_RE = re.compile(
+    r'\b(?:sao|nao|dau|gi|bao nhieu|bao gio|khi nao|luc nao|the nao|tai sao|vi sao|'
+    r'cach|huong dan|giup|hoi|loi|khong duoc|khong chay|khong vao|khong thay|khong mo|'
+    r'ai biet|ai co|chi giup|nho)\b'
+    r'|\bco\b.*\bkhong\b\s*$'
+)
+_QUESTION_MARKS = ('?', '？')
 
-# Ba mã hạn mức (het_han_muc, het_han_nguoi, vua_tra_loi) không còn phát ra nhưng giữ câu
-# chữ để nhật ký cũ của bot vẫn đọc được thay vì hiện mã thô.
-_LY_DO = {
-    "khong_co_tai_lieu": "Có vẻ là câu hỏi nhưng tài liệu của bot không có phần nào khớp, nên bot im.",
-    "het_han_muc": "Bot đã tự trả lời đủ số lần cho nhóm này trong giờ vừa qua.",
-    "het_han_nguoi": "Người này đã được bot tự trả lời đủ số lần trong giờ vừa qua.",
-    "vua_tra_loi": "Bot vừa tự trả lời trong nhóm này, chờ một chút mới trả lời tiếp.",
-}
-_LY_DO_EN = {
-    "khong_co_tai_lieu": "Looks like a question, but nothing in the bot's documents matches, so the bot stayed quiet.",
-    "het_han_muc": "The bot has already auto-replied the maximum number of times in this group this past hour.",
-    "het_han_nguoi": "The bot has already auto-replied to this person the maximum number of times this past hour.",
-    "vua_tra_loi": "The bot just auto-replied in this group; it waits a moment before replying again.",
+# reason code -> (Vietnamese, English). The three quota codes (het_han_muc, het_han_nguoi,
+# vua_tra_loi) are no longer emitted; their wording stays so older bot logs still read as text.
+_READABLE_REASONS = {
+    'khong_co_tai_lieu': (
+        'Có vẻ là câu hỏi nhưng tài liệu của bot không có phần nào khớp, nên bot im.',
+        "Looks like a question, but nothing in the bot's documents matches, so the bot stayed quiet.",
+    ),
+    'het_han_muc': (
+        'Bot đã tự trả lời đủ số lần cho nhóm này trong giờ vừa qua.',
+        'The bot has already auto-replied the maximum number of times in this group this past hour.',
+    ),
+    'het_han_nguoi': (
+        'Người này đã được bot tự trả lời đủ số lần trong giờ vừa qua.',
+        'The bot has already auto-replied to this person the maximum number of times this past hour.',
+    ),
+    'vua_tra_loi': (
+        'Bot vừa tự trả lời trong nhóm này, chờ một chút mới trả lời tiếp.',
+        'The bot just auto-replied in this group; it waits a moment before replying again.',
+    ),
 }
 
 
 def ly_do_de_doc(ma: str) -> str:
-    if ma not in _LY_DO:
+    """Human wording for a skip reason code; unknown codes come back unchanged."""
+    wording = _READABLE_REASONS.get(ma)
+    if wording is None:
         return ma
     import localefmt
-    return localefmt.chu(_LY_DO[ma], _LY_DO_EN[ma])
+
+    return localefmt.chu(*wording)
+
+
+def _is_private(meta: dict) -> bool:
+    return str(meta.get('chat_type') or 'private') == 'private'
 
 
 def can_danh_gia(cfg: dict, meta: dict) -> bool:
-    """Lượt này có phải tin nhóm KHÔNG ai gọi bot, khi bot đang ở chế độ Tự đánh giá.
+    """Is this a group message nobody addressed to the bot, while the bot runs in self-judging mode?
 
-    So đúng chữ "auto": giá trị lạ (bản ghi cũ, chỉnh tay sai) thì KHÔNG bật, để rơi về luật
-    "chỉ khi được gọi tên". Mở nhầm là bot chen vào mọi câu trong nhóm dưới tên người thật.
-    """
-    meta = meta or {}
-    return (str(meta.get("chat_type") or "private") != "private"
-            and (cfg or {}).get("reply_when") == "auto"
-            and not meta.get("mentioned") and not meta.get("reply_to_bot")
-            # A member joining is an event for the Agent's own rules, not a question to score.
-            and not meta.get("member_join"))
+    Only the exact value "auto" turns it on; anything odd (old records, a bad hand edit) falls back
+    to "only when called", because wrongly enabling it lets the bot butt into every group message
+    under a real person's name."""
+    info = meta or {}
+    if _is_private(info) or (cfg or {}).get('reply_when') != 'auto':
+        return False
+    addressed = info.get('mentioned') or info.get('reply_to_bot')
+    # A member joining is an event for the Agent's own rules, not a question to judge.
+    return not addressed and not info.get('member_join')
 
 
-def nhin_nhu_cau_hoi(text: str) -> Tuple[bool, str]:
-    """Tầng 1: tin có giống câu hỏi/lời nhờ giúp không. Trả (đạt, lý do khi loại)."""
-    t = str(text or "").strip()
-    if not t:
-        return False, "trong"
-    if t.lstrip().startswith("@"):
-        # Mở đầu bằng tag mà tag đó không phải bot (tag bot đã được xử lý như lượt gọi tên):
-        # đây là người này đang nói chuyện với người kia.
-        return False, "goi_nguoi_khac"
-    khong_link = _URL.sub(" ", t).strip()
-    if len(khong_link) < MIN_CHU and _URL.search(t):
-        return False, "chi_co_link"
-    if len(khong_link) < MIN_CHU or len(khong_link.split()) < MIN_TU:
-        return False, "qua_ngan"
-    chuan = chatbot_grounding._bo_dau(khong_link).lower()
-    if "?" in khong_link or "？" in khong_link or _HOI.search(chuan):
-        return True, ""
-    return False, "khong_phai_cau_hoi"
+def nhin_nhu_cau_hoi(text: str) -> tuple[bool, str]:
+    """Check 1: does the message read like a question or a request for help?
+
+    Returns (passes, reason code when it does not)."""
+    message = str(text or '').strip()
+    if not message:
+        return False, 'trong'
+    if message.startswith('@'):
+        # It opens by tagging someone other than the bot (a bot tag is handled as being called):
+        # one member is talking to another.
+        return False, 'goi_nguoi_khac'
+    without_links = _LINK_RE.sub(' ', message).strip()
+    too_short = len(without_links) < _MIN_CHARS
+    if too_short and _LINK_RE.search(message):
+        return False, 'chi_co_link'
+    if too_short or len(without_links.split()) < _MIN_WORDS:
+        return False, 'qua_ngan'
+    has_mark = any(mark in without_links for mark in _QUESTION_MARKS)
+    plain = chatbot_grounding._bo_dau(without_links).lower()
+    if has_mark or _ASKING_RE.search(plain):
+        return True, ''
+    return False, 'khong_phai_cau_hoi'
 
 
 def private_escalation(cfg: dict, meta: dict) -> bool:
-    """Is this a PRIVATE 1-1 turn where the bot may stay quiet and alert the owner on a hard question?
+    """In a PRIVATE 1-1 turn, may the bot keep quiet and alert the owner about a hard question?
 
-    Background: "Tự đánh giá" used to judge group messages only, while a private chat always got an
-    answer, even a guessed one. In this mode a private chat now has a third outcome next to reply and [IM_LANG]: the
-    Agent writes [BAO_CHU], nothing is sent and the owner is told in the Naota bell. Same exact match on "auto" as
-    `can_danh_gia`: an odd value fails closed to the old behaviour.
+    Background: self-judging once covered group messages only, while a private chat was always
+    answered, guess or not. In this mode a private chat gains a third outcome beside replying and
+    [IM_LANG]: the Agent writes [BAO_CHU], nothing is sent, and the owner hears about it in the
+    Naota bell. Like `can_danh_gia` it needs exactly "auto"; an odd value keeps the old behaviour.
 
-    Bug: a bot on a channel with no groups (Messenger, Zalo OA) could never pick "Tự đánh giá",
-    so it could never stay quiet on a hard private question. `escalate_private`, a tick of its own on every bot form,
-    now decides; a bot whose owner never ticked or unticked it (None) keeps the rule above.
-    """
-    meta = meta or {}
-    if str(meta.get("chat_type") or "private") != "private":
+    Bug fixed: a bot on a channel without groups (Messenger, Zalo OA) could never select
+    "Tự đánh giá", so it could never hold back on a hard private question. Every bot form now has
+    its own `escalate_private` tick that decides; a bot never ticked either way (None) keeps the
+    rule above."""
+    if not _is_private(meta or {}):
         return False
-    own = (cfg or {}).get("escalate_private")
-    if own is not None:
-        return own is True
-    return (cfg or {}).get("reply_when") == "auto"
+    settings = cfg or {}
+    choice = settings.get('escalate_private')
+    if choice is None:
+        return settings.get('reply_when') == 'auto'
+    return choice is True

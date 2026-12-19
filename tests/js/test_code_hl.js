@@ -1,52 +1,65 @@
-/* Test bo to mau cu phap cho o sua code (dashboard/code-hl.js). Chay tay / CI:
-       node tests/js/test_code_hl.js
+/* Checks for the syntax colouring layer of the code editor (dashboard/code-hl.js).
+   Run with:  node tests/js/test_code_hl.js
 
-   Rang buoc QUAN TRONG NHAT o day khong phai "mau co dep khong" ma la GO BO THE DI THI PHAI
-   RA LAI DUNG CHUOI GOC. Lop mau nam CHONG KHIT duoi textarea; chi can bo to mau nuot mot ky
-   tu, them mot ky tu, hay doi mot khoang trang la tu do tro di moi dong deu lech - chu mau mot
-   noi, con tro mot neo. Loi kieu do khong bao gio nem exception nen chi co test nay bat duoc. */
+   What matters most is not how pretty the colours are. The coloured layer sits exactly under
+   the textarea, so stripping the tags from the output must give back the input byte for byte.
+   One swallowed, added or changed character shifts every later line: the caret and the
+   colours drift apart. Nothing throws when that happens, so only this file can catch it. */
 'use strict';
 
-global.window = {}; // co window -> module gan window.NaotaCodeHL; van giu module.exports
-const HL = require('../../dashboard/code-hl.js');
+const fs = require('fs');
+const path = require('path');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+// A window object makes the module publish window.NaotaCodeHL; module.exports still works.
+global.window = {};
+const CodeHL = require('../../dashboard/code-hl.js');
+
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-// Bo the + doi thuc the ve lai chu goc, de so voi dau vao.
-function stripHtml(s) {
-  return String(s)
+// Turn coloured output back into plain text: drop the spans, decode the three entities.
+function plainText(html) {
+  return String(html)
     .replace(/<span class="tok-[a-z]">/g, '')
     .replace(/<\/span>/g, '')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&amp;/g, '&');
 }
-function roundTrip(name, code, lang) {
-  check(name, stripHtml(HL.highlight(code, lang)) === code);
+function expectLossless(label, source, lang) {
+  check(label, plainText(CodeHL.highlight(source, lang)) === source);
+}
+function contains(haystack, needle) {
+  return haystack.indexOf(needle) >= 0;
 }
 
-// ---------------------------------------------------------------- ngon ngu theo duoi file
-check('html -> html', HL.langFromPath('bao-cao/trang.html') === 'html');
-check('htm cung la html', HL.langFromPath('a.htm') === 'html');
-check('svg doc nhu xml', HL.langFromPath('icon.SVG') === 'xml');
-check('css', HL.langFromPath('style.css') === 'css');
-check('json', HL.langFromPath('data.json') === 'json');
-check('py', HL.langFromPath('tool.py') === 'py');
-check(
-  'md KHONG to mau (trinh soan WYSIWYG tu chen chu, lop mau se lech)',
-  HL.langFromPath('ghi-chu.md') === '',
-);
-check('txt khong to mau', HL.langFromPath('a.txt') === '');
-check('file khong duoi -> khong to mau', HL.langFromPath('Makefile') === '');
-check('duong dan rong khong no', HL.langFromPath('') === '');
-check('duoi la doi tuong la khong lam sap (chuoi rong)', HL.langFromPath('a.khongbietlagi') === '');
+// --- language picked from the file extension -------------------------------------------------
+const EXTENSION_CASES = [
+  ['an .html page is html', 'bao-cao/trang.html', 'html'],
+  ['.htm counts as html too', 'a.htm', 'html'],
+  ['svg is read as xml (extension case ignored)', 'icon.SVG', 'xml'],
+  ['.css is css', 'style.css', 'css'],
+  ['.json is json', 'data.json', 'json'],
+  ['.py is py', 'tool.py', 'py'],
+  [
+    'markdown gets no colours (the WYSIWYG editor inserts text, the layer would drift)',
+    'ghi-chu.md',
+    '',
+  ],
+  ['.txt gets no colours', 'a.txt', ''],
+  ['a file with no extension gets no colours', 'Makefile', ''],
+  ['an empty path does not crash', '', ''],
+  ['an unknown extension falls back to the empty string', 'a.khongbietlagi', ''],
+];
+for (const [label, filePath, expected] of EXTENSION_CASES) {
+  check(label, CodeHL.langFromPath(filePath) === expected);
+}
 
-// ---------------------------------------------------------------- HTML
-const HTML = [
+// --- HTML ------------------------------------------------------------------------------------
+const htmlSample = [
   '<!DOCTYPE html>',
   '<!-- ghi chu <b>khong phai the</b> -->',
   '<div class="hop" data-id=\'7\' hidden>',
@@ -56,154 +69,163 @@ const HTML = [
   '<style>.a{color:#fff;margin:4px}/* xong */</style>',
   '<script>var x = 1;<\/script>',
 ].join('\n');
-const outHtml = HL.highlight(HTML, 'html');
+const htmlColoured = CodeHL.highlight(htmlSample, 'html');
 
-check('ten the vao tok-t', outHtml.indexOf('<span class="tok-t">&lt;div</span>') >= 0);
-check('the dong cung tok-t', outHtml.indexOf('<span class="tok-t">&lt;/div</span>') >= 0);
-check('ten thuoc tinh vao tok-a', outHtml.indexOf('<span class="tok-a">class</span>') >= 0);
-check('gia tri thuoc tinh vao tok-s', outHtml.indexOf('<span class="tok-s">"hop"</span>') >= 0);
-check('gia tri nhay don cung tok-s', outHtml.indexOf('<span class="tok-s">\'7\'</span>') >= 0);
+const HTML_FRAGMENTS = [
+  ['an opening tag name is tok-t', '<span class="tok-t">&lt;div</span>'],
+  ['a closing tag name is tok-t as well', '<span class="tok-t">&lt;/div</span>'],
+  ['an attribute name is tok-a', '<span class="tok-a">class</span>'],
+  ['a double-quoted value is tok-s', '<span class="tok-s">"hop"</span>'],
+  ['a single-quoted value is tok-s', '<span class="tok-s">\'7\'</span>'],
+  ['a bare attribute without a value is still tok-a', '<span class="tok-a">hidden</span>'],
+];
+for (const [label, fragment] of HTML_FRAGMENTS) check(label, contains(htmlColoured, fragment));
+check('an HTML comment is tok-c', /<span class="tok-c">&lt;!-- ghi chu/.test(htmlColoured));
 check(
-  'thuoc tinh khong co gia tri van la tok-a',
-  outHtml.indexOf('<span class="tok-a">hidden</span>') >= 0,
-);
-check('chu thich HTML vao tok-c', /<span class="tok-c">&lt;!-- ghi chu/.test(outHtml));
-check('DOCTYPE vao tok-k', /<span class="tok-k">&lt;!DOCTYPE html&gt;<\/span>/.test(outHtml));
-check(
-  'dau > trong chuoi KHONG cat the som',
-  outHtml.indexOf('<span class="tok-s">"a &gt; b"</span>') >= 0,
-);
-check('ruot <style> doc theo luat CSS', outHtml.indexOf('<span class="tok-a">color</span>') >= 0);
-check(
-  'chu thich trong <style> van la chu thich',
-  outHtml.indexOf('<span class="tok-c">/* xong */</span>') >= 0,
+  'the DOCTYPE line is tok-k',
+  /<span class="tok-k">&lt;!DOCTYPE html&gt;<\/span>/.test(htmlColoured),
 );
 check(
-  'chu thuong khong bi boc the',
-  outHtml.indexOf('Chu thuong &amp;amp; ky tu dac biet &lt; &gt;') >= 0,
+  'a > inside a quoted value does not end the tag early',
+  contains(htmlColoured, '<span class="tok-s">"a &gt; b"</span>'),
 );
-roundTrip('HTML: go the di ra lai dung chuoi goc', HTML, 'html');
+check(
+  'the body of <style> follows CSS rules',
+  contains(htmlColoured, '<span class="tok-a">color</span>'),
+);
+check(
+  'a comment inside <style> stays a comment',
+  contains(htmlColoured, '<span class="tok-c">/* xong */</span>'),
+);
+check(
+  'plain text between tags is left unwrapped',
+  contains(htmlColoured, 'Chu thuong &amp;amp; ky tu dac biet &lt; &gt;'),
+);
+expectLossless('HTML sample survives the round trip unchanged', htmlSample, 'html');
 
-// Cac dang HTML gay bay: the chua dong, dau < don doc, the tu dong.
-roundTrip('HTML the con dang go dang do', '<div class="a', 'html');
-roundTrip('HTML dau < don doc giua chu', '1 < 2 va 3 > 2', 'html');
-roundTrip('HTML the tu dong', '<br/><input type="text" />', 'html');
-roundTrip('HTML <style> khong dong', '<style>.a{color:red}', 'html');
-roundTrip('HTML rong', '', 'html');
-check('HTML rong tra chuoi rong', HL.highlight('', 'html') === '');
+// Awkward input: a tag still being typed, a lone <, self-closing tags, an unclosed <style>.
+const AWKWARD_HTML = [
+  ['HTML with a tag half typed', '<div class="a'],
+  ['HTML with a lone < inside text', '1 < 2 va 3 > 2'],
+  ['HTML with self-closing tags', '<br/><input type="text" />'],
+  ['HTML with an unclosed <style>', '<style>.a{color:red}'],
+  ['empty HTML', ''],
+];
+for (const [label, source] of AWKWARD_HTML) expectLossless(label, source, 'html');
+check('empty HTML gives an empty string', CodeHL.highlight('', 'html') === '');
 
-// ---------------------------------------------------------------- ruot <script> giao cho bo chung
-global.window.NaotaHighlight = function (code) {
-  return '[[JS:' + code + ']]';
-};
+// --- the body of <script> is handed to the shared highlighter -------------------------------
+const scriptOnly = '<script>var x=1;<\/script>';
+global.window.NaotaHighlight = (code) => '[[JS:' + code + ']]';
 check(
-  'ruot <script> giao cho bo to mau chung',
-  HL.highlight('<script>var x=1;<\/script>', 'html').indexOf('[[JS:var x=1;]]') >= 0,
+  'the <script> body goes through the shared highlighter',
+  contains(CodeHL.highlight(scriptOnly, 'html'), '[[JS:var x=1;]]'),
 );
-global.window.NaotaHighlight = function () {
+global.window.NaotaHighlight = () => {
   throw new Error('hong');
 };
 check(
-  'bo chung nem loi thi khong keo sap ca file',
-  HL.highlight('<script>var x=1;<\/script>', 'html').indexOf('var x=1;') >= 0,
+  'a throwing shared highlighter does not break the whole file',
+  contains(CodeHL.highlight(scriptOnly, 'html'), 'var x=1;'),
 );
 delete global.window.NaotaHighlight;
 
-// ---------------------------------------------------------------- CSS
-const CSS =
+// --- CSS -------------------------------------------------------------------------------------
+const cssSample =
   '.hop, #id { color: #ff8800; margin: 12px 0; }\n/* chu thich */\n@media (max-width:700px){ .a{display:none} }';
-const outCss = HL.highlight(CSS, 'css');
-check('thuoc tinh CSS vao tok-a', outCss.indexOf('<span class="tok-a">color</span>') >= 0);
-check('ma mau vao tok-n', outCss.indexOf('<span class="tok-n">#ff8800</span>') >= 0);
-check('so kem don vi vao tok-n', outCss.indexOf('<span class="tok-n">12px</span>') >= 0);
-check('@media vao tok-k', outCss.indexOf('<span class="tok-k">@media</span>') >= 0);
-check('chu thich CSS vao tok-c', outCss.indexOf('<span class="tok-c">/* chu thich */</span>') >= 0);
+const cssColoured = CodeHL.highlight(cssSample, 'css');
+const CSS_FRAGMENTS = [
+  ['a CSS property is tok-a', '<span class="tok-a">color</span>'],
+  ['a hex colour is tok-n', '<span class="tok-n">#ff8800</span>'],
+  ['a number with a unit is tok-n', '<span class="tok-n">12px</span>'],
+  ['@media is tok-k', '<span class="tok-k">@media</span>'],
+  ['a CSS comment is tok-c', '<span class="tok-c">/* chu thich */</span>'],
+];
+for (const [label, fragment] of CSS_FRAGMENTS) check(label, contains(cssColoured, fragment));
 check(
-  'so AM van vao tok-n',
-  HL.highlight('a{margin:-4px}', 'css').indexOf('<span class="tok-n">-4px</span>') >= 0,
+  'a negative number is still tok-n',
+  contains(CodeHL.highlight('a{margin:-4px}', 'css'), '<span class="tok-n">-4px</span>'),
 );
+// Only the value 0 should be a number; the digits in h1 and .col-12 are part of names.
+const namesWithDigits = CodeHL.highlight('h1,.col-12{top:0}', 'css');
 check(
-  'so trong TEN khong bi to (h1, .col-12)',
-  HL.highlight('h1,.col-12{top:0}', 'css').indexOf('class="tok-n"') ===
-    HL.highlight('h1,.col-12{top:0}', 'css').lastIndexOf('class="tok-n"'),
+  'digits inside names are not coloured (h1, .col-12)',
+  namesWithDigits.indexOf('class="tok-n"') === namesWithDigits.lastIndexOf('class="tok-n"'),
 );
-roundTrip('CSS: go the di ra lai dung chuoi goc', CSS, 'css');
-roundTrip('CSS so am giu nguyen chuoi', 'a{margin:-4px;left:-.5em}', 'css');
+expectLossless('CSS sample survives the round trip unchanged', cssSample, 'css');
+expectLossless('negative CSS numbers survive the round trip', 'a{margin:-4px;left:-.5em}', 'css');
 
-// ---------------------------------------------------------------- JSON
-const JSON_SRC = '{\n  "ten": "Naota",\n  "so": -12.5,\n  "bat": true,\n  "trong": null\n}';
-const outJson = HL.highlight(JSON_SRC, 'json');
-check('ten truong JSON vao tok-a', outJson.indexOf('<span class="tok-a">"ten"</span>') >= 0);
-check('gia tri chuoi JSON vao tok-s', outJson.indexOf('<span class="tok-s">"Naota"</span>') >= 0);
+// --- JSON ------------------------------------------------------------------------------------
+const jsonSample = '{\n  "ten": "Naota",\n  "so": -12.5,\n  "bat": true,\n  "trong": null\n}';
+const jsonColoured = CodeHL.highlight(jsonSample, 'json');
+check('a JSON key is tok-a', contains(jsonColoured, '<span class="tok-a">"ten"</span>'));
+check('a JSON string value is tok-s', contains(jsonColoured, '<span class="tok-s">"Naota"</span>'));
+check('a negative decimal is tok-n', contains(jsonColoured, '<span class="tok-n">-12.5</span>'));
 check(
-  'so am co phan thap phan vao tok-n',
-  outJson.indexOf('<span class="tok-n">-12.5</span>') >= 0,
+  'true and null are tok-k',
+  contains(jsonColoured, '<span class="tok-k">true</span>') &&
+    contains(jsonColoured, '<span class="tok-k">null</span>'),
 );
-check(
-  'true/null vao tok-k',
-  outJson.indexOf('<span class="tok-k">true</span>') >= 0 &&
-    outJson.indexOf('<span class="tok-k">null</span>') >= 0,
-);
-roundTrip('JSON: go the di ra lai dung chuoi goc', JSON_SRC, 'json');
+expectLossless('JSON sample survives the round trip unchanged', jsonSample, 'json');
 
-// ---------------------------------------------------------------- an toan
+// --- safety ----------------------------------------------------------------------------------
 check(
-  'dau nhon trong chu bi thoat (khong chen duoc the)',
-  HL.highlight('<p>a<script>alert(1)<\/script>', 'xml').indexOf('<script>alert') < 0,
+  'angle brackets in text are escaped (no tag can be injected)',
+  CodeHL.highlight('<p>a<script>alert(1)<\/script>', 'xml').indexOf('<script>alert') < 0,
 );
 check(
-  'ngon ngu la thi giao bo chung, khong no',
-  typeof HL.highlight('abc', 'khonghieu') === 'string',
+  'an unknown language goes to the shared highlighter without crashing',
+  typeof CodeHL.highlight('abc', 'khonghieu') === 'string',
 );
-check('code null khong no', HL.highlight(null, 'html') === '');
+check('null code does not crash', CodeHL.highlight(null, 'html') === '');
 
-// ---------------------------------------------------------------- da dau day chua
-// Bo to mau chay dung chi khi CA BA cho cung khop nhau. Moi cho deu im lang khi hong: quen
-// the <script> thi window.NaotaCodeHL khong ton tai va ca hai trinh sua nuot loi trong
-// try/catch; quen goi attach thi o sua van sua duoc, chi la khong co mau. Khong ai nhan ra.
-const fs = require('fs');
-const path = require('path');
-const goc = path.join(__dirname, '..', '..');
-const doc = (p) => fs.readFileSync(path.join(goc, p), 'utf8');
+// --- wiring ----------------------------------------------------------------------------------
+// Colouring only works when the page loads the script, the shared highlighter exists and both
+// editors call attach. Each of these fails silently (the editors swallow errors in try/catch),
+// so a missing piece just means no colours and nobody notices.
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepoFile = (relPath) => fs.readFileSync(path.join(repoRoot, relPath), 'utf8');
 
-const indexHtml = doc('dashboard/index.html');
-check('index.html co nap code-hl.js', /<script src="\/static\/code-hl\.js\?v=/.test(indexHtml));
+const indexPage = readRepoFile('dashboard/index.html');
+check('index.html loads code-hl.js', /<script src="\/static\/code-hl\.js\?v=/.test(indexPage));
 check(
-  'code-hl.js nap SAU chat-render.js (can window.NaotaHighlight)',
-  indexHtml.indexOf('/static/code-hl.js') > indexHtml.indexOf('/static/chat-render.js'),
+  'code-hl.js loads AFTER chat-render.js (it needs window.NaotaHighlight)',
+  indexPage.indexOf('/static/code-hl.js') > indexPage.indexOf('/static/chat-render.js'),
 );
 check(
-  'chat-render.js phoi window.NaotaHighlight',
-  /window\.NaotaHighlight\s*=/.test(doc('dashboard/chat-render.js')),
+  'chat-render.js exposes window.NaotaHighlight',
+  /window\.NaotaHighlight\s*=/.test(readRepoFile('dashboard/chat-render.js')),
+);
+const fileEditorJs = readRepoFile('dashboard/file-editor.js');
+check(
+  'the pinned editor (console.js) calls attach',
+  /NaotaCodeHL\.attach\(/.test(readRepoFile('dashboard/console.js')),
 );
 check(
-  'trinh sua dinh (console.js) goi attach',
-  /NaotaCodeHL\.attach\(/.test(doc('dashboard/console.js')),
+  'the centre editor (file-editor.js) calls attach',
+  /NaotaCodeHL\.attach\(/.test(fileEditorJs),
 );
-check(
-  'khung sua bung giua (file-editor.js) goi attach',
-  /NaotaCodeHL\.attach\(/.test(doc('dashboard/file-editor.js')),
-);
-check(
-  'khung sua bung giua co nut Mo tab moi',
-  /function openLink\(/.test(doc('dashboard/file-editor.js')),
-);
+check('the centre editor has an Open in new tab button', /function openLink\(/.test(fileEditorJs));
 
-const css = doc('dashboard/style.css');
-check('style.css co lop phu .jvhl', css.indexOf('.jvhl-view, .jvhl .jvhl-ta') >= 0);
-check('style.css chua du cho thanh cuon o ca hai lop', /scrollbar-gutter:\s*stable/.test(css));
+const stylesheet = readRepoFile('dashboard/style.css');
+const countOf = (pattern) => (stylesheet.match(pattern) || []).length;
+check('style.css has the .jvhl overlay', contains(stylesheet, '.jvhl-view, .jvhl .jvhl-ta'));
 check(
-  'style.css co bien mau the va thuoc tinh (ca hai giao dien)',
-  (css.match(/--tok-t:/g) || []).length >= 2 && (css.match(/--tok-a:/g) || []).length >= 2,
+  'style.css reserves scrollbar room on both layers',
+  /scrollbar-gutter:\s*stable/.test(stylesheet),
 );
 check(
-  'chu trong o sua phai TRONG SUOT (de lo lop mau ben duoi)',
-  /\.jvhl-ta \{[^}]*color: transparent/.test(css),
+  'style.css defines tag and attribute colours for both themes',
+  countOf(/--tok-t:/g) >= 2 && countOf(/--tok-a:/g) >= 2,
+);
+check(
+  'the textarea text is TRANSPARENT so the colour layer shows through',
+  /\.jvhl-ta \{[^}]*color: transparent/.test(stylesheet),
 );
 
 console.log();
-if (fails.length) {
-  console.log(fails.length + ' loi: ' + fails.join(', '));
+if (failed.length) {
+  console.log(failed.length + ' loi: ' + failed.join(', '));
   process.exit(1);
 }
 console.log('Tat ca OK');

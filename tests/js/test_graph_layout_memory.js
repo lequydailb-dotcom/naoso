@@ -1,92 +1,115 @@
-/* The brain graph starts from where it last settled (graph.js, 2026-11-12).
+/* Layout memory of the brain graph (graph.js, 2026-11-12): each opening starts from where the
+   dots last came to rest.
 
        node tests/js/test_graph_layout_memory.js
 
-   Owner: "tối ưu tốc độ tải và tốc độ khởi động ... để không gặp tình trạng giựt lag đơ". Measured with 2,600 notes on a
-   simulated phone: opening the home screen blocked the page for 1.1 s in one go (the library's 24 warm-up steps over
-   every dot) and then stuttered through five seconds of physics, 3.3 s blocked in all, on EVERY opening and again each
-   time Naota wrote a note. Now where the dots came to rest is kept in the browser (numbers only: a hash of the note id
-   and two coordinates) and the next opening starts from that picture: no warm-up, a short settle for new notes, and no
-   physics at all once the layout is settled or the machine proved too slow to animate it. Same measurement: 0.5 s. */
+   The owner asked for fast loading and start-up without stutter ("tối ưu tốc độ tải và tốc độ
+   khởi động ... để không gặp tình trạng giựt lag đơ"). On a simulated phone with 2,600 notes,
+   every opening of the home screen, and every note Naota wrote, cost 3.3 s of blocked page: 1.1 s
+   in one block for the library's 24 warm-up steps, then five seconds of stuttering physics.
+   The resting positions are now stored in the browser as plain numbers (a hash of the note id
+   plus x and y), and the next opening draws from them: no warm-up, a short settle when notes are
+   new, and no physics at all once the layout has settled or the machine proved too slow to
+   animate. The same measurement drops to 0.5 s. */
 const path = require('path');
-const root = path.join(__dirname, '..', '..');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const REPO = path.join(__dirname, '..', '..');
+
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-const store = {};
+/* ---------- browser stand-ins graph.js needs at load time ---------- */
+const saved = {};
+const clearSaved = () => {
+  for (const key of Object.keys(saved)) delete saved[key];
+};
 global.localStorage = {
-  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
-  setItem: (k, v) => {
-    store[k] = String(v);
+  getItem: (key) => (Object.prototype.hasOwnProperty.call(saved, key) ? saved[key] : null),
+  setItem: (key, value) => {
+    saved[key] = String(value);
   },
-  removeItem: (k) => {
-    delete store[k];
+  removeItem: (key) => {
+    delete saved[key];
   },
 };
-let clock = 1000;
-global.performance = { now: () => clock };
+// A hand-driven clock: performance.now() only moves when the test says so.
+let now = 1000;
+global.performance = { now: () => now };
 global.window = global;
-global.document = { createElement: () => ({ getContext: () => null }) };
-global.window.dispatchEvent = () => {};
 global.window.addEventListener = () => {};
+global.window.dispatchEvent = () => {};
+global.document = { createElement: () => ({ getContext: () => null }) };
 
-require(path.join(root, 'dashboard', 'graph.js'));
+require(path.join(REPO, 'dashboard', 'graph.js'));
 const NaotaGraph = window.NaotaGraph;
-const M = NaotaGraph._layoutMemory;
+const memory = NaotaGraph._layoutMemory;
+const BRAIN_RECORD = memory.KEY + 'source=brain';
+const brainRecord = () => JSON.parse(saved[BRAIN_RECORD]);
 
-// A stand-in for the force-graph library: records what the graph asks of it.
-function fakeLib() {
-  const g = { calls: [], data: { nodes: [], links: [] }, handlers: {} };
-  const chain = (name) =>
-    function (v) {
-      g.calls.push([name, v]);
-      if (name === 'onEngineStop' || name === 'onEngineTick') g.handlers[name] = v;
+/* ---------- a recording force-graph library ----------
+ * Every chainable setter logs [name, value] and returns the api again. The two engine callbacks
+ * are kept so the test can fire them; `running` mirrors the library's own frame loop. */
+const CHAINABLE_SETTERS = [
+  'backgroundColor',
+  'autoPauseRedraw',
+  'nodeId',
+  'nodeRelSize',
+  'nodeVal',
+  'warmupTicks',
+  'cooldownTime',
+  'minZoom',
+  'maxZoom',
+  'linkColor',
+  'linkWidth',
+  'nodeCanvasObjectMode',
+  'nodeCanvasObject',
+  'onNodeHover',
+  'onNodeClick',
+  'onNodeDrag',
+  'onNodeDragEnd',
+  'onBackgroundClick',
+  'onEngineStop',
+  'onEngineTick',
+  'width',
+  'height',
+  'zoomToFit',
+];
+const ENGINE_CALLBACKS = ['onEngineStop', 'onEngineTick'];
+
+function createRecorder() {
+  const recorder = {
+    calls: [],
+    data: { nodes: [], links: [] },
+    handlers: {},
+    running: true,
+    api: {},
+  };
+  const { api, calls } = recorder;
+
+  for (const name of CHAINABLE_SETTERS) {
+    api[name] = function (value) {
+      calls.push([name, value]);
+      if (ENGINE_CALLBACKS.includes(name)) recorder.handlers[name] = value;
       return api;
     };
-  const api = {};
-  [
-    'backgroundColor',
-    'autoPauseRedraw',
-    'nodeId',
-    'nodeRelSize',
-    'nodeVal',
-    'warmupTicks',
-    'cooldownTime',
-    'linkColor',
-    'linkWidth',
-    'nodeCanvasObjectMode',
-    'nodeCanvasObject',
-    'onNodeHover',
-    'onNodeClick',
-    'onNodeDrag',
-    'onNodeDragEnd',
-    'onBackgroundClick',
-    'maxZoom',
-    'onEngineStop',
-    'onEngineTick',
-    'width',
-    'height',
-    'zoomToFit',
-  ].forEach((n) => {
-    api[n] = chain(n);
-  });
-  api.minZoom = function (v) {
-    g.calls.push(['minZoom', v]);
-    return api;
-  };
-  g.running = true; // the library's own frame loop
+  }
   api.pauseAnimation = function () {
-    g.running = false;
-    g.calls.push(['pauseAnimation']);
+    recorder.running = false;
+    calls.push(['pauseAnimation']);
     return api;
   };
   api.resumeAnimation = function () {
-    g.running = true;
-    g.calls.push(['resumeAnimation']);
+    recorder.running = true;
+    calls.push(['resumeAnimation']);
+    return api;
+  };
+  api.graphData = function (data) {
+    if (data === undefined) return recorder.data;
+    recorder.data = data;
+    calls.push(['graphData', data.nodes.length]);
     return api;
   };
   api.zoom = () => 1;
@@ -98,283 +121,289 @@ function fakeLib() {
       return this;
     },
   });
-  api.graphData = function (d) {
-    if (d === undefined) return g.data;
-    g.data = d;
-    g.calls.push(['graphData', d.nodes.length]);
-    return api;
+
+  // The value passed in the most recent call of a setter, or undefined if never called.
+  recorder.last = (name) => {
+    const matching = calls.filter(([called]) => called === name);
+    return matching.length ? matching[matching.length - 1][1] : undefined;
   };
-  g.api = api;
-  g.last = (name) => {
-    const c = g.calls.filter((x) => x[0] === name);
-    return c.length ? c[c.length - 1][1] : undefined;
-  };
-  return g;
+  recorder.countCalls = (name, value) =>
+    calls.filter(([called, arg]) => called === name && (value === undefined || arg === value))
+      .length;
+  return recorder;
 }
 
-function notes(n, from) {
-  const out = [];
-  for (let i = from || 0; i < (from || 0) + n; i++)
-    out.push({ id: 'wiki/note-' + i + '.md', label: 'note ' + i, links: 1 });
-  return out;
+/* ---------- graph data ---------- */
+// `count` wiki notes numbered from `firstIndex`, each linked once.
+function makeNotes(count, firstIndex = 0) {
+  const result = [];
+  for (let index = firstIndex; index < firstIndex + count; index++) {
+    result.push({ id: 'wiki/note-' + index + '.md', label: 'note ' + index, links: 1 });
+  }
+  return result;
 }
-function edges(list) {
-  return list.slice(1).map((n, i) => ({ source: list[i].id, target: n.id }));
-}
+// A simple chain: each note links to the one before it.
+const chainLinks = (noteList) =>
+  noteList.slice(1).map((note, index) => ({ source: noteList[index].id, target: note.id }));
 
-async function open(nodeList, lib) {
-  global.window.ForceGraph = () => () => lib.api;
+// Open the home-screen graph over `noteList`, with `recorder` standing in for the library.
+async function openGraph(noteList, recorder) {
+  global.window.ForceGraph = () => () => recorder.api;
   global.fetch = async () => ({
     ok: true,
-    json: async () => ({ nodes: nodeList.map((n) => ({ ...n })), edges: edges(nodeList) }),
+    json: async () => ({
+      nodes: noteList.map((note) => ({ ...note })),
+      edges: chainLinks(noteList),
+    }),
   });
-  const g = new NaotaGraph({
-    clientWidth: 800,
-    clientHeight: 600,
-    style: {},
-    addEventListener() {},
-  });
-  await g.load('source=brain');
-  return g;
+  const container = { clientWidth: 800, clientHeight: 600, style: {}, addEventListener() {} };
+  const graph = new NaotaGraph(container);
+  await graph.load('source=brain');
+  return graph;
 }
-// Let the physics "run": place every dot, tick, then stop after `ms`.
-function run(g, lib, ticks, ms) {
-  lib.data.nodes.forEach((n, i) => {
-    if (typeof n.x !== 'number') {
-      n.x = i * 10;
-      n.y = -i * 5;
-    }
+
+// Pretend the physics ran: give unplaced dots a position, fire `ticks` engine steps, let
+// `elapsedMs` pass, then report the stop.
+function simulatePhysics(recorder, ticks, elapsedMs) {
+  recorder.data.nodes.forEach((node, index) => {
+    if (typeof node.x === 'number') return;
+    node.x = index * 10;
+    node.y = -index * 5;
   });
-  for (let i = 0; i < ticks; i++) lib.handlers.onEngineTick();
-  clock += ms;
-  lib.handlers.onEngineStop();
+  for (let step = 0; step < ticks; step++) recorder.handlers.onEngineTick();
+  now += elapsedMs;
+  recorder.handlers.onEngineStop();
+}
+
+const within20 = (a, b) => Math.abs(a.x - b.x) <= 20 && Math.abs(a.y - b.y) <= 20;
+const physicsBudget = (recorder) => [recorder.last('warmupTicks'), recorder.last('cooldownTime')];
+const budgetIs = (recorder, warmup, cooldown) => {
+  const [actualWarmup, actualCooldown] = physicsBudget(recorder);
+  return actualWarmup === warmup && actualCooldown === cooldown;
+};
+
+/* ---------- fake timers, for the frame-loop section ---------- */
+function installFakeTimers() {
+  const pending = [];
+  const original = { setTimeout: global.setTimeout, clearTimeout: global.clearTimeout };
+  global.setTimeout = (callback, delay) => {
+    const timer = { callback, dueAt: now + (delay || 0), cancelled: false };
+    pending.push(timer);
+    return timer;
+  };
+  global.clearTimeout = (timer) => {
+    if (timer) timer.cancelled = true;
+  };
+  return {
+    // Move the clock forward and fire everything that falls due, including timers those set.
+    advance(ms) {
+      now += ms;
+      let due = pending.filter((timer) => !timer.cancelled && timer.dueAt <= now);
+      while (due.length > 0) {
+        for (const timer of due) {
+          timer.cancelled = true;
+          timer.callback();
+        }
+        due = pending.filter((timer) => !timer.cancelled && timer.dueAt <= now);
+      }
+    },
+    restore() {
+      global.setTimeout = original.setTimeout;
+      global.clearTimeout = original.clearTimeout;
+    },
+  };
 }
 
 (async () => {
-  // ───────── first opening: nothing remembered ─────────
-  const list = notes(40);
-  let lib = fakeLib();
-  let g = await open(list, lib);
+  const fortyNotes = makeNotes(40);
+  let recorder;
+  let graph;
+
+  /* First opening: nothing in memory yet. */
+  recorder = createRecorder();
+  graph = await openGraph(fortyNotes, recorder);
   check(
-    'nothing remembered: a small graph keeps its 24 warm-up steps and five seconds of physics',
-    lib.last('warmupTicks') === 24 && lib.last('cooldownTime') === 5000,
+    'empty memory: a small graph still gets 24 warm-up steps and five seconds of physics',
+    budgetIs(recorder, 24, 5000),
   );
   check(
-    'the warm-up shrinks as the graph grows (it runs in one go before the first frame)',
+    'larger graphs get fewer warm-up steps (they all run before the first frame)',
     NaotaGraph.warmupFor(40, '') === 24 &&
       NaotaGraph.warmupFor(900, '') === 12 &&
       NaotaGraph.warmupFor(2600, '') === 6,
   );
-  check('nothing is kept before the physics has stopped', !store[M.KEY + 'source=brain']);
-  run(g, lib, 191, 5000); // a fast machine: 38 steps a second
-  const rec = JSON.parse(store[M.KEY + 'source=brain'] || 'null');
+  check('nothing is stored while the physics is still running', !saved[BRAIN_RECORD]);
+  simulatePhysics(recorder, 191, 5000); // a fast machine, about 38 steps a second
+  const firstRecord = JSON.parse(saved[BRAIN_RECORD] || 'null');
   check(
-    'when the physics stops the layout is kept: three numbers per note, no name and no path',
-    !!rec &&
-      rec.p.length === 40 * 3 &&
-      rec.p.every((v) => typeof v === 'number') &&
-      !/note|wiki/.test(store[M.KEY + 'source=brain']),
+    'the stop stores the layout as three numbers per note, with no names or paths',
+    !!firstRecord &&
+      firstRecord.p.length === 40 * 3 &&
+      firstRecord.p.every((value) => typeof value === 'number') &&
+      !/note|wiki/.test(saved[BRAIN_RECORD]),
   );
   check(
-    'with the steps it has had (warm-up included) and the machine is not marked slow',
-    rec.t === 24 + 191 && rec.s === 0,
+    'it also stores the step count so far (warm-up included) and does not flag the machine slow',
+    firstRecord.t === 24 + 191 && firstRecord.s === 0,
   );
   check(
-    'after a stop a drag reheats for the usual five seconds',
-    lib.last('cooldownTime') === 5000,
-  );
-
-  // ───────── second opening: remembered, not settled yet ─────────
-  lib = fakeLib();
-  g = await open(list, lib);
-  check(
-    'remembered: the dots start where they stood',
-    lib.data.nodes.every((n, i) => n.x === i * 10 && n.y === -i * 5),
-  );
-  check(
-    'no warm-up, a short settle',
-    lib.last('warmupTicks') === 0 && lib.last('cooldownTime') === 1500,
-  );
-  check('while it settles the dots fade in as before', g._t0 > 0);
-  check(
-    'and the picture is framed at once, not after the physics',
-    lib.calls.some((c) => c[0] === 'zoomToFit' && c[1] === 0),
-  );
-  run(g, lib, 90, 1500);
-  check(
-    'the steps add up over openings',
-    JSON.parse(store[M.KEY + 'source=brain']).t === 24 + 191 + 90,
+    'a drag after the stop reheats for the normal five seconds',
+    recorder.last('cooldownTime') === 5000,
   );
 
-  // ───────── third opening: settled ─────────
-  lib = fakeLib();
-  g = await open(list, lib);
+  /* Second opening: remembered, but not settled yet. */
+  recorder = createRecorder();
+  graph = await openGraph(fortyNotes, recorder);
   check(
-    'a settled layout that did not change runs no physics at all',
-    lib.last('warmupTicks') === 0 && lib.last('cooldownTime') === 0,
+    'remembered dots start exactly where they were',
+    recorder.data.nodes.every((node, index) => node.x === index * 10 && node.y === -index * 5),
   );
-  // Drawn once and for good: no fade-in (it needs a redraw on every frame, and one frame caught mid-fade would stay
-  // dim), and no second, animated framing when the library reports the stop of physics that never ran.
-  check('it is drawn at full strength from the first frame (no fade-in)', g._t0 === 0);
-  const fitsBefore = lib.calls.filter((c) => c[0] === 'zoomToFit').length;
-  lib.handlers.onEngineStop();
+  check('no warm-up, only a short settle', budgetIs(recorder, 0, 1500));
+  check('the fade-in still plays while it settles', graph._t0 > 0);
   check(
-    'and framed once: the stop does not frame it again',
-    lib.calls.filter((c) => c[0] === 'zoomToFit').length === fitsBefore && fitsBefore === 1,
+    'the view is framed immediately rather than after the physics',
+    recorder.countCalls('zoomToFit', 0) > 0,
+  );
+  simulatePhysics(recorder, 90, 1500);
+  check('step counts accumulate across openings', brainRecord().t === 24 + 191 + 90);
+
+  /* Third opening: settled. */
+  recorder = createRecorder();
+  graph = await openGraph(fortyNotes, recorder);
+  check('an unchanged settled layout runs no physics', budgetIs(recorder, 0, 0));
+  // Drawn once, final. A fade-in would need a redraw every frame (and a frame caught halfway
+  // would stay dim), and the stop the library reports for physics that never ran must not
+  // trigger a second, animated framing.
+  check('it draws at full opacity from the first frame (no fade-in)', graph._t0 === 0);
+  const framingsBeforeStop = recorder.countCalls('zoomToFit');
+  recorder.handlers.onEngineStop();
+  check(
+    'framed exactly once: the reported stop does not frame it again',
+    recorder.countCalls('zoomToFit') === framingsBeforeStop && framingsBeforeStop === 1,
   );
 
-  // ───────── a few new notes ─────────
-  const more = list.concat(notes(2, 40));
-  lib = fakeLib();
-  g = await open(more, lib);
-  const fresh = lib.data.nodes.filter((n) => /note-4[01]/.test(n.id));
-  const prev = lib.data.nodes.find((n) => n.id === 'wiki/note-39.md');
+  /* Two notes added since last time. */
+  recorder = createRecorder();
+  graph = await openGraph(fortyNotes.concat(makeNotes(2, 40)), recorder);
+  const addedNotes = recorder.data.nodes.filter((node) => /note-4[01]/.test(node.id));
+  const linkedNeighbour = recorder.data.nodes.find((node) => node.id === 'wiki/note-39.md');
+  check('new notes mean a short settle, still without warm-up', budgetIs(recorder, 0, 1500));
   check(
-    'new notes get a short settle, still no warm-up',
-    lib.last('warmupTicks') === 0 && lib.last('cooldownTime') === 1500,
-  );
-  check(
-    'a new note starts beside a note it links to, not in the middle',
-    typeof fresh[0].x === 'number' &&
-      Math.abs(fresh[0].x - prev.x) <= 20 &&
-      Math.abs(fresh[0].y - prev.y) <= 20,
+    'a new note is placed next to a note it links to, not in the centre',
+    typeof addedNotes[0].x === 'number' && within20(addedNotes[0], linkedNeighbour),
   );
 
-  // ───────── a different graph: too little remembered ─────────
-  lib = fakeLib();
-  g = await open(notes(40, 500), lib);
+  /* A different set of notes: memory covers too little of it. */
+  recorder = createRecorder();
+  graph = await openGraph(makeNotes(40, 500), recorder);
   check(
-    'another set of notes is laid out from scratch',
-    lib.last('warmupTicks') === 24 &&
-      lib.last('cooldownTime') === 5000 &&
-      lib.data.nodes.every((n) => typeof n.x !== 'number'),
+    'an unrelated note set is laid out from scratch',
+    budgetIs(recorder, 24, 5000) && recorder.data.nodes.every((node) => typeof node.x !== 'number'),
   );
 
-  // ───────── a slow machine ─────────
-  Object.keys(store).forEach((k) => delete store[k]);
-  lib = fakeLib();
-  g = await open(list, lib);
-  run(g, lib, 36, 5000); // a phone: 7 steps a second, each one a visible stutter
+  /* A slow machine. */
+  clearSaved();
+  recorder = createRecorder();
+  graph = await openGraph(fortyNotes, recorder);
+  simulatePhysics(recorder, 36, 5000); // a phone at 7 steps a second, each one a visible jerk
   check(
-    'a machine too slow to animate the settling is remembered as such',
-    JSON.parse(store[M.KEY + 'source=brain']).s === 1 &&
-      NaotaGraph.slowRun(36, 5000) &&
-      !NaotaGraph.slowRun(191, 5000),
+    'a machine too slow to animate the settle is remembered as slow',
+    brainRecord().s === 1 && NaotaGraph.slowRun(36, 5000) && !NaotaGraph.slowRun(191, 5000),
   );
-  lib = fakeLib();
-  g = await open(list, lib);
+  recorder = createRecorder();
+  graph = await openGraph(fortyNotes, recorder);
   check(
-    'it keeps the layout it ended on: no physics on the next opening',
-    lib.last('cooldownTime') === 0,
+    'next time it keeps the layout it ended with and runs no physics',
+    recorder.last('cooldownTime') === 0,
   );
-  lib = fakeLib();
-  g = await open(list, lib);
-  clock += 60000; // the page was left while the physics ran: the loop was paused, this says nothing
-  lib.handlers.onEngineStop();
-  check(
-    'a run that was paused does not change the verdict',
-    JSON.parse(store[M.KEY + 'source=brain']).s === 1,
-  );
+  recorder = createRecorder();
+  graph = await openGraph(fortyNotes, recorder);
+  // The tab sat in the background during the physics, so the loop was paused: the long gap
+  // proves nothing about speed.
+  now += 60000;
+  recorder.handlers.onEngineStop();
+  check('a paused run leaves the slow verdict as it was', brainRecord().s === 1);
 
-  // ───────── a note Naota writes while the graph is open ─────────
-  lib = fakeLib();
-  g = await open(list, lib);
-  lib.calls.length = 0;
-  g.addOrUpdate({ id: 'wiki/new.md', label: 'new', links: 1 }, ['wiki/note-3.md'], true);
-  const added = lib.data.nodes.find((n) => n.id === 'wiki/new.md'),
-    near = lib.data.nodes.find((n) => n.id === 'wiki/note-3.md');
-  check(
-    'a new note joins without the warm-up over every dot',
-    lib.last('warmupTicks') === 0 && lib.last('cooldownTime') === 1500,
-  );
-  check(
-    'and appears beside the note it links to',
-    Math.abs(added.x - near.x) <= 20 && Math.abs(added.y - near.y) <= 20,
-  );
+  /* Naota writes a note while the graph is open. */
+  recorder = createRecorder();
+  graph = await openGraph(fortyNotes, recorder);
+  recorder.calls.length = 0;
+  graph.addOrUpdate({ id: 'wiki/new.md', label: 'new', links: 1 }, ['wiki/note-3.md'], true);
+  const writtenNote = recorder.data.nodes.find((node) => node.id === 'wiki/new.md');
+  const itsLink = recorder.data.nodes.find((node) => node.id === 'wiki/note-3.md');
+  check('the new note joins without re-running warm-up over all dots', budgetIs(recorder, 0, 1500));
+  check('and shows up beside the note it links to', within20(writtenNote, itsLink));
 
-  // ───────── the library's loop sleeps when nothing can change the picture ─────────
+  /* The library's frame loop sleeps whenever nothing could change the picture. */
   {
-    const timers = [];
-    const realSet = global.setTimeout,
-      realClear = global.clearTimeout;
-    global.setTimeout = (fn, ms) => {
-      const t = { fn, at: clock + (ms || 0), off: false };
-      timers.push(t);
-      return t;
-    };
-    global.clearTimeout = (t) => {
-      if (t) t.off = true;
-    };
-    const pass = (ms) => {
-      clock += ms;
-      for (;;) {
-        const due = timers.filter((t) => !t.off && t.at <= clock);
-        if (!due.length) break;
-        due.forEach((t) => {
-          t.off = true;
-          t.fn();
-        });
-      }
-    };
-    lib = fakeLib();
-    g = await open(list, lib);
-    check('while the physics runs the loop runs', lib.running === true);
-    lib.handlers.onEngineStop();
-    check(
-      'right after the stop it still runs: the camera is gliding into place',
-      lib.running === true,
-    );
-    pass(2000);
-    check('then, with nothing moving, the loop is paused', lib.running === false);
-    g.setThinking(true);
-    check('thinking wakes it', lib.running === true);
-    g.setThinking(false);
-    pass(NaotaGraph.AN_HAN_MS + 100);
-    check('and it sleeps again once the grace period is over', lib.running === false);
-    g.resize();
-    check('a new size wakes it for the redraw', lib.running === true);
-    pass(1000);
-    check('only for that redraw', lib.running === false);
-    g.spotlightCategory('wiki');
-    check('a highlighted category is drawn at once', lib.running === true);
-    pass(1000);
-    g.addOrUpdate({ id: 'wiki/later.md', label: 'later', links: 0 }, [], true);
-    check('a new note wakes it until the physics stops again', lib.running === true);
-    pass(3000);
-    check('(still running: the library has not reported the stop)', lib.running === true);
-    lib.handlers.onEngineStop();
-    pass(2000);
-    check('stopped: asleep', lib.running === false);
-    g.pause();
-    g.resize();
-    check('another page in front: nothing wakes it', lib.running === false);
-    g.wake();
-    check('back on the home screen: one redraw', lib.running === true);
-    pass(1000);
-    check('then asleep again', lib.running === false);
-    global.setTimeout = realSet;
-    global.clearTimeout = realClear;
+    const timers = installFakeTimers();
+    const awake = () => recorder.running === true;
+    const asleep = () => recorder.running === false;
+
+    recorder = createRecorder();
+    graph = await openGraph(fortyNotes, recorder);
+    check('the loop runs while the physics runs', awake());
+    recorder.handlers.onEngineStop();
+    check('just after the stop it keeps running while the camera glides in', awake());
+    timers.advance(2000);
+    check('once nothing moves, the loop pauses', asleep());
+
+    graph.setThinking(true);
+    check('the thinking state wakes it', awake());
+    graph.setThinking(false);
+    timers.advance(NaotaGraph.AN_HAN_MS + 100);
+    check('it sleeps again after the grace period', asleep());
+
+    graph.resize();
+    check('a resize wakes it to redraw', awake());
+    timers.advance(1000);
+    check('but only for that one redraw', asleep());
+
+    graph.spotlightCategory('wiki');
+    check('highlighting a category redraws right away', awake());
+    timers.advance(1000);
+    graph.addOrUpdate({ id: 'wiki/later.md', label: 'later', links: 0 }, [], true);
+    check('a new note keeps it awake until the physics stops again', awake());
+    timers.advance(3000);
+    check('(still awake: the library has not reported a stop yet)', awake());
+    recorder.handlers.onEngineStop();
+    timers.advance(2000);
+    check('after the stop: asleep', asleep());
+
+    graph.pause();
+    graph.resize();
+    check('with another page on top, nothing wakes it', asleep());
+    graph.wake();
+    check('returning to the home screen gives one redraw', awake());
+    timers.advance(1000);
+    check('and then it sleeps again', asleep());
+
+    timers.restore();
   }
 
-  // ───────── storage ─────────
-  Object.keys(store).forEach((k) => delete store[k]);
-  const pts = notes(3).map((n, i) => ({ ...n, x: i, y: i }));
-  ['a', 'b', 'c', 'd'].forEach((q) => M.save('source=' + q, pts, 300, false));
+  /* The storage layer itself. */
+  clearSaved();
+  const placedNotes = makeNotes(3).map((note, index) => ({ ...note, x: index, y: index }));
+  for (const source of ['a', 'b', 'c', 'd'])
+    memory.save('source=' + source, placedNotes, 300, false);
   check(
-    'at most ' + M.KEEP + ' graphs are kept per browser, the oldest goes',
-    !store[M.KEY + 'source=a'] &&
-      !!store[M.KEY + 'source=d'] &&
-      JSON.parse(store[M.INDEX]).length === M.KEEP,
+    'one browser keeps at most ' + memory.KEEP + ' graphs and drops the oldest',
+    !saved[memory.KEY + 'source=a'] &&
+      !!saved[memory.KEY + 'source=d'] &&
+      JSON.parse(saved[memory.INDEX]).length === memory.KEEP,
   );
   global.localStorage.setItem = () => {
     throw new Error('quota');
   };
-  check('a full or blocked storage is not an error', M.save('source=z', pts, 1, false) === false);
-  store[M.KEY + 'source=bad'] = '{not json';
-  check('a damaged record reads as nothing remembered', M.load('source=bad') === null);
+  check(
+    'storage that is full or blocked is not treated as an error',
+    memory.save('source=z', placedNotes, 1, false) === false,
+  );
+  saved[memory.KEY + 'source=bad'] = '{not json';
+  check('a corrupted record loads as no memory', memory.load('source=bad') === null);
 
-  if (fails.length) {
-    console.log('\nFAIL - test_graph_layout_memory: ' + fails.length);
+  if (failed.length > 0) {
+    console.log('\nFAIL - test_graph_layout_memory: ' + failed.length);
     process.exit(1);
   }
   console.log('\nOK - test_graph_layout_memory: all pass');

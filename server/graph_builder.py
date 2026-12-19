@@ -1,341 +1,391 @@
-"""
-Graph builder - quét các file markdown, parse [[wikilink]], dựng đồ thị kết nối.
-Đây là lớp "Graphify" - visualize mạng lưới note như Obsidian graph view.
-"""
-import hashlib
+"""Note graph: walk the markdown files, read their [[wikilinks]] and build the link graph the
+dashboard draws, the way Obsidian's graph view shows a vault."""
+
+from __future__ import annotations
+
+import contextlib
 import json
 import os
 import re
-import threading
-import time
+from hashlib import sha1
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from threading import Lock
+from time import monotonic
 
-# Match [[Note]] và [[folder/Note|alias]]
-WIKILINK_RE = re.compile(r"\[\[([^\]\|#]+)(?:[#\|][^\]]*)?\]\]")
+# [[Note]], [[folder/Note|alias]] and [[Note#heading]]: group 1 is the note part.
+WIKILINK_RE = re.compile(r'\[\[([^\]\|#]+)(?:[#\|][^\]]*)?\]\]')
 
-# Khối mã phải được BỎ RA trước khi dò wikilink. Bash dùng `[[ ... ]]` làm phép thử, nên một
-# skill có dòng `[[ ! "$f" =~ \.md$ ]]` sẽ đẻ ra một "wikilink" tên là ! "$f" =~ \.md$ - và
-# đồ thị phía trình duyệt ném "node not found" mỗi khung hình cho tới khi chết hẳn. Vấp thật
-# ngay sau khi cài bộ skill lập trình vào brain.
-#
-# `build_graph` tình cờ thoát vì nó chỉ nối khi tên khớp một note CÓ THẬT; đường cập nhật
-# trực tiếp (routes/graph.py::_node_payload) thì gửi thẳng nên nổ. Sửa ở đây, một chỗ, cho cả
-# hai đường dùng chung.
-_KHOI_MA_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
-_MA_DONG_RE = re.compile(r"`[^`\n]*`")
+# Code must be REMOVED before looking for wikilinks. Bash uses `[[ ... ]]` as its test syntax, so
+# a skill holding the line `[[ ! "$f" =~ \.md$ ]]` produced a "wikilink" named ! "$f" =~ \.md$,
+# and the graph in the browser threw "node not found" on every frame until it died. This really
+# happened right after a programming skill pack was installed into a brain. `build_graph` escaped by luck, since it only links names that match a REAL note; the live
+# update path (routes/graph.py::_node_payload) sends the name straight on, so it blew up. The
+# fix lives here, in one place both paths share.
+_CODE_BLOCK_RE = re.compile(r'```[\s\S]*?```|~~~[\s\S]*?~~~')
+_INLINE_CODE_RE = re.compile(r'`[^`\n]*`')
+
+_DEFAULT_COLOR = '#fccb1d'  # the brand yellow
+_NO_FOLDER = 'root'
 
 
 def bo_khoi_ma(text: str) -> str:
-    """Thay khối mã và mã trong dòng bằng khoảng trắng, giữ nguyên độ dài dòng ở mức đủ dùng."""
-    s = _KHOI_MA_RE.sub(" ", text or "")
-    return _MA_DONG_RE.sub(" ", s)
+    """`text` with fenced blocks and inline code replaced by a space (line lengths roughly kept)."""
+    without_blocks = _CODE_BLOCK_RE.sub(' ', text or '')
+    return _INLINE_CODE_RE.sub(' ', without_blocks)
 
 
 def doc_wikilink(text: str):
-    """Tên các note được trỏ tới trong một file markdown (đã chuẩn hoá thường, bỏ khối mã)."""
-    for m in WIKILINK_RE.finditer(bo_khoi_ma(text)):
-        ten = m.group(1).strip().split("/")[-1].strip().lower()
-        if ten:
-            yield ten
+    """Names of the notes a markdown file points at: lower-cased, with code left out."""
+    for found in WIKILINK_RE.finditer(bo_khoi_ma(text)):
+        last_segment = found.group(1).strip().split('/')[-1]
+        name = last_segment.strip().lower()
+        if name:
+            yield name
 
-# Màu mặc định theo thư mục gốc (giao diện tô lại theo danh mục): vàng, xanh thương hiệu NAOTA + vài tông phụ
+
+# Default colour per top folder (the UI repaints by category): the NAOTA yellow and blue plus a
+# few accents.
 FOLDER_COLORS = {
-    "00": "#fccb1d", "01": "#33b5f0", "02": "#3fdc9a", "03": "#f0a24a",
-    "04": "#ff7a9c", "05": "#e07ad1", "06": "#5ad1c4", "07": "#7ed957",
-    "08": "#ff9f6b", "brain": "#fccb1d", "wiki": "#33b5f0",
+    '00': '#fccb1d',
+    '01': '#33b5f0',
+    '02': '#3fdc9a',
+    '03': '#f0a24a',
+    '04': '#ff7a9c',
+    '05': '#e07ad1',
+    '06': '#5ad1c4',
+    '07': '#7ed957',
+    '08': '#ff9f6b',
+    'brain': '#fccb1d',
+    'wiki': '#33b5f0',
 }
 
+
 def _color_for(rel_path: str) -> str:
-    top = rel_path.split("/")[0].lower()
-    for key, color in FOLDER_COLORS.items():
-        if top.startswith(key):
-            return color
-    return "#fccb1d"  # vàng mặc định
+    first = rel_path.split('/')[0].lower()
+    matches = (color for prefix, color in FOLDER_COLORS.items() if first.startswith(prefix))
+    return next(matches, _DEFAULT_COLOR)
+
 
 def _top_folder(rel_path: str) -> str:
-    parts = rel_path.split("/")
-    return parts[0] if len(parts) > 1 else "root"
+    head, slash, _rest = rel_path.partition('/')
+    return head if slash else _NO_FOLDER
 
 
-# ---- Bộ nhớ đệm ----
-# Lỗi đã gặp: khi tải bộ não mới hoặc sang 1 bộ não khác, phần tải note rất chậm. Đo trên bộ não 2000 note:
-# mỗi lần đổi brain là đọc lại TRỌN 2000 file (20 MB) để dò wikilink, dù không file nào đổi, rồi gửi gần 1 MB JSON
-# không nén. Giờ mỗi file chỉ đọc lại khi mtime hoặc kích thước của nó đổi; phần dò được lưu xuống
-# `<NAOTA_STATE_DIR>/cache/graph/` nên khởi động lại server cũng không phải đọc lại; và cả kết quả được nhớ theo
-# chữ ký của vault (ETag), không đổi gì thì trình duyệt nhận 304 trống.
-_CACHE_VER = 1
-_locks_lock = threading.Lock()
-_root_locks: Dict[str, threading.Lock] = {}
-_file_cache: Dict[str, Dict[str, list]] = {}     # root -> {rel: [mtime_ns, size, born, [targets]]}
-_result_cache: Dict[tuple, Tuple[str, dict]] = {}  # (roots, orphans, max_files) -> (etag, kết quả)
-_RESULT_MAX = 16
+def _note_stem(rel: str) -> str:
+    """File name without the folders and the `.md` ending, case kept."""
+    return rel.rsplit('/', 1)[-1][:-3]
 
 
-def _cache_dir() -> Path:
-    return Path(os.getenv("NAOTA_STATE_DIR", str(Path(__file__).parent))) / "cache" / "graph"
+# ----- caches -----
+# The problem this solves: loading a new brain, or switching to another one, was very slow. On a
+# 2000-note brain every switch re-read ALL 2000 files (20 MB) to find wikilinks, though none had
+# changed, then sent almost 1 MB of uncompressed JSON. Now a file is only read again when its
+# mtime or size changes; the parsed links are stored under `<NAOTA_STATE_DIR>/cache/graph/`, so a
+# server restart does not read everything again either; and the whole result is remembered by
+# the vault's signature (the ETag), so a browser asking about an unchanged vault gets an empty 304.
+_CACHE_FORMAT = 1
+_registry_lock = Lock()
+_root_locks: dict[str, Lock] = {}
+# root -> {rel: [mtime_ns, size, born, [targets]]}
+_file_cache: dict[str, dict[str, list]] = {}
+# (roots, orphans, max_files) -> (etag, result)
+_result_cache: dict[tuple, tuple[str, dict]] = {}
+_RESULTS_KEPT = 16
+_COUNTS_MAX = 64
 
 
-def _cache_file(root: str) -> Path:
-    return _cache_dir() / (hashlib.sha1(root.encode("utf-8", "surrogatepass")).hexdigest()[:20] + ".json")
+def _encoded(text: str) -> bytes:
+    """UTF-8 that does not choke on the lone surrogates a strange file name can carry."""
+    return text.encode('utf-8', 'surrogatepass')
 
 
-def _root_lock(root: str) -> threading.Lock:
-    with _locks_lock:
-        lk = _root_locks.get(root)
-        if lk is None:
-            lk = _root_locks[root] = threading.Lock()
-        return lk
+def _cache_folder() -> Path:
+    state = os.getenv('NAOTA_STATE_DIR', str(Path(__file__).parent))
+    return Path(state, 'cache', 'graph')
 
 
-def _load_cache(root: str) -> Dict[str, list]:
-    if root in _file_cache:
-        return _file_cache[root]
-    files: Dict[str, list] = {}
+def _cache_path_for(root: str) -> Path:
+    digest = sha1(_encoded(root)).hexdigest()
+    return _cache_folder() / f'{digest[:20]}.json'
+
+
+def _lock_for(root: str) -> Lock:
+    with _registry_lock:
+        return _root_locks.setdefault(root, Lock())
+
+
+def _read_saved(root: str) -> dict[str, list]:
+    """The per-file entries saved on disk for `root`; {} when missing, unreadable or foreign."""
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        saved = json.loads(_cache_path_for(root).read_text(encoding='utf-8'))
+        if (
+            saved.get('v') == _CACHE_FORMAT
+            and saved.get('root') == root
+            and isinstance(saved.get('files'), dict)
+        ):
+            return saved['files']
+    return {}
+
+
+def _load_cache(root: str) -> dict[str, list]:
+    cached = _file_cache.get(root)
+    if cached is None:
+        cached = _file_cache[root] = _read_saved(root)
+    return cached
+
+
+def _save_cache(root: str, files: dict[str, list]) -> None:
+    """Replace the file atomically. A failure (full disk, no permission) is ignored: the cache
+    is only there for speed, never for correctness."""
+    payload = {'v': _CACHE_FORMAT, 'root': root, 'files': files}
+    with contextlib.suppress(OSError):
+        target = _cache_path_for(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging = target.with_name(target.name + '.tmp')
+        text = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+        staging.write_text(text, encoding='utf-8')
+        os.replace(staging, target)
+
+
+def _list_dir(folder: str, visited: set):
+    """The entries of `folder` sorted by name, or None when it was seen already (a link loop)
+    or cannot be opened."""
     try:
-        d = json.loads(_cache_file(root).read_text(encoding="utf-8"))
-        if d.get("v") == _CACHE_VER and d.get("root") == root and isinstance(d.get("files"), dict):
-            files = d["files"]
-    except (OSError, ValueError, AttributeError):
-        pass
-    _file_cache[root] = files
-    return files
-
-
-def _save_cache(root: str, files: Dict[str, list]) -> None:
-    """Ghi đè nguyên tử. Hỏng (đĩa đầy, không có quyền) thì thôi: bộ đệm chỉ để nhanh, không phải để đúng."""
-    try:
-        f = _cache_file(root)
-        f.parent.mkdir(parents=True, exist_ok=True)
-        tmp = f.with_name(f.name + ".tmp")
-        tmp.write_text(json.dumps({"v": _CACHE_VER, "root": root, "files": files}, ensure_ascii=False,
-                                  separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, f)
+        real = os.path.realpath(folder)
+        if real in visited:
+            return None
+        visited.add(real)
+        with os.scandir(folder) as listing:
+            return sorted(listing, key=lambda entry: entry.name)
     except OSError:
-        pass
+        return None
 
 
-def _scan_root(root: str):
-    """Mọi file .md dưới `root`: (rel, fullpath, stat), thứ tự cố định. Như `glob("**/*.md")` cũ: bỏ thư mục và file
-    ẩn (.git, .obsidian, .trash), đi theo liên kết thư mục. Cắt tỉa thư mục ẩn ngay khi duyệt, và stat lấy từ scandir."""
-    out = []
-    seen = set()
-    stack = [""]
-    while stack:
-        rel_dir = stack.pop()
-        d = os.path.join(root, rel_dir) if rel_dir else root
-        try:
-            real = os.path.realpath(d)
-            if real in seen:
-                continue           # liên kết vòng
-            seen.add(real)
-            with os.scandir(d) as it:
-                entries = sorted(it, key=lambda e: e.name)
-        except OSError:
-            continue
-        subdirs = []
-        for e in entries:
-            if e.name.startswith("."):
-                continue
-            rel = (rel_dir + "/" + e.name) if rel_dir else e.name
-            try:
-                if e.is_dir():
-                    subdirs.append(rel)
-                elif e.name.endswith(".md") and e.is_file():
-                    out.append((rel, e.path, e.stat()))
-            except OSError:
-                continue
-        stack.extend(reversed(subdirs))
-    return out
+def _walk_markdown(root: str):
+    """Every .md file below `root` as (rel, fullpath, stat), in a fixed order. Like the old
+    `glob("**/*.md")`: hidden folders and files (.git, .obsidian, .trash) are left out and folder
+    links are followed. Hidden folders are pruned during the walk, and the stat comes from
+    scandir."""
+    found = []
+    visited = set()
+    pending = ['']
+    while pending:
+        rel_dir = pending.pop()
+        entries = _list_dir(os.path.join(root, rel_dir) if rel_dir else root, visited) or ()
+        children = []
+        for entry in (item for item in entries if not item.name.startswith('.')):
+            rel = f'{rel_dir}/{entry.name}' if rel_dir else entry.name
+            # A file that vanishes or cannot be stat'ed mid-walk is simply skipped.
+            with contextlib.suppress(OSError):
+                if entry.is_dir():
+                    children.append(rel)
+                elif entry.name.endswith('.md') and entry.is_file():
+                    found.append((rel, entry.path, entry.stat()))
+        # Reversed onto the stack, so the walk still visits folders in name order.
+        pending.extend(children[::-1])
+    return found
 
 
 def _parse_file(fpath: str, st) -> list:
-    born = min(getattr(st, "st_birthtime", st.st_ctime), st.st_mtime)
-    try:
-        with open(fpath, encoding="utf-8", errors="replace") as fh:
-            targets = list(dict.fromkeys(doc_wikilink(fh.read())))
-    except OSError:
-        targets = []
-    return [st.st_mtime_ns, st.st_size, int(born), targets]
+    # When the note was "born", for the timelapse: birthtime (macOS), else ctime (creation time
+    # on Windows), never later than mtime.
+    created = getattr(st, 'st_birthtime', st.st_ctime)
+    targets = []
+    with contextlib.suppress(OSError), open(fpath, encoding='utf-8', errors='replace') as fh:
+        targets = list(dict.fromkeys(doc_wikilink(fh.read())))
+    return [st.st_mtime_ns, st.st_size, int(min(created, st.st_mtime)), targets]
 
 
-def _collect(root: str, budget: int):
-    """[(rel, fullpath, mtime_ns, size, born, targets)] của một root, tối đa `budget` file. Chỉ đọc file mới hoặc đã đổi."""
-    with _root_lock(root):
-        old = _load_cache(root)
-        scanned = _scan_root(root)
-        fresh: Dict[str, list] = {}
-        changed = False
-        out = []
-        for rel, fpath, st in scanned:
-            if len(out) >= budget:
-                break
-            ent = old.get(rel)
-            if not (isinstance(ent, list) and len(ent) == 4 and ent[0] == st.st_mtime_ns and ent[1] == st.st_size):
-                ent = _parse_file(fpath, st)
-                changed = True
-            fresh[rel] = ent
-            out.append((rel, fpath, ent[0], ent[1], ent[2], ent[3]))
-        if len(fresh) != len(old):
-            changed = True       # có file bị xoá (hoặc vượt trần)
-        _file_cache[root] = fresh
-        if changed:
-            _save_cache(root, fresh)
-        return out
+def _still_valid(entry, st) -> bool:
+    """A cached entry is reused only when its shape is right and mtime and size are unchanged."""
+    return (
+        isinstance(entry, list)
+        and len(entry) == 4
+        and entry[0] == st.st_mtime_ns
+        and entry[1] == st.st_size
+    )
 
 
-def graph_with_etag(roots: List[str], max_files: int = 2000, include_orphans: bool = False) -> Tuple[str, Dict]:
-    """Như `build_graph`, kèm ETag theo chữ ký nội dung vault: mọi file .md giữ nguyên mtime và kích thước thì ETag
-    giữ nguyên, và kết quả được trả lại từ bộ nhớ mà không dựng lại."""
-    per_root = []
-    left = max_files
-    for root in roots:
-        if not root or not os.path.isdir(root) or left <= 0:
-            continue
-        files = _collect(root, left)
-        left -= len(files)
-        per_root.append((root, files))
-    h = hashlib.sha1(f"{_CACHE_VER}|{max_files}|{int(include_orphans)}".encode())
-    for root, files in per_root:
-        h.update(b"\0R" + root.encode("utf-8", "surrogatepass"))
-        for rel, _fp, mt, size, _b, _t in files:
-            h.update(f"\0{rel}\1{mt}\1{size}".encode("utf-8", "surrogatepass"))
-    etag = h.hexdigest()[:24]
-    key = (tuple(roots), bool(include_orphans), max_files)
-    hit = _result_cache.get(key)
-    if hit and hit[0] == etag:
-        return hit
-    data = _build_from(per_root, include_orphans)
-    if len(_result_cache) >= _RESULT_MAX:
-        _result_cache.pop(next(iter(_result_cache)))
-    _result_cache[key] = (etag, data)
-    return etag, data
+def _rows_for(root: str, budget: int):
+    """[(rel, fullpath, mtime_ns, size, born, targets)] for one root, at most `budget` files.
+    Only new or changed files are read."""
+    with _lock_for(root):
+        previous = _load_cache(root)
+        current: dict[str, list] = {}
+        dirty = False
+        rows = []
+        # Every file adds exactly one row, so the budget is a plain cut of the walk.
+        for rel, fpath, st in _walk_markdown(root)[: max(budget, 0)]:
+            entry = previous.get(rel)
+            if not _still_valid(entry, st):
+                entry = _parse_file(fpath, st)
+                dirty = True
+            current[rel] = entry
+            mtime_ns, size, born, targets = entry
+            rows.append((rel, fpath, mtime_ns, size, born, targets))
+        # A different count means files were deleted (or the budget cut the list).
+        dirty = dirty or len(current) != len(previous)
+        _file_cache[root] = current
+        if dirty:
+            _save_cache(root, current)
+        return rows
 
 
-_COUNTS: Dict[tuple, Tuple[float, dict]] = {}   # (roots, max_files) -> (when, counts)
+def _collect_roots(roots, max_files: int):
+    """[(root, rows)] for every existing root, sharing one budget of `max_files` files, plus the
+    budget left over."""
+    gathered = []
+    remaining = max_files
+    for folder in roots:
+        if folder and os.path.isdir(folder) and remaining > 0:
+            rows = _rows_for(folder, remaining)
+            remaining -= len(rows)
+            gathered.append((folder, rows))
+    return gathered, remaining
+
+
+def _remember(store: dict, limit: int, key, value) -> None:
+    """Keep `value` under `key`, dropping the oldest entry first when `store` is full."""
+    if len(store) >= limit:
+        del store[next(iter(store))]
+    store[key] = value
+
+
+def graph_with_etag(
+    roots: list[str], max_files: int = 2000, include_orphans: bool = False
+) -> tuple[str, dict]:
+    """Like `build_graph`, plus an ETag from the vault's content signature: while every .md
+    file keeps its mtime and size the ETag stays the same, and the result comes back from memory
+    without being rebuilt."""
+    per_root, _remaining = _collect_roots(roots, max_files)
+    signature = sha1(f'{_CACHE_FORMAT}|{max_files}|{int(include_orphans)}'.encode())
+    for root, rows in per_root:
+        signature.update(b'\0R' + _encoded(root))
+        for rel, _fpath, mtime_ns, size, _born, _targets in rows:
+            signature.update(_encoded(f'\0{rel}\1{mtime_ns}\1{size}'))
+    etag = signature.hexdigest()[:24]
+    cache_key = (tuple(roots), bool(include_orphans), max_files)
+    remembered = _result_cache.get(cache_key)
+    if remembered and remembered[0] == etag:
+        return remembered
+    graph = _build_from(per_root, include_orphans)
+    _remember(_result_cache, _RESULTS_KEPT, cache_key, (etag, graph))
+    return etag, graph
+
+
+_COUNTS: dict[tuple, tuple[float, dict]] = {}  # (roots, max_files) -> (when, counts)
 COUNTS_TTL_S = 60.0
 
 
-def graph_counts(roots: List[str], max_files: int = 2000) -> Dict:
-    """{nodes, links, capped}: the numbers the graph screen shows with orphans on (`stats.total_notes`,
-    `stats.total_links`), without building the graph (the brain picker's counts).
+def graph_counts(roots: list[str], max_files: int = 2000) -> dict:
+    """{nodes, links, capped}: the numbers the graph screen shows with orphans on
+    (`stats.total_notes`, `stats.total_links`), without building the graph (the brain picker's
+    counts).
 
-    Reads the same per-file wikilink cache as `graph_with_etag` (only new or changed files are read), counts notes by
-    their lower-cased file name as the graph does, and links as unique pairs of existing notes. `capped`: the brain has
-    at least `max_files` notes, the graph's own limit, so the count is a floor. Kept COUNTS_TTL_S seconds: the picker
-    may open often, and a fresh count only needs to walk the folders again after that."""
-    key = (tuple(roots), int(max_files))
-    hit = _COUNTS.get(key)
-    if hit and time.monotonic() - hit[0] < COUNTS_TTL_S:
-        return dict(hit[1])
-    nodes, ordered, left = set(), [], max_files
-    for root in roots:
-        if not root or not os.path.isdir(root) or left <= 0:
-            continue
-        files = _collect(root, left)
-        left -= len(files)
-        for rel, _fp, _mt, _size, _born, targets in files:
-            node_id = rel.rsplit("/", 1)[-1][:-3].lower()
-            if node_id in nodes:
-                continue
-            nodes.add(node_id)
-            ordered.append((node_id, targets))
-    pairs = set()
-    for node_id, targets in ordered:
-        for t in targets:
-            if t in nodes and t != node_id:
-                pairs.add((node_id, t) if node_id < t else (t, node_id))
-    out = {"nodes": len(nodes), "links": len(pairs), "capped": left <= 0}
-    if len(_COUNTS) >= 64:
-        _COUNTS.pop(next(iter(_COUNTS)))
-    _COUNTS[key] = (time.monotonic(), out)
-    return dict(out)
-
-
-def build_graph(roots: List[str], max_files: int = 2000, include_orphans: bool = False) -> Dict:
-    """
-    Quét nhiều thư mục root, dựng graph.
-    roots: list các đường dẫn thư mục chứa .md
-    Trả về: {nodes: [...], edges: [...], stats: {...}}
-    """
-    return graph_with_etag(roots, max_files=max_files, include_orphans=include_orphans)[1]
-
-
-def _build_from(per_root, include_orphans: bool) -> Dict:
-    nodes = {}          # stem (lowercase) -> node dict
-    edges = []
-
-    # Pass 1: mỗi file một node. Trùng tên (không phân biệt hoa thường) thì giữ bản gặp trước.
-    # KHÔNG gửi đường dẫn tuyệt đối của máy chủ (trước đây có trường `fullpath`): trình duyệt không dùng nó, mà
-    # nó chiếm gần một phần năm gói dữ liệu và để lộ cấu trúc thư mục của máy.
-    all_files = []
-    for root, files in per_root:
-        root_name = Path(root).name
-        for rel, _fp, _mt, _size, born, targets in files:
-            stem = rel.rsplit("/", 1)[-1][:-3]
-            node_id = stem.lower()
-            if node_id in nodes:
-                continue
-            # Mốc "note ra đời" cho timelapse: birthtime (macOS) > ctime (Windows = creation) > mtime.
-            nodes[node_id] = {
-                "id": node_id,
-                "label": stem,
-                "folder": _top_folder(rel),
-                "color": _color_for(rel),
-                "path": f"{root_name}/{rel}",
-                "links": 0,
-                "t": born,
-            }
-            all_files.append((node_id, targets))
-
-    # Pass 2: wikilink -> edge (chỉ nối tới note CÓ THẬT)
-    for node_id, targets in all_files:
-        for target_stem in targets:
-            if target_stem in nodes and target_stem != node_id:
-                edges.append({"source": node_id, "target": target_stem})
-                nodes[node_id]["links"] += 1
-                nodes[target_stem]["links"] += 1
-
-    # Loại edge trùng
-    seen = set()
-    unique_edges = []
-    for e in edges:
-        k = tuple(sorted([e["source"], e["target"]]))
-        if k not in seen:
-            seen.add(k)
-            unique_edges.append(e)
-
-    orphan_count = len([n for n in nodes.values() if n["links"] == 0])
-
-    # Giữ node: mặc định bỏ note cô đơn (0 kết nối); include_orphans=True thì giữ HẾT (như Obsidian).
-    if include_orphans:
-        keep = set(nodes.keys())
-    else:
-        keep = {nid for nid, n in nodes.items() if n["links"] > 0}
-        if not keep:
-            keep = set(nodes.keys())
-    node_list = [n for nid, n in nodes.items() if nid in keep]
-    edge_list = [e for e in unique_edges if e["source"] in keep and e["target"] in keep]
-
-    # Đếm concept theo nhóm (folder cha trực tiếp của file) - cho nhãn HUD
-    from collections import Counter
-    cat_counter = Counter()
-    for n in node_list:
-        segs = n["path"].split("/")
-        cat = segs[-2] if len(segs) >= 2 else "root"
-        cat = re.sub(r"^\d+\s*[-_.]\s*", "", cat).strip()  # bỏ tiền tố "07 - "
-        if cat:
-            cat_counter[cat] += 1
-    categories = [{"name": c, "count": cnt} for c, cnt in cat_counter.most_common(8)]
-
-    return {
-        "nodes": node_list,
-        "edges": edge_list,
-        "categories": categories,
-        "stats": {
-            "total_notes": len(node_list),
-            "total_links": len(edge_list),
-            "orphans": orphan_count,
-            "hidden": len(nodes) - len(node_list),
-        }
+    It reads the same per-file wikilink cache as `graph_with_etag` (only new or changed files
+    are read), counts notes by lower-cased file name as the graph does, and counts links as
+    unique pairs of existing notes. `capped` means the brain has at least `max_files` notes, the
+    graph's own limit, so the count is a floor. The answer is kept COUNTS_TTL_S seconds: the
+    picker may open often, and a new count only has to walk the folders again after that."""
+    cache_key = (tuple(roots), int(max_files))
+    remembered = _COUNTS.get(cache_key)
+    if remembered and monotonic() - remembered[0] < COUNTS_TTL_S:
+        return dict(remembered[1])
+    per_root, remaining = _collect_roots(roots, max_files)
+    links_of: dict[str, list] = {}  # first file per lower-cased name wins, insertion ordered
+    for _root, rows in per_root:
+        for rel, _fpath, _mtime_ns, _size, _born, targets in rows:
+            links_of.setdefault(_note_stem(rel).lower(), targets)
+    pairs = {
+        tuple(sorted((node_id, target)))
+        for node_id, targets in links_of.items()
+        for target in targets
+        if target in links_of and target != node_id
     }
+    result = {'nodes': len(links_of), 'links': len(pairs), 'capped': remaining <= 0}
+    _remember(_COUNTS, _COUNTS_MAX, cache_key, (monotonic(), result))
+    return dict(result)
+
+
+def build_graph(roots: list[str], max_files: int = 2000, include_orphans: bool = False) -> dict:
+    """Walk several root folders and build the graph.
+
+    roots: the folders that hold the .md files.
+    Returns {nodes: [...], edges: [...], categories: [...], stats: {...}}."""
+    _etag, data = graph_with_etag(roots, max_files=max_files, include_orphans=include_orphans)
+    return data
+
+
+def _category(path: str) -> str:
+    """The note's direct parent folder, without a numbering prefix such as "07 - "."""
+    segments = path.split('/')
+    parent = segments[-2] if len(segments) >= 2 else _NO_FOLDER
+    return re.sub(r'^\d+\s*[-_.]\s*', '', parent).strip()
+
+
+def _node(note_id: str, stem: str, rel: str, path: str, born) -> dict:
+    """One graph node. `t` is when the note was born, for the timelapse."""
+    return dict(
+        id=note_id,
+        label=stem,
+        folder=_top_folder(rel),
+        color=_color_for(rel),
+        path=path,
+        links=0,
+        t=born,
+    )
+
+
+def _build_from(per_root, include_orphans: bool) -> dict:
+    # Pass 1: one node per file; when two names match (ignoring case) the first one met wins.
+    # The server's absolute path is NOT sent (there used to be a `fullpath` field): the browser
+    # never used it, yet it took almost a fifth of the payload and exposed the machine's folders.
+    nodes: dict[str, dict] = {}  # lower-cased stem -> node
+    outgoing = []
+    for root, rows in per_root:
+        vault_name = Path(root).name
+        for rel, _fpath, _mtime_ns, _size, born, targets in rows:
+            stem = _note_stem(rel)
+            note_id = stem.lower()
+            if note_id not in nodes:
+                nodes[note_id] = _node(note_id, stem, rel, f'{vault_name}/{rel}', born)
+                outgoing.append((note_id, targets))
+
+    # Pass 2: each wikilink to a note that REALLY exists becomes an edge; both ends count it.
+    links = []
+    for source, targets in outgoing:
+        for target in (name for name in targets if name != source and name in nodes):
+            links.append({'source': source, 'target': target})
+            nodes[source]['links'] += 1
+            nodes[target]['links'] += 1
+
+    # The same pair linked both ways (or twice) is drawn once, in first-seen order.
+    by_pair: dict[tuple, dict] = {}
+    for edge in links:
+        by_pair.setdefault(tuple(sorted((edge['source'], edge['target']))), edge)
+    unique_edges = list(by_pair.values())
+
+    orphan_count = sum(1 for node in nodes.values() if node['links'] == 0)
+
+    # Orphans (no links) are hidden by default; include_orphans=True keeps EVERY note, like
+    # Obsidian. A vault with no links at all still shows its notes.
+    linked = {node_id for node_id, node in nodes.items() if node['links'] > 0}
+    keep = set(nodes) if include_orphans or not linked else linked
+    node_list = [node for node_id, node in nodes.items() if node_id in keep]
+    edge_list = [edge for edge in unique_edges if edge['source'] in keep and edge['target'] in keep]
+
+    # Notes per group (the file's direct parent folder), for the HUD labels.
+    per_category: dict[str, int] = {}
+    for name in filter(None, (_category(node['path']) for node in node_list)):
+        per_category[name] = per_category.get(name, 0) + 1
+    # Biggest first; a stable sort keeps first-seen order among equal counts.
+    biggest = sorted(per_category.items(), key=lambda pair: pair[1], reverse=True)[:8]
+    categories = [{'name': name, 'count': count} for name, count in biggest]
+
+    stats = dict(
+        total_notes=len(node_list),
+        total_links=len(edge_list),
+        orphans=orphan_count,
+        hidden=len(nodes) - len(node_list),
+    )
+    return {'nodes': node_list, 'edges': edge_list, 'categories': categories, 'stats': stats}

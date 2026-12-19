@@ -1,127 +1,124 @@
-"""Nhịp tim thích nghi của Resonance (A2): chính sách thuần `heartbeat.v1`.
+"""Adaptive heartbeat of Resonance (A2): the pure `heartbeat` policy.
 
-Không I/O, không đọc kho hay file: nhận dữ kiện, trả quyết định. Kho (`resonance_store`) giữ lý do thức và lịch;
-`resonance.advance` gom dữ kiện, gọi các hàm ở đây, rồi ghi kết quả. Thiết kế:
-resonance-a2-heartbeat (mục 3, 4).
+No I/O and no reading of stores or files: facts come in, decisions go out. The store
+(`resonance_store`) keeps the wake reasons and the schedule; `resonance.advance` gathers the
+facts, calls into this module and writes the outcome. Design: resonance-a2-heartbeat, sections
+3 and 4.
 
-Ba nguyên tắc:
-- Chỉ LÝ DO mở được lượt model: bước đầu chưa làm, tin mới từ người dùng, hay thử lại tự động còn trong trần.
-  Lần thức chỉ để kiểm (xem lại, hạn chót, mã lạ) không bao giờ gọi model.
-- Mọi thử lại tự động dùng chung một luật: chừa lượt dự phòng cho lúc người dùng góp ý, và có trần riêng.
-- Tham số là hằng có phiên bản, không phải ô cài đặt. Đổi mặc định thì tăng `POLICY_VERSION`.
+Three principles:
+- Only a REASON may open a model turn: a first step not yet taken, a new message from the user,
+  or an automatic retry still under its ceiling. A wake that only checks something (a review, a
+  deadline, an unknown code) never calls the model.
+- Every automatic retry follows one shared rule: keep a spare turn for when the user gives
+  feedback, and respect its own ceiling.
+- Parameters are versioned constants, not settings. Changing a default means bumping
+  `POLICY_VERSION`.
 """
 
-from __future__ import annotations
+import contextlib
+import dataclasses
+from collections.abc import Iterable
 
-from dataclasses import dataclass
-from typing import Iterable, Optional
-
-# heartbeat.v2 (A3): thêm hai lớp sự kiện của làn học cách làm, `FOLLOWUP` (lượt làm sản phẩm bằng cách mới, dùng
-# lượt đã giữ sẵn) và `TRIAL` (phép thử M5). Các tham số còn lại giữ nguyên như v1.
-# heartbeat.v3 (A5): mã của đội làm và review: `review_due` (START, lần review đầu của một bộ ghim), `review_retry`
-# (AUTO, thử lại sau `unknown` tạm thời), `review_changes` (lớp mới `FIX`: lượt sửa theo góp ý, dùng được lượt cuối của
-# vai làm, giới hạn bởi số vòng). Lỗi cố định thêm `too_large`, `snapshot_mismatch`. Hẹn gỡ gác thêm `review_recheck` và
-# `prepare_recheck` (pha chuẩn bị của một lượt lỗi sau khi đã giữ chỗ: lượt được hoàn, kiểm lại bằng code). Tham số số giữ
-# nguyên.
+# heartbeat.v2 (A3) added two event classes for the learning lane: FOLLOWUP (a product turn made
+# the new way, spending a turn held in advance) and TRIAL (the M5 trial). Other parameters kept
+# their v1 values.
+# heartbeat.v3 (A5) added the codes of the work-and-review team: `review_due` (START, the first
+# review of a pinned set), `review_retry` (AUTO, a retry after a temporary `unknown`) and
+# `review_changes` (the new FIX class: a turn that applies review feedback, may use the doer's
+# last turn, and is bounded by the number of rounds). Fixed errors gained `too_large` and
+# `snapshot_mismatch`; unparking gained `review_recheck` and `prepare_recheck` (the prepare phase
+# of a failed turn after its slot was reserved: the turn is refunded and code checks it again).
+# The numeric parameters are unchanged.
 POLICY_VERSION = 'heartbeat.v3'
 
-POLICY = {
-    'RETRY_BASE_S': 15 * 60,
-    'STALL_AFTER': 2,
-    'AUTO_RESERVE_CALLS': 1,
-    'ERROR_MAX_FAILS': 3,
-    'ERROR_BACKOFF_S': (3600, 4 * 3600, 24 * 3600),
-    'REVIEW_MIN_S': 6 * 3600,
-    'REVIEW_MAX_S': 7 * 86400,
-    'CHECK_MIN_S': 15 * 60,
-    'GUARD_OBSERVE_S': 3600,
-    'DRIFT_RECHECK_MIN_S': 3600,
-    'DRIFT_RECHECK_MAX_S': 86400,
-    'HANDOFF_POLL_S': 30,
-}
+POLICY = dict(
+    RETRY_BASE_S=15 * 60,
+    STALL_AFTER=2,
+    AUTO_RESERVE_CALLS=1,
+    ERROR_MAX_FAILS=3,
+    ERROR_BACKOFF_S=(3600, 4 * 3600, 24 * 3600),
+    REVIEW_MIN_S=6 * 3600,
+    REVIEW_MAX_S=7 * 86400,
+    CHECK_MIN_S=15 * 60,
+    GUARD_OBSERVE_S=3600,
+    DRIFT_RECHECK_MIN_S=3600,
+    DRIFT_RECHECK_MAX_S=86400,
+    HANDOFF_POLL_S=30,
+)
 
-# Lớp của từng mã lý do (mục 3). Mã không có ở đây là "check": chỉ kiểm, không gọi model.
+# Class of each reason code (section 3). Any code missing here is CHECK: it checks and never
+# calls the model.
 START, NEW, AUTO, CHECK, OBSERVE = 'start', 'new', 'auto', 'check', 'observe'
 FOLLOWUP, TRIAL = 'followup', 'trial'
 FIX = 'fix'
-CLASSES = {
-    'created': START,
-    'revised': START,
-    'assigned': START,
-    'feedback': NEW,
-    'user_schedule': NEW,
-    'user_retry': NEW,
-    'retry_not_met': AUTO,
-    'error_retry': AUTO,
-    'recovery': AUTO,
-    'guard_observe': OBSERVE,
-    'method_followup': FOLLOWUP,
-    'method_trial': TRIAL,
-    'review_due': START,
-    'review_retry': AUTO,
-    'review_changes': FIX,
-}
-# Lý do của VAI REVIEW: chỉ nhánh đội xét (resonance._team_review), `decide` của vai làm không bao giờ thấy chúng.
+_CODES_BY_CLASS = (
+    (START, ('created', 'revised', 'assigned', 'review_due')),
+    (NEW, ('feedback', 'user_schedule', 'user_retry')),
+    (AUTO, ('retry_not_met', 'error_retry', 'recovery', 'review_retry')),
+    (OBSERVE, ('guard_observe',)),
+    (FOLLOWUP, ('method_followup',)),
+    (TRIAL, ('method_trial',)),
+    (FIX, ('review_changes',)),
+)
+CLASSES = {code: kind for kind, codes in _CODES_BY_CLASS for code in codes}
+
+# Reasons that belong to the REVIEWER: only the team branch handles them
+# (resonance._team_review); the doer's `decide` never acts on them.
 REVIEW_CODES = ('review_due', 'review_retry')
-# Trần số lần TÍNH (charged=1) của một bộ ghim review (A5 mục 5.6, 6.4); `seq` chỉ để lưu vết.
+# Ceiling on CHARGED attempts (charged=1) of one pinned review set (A5 sections 5.6 and 6.4);
+# `seq` is kept for the record only.
 REVIEW_MAX_CHARGED = 3
-# Nghĩa vụ (slot) của hẹn giờ: hẹn mới chỉ thay hẹn cũ cùng nghĩa vụ.
+
+# Timer slots: a new timer only replaces an older one of the same slot.
 RETRY_CODES = ('retry_not_met', 'error_retry', 'recovery')
+_RECHECKED = ('agent', 'guard', 'drift')
 UNPARK_CODES = (
-    'agent_recheck',
-    'guard_recheck',
-    'drift_recheck',
+    *(name + '_recheck' for name in _RECHECKED),
     'handoff_wait',
-    'review_recheck',
-    'prepare_recheck',
+    *(name + '_recheck' for name in ('review', 'prepare')),
+)
+# Codes with a slot of their own. A3: a trial's reconciliation timer neither replaces nor is
+# replaced by other checks. A5: re-checking the engine of a review turn, and the re-check after a
+# failed turn's prepare phase (code review round 1, R1), each keep their own slot too.
+_OWN_SLOTS = dict(
+    guard_observe='observe',
+    trial_recovery='trial',
+    review_recheck='review',
+    prepare_recheck='prepare',
 )
 
-# Lỗi cố định: thử lại tự động không giúp gì (mục 4). Mã chưa biết coi là tạm thời, vẫn bị trần.
-FIXED_ERRORS = frozenset(
-    {
-        'engine_build',
-        'engine_blocked',
-        'output_scope',
-        'budget_exhausted',
-        'invalid_action_id',
-        'too_large',
-        'snapshot_mismatch',
-    }
-)
+# Fixed errors: an automatic retry cannot help (section 4). Unknown codes count as temporary
+# and stay under the ceiling.
+_ENGINE_ERRORS = {'engine_build', 'engine_blocked', 'budget_exhausted'}
+_OUTPUT_ERRORS = {'output_scope', 'invalid_action_id', 'too_large', 'snapshot_mismatch'}
+FIXED_ERRORS = frozenset(_ENGINE_ERRORS | _OUTPUT_ERRORS)
+
+
+def _text(raw) -> str:
+    return str(raw or '')
 
 
 def classify(code: str) -> str:
-    return CLASSES.get(str(code or ''), CHECK)
+    return CLASSES.get(_text(code), CHECK)
 
 
 def slot_of(code: str) -> str:
-    code = str(code or '')
-    if code in RETRY_CODES:
-        return 'retry'
-    if code == 'guard_observe':
-        return 'observe'
-    if code == 'trial_recovery':
-        # A3: hẹn đối soát của phép thử có nghĩa vụ riêng, không thay hay bị thay bởi các hẹn kiểm khác.
-        return 'trial'
-    if code == 'review_recheck':
-        # A5: hẹn kiểm lại engine của lượt review có nghĩa vụ riêng, không thay hẹn thử lại hay hẹn kiểm của vai làm.
-        return 'review'
-    if code == 'prepare_recheck':
-        # A5 (review mã vòng 1, R1): hẹn kiểm lại sau khi pha chuẩn bị của lượt việc lỗi; nghĩa vụ riêng.
-        return 'prepare'
-    return 'check'
+    name = _text(code)
+    return 'retry' if name in RETRY_CODES else _OWN_SLOTS.get(name, 'check')
 
 
 def is_fixed_error(code: str) -> bool:
-    return str(code or '') in FIXED_ERRORS
+    return _text(code) in FIXED_ERRORS
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class Chain:
-    """Chuỗi lượt việc của revision hiện tại, tính từ tin mới gần nhất (hay từ đầu revision).
+    """The attempts of the current revision, counted from the latest new message (or from the
+    start of the revision).
 
-    `best`: số tiêu chí đạt cao nhất đã thấy (-1 khi chưa có lượt nào thành công). `stall`: số lượt thành công liên
-    tiếp không vượt `best`. `fails`: số lượt lỗi. `last_error`: mã lỗi của lượt cuối nếu lượt cuối lỗi."""
+    `best`: the highest number of criteria met so far (-1 before any successful attempt).
+    `stall`: successful attempts in a row that did not beat `best`. `fails`: failed attempts.
+    `last_error`: the error code of the last attempt when that attempt failed."""
 
     best: int = -1
     stall: int = 0
@@ -130,46 +127,58 @@ class Chain:
 
 
 def chain_from(attempts: Iterable[dict]) -> Chain:
-    """Dựng chuỗi từ các lượt việc theo thứ tự thời gian. Mỗi lượt: {"met_count": int | None, "error": str}.
-    met_count None là lượt lỗi. Lượt tụt rồi hồi về mốc cũ không phải tiến bộ, nên dao động không đặt lại chuỗi."""
+    """Build the chain from attempts in time order, each {"met_count": int | None, "error": str}.
+
+    A None met_count is a failed attempt. Dropping and then climbing back to an old mark is not
+    progress, so swinging up and down does not reset the chain."""
     best, stall, fails, last_error = -1, 0, 0, ''
-    for a in attempts:
-        mc = a.get('met_count')
-        if mc is None and str(a.get('error') or '') == 'held':
-            # Đầu ra giữ lại vì bị chặn ngay trước khi đăng: chưa biết kết quả, không phải lỗi, không phải tiến bộ.
-            continue
-        if mc is None:
-            fails += 1
-            last_error = str(a.get('error') or 'failed')
-            continue
-        last_error = ''
-        if int(mc) > best:
-            best, stall = int(mc), 0
-        else:
-            stall += 1
-    return Chain(best, stall, fails, last_error)
+    for attempt in attempts:
+        met = attempt.get('met_count')
+        error = _text(attempt.get('error'))
+        if met is not None:
+            improved = int(met) > best
+            stall = 0 if improved else stall + 1
+            best = max(best, int(met))
+            last_error = ''
+        elif error != 'held':
+            fails, last_error = fails + 1, error or 'failed'
+        # 'held': the output was stopped right before posting. Its result is unknown, so it is
+        # neither a failure nor progress.
+    return Chain(best=best, stall=stall, fails=fails, last_error=last_error)
 
 
 def budget_left(budget_calls: int, calls_used: int) -> int:
-    return max(0, int(budget_calls or 0) - int(calls_used or 0))
+    remaining = int(budget_calls or 0) - int(calls_used or 0)
+    return remaining if remaining > 0 else 0
 
 
-def auto_allowed(code: str, chain: Chain, left: int, policy: dict = POLICY) -> tuple:
-    """Một luật chung cho mọi thử lại tự động. Trả (được, lý do)."""
+def auto_allowed(code: str, chain: Chain, left: int, policy: dict = POLICY) -> tuple[bool, str]:
+    """The one rule for every automatic retry: (allowed, reason when not)."""
     if left <= int(policy['AUTO_RESERVE_CALLS']):
-        return False, 'reserve'
-    if code == 'retry_not_met':
-        return (chain.stall < int(policy['STALL_AFTER']), 'stalled')
-    if chain.last_error and is_fixed_error(chain.last_error):
-        return False, 'fixed_error'
-    return (chain.fails < int(policy['ERROR_MAX_FAILS']), 'error_cap')
+        verdict = (False, 'reserve')
+    elif code == 'retry_not_met':
+        verdict = (chain.stall < int(policy['STALL_AFTER']), 'stalled')
+    elif chain.last_error and is_fixed_error(chain.last_error):
+        verdict = (False, 'fixed_error')
+    else:
+        verdict = (chain.fails < int(policy['ERROR_MAX_FAILS']), 'error_cap')
+    return verdict
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class Decision:
-    action: str  # work | trial | evaluate | budget
+    action: str  # one of: work, trial, evaluate, budget
     why: str
-    trigger: str = ''  # mã lý do đã mở lượt
+    trigger: str = ''  # the reason code that opened the turn
+
+
+def _first(codes, classes, kind, skip=()):
+    return next((c for c in codes if classes[c] == kind and c not in skip), '')
+
+
+def _spend(left: int, also_ok: bool = False) -> str:
+    """Work when a turn is left (or another permission applies), otherwise report the budget."""
+    return 'work' if left > 0 or also_ok else 'budget'
 
 
 def decide(
@@ -183,92 +192,100 @@ def decide(
     hold_ok: bool = False,
     trial_ok: bool = False,
 ) -> Decision:
-    """Thứ tự quyết định (mục 4, bước 4 tới 9), SAU khi cổng đã cho qua và không bị chờ do sửa ngoài luồng.
+    """The decision order (section 4, steps 4 to 9), applied AFTER the gate let the wake through
+    and no outside edit put it on hold.
 
-    `snapshot`: lý do đã tới hạn, mỗi lý do có "code". `attempted`: revision hiện tại đã có lượt việc hay bản tiếp
-    nhận từ chat. `outcome`: met | human_only | not_met | unknown (đánh giá bằng code ngay lúc thức).
+    `snapshot`: the reasons now due, each with a "code". `attempted`: the current revision already
+    has an attempt or a hand-over from chat. `outcome`: met, human_only, not_met or unknown (judged
+    by code at wake time).
 
-    A3: `hold_ok` là có một lượt đã giữ sẵn còn hợp lệ cho đúng revision (tin mới tiếp quản nó, lượt `FOLLOWUP` dùng
-    nó, không cần phần dư trên lượt dự phòng); `trial_ok` là phép thử đủ ngân sách trọn vòng. Thứ tự: tin mới, bước đầu,
-    lượt làm sản phẩm bằng cách mới, phép thử, thử lại tự động."""
-    codes = [str(r.get('code') or '') for r in snapshot]
-    classes = {c: classify(c) for c in codes}
+    A3: `hold_ok` means a held turn is still valid for this exact revision (a new message takes it
+    over and a FOLLOWUP turn spends it, with no need for a margin over the spare turn); `trial_ok`
+    means the trial can afford a full round. Order: new message, first step, product turn made the
+    new way, trial, automatic retry."""
+    codes = [_text(reason.get('code')) for reason in snapshot]
+    classes = {code: classify(code) for code in codes}
     if outcome in ('met', 'human_only'):
         return Decision('evaluate', 'đã đạt hay chỉ còn chờ người dùng')
-    new = next((c for c in codes if classes[c] == NEW), '')
-    if new:
-        return Decision(
-            'work' if (left > 0 or hold_ok) else 'budget', 'có tin mới từ người dùng', new
-        )
-    fix = next((c for c in codes if classes[c] == FIX), '')
-    if fix:
-        # A5: lượt sửa theo góp ý review. Như tin mới: dùng được lượt cuối của vai làm (không bị lượt dự phòng chặn);
-        # số vòng đã giới hạn ở kho lúc thêm lý do (mục 5.4, 6.4).
-        return Decision('work' if left > 0 else 'budget', 'sửa theo góp ý của người review', fix)
-    start = next((c for c in codes if classes[c] == START and c not in REVIEW_CODES), '')
-    if start and not attempted:
-        return Decision('work' if left > 0 else 'budget', 'bước đầu của revision', start)
-    follow = next((c for c in codes if classes[c] == FOLLOWUP), '')
-    if follow and hold_ok:
+    message = _first(codes, classes, NEW)
+    if message:
+        return Decision(_spend(left, hold_ok), 'có tin mới từ người dùng', message)
+    # A5: a turn applying review feedback. Like a new message it may use the doer's last turn
+    # (the spare turn does not block it); the store already bounded the rounds when it added the
+    # reason (sections 5.4 and 6.4).
+    feedback = _first(codes, classes, FIX)
+    if feedback:
+        return Decision(_spend(left), 'sửa theo góp ý của người review', feedback)
+    opening = _first(codes, classes, START, REVIEW_CODES)
+    if opening and not attempted:
+        return Decision(_spend(left), 'bước đầu của revision', opening)
+    follow = _first(codes, classes, FOLLOWUP) if hold_ok else ''
+    if follow:
         return Decision('work', 'làm sản phẩm bằng cách làm vừa học, dùng lượt đã giữ', follow)
-    trial = next((c for c in codes if classes[c] == TRIAL), '')
-    if trial and trial_ok:
+    trial = _first(codes, classes, TRIAL) if trial_ok else ''
+    if trial:
         return Decision('trial', 'thử một cách làm khác khi bế tắc, đủ ngân sách trọn vòng', trial)
-    for c in codes:
-        if classes[c] == AUTO and c not in REVIEW_CODES:
-            ok, why = auto_allowed(c, chain, left, policy)
-            if ok:
-                return Decision('work', 'thử lại tự động trong trần', c)
+    retries = (c for c in codes if classes[c] == AUTO and c not in REVIEW_CODES)
+    allowed = next((c for c in retries if auto_allowed(c, chain, left, policy)[0]), '')
+    if allowed:
+        return Decision('work', 'thử lại tự động trong trần', allowed)
     return Decision('evaluate', 'không có lý do mở lượt model')
 
 
 def retry_due(chain: Chain, now: float, policy: dict = POLICY) -> float:
-    return float(now) + float(policy['RETRY_BASE_S']) * (2 ** max(0, int(chain.stall)))
+    factor = 2 ** max(0, int(chain.stall))
+    return float(now) + float(policy['RETRY_BASE_S']) * factor
+
+
+_RESET_GRACE_S = 60.0
 
 
 def error_due(fails: int, now: float, reset_at: float = 0.0, policy: dict = POLICY) -> float:
-    if reset_at and reset_at > now:
-        return float(reset_at) + 60.0
-    steps = policy['ERROR_BACKOFF_S']
-    return float(now) + float(steps[min(max(0, int(fails) - 1), len(steps) - 1)])
+    if reset_at and float(reset_at) > now:
+        # Wait for the provider's own reset, plus a minute.
+        return float(reset_at) + _RESET_GRACE_S
+    ladder = policy['ERROR_BACKOFF_S']
+    step = min(max(0, int(fails) - 1), len(ladder) - 1)
+    return float(now) + float(ladder[step])
 
 
-def next_interval(prev: Optional[float], changed: bool, lo: float, hi: float) -> float:
-    """Khoảng giãn dần: lần đầu hay có thay đổi thì `lo`; không đổi thì nhân đôi, tối đa `hi`."""
-    if changed or not prev or prev < lo:
-        return float(lo)
-    return float(min(float(hi), float(prev) * 2))
+def next_interval(prev: float | None, changed: bool, lo: float, hi: float) -> float:
+    """A widening interval: `lo` the first time or after a change, otherwise double the last one,
+    never above `hi`."""
+    fresh = changed or not prev or prev < lo
+    return float(lo) if fresh else float(min(float(hi), float(prev) * 2))
+
+
+def _deadline_at(horizon) -> float | None:
+    """The deadline of a horizon as a number, 0.0 when it is not a deadline, None when bad."""
+    fields = dict(horizon or {})
+    if fields.get('kind') != 'deadline':
+        return 0.0
+    parsed = None
+    with contextlib.suppress(TypeError, ValueError):
+        parsed = float(fields.get('at') or 0)
+    return parsed
 
 
 def check_due(
-    now: float, review_interval: float, horizon: Optional[dict], policy: dict = POLICY
+    now: float, review_interval: float, horizon: dict | None, policy: dict = POLICY
 ) -> tuple:
-    """Hẹn kiểm (nghĩa vụ `check`): (thời điểm, mã). Hạn chót gần thì ưu tiên theo mục 4.
+    """The next check (slot `check`) as (time, code); a close deadline wins, per section 4.
 
-    - Còn hơn 2 × CHECK_MIN_S: sớm nhất giữa lịch xem lại và nửa thời gian còn lại.
-    - Còn từ 0 tới 2 × CHECK_MIN_S: một lần kiểm đúng hạn.
-    - Qua hạn: lịch xem lại thường (người gọi tự báo qua hạn một lần)."""
-    review = float(now) + float(review_interval)
-    h = dict(horizon or {})
-    try:
-        at = float(h.get('at') or 0) if h.get('kind') == 'deadline' else 0.0
-    except (TypeError, ValueError):
-        at = 0.0
-    if at > now:
-        left = at - now
-        if left > 2 * float(policy['CHECK_MIN_S']):
-            half = float(now) + left / 2
-            return (half, 'deadline') if half < review else (review, 'review')
-        return at, 'deadline'
-    return review, 'review'
+    - More than 2 x CHECK_MIN_S left: the earlier of the review schedule and half the time left.
+    - Between 0 and 2 x CHECK_MIN_S left: one check right at the deadline.
+    - Past the deadline: the usual review schedule (the caller reports the miss once)."""
+    scheduled = float(now) + float(review_interval)
+    deadline = _deadline_at(horizon) or 0.0
+    if deadline <= now:
+        return scheduled, 'review'
+    remaining = deadline - now
+    if remaining <= 2 * float(policy['CHECK_MIN_S']):
+        return deadline, 'deadline'
+    halfway = float(now) + remaining / 2
+    return (halfway, 'deadline') if halfway < scheduled else (scheduled, 'review')
 
 
-def deadline_passed(now: float, horizon: Optional[dict]) -> bool:
-    h = dict(horizon or {})
-    if h.get('kind') != 'deadline':
-        return False
-    try:
-        at = float(h.get('at') or 0)
-    except (TypeError, ValueError):
-        return False
-    return 0 < at <= now
+def deadline_passed(now: float, horizon: dict | None) -> bool:
+    deadline = _deadline_at(horizon)
+    return bool(deadline) and 0 < deadline <= now

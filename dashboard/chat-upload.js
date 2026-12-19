@@ -1,67 +1,100 @@
-/* chat-upload.js - one POST /upload with progress and stall detection, shared by the main chat and the Team chat.
+// chat-upload.js: một lần POST /upload có tiến độ và phát hiện đứng hình, dùng chung cho chat chính
+// và chat Team.
+//
+// Tách khỏi app.js (guiUpload) để chat Team hết chờ mãi một lần tải đã chết. Người dùng báo: "thi
+// thoảng gửi ảnh hoặc file lên nó cứ bị quay mãi". fetch trơn không có tiến độ, và khi kết nối chết
+// giữa chừng (Wi-Fi chuyển mạng, proxy giữ một socket đã chết) nó quay tới khi trình duyệt bỏ cuộc vài
+// phút sau. Ở đây:
+//   - tiến độ số byte ĐÃ GỬI (fetch không báo được nên dùng XHR), cộng một lúc riêng "máy chủ đang
+//     lưu" khi đã gửi đủ 100%, để người dùng thấy chậm là do mạng hay do máy chủ;
+//   - canh ĐỨNG HÌNH thay cho trần cứng: file lớn trên đường truyền chậm vẫn chạy tiếp khi byte còn
+//     đi; không byte nào trong STALL_MS thì cắt ("stall"), máy chủ im SERVER_WAIT_MS sau byte cuối thì
+//     cắt ("server").
+// Nơi gọi tự quyết thử lại (RETRIES là số lần của chat chính: stall và net thì thử lại, server và
+// client thì không).
+//
+// send(fd, onProgress, opt) trả về { status, text } hoặc từ chối bằng một Error có `kind`: "stall",
+// "server", "net" hay "client" (trình duyệt ném lỗi lúc dựng request; `detail` giữ thông điệp).
+// onProgress(loaded, total) ở mỗi sự kiện tiến độ và onProgress(-1, -1) một lần khi đã gửi hết.
+// opt.XHR / opt.clock / opt.stallMs / opt.waitMs / opt.url dành cho test.
+(() => {
+	'use strict';
 
-   Moved out of app.js (guiUpload) so the Team chat stops waiting forever on a dead upload. Reported:
-   "thi thoảng gửi ảnh hoặc file lên nó cứ bị quay mãi". A plain fetch shows no progress and, when the connection dies
-   half way (Wi-Fi switching, a proxy holding a dead socket), spins until the browser gives up minutes later. Here:
-     - progress of the bytes SENT (fetch cannot report it, so XHR), and a separate "server is saving" moment once 100%
-       is sent, so the user sees whether the network or the server is slow;
-     - a STALL watch instead of a hard ceiling: a big file on a slow line keeps going as long as bytes move; no byte for
-       STALL_MS cuts the request ("stall"), and a server silent SERVER_WAIT_MS after the last byte cuts it ("server").
-   The caller decides about retries (RETRIES is the main chat's count: stall and net are retried, server and client not).
+	const STALL_MS = 30000; // không byte nào đi trong chừng này: kết nối đã chết
+	const SERVER_WAIT_MS = 90000; // đã gửi hết mà máy chủ im chừng này: bỏ cuộc
+	const RETRIES = 2; // số lần tự thử lại sau đứng hình hay rớt mạng (ngoài lần đầu)
+	const WATCH_EVERY_MS = 2000;
 
-   send(fd, onProgress, opt) resolves { status, text } or rejects an Error with `kind`: "stall", "server", "net" or
-   "client" (the browser threw while building the request; `detail` holds its message). onProgress(loaded, total) on
-   each progress event and onProgress(-1, -1) once everything is sent. opt.XHR / opt.clock / opt.stallMs / opt.waitMs /
-   opt.url are for tests. */
-(function () {
-  "use strict";
+	// Bọc trong hàm là cố ý: gọi một `setInterval` trần cất trong object làm trình duyệt coi object đó
+	// là `this` và ném "Illegal invocation" trước khi gửi được gì.
+	const realClock = () => ({
+		now: () => Date.now(),
+		setInterval: (fn, ms) => setInterval(fn, ms),
+		clearInterval: (id) => clearInterval(id),
+	});
 
-  var STALL_MS = 30000;        // no byte moved for this long: the connection is dead
-  var SERVER_WAIT_MS = 90000;  // everything sent and the server silent for this long: give up
-  var RETRIES = 2;             // automatic retries after a stall or a dropped connection (besides the first try)
+	function uploadError(kind) {
+		const error = new Error(kind);
+		error.kind = kind;
+		return error;
+	}
 
-  function send(fd, onProgress, opt) {
-    opt = opt || {};
-    var XHR = opt.XHR || XMLHttpRequest;
-    // Wrapped in functions on purpose: calling a bare `setInterval` stored on an object makes the browser see
-    // that object as `this` and throw "Illegal invocation" before anything is sent.
-    var clock = opt.clock || {
-      now: function () { return Date.now(); },
-      setInterval: function (fn, ms) { return setInterval(fn, ms); },
-      clearInterval: function (id) { clearInterval(id); }
-    };
-    var stallMs = opt.stallMs || STALL_MS, waitMs = opt.waitMs || SERVER_WAIT_MS;
-    return new Promise(function (resolve, reject) {
-      var xhr = new XHR();
-      var mark = clock.now(), sent = false, done = false, why = null;
-      var cut = function (kind) { if (done) return; why = kind; try { xhr.abort(); } catch (e) {} };
-      var watch = clock.setInterval(function () {
-        var idle = clock.now() - mark;
-        if (!sent && idle > stallMs) cut("stall");
-        else if (sent && idle > waitMs) cut("server");
-      }, 2000);
-      var finish = function (fn, v) { if (done) return; done = true; clock.clearInterval(watch); fn(v); };
-      var fail = function (kind) { var e = new Error(kind); e.kind = kind; return e; };
-      xhr.upload.onprogress = function (e) {
-        mark = clock.now();
-        if (onProgress && e.lengthComputable) onProgress(e.loaded, e.total);
-      };
-      xhr.upload.onload = function () { sent = true; mark = clock.now(); if (onProgress) onProgress(-1, -1); };
-      xhr.onload = function () { finish(resolve, { status: xhr.status, text: xhr.responseText }); };
-      xhr.onerror = function () { finish(reject, fail("net")); };
-      xhr.onabort = function () { finish(reject, fail(why || "net")); };
-      try {
-        xhr.open("POST", opt.url || "/upload");
-        xhr.send(fd);
-      } catch (e) {
-        var err = fail("client");
-        err.detail = (e && e.message) || String(e);
-        finish(reject, err);
-      }
-    });
-  }
+	function send(fd, onProgress, opt) {
+		const options = opt || {};
+		const Request = options.XHR || XMLHttpRequest;
+		const clock = options.clock || realClock();
+		const stallMs = options.stallMs || STALL_MS;
+		const waitMs = options.waitMs || SERVER_WAIT_MS;
+		return new Promise((resolve, reject) => {
+			const xhr = new Request();
+			let lastActivity = clock.now();
+			let allSent = false;
+			let settled = false;
+			let cutReason = null;
+			const cut = (kind) => {
+				if (settled) return;
+				cutReason = kind;
+				try {
+					xhr.abort();
+				} catch (_ignored) {
+					// abort lỗi thì thôi, lần kiểm sau sẽ cắt lại
+				}
+			};
+			const watcher = clock.setInterval(() => {
+				const quiet = clock.now() - lastActivity;
+				if (!allSent && quiet > stallMs) cut('stall');
+				else if (allSent && quiet > waitMs) cut('server');
+			}, WATCH_EVERY_MS);
+			const settle = (callback, value) => {
+				if (settled) return;
+				settled = true;
+				clock.clearInterval(watcher);
+				callback(value);
+			};
+			xhr.upload.onprogress = (event) => {
+				lastActivity = clock.now();
+				if (onProgress && event.lengthComputable) onProgress(event.loaded, event.total);
+			};
+			xhr.upload.onload = () => {
+				allSent = true;
+				lastActivity = clock.now();
+				if (onProgress) onProgress(-1, -1);
+			};
+			xhr.onload = () => settle(resolve, { status: xhr.status, text: xhr.responseText });
+			xhr.onerror = () => settle(reject, uploadError('net'));
+			xhr.onabort = () => settle(reject, uploadError(cutReason || 'net'));
+			try {
+				xhr.open('POST', options.url || '/upload');
+				xhr.send(fd);
+			} catch (thrown) {
+				const error = uploadError('client');
+				error.detail = (thrown && thrown.message) || String(thrown);
+				settle(reject, error);
+			}
+		});
+	}
 
-  var API = { send: send, STALL_MS: STALL_MS, SERVER_WAIT_MS: SERVER_WAIT_MS, RETRIES: RETRIES };
-  if (typeof window !== "undefined") window.NaotaUpload = API;
-  if (typeof module !== "undefined" && module.exports) module.exports = API;
+	const API = { send, STALL_MS, SERVER_WAIT_MS, RETRIES };
+	if (typeof window !== 'undefined') window.NaotaUpload = API;
+	if (typeof module !== 'undefined' && module.exports) module.exports = API;
 })();

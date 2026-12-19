@@ -1,76 +1,90 @@
-// Quoting a message with part of it selected quotes just that part, in the main chat and the Team chat (one helper,
-// NaotaActs.selectedIn in chat-acts.js).
-//
-//     node tests/js/test_quote_selection.js
+/*
+ * Quoting a message while part of it is selected quotes only that part, in the main chat and in
+ * the Team chat alike (one helper: NaotaActs.selectedIn in chat-acts.js).
+ *
+ *   node tests/js/test_quote_selection.js
+ */
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const D = path.join(__dirname, '..', '..', 'dashboard');
-const A = require(path.join(D, 'chat-acts.js'));
-const app = fs.readFileSync(path.join(D, 'app.js'), 'utf8');
-const teamsJs = fs.readFileSync(path.join(D, 'teams.js'), 'utf8');
-let fails = 0;
-function check(name, cond, extra) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (cond || !extra ? '' : '  ' + extra));
-  if (!cond) fails++;
+
+const DASHBOARD = path.join(__dirname, '..', '..', 'dashboard');
+const { selectedIn } = require(path.join(DASHBOARD, 'chat-acts.js'));
+const appSource = fs.readFileSync(path.join(DASHBOARD, 'app.js'), 'utf8');
+const teamsSource = fs.readFileSync(path.join(DASHBOARD, 'teams.js'), 'utf8');
+
+let failureCount = 0;
+function check(label, passed, detail) {
+  const note = passed || !detail ? '' : `  ${detail}`;
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}${note}`);
+  if (!passed) failureCount++;
 }
 
-// A message element and a text node inside it, and one outside.
-const inside = { id: 'in' };
-const outside = { id: 'out' };
-const msg = { contains: (n) => n === inside || n === msg };
-function win(sel) {
-  return { getSelection: () => sel };
-}
-function sel(text, node, collapsed) {
-  return {
-    isCollapsed: !!collapsed,
+// A message element that contains one text node, plus a node from some other message.
+const nodeInMessage = { id: 'in' };
+const nodeElsewhere = { id: 'out' };
+const message = { contains: (node) => node === nodeInMessage || node === message };
+
+// A fake window whose current selection covers `text` under `anchor`.
+function windowSelecting(text, anchor, collapsed = false) {
+  const selection = {
+    isCollapsed: collapsed,
     rangeCount: 1,
     toString: () => text,
-    getRangeAt: () => ({ commonAncestorContainer: node }),
+    getRangeAt: () => ({ commonAncestorContainer: anchor }),
   };
+  return { getSelection: () => selection };
 }
-check(
-  'selection inside the message: that text, trimmed',
-  A.selectedIn(msg, win(sel('  ý hai \n', inside))) === 'ý hai',
-);
-check(
-  'selection in another message: nothing',
-  A.selectedIn(msg, win(sel('other', outside))) === '',
-);
-check('caret only (collapsed): nothing', A.selectedIn(msg, win(sel('x', inside, true))) === '');
-check(
-  'no ranges: nothing',
-  A.selectedIn(msg, win({ isCollapsed: false, rangeCount: 0, toString: () => 'x' })) === '',
-);
-check(
-  'no selection API: nothing, no throw',
-  A.selectedIn(msg, {}) === '' && A.selectedIn(msg, win(null)) === '',
-);
-check('no element: nothing', A.selectedIn(null, win(sel('x', inside))) === '');
 
 check(
-  'main chat quote uses the shared helper',
-  /const selected = window\.NaotaActs\.selectedIn\(msgNode\);/.test(app) &&
-    !/sel\.getRangeAt\(0\)\.commonAncestorContainer/.test(app) &&
-    !/selection\.getRangeAt\(0\)\.commonAncestorContainer/.test(app),
+  'a selection inside the message gives its text, trimmed',
+  selectedIn(message, windowSelecting('  ý hai \n', nodeInMessage)) === 'ý hai',
 );
 check(
-  'Team reply reads the selection in the message before redrawing',
+  'a selection in another message gives nothing',
+  selectedIn(message, windowSelecting('other', nodeElsewhere)) === '',
+);
+check(
+  'a bare caret (collapsed selection) gives nothing',
+  selectedIn(message, windowSelecting('x', nodeInMessage, true)) === '',
+);
+const noRanges = {
+  getSelection: () => ({ isCollapsed: false, rangeCount: 0, toString: () => 'x' }),
+};
+check('a selection with no ranges gives nothing', selectedIn(message, noRanges) === '');
+check(
+  'no selection API at all gives nothing and does not throw',
+  selectedIn(message, {}) === '' && selectedIn(message, { getSelection: () => null }) === '',
+);
+check(
+  'no message element gives nothing',
+  selectedIn(null, windowSelecting('x', nodeInMessage)) === '',
+);
+
+// Both chats are wired to the helper.
+check(
+  'the main chat quote calls the shared helper',
+  /const selected = window\.NaotaActs\.selectedIn\(msgNode\);/.test(appSource) &&
+    !/sel\.getRangeAt\(0\)\.commonAncestorContainer/.test(appSource) &&
+    !/selection\.getRangeAt\(0\)\.commonAncestorContainer/.test(appSource),
+);
+const startReplyAt = teamsSource.indexOf('function beginReply');
+check(
+  'a Team reply reads the selection before the messages are redrawn',
   /state\.replyTo = replyTo\(msg, acts && acts\.selectedIn && node \? acts\.selectedIn\(node\) : ''\);/.test(
-    teamsJs,
+    teamsSource,
   ) &&
-    teamsJs.indexOf('acts.selectedIn(node)') <
-      teamsJs.indexOf('renderMessages(false);', teamsJs.indexOf('function beginReply')),
+    teamsSource.indexOf('acts.selectedIn(node)') <
+      teamsSource.indexOf('renderMessages(false);', startReplyAt),
 );
 check(
-  'Team quote and reply bar use the selected part when there is one',
-  /preview: piece \? shortPiece\(160\) : plainPreview\(msg\.content, 160\)/.test(teamsJs) &&
-    /quote: whoVal \+ ': ' \+ \(piece \|\| plainPreview\(msg\.content, 280\)\)/.test(teamsJs),
+  'the Team quote and reply bar use the selected part when there is one',
+  /preview: piece \? shortPiece\(160\) : plainPreview\(msg\.content, 160\)/.test(teamsSource) &&
+    /quote: whoVal \+ ': ' \+ \(piece \|\| plainPreview\(msg\.content, 280\)\)/.test(teamsSource),
 );
 
-if (fails) {
-  console.log('\nFAIL - test_quote_selection: ' + fails);
+if (failureCount) {
+  console.log(`\nFAIL - test_quote_selection: ${failureCount}`);
   process.exit(1);
 }
 console.log('\nOK - test_quote_selection');

@@ -1,164 +1,178 @@
-/* Hover vào một hội thoại phải mở được menu "..." (đổi tên, xoá, ghim...), và bấm chỗ khác thì mở hội thoại.
+/* Rê chuột lên một hội thoại ở cột bên: nút "..." phải mở menu của hàng (đổi tên, xoá, ghim...),
+   còn bấm chỗ khác trên hàng thì mở hội thoại.
 
        node tests/js/test_chat_side_actions.js
 
-   Lỗi thật đã gặp: "trong khung chat khi hover vào không xóa và sửa được tiêu
-   đề của hội thoại". Nút CÓ hiện khi hover, bấm vào thì lại mở hội thoại đó.
+   Anh Vương báo: rê vào hội thoại trong khung chat mà không xoá, không sửa tiêu đề được. Nút
+   hiện ra khi rê chuột, nhưng bấm vào lại mở luôn hội thoại.
 
-   Nguyên nhân: nội dung nút là một <svg> (ic() trả về chuỗi SVG chứ không phải font icon), nên
-   chạm vào icon thì e.target LÀ cái svg, không phải cái <span class="del">. Handler cũ so
-   e.target.classList.contains("del") nên luôn trượt và rơi xuống nhánh mở hội thoại. Vùng bấm
-   thực tế của span gần như chỉ còn viền 1-2px quanh icon - tức là hầu như không bấm trúng.
+   Lý do: ruột nút là một <svg> (ic() trả về chuỗi SVG, không phải font icon), nên bấm trúng icon
+   thì e.target là cái svg chứ không phải <span class="del">. Handler cũ hỏi
+   e.target.classList.contains("del"), lần nào cũng trượt và rơi xuống nhánh mở hội thoại. Chỗ
+   bấm trúng được chỉ còn cái viền 1 tới 2px quanh icon.
 
-   Đây là lỗi CHỈ lộ ra khi chạy thật: đọc code thấy "có xử lý xoá" là tưởng xong. Nên test này
-   chạy CHÍNH handler lấy từ source, với cây node mô phỏng đúng chỗ icon nằm trong nút.
+   Lỗi kiểu này chỉ hiện ra khi chạy: đọc mã thấy có xử lý xoá là tưởng ổn. Nên ở đây lấy đúng
+   handler trong mã nguồn ra chạy, trên một cây node đặt icon nằm trong nút như thật.
 
-   The four icons of a row (pin, move, rename, delete) folded into one "..."
-   button that opens the row menu. The same trap stands: the button's content is an <svg>. */
+   Sau này bốn icon của hàng (ghim, chuyển, đổi tên, xoá) gom lại thành một nút "..." mở menu,
+   và cái bẫy vẫn y nguyên: ruột nút vẫn là <svg>. */
 const fs = require('fs');
 const path = require('path');
 
-const D = (f) => fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', f), 'utf8');
-const SRC = D('sessions-ui.js');
-const CSS = D('style.css');
+const dashboardFile = (name) =>
+  fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', name), 'utf8');
+const sessionsJs = dashboardFile('sessions-ui.js');
+const styleCss = dashboardFile('style.css');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failures = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failures.push(label);
 }
 
-// ---- Mock DOM tối thiểu: chỉ cần quan hệ cha-con + classList + closest ----
-// closest ở đây cài ĐÚNG như trình duyệt cho họ selector đang dùng (danh sách class ngăn bởi
-// dấu phẩy): xét CHÍNH node trước, rồi lần lên cha. Cài sai chỗ này là test tự dối mình.
-function node(cls, parent) {
-  const n = {
-    _cls: (cls || '').split(/\s+/).filter(Boolean),
+// DOM giả, chỉ đủ cha con, classList và closest. closest làm đúng như trình duyệt với kiểu
+// selector đang dùng (các lớp cách nhau bởi dấu phẩy): xét chính node trước rồi mới đi lên cha.
+// Làm sai chỗ này là test tự lừa mình.
+function fakeNode(classNames, parent) {
+  const own = (classNames || '').split(/\s+/).filter(Boolean);
+  const self = {
+    _cls: own,
     parentNode: parent || null,
-    classList: { contains: (c) => n._cls.indexOf(c) !== -1 },
-    closest(sel) {
-      const want = sel
+    classList: { contains: (name) => own.indexOf(name) !== -1 },
+    closest(selector) {
+      const wanted = selector
         .split(',')
-        .map((s) => s.trim().replace(/^\./, ''))
+        .map((part) => part.trim().replace(/^\./, ''))
         .filter(Boolean);
-      let cur = n;
-      while (cur) {
-        if (want.some((c) => cur._cls.indexOf(c) !== -1)) return cur;
-        cur = cur.parentNode;
+      for (let cursor = self; cursor; cursor = cursor.parentNode) {
+        if (wanted.some((name) => cursor._cls.indexOf(name) !== -1)) return cursor;
       }
       return null;
     },
   };
-  return n;
+  return self;
 }
 
-// ---- Lấy CHÍNH handler trong source ra chạy ----
-const m = SRC.match(/function onRowClick\(evt, rowEl, chat, open\) \{\n([\s\S]*?)\n\t\}/);
-check('tìm được handler bấm vào một hội thoại', !!m);
-if (!m) {
+// Lấy thân handler onRowClick trong mã nguồn ra chạy.
+const handlerMatch = sessionsJs.match(
+  /function onRowClick\(evt, rowEl, chat, open\) \{\n([\s\S]*?)\n\t\}/,
+);
+check('đọc được handler bấm vào hàng hội thoại', !!handlerMatch);
+if (!handlerMatch) {
   console.log('\nFAIL - test_chat_side_actions: không đọc được handler');
   process.exit(1);
 }
 check(
   'cả hàng danh sách lẫn hàng kết quả tìm đều gắn handler này',
-  SRC.includes('rowEl.onclick = (evt) => onRowClick(evt, rowEl, chat, open);') &&
-    SRC.includes('mountRow(rowEl, chat, () => openChat(chat.id));'),
+  sessionsJs.includes('rowEl.onclick = (evt) => onRowClick(evt, rowEl, chat, open);') &&
+    sessionsJs.includes('mountRow(rowEl, chat, () => openChat(chat.id));'),
+);
+const rowClick = new Function(
+  'evt',
+  'chat',
+  'rowEl',
+  'toggleRowMenu',
+  'open',
+  handlerMatch[1] + '\n',
 );
 
-let calls = [];
-const fn = new Function('evt', 'chat', 'rowEl', 'toggleRowMenu', 'open', m[1] + '\n');
-function bam(target, rowState) {
-  calls = [];
-  const e = {
-    target: target,
-    stopPropagation: () => calls.push('stop'),
-  };
-  const row = rowState || {};
-  fn(
-    e,
+// Bấm vào một node, trả về danh sách việc handler đã làm: 'menu', 'open', 'stop'.
+function clickOn(target, rowState) {
+  const actions = [];
+  const event = { target, stopPropagation: () => actions.push('stop') };
+  rowClick(
+    event,
     { id: 'sess-1' },
-    row,
-    () => calls.push('menu'),
-    () => calls.push('open'),
+    rowState || {},
+    () => actions.push('menu'),
+    () => actions.push('open'),
   );
-  return calls;
+  return actions;
+}
+const didMenu = (target, row) => clickOn(target, row).includes('menu');
+const didOpen = (target, row) => clickOn(target, row).includes('open');
+
+// Cây giống renderList dựng: .cside-item > .ci-meta > button.ci-more > svg.ic
+const row = fakeNode('cside-item');
+const moreButton = fakeNode('ci-more', fakeNode('ci-meta', row));
+const moreIcon = fakeNode('ic', moreButton); // svg do ic("ellipsis") tạo
+const rowTitle = fakeNode('ci-title', row);
+
+function checkClicks() {
+  check('bấm đúng nút ... thì mở menu hàng', didMenu(moreButton));
+  // Đây là lỗi cũ: cú bấm trúng icon nằm trong nút.
+  check('CANARY: bấm vào icon svg trong nút ... vẫn mở menu', didMenu(moreIcon));
+  check('bấm icon ... thì không mở hội thoại', !didOpen(moreIcon));
+  check(
+    'mở menu thì chặn nổi bọt để hàng cha không nhận cú bấm',
+    clickOn(moreIcon).includes('stop'),
+  );
+  check('bấm vào tiêu đề thì mở hội thoại', didOpen(rowTitle));
+  check('bấm vào tiêu đề thì không mở menu', !didMenu(rowTitle));
+  check('bấm vào nền hàng thì mở hội thoại', didOpen(row));
 }
 
-// Cây node đúng như renderList dựng: .cside-item > .ci-meta > button.ci-more > svg.ic
-const item = node('cside-item');
-const meta = node('ci-meta', item);
-const more = node('ci-more', meta);
-const svgMore = node('ic', more); // <svg> do ic("ellipsis") sinh ra
-const title = node('ci-title', item);
+// Nhấn giữ đã mở menu rồi, nên cú nhấc tay kết thúc nhấn giữ không được mở thêm hội thoại.
+function checkLongPress() {
+  const pressed = { _nhanGiu: true };
+  check('nhấc tay sau nhấn giữ thì không mở hội thoại', !didOpen(rowTitle, pressed));
+  check(
+    'cờ nhấn giữ chỉ bỏ qua đúng một cú chạm',
+    pressed._nhanGiu === false && didOpen(rowTitle, pressed),
+  );
+}
 
-// ---- 1. Bấm THẲNG vào nút "..." ----
-check('bấm nút ... → mở menu của hàng', bam(more).indexOf('menu') !== -1);
+function checkSourceAndStyle() {
+  check(
+    'CANARY: không hỏi e.target.classList nữa (cách cũ trượt khi bấm icon)',
+    sessionsJs.indexOf('evt.target.classList.contains(') === -1 &&
+      sessionsJs.indexOf('e.target.classList.contains(') === -1,
+  );
+  // Chốt thứ hai nằm ở CSS: icon trong nút không nhận chuột.
+  check(
+    'CSS tắt pointer-events cho icon trong nút ...',
+    /\.ci-more \.ic, \.ci-more svg \{[^}]*pointer-events:\s*none/.test(styleCss),
+  );
+  check(
+    'rê chuột lên hàng thì nút ... hiện',
+    /\.cside-item:hover \.ci-more[^{]*\{[^}]*opacity:\s*1/.test(styleCss),
+  );
+  check(
+    'màn cảm ứng không có hover thì nút ... luôn hiện',
+    /@media \(hover: none\) \{\s*\.ci-more \{[^}]*opacity:\s*1/.test(styleCss),
+  );
+  const contextMenu =
+    /rowEl\.oncontextmenu = \(evt\) => \{\s*evt\.preventDefault\(\);\s*showRowMenu\(rowEl, chat, false\);\s*\};/.test(
+      sessionsJs,
+    );
+  const touchStart = sessionsJs.indexOf("rowEl.addEventListener(\n\t\t\t'touchstart'") !== -1;
+  check('chuột phải hay nhấn giữ cũng mở menu', contextMenu && touchStart);
+}
 
-// ---- 2. Lỗi thật cũ: bấm trúng icon bên trong nút ----
-check(
-  'CANARY: bấm vào ICON ... (svg trong nút) → vẫn mở menu',
-  bam(svgMore).indexOf('menu') !== -1,
-);
-check('bấm icon ... KHÔNG được mở hội thoại', bam(svgMore).indexOf('open') === -1);
-check('mở menu thì chặn nổi bọt (hàng cha không nuốt cú bấm)', bam(svgMore).indexOf('stop') !== -1);
+// Hàng đã ghim phải nhận ra ngay, không cần rê chuột: một dấu ghim nhỏ trước tiêu đề, luôn hiện,
+// không còn vạch màu bên trái.
+function checkPinnedRow() {
+  check('hàng ghim có lớp riêng', sessionsJs.includes("chat.pinned && 'ghim',"));
+  check(
+    'hàng ghim có dấu ghim đứng trước tiêu đề',
+    /chat\.pinned &&\s*`<span class="ci-pin"/.test(sessionsJs),
+  );
+  check('dấu ghim dùng màu nhấn', /\.ci-pin \{[^}]*color:\s*var\(--accent\)/.test(styleCss));
+  check(
+    'CANARY: hàng ghim không còn vạch màu bên trái (bản thiết kế duyệt 09/11)',
+    !/\.cside-item\.ghim \{[^}]*border-left/.test(styleCss),
+  );
+}
 
-// ---- 3. Bấm chỗ khác vẫn phải mở hội thoại ----
-check('bấm tiêu đề → mở hội thoại', bam(title).indexOf('open') !== -1);
-check('bấm tiêu đề KHÔNG mở menu', bam(title).indexOf('menu') === -1);
-check('bấm vào chính hàng → mở hội thoại', bam(item).indexOf('open') !== -1);
+checkClicks();
+checkLongPress();
+checkSourceAndStyle();
+checkPinnedRow();
 
-// ---- 4. Nhấn giữ đã mở menu: cú chạm kết thúc nhấn giữ không mở thêm hội thoại ----
-const giu = { _nhanGiu: true };
-check('sau nhấn giữ, cú chạm kết thúc KHÔNG mở hội thoại', bam(title, giu).indexOf('open') === -1);
-check(
-  'cờ nhấn giữ chỉ nuốt đúng một cú chạm',
-  giu._nhanGiu === false && bam(title, giu).indexOf('open') !== -1,
-);
-
-// ---- 5. Không quay lại cách so class của ĐÚNG node bị bấm ----
-check(
-  'CANARY: không so e.target.classList (cách cũ luôn trượt khi bấm icon)',
-  SRC.indexOf('evt.target.classList.contains(') === -1 &&
-    SRC.indexOf('e.target.classList.contains(') === -1,
-);
-
-// ---- 6. Lớp chắn thứ hai bên CSS ----
-check(
-  'CSS cho icon trong nút ... thôi nhận chuột',
-  /\.ci-more \.ic, \.ci-more svg \{[^}]*pointer-events:\s*none/.test(CSS),
-);
-
-// ---- 7. Nút phải THẤY được ----
-check(
-  'hover vào hàng thì nút ... hiện ra',
-  /\.cside-item:hover \.ci-more[^{]*\{[^}]*opacity:\s*1/.test(CSS),
-);
-check(
-  'màn cảm ứng (không có hover) luôn thấy nút ...',
-  /@media \(hover: none\) \{\s*\.ci-more \{[^}]*opacity:\s*1/.test(CSS),
-);
-check(
-  'chuột phải và nhấn giữ cũng mở menu',
-  /rowEl\.oncontextmenu = \(evt\) => \{\s*evt\.preventDefault\(\);\s*showRowMenu\(rowEl, chat, false\);\s*\};/.test(
-    SRC,
-  ) && SRC.indexOf("rowEl.addEventListener(\n\t\t\t'touchstart'") !== -1,
-);
-
-// ---- 8. HÀNG ĐÃ GHIM nhìn ra được, không chờ rê chuột ----
-// a small pin before the title, always visible; no bar on the left any more.
-check('hàng ghim mang lớp riêng', SRC.includes("chat.pinned && 'ghim',"));
-check(
-  'hàng ghim có dấu ghim trước tiêu đề',
-  /chat\.pinned &&\s*`<span class="ci-pin"/.test(SRC),
-);
-check('dấu ghim tô màu nhấn', /\.ci-pin \{[^}]*color:\s*var\(--accent\)/.test(CSS));
-check(
-  'CANARY: bỏ vạch màu bên trái của hàng ghim (chủ dự án duyệt bản thiết kế 09/11)',
-  !/\.cside-item\.ghim \{[^}]*border-left/.test(CSS),
-);
-
-if (fails.length) {
-  console.log('\nFAIL - test_chat_side_actions: ' + fails.length + ' lỗi: ' + fails.join(', '));
+if (failures.length) {
+  console.log(
+    '\nFAIL - test_chat_side_actions: ' + failures.length + ' lỗi: ' + failures.join(', '),
+  );
   process.exit(1);
 }
 console.log('\nOK - test_chat_side_actions: tất cả pass');

@@ -1,80 +1,86 @@
-/* Hàng tiêu đề trang Trò chuyện phải gọn một dòng trên màn hẹp.
-
-       node tests/js/test_badge_va_khung_chat_hep.js
-
-   Hàng tiêu đề vỡ trên màn hẹp: "Trò chuyện với Naota" xuống BỐN dòng, chữ "Thu nhỏ" xuống
-   hai dòng, đẩy khung chat tụt hẳn xuống. Hồi quy do chính nút Thu nhỏ thêm - hàng
-   vốn đã chật, thêm một nút chữ nữa là vỡ.
-
-   NỬA KIA CỦA FILE NÀY ĐÃ BỎ ở 0.52.13. Nó canh badge engine+model ở đầu khung hội thoại:
-   bảng nhãn tám bộ não, và `_mainProviderModel` đọc model chính đúng thứ tự server dùng. Chủ
-   repo cho bỏ badge (model đã hiện ở thanh ngay dưới ô chat, chỗ đó dành cho tính năng mới),
-   nên cả dây chuyền đó đi theo - xem tests/js/test_bo_badge_engine.js, file khoá việc dọn
-   phải dọn HẾT chứ không để lại mắt xích chạy không tải. Giữ lại phép thử về bảng nhãn ở đây
-   là canh một thứ không còn tồn tại.
-
-   Một dòng của nửa cũ vẫn ở lại: bảng nhãn của panel Mức dùng. Nó là bảng KHÁC (_PROV_LABEL),
-   phục vụ trang Mức dùng, và vẫn đang chạy. */
+/*
+ * The Chat page header has to stay on one line on a narrow screen.
+ *
+ *   node tests/js/test_badge_va_khung_chat_hep.js
+ *
+ * On a narrow screen the header broke apart: the static title wrapped onto FOUR lines and the
+ * "Thu nhỏ" (minimise) label onto two, pushing the chat far down. The minimise button caused it:
+ * the row was already full and one more text button was too much.
+ *
+ * The other half of this file was dropped in 0.52.13. It watched the engine+model badge at the
+ * top of the conversation (the eight-brain label table and the `_mainProviderModel` lookup). The
+ * repo owner removed that badge, since the model already shows in the bar under the chat box,
+ * and test_bo_badge_engine.js makes sure the whole chain went with it. Guarding the old table
+ * here would guard something that no longer exists.
+ *
+ * One line of that old half stays: the label table of the Usage panel (_PROV_LABEL). It is a
+ * DIFFERENT table, still used by the Usage page.
+ */
 const fs = require('fs');
 const path = require('path');
 
-const D = (f) => fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', f), 'utf8');
-const APP = D('app.js');
-const CONSOLE = D('console.js');
-const HTML = D('index.html');
-// Chữ tiếng Việt đã dời vào từ điển i18n, nên phép thử phải bắc cả hai vế:
-// giao diện gọi ĐÚNG khoá, và khoá đó trong vi.json mang ĐÚNG câu cần có.
-const VI = JSON.parse(D(path.join('i18n', 'vi.json')));
+const dashboardFile = (name) =>
+  fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', name), 'utf8');
+const appSource = dashboardFile('app.js');
+const consoleSource = dashboardFile('console.js');
+const indexHtml = dashboardFile('index.html');
+// The Vietnamese text moved into the i18n dictionary, so checks cover both ends: the UI asks for
+// the right key, and vi.json holds the right sentence under it.
+const vietnamese = JSON.parse(dashboardFile(path.join('i18n', 'vi.json')));
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failures = [];
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failures.push(label);
 }
 
-// Panel Mức dùng cũng phải biết Groq/Gemini, nếu không nó hiện trần id provider.
+// The ?v= number index.html loads a dashboard file with, or -1 when absent.
+function cacheVersion(fileName) {
+  const pattern = new RegExp(fileName.replace('.', '\\.') + '\\?v=(\\d+)');
+  const found = indexHtml.match(pattern);
+  return found ? Number(found[1]) : -1;
+}
+
+// Without these labels the Usage panel would print bare provider ids.
 check(
-  'bảng nhãn panel Mức dùng có Groq và Gemini',
-  /PROVIDER_NAMES = \{[^}]*groq: 'Groq'/.test(APP) &&
-    /PROVIDER_NAMES = \{[^}]*gemini: 'Gemini'/.test(APP),
+  'the Usage panel label table knows Groq and Gemini',
+  /PROVIDER_NAMES = \{[^}]*groq: 'Groq'/.test(appSource) &&
+    /PROVIDER_NAMES = \{[^}]*gemini: 'Gemini'/.test(appSource),
 );
 
-// ---- 1. Hàng tiêu đề trang Trò chuyện phải gọn một dòng trên màn hẹp ----
-const iMq = CONSOLE.indexOf('@media (max-width:860px)');
-check('tìm được media query của trang Trò chuyện', iMq !== -1);
-const MQ = CONSOLE.slice(iMq, iMq + 900);
-check('CANARY: màn hẹp thì nút Thu nhỏ chỉ còn icon', /\.cp-min span\{\s*display:none/.test(MQ));
-// Ba mục về .cp-title (cấm xuống dòng, cắt ba chấm, min-width:0) ĐÃ BỎ: tiêu đề
-// tĩnh "Trò chuyện với Naota" bị gỡ hẳn khỏi thanh theo yêu cầu, nên không còn
-// gì để cắt. Thứ đứng ở chỗ đó bây giờ là chip project, và chính nó nhận lại yêu cầu "một
-// dòng, cắt ba chấm" - canh ở tests/js/test_khung_project.js.
-check('thanh tiêu đề không còn tiêu đề tĩnh để phải cắt', !/cp-title/.test(CONSOLE));
-
-// Ẩn được chữ là nhờ nó nằm trong <span>. Để chữ trần thì không cách nào ẩn mà giữ icon.
+// Part 1: a one-line header on a narrow screen.
+const queryStart = consoleSource.indexOf('@media (max-width:860px)');
+check('the Chat page media query was found', queryStart !== -1);
+const narrowRules = consoleSource.slice(queryStart, queryStart + 900);
 check(
-  "CANARY: chữ 'Thu nhỏ' nằm trong <span> để ẩn được",
-  /<span(?:\s+data-i18n="cs\.cp_min")?>[^<]*cs\.cp_min['"][^<]*<\/span>/.test(CONSOLE) &&
-    VI['cs.cp_min'] === 'Thu nhỏ',
+  'CANARY: on a narrow screen the minimise button shows only its icon',
+  /\.cp-min span\{\s*display:none/.test(narrowRules),
 );
-// Ẩn chữ thì trình đọc màn hình mất nghĩa của nút, nên phải có nhãn thay thế.
+// The three .cp-title rules (no wrap, ellipsis, min-width:0) are gone with the static title,
+// which was removed from the bar on request. The project chip in its place now carries the
+// one-line, ellipsis requirement; tests/js/test_khung_project.js covers it.
+check('the header has no static title left to truncate', !/cp-title/.test(consoleSource));
+// The label can only be hidden because it sits in a <span>; bare text could not hide alone.
 check(
-  'nút vẫn có nhãn cho trình đọc màn hình khi ẩn chữ',
+  'CANARY: the minimise label sits in a <span> so it can be hidden',
+  /<span(?:\s+data-i18n="cs\.cp_min")?>[^<]*cs\.cp_min['"][^<]*<\/span>/.test(consoleSource) &&
+    vietnamese['cs.cp_min'] === 'Thu nhỏ',
+);
+// With the text hidden a screen reader needs another label for the button.
+check(
+  'the button keeps a screen-reader label while its text is hidden',
   /id="cpMinBtn"[\s\S]{0,200}aria-label="'\s*\+\s*esc\(window\.t\(['"]cs\.cp_min_title['"]\)\)/.test(
-    CONSOLE,
-  ) && (VI['cs.cp_min_title'] || '').includes('Thu nhỏ'),
+    consoleSource,
+  ) && (vietnamese['cs.cp_min_title'] || '').includes('Thu nhỏ'),
 );
 
-// ---- 2. Trình duyệt phải nạp lại file đã sửa ----
-const v = (f) => {
-  const m = HTML.match(new RegExp(f.replace('.', '\\.') + '\\?v=(\\d+)'));
-  return m ? Number(m[1]) : -1;
-};
-check('app.js được bump phiên bản', v('app.js') >= 76);
-check('console.js được bump phiên bản', v('console.js') >= 91);
+// Part 2: browsers must fetch the edited files again.
+check('app.js has a bumped version', cacheVersion('app.js') >= 76);
+check('console.js has a bumped version', cacheVersion('console.js') >= 91);
 
-if (fails.length) {
+if (failures.length) {
   console.log(
-    '\nFAIL - test_badge_va_khung_chat_hep: ' + fails.length + ' lỗi: ' + fails.join(', '),
+    `\nFAIL - test_badge_va_khung_chat_hep: ${failures.length} lỗi: ${failures.join(', ')}`,
   );
   process.exit(1);
 }

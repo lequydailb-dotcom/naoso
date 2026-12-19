@@ -1,4 +1,9 @@
-"""Contract of the V2 host-side consumer. Fixtures only; no SDK call and no account is touched."""
+"""Host side of the V2 guardian session, checked against its consumer contract.
+
+The engineering fixtures here stand in for the SDK: nothing in this file talks to an
+account, a model or a real engine. The Windows suite launches a real base-Python
+guardian and an inert worker stub that only runs a copy of cmd.exe.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -22,37 +27,49 @@ from collections import deque
 from types import SimpleNamespace
 from unittest.mock import patch
 
+PACKET_FIELDS = {
+    'version',
+    'sequence',
+    'source',
+    'source_sequence',
+    'launch_nonce',
+    'worker_pid',
+    'worker_birth',
+    'body',
+}
+WINDOWS_PURPOSES = ('adapter_version', 'auth_status', 'sdk_version', 'query')
+WORKER_IDENTITY = {'worker_pid': 300, 'worker_birth': 400}
+
 
 def component(test):
-    loaded_module = importlib.import_module('improvement_native_transport')
-    test.assertTrue(
-        hasattr(loaded_module, 'GuardianSessionV2'), 'host guardian V2 consumer missing'
-    )
-    return loaded_module
+    transport = importlib.import_module('improvement_native_transport')
+    test.assertTrue(hasattr(transport, 'GuardianSessionV2'), 'host guardian V2 consumer missing')
+    return transport
 
 
 def fixture_manifest(entrypoint):
-    runtime = {
+    """A well-formed but fictional manifest; no file it names exists."""
+    executable = {
         'path': r'C:\Python\python.exe',
         'sha256': 'a' * 64,
         'volume_serial_64': 1,
         'file_id_128': 'b' * 32,
     }
-    destination = (
-        'improvement_native_lifetime.py' if entrypoint == 'guardian' else 'improvement_worker.py'
-    )
+    dll = dict(executable, path=r'C:\Python\python312.dll')
+    if entrypoint == 'guardian':
+        main_file = 'improvement_native_lifetime.py'
+    else:
+        main_file = 'improvement_worker.py'
+    source_files = {
+        'improvement_native_bootstrap.py': 'c' * 64,
+        'improvement_native_image.py': 'd' * 64,
+        main_file: 'e' * 64,
+    }
     return {
         'version': 1,
         'entrypoint': entrypoint,
-        'runtime': {'executable': runtime, 'dll': {**runtime, 'path': r'C:\Python\python312.dll'}},
-        'source': {
-            'root': r'C:\source',
-            'files': {
-                'improvement_native_bootstrap.py': 'c' * 64,
-                'improvement_native_image.py': 'd' * 64,
-                destination: 'e' * 64,
-            },
-        },
+        'runtime': {'executable': executable, 'dll': dll},
+        'source': {'root': r'C:\source', 'files': source_files},
         'imports': {'site_packages': r'C:\packages', 'files': {}},
     }
 
@@ -74,109 +91,169 @@ def arguments():
     }
 
 
+def _fixture_policy():
+    return {'version': 1, 'bootstrap': fixture_manifest('trial'), 'scratch': r'C:\scratch'}
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode(
+        'ascii'
+    )
+
+
+def _usage_event(**fields):
+    return {'type': 'engine_event', 'event': {'type': 'usage', **fields}}
+
+
+def _reset_queues(owner):
+    owner._packets = deque()
+    owner._pending_publish = {}
+    owner._final_drained = None
+    owner._available = asyncio.Event()
+    owner._space = asyncio.Event()
+
+
+def _arm_on_running_loop(owner):
+    owner._loop = asyncio.get_running_loop()
+    owner._deadline = owner._loop.time() + 30
+    _reset_queues(owner)
+
+
+def _recording_guard(closed):
+    return SimpleNamespace(close=lambda: closed.append(True))
+
+
+async def _wait_set(flag):
+    """Poll a threading.Event from the event loop without blocking it."""
+    while not flag.is_set():
+        await asyncio.sleep(0.001)
+
+
+def _sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _pin(path):
+    """Identity of a real file as the native image guard reads it."""
+    from improvement_native_image import ImageReadGuard
+    import msvcrt
+
+    with ImageReadGuard(path, _sha256(path)) as guard, open(path, 'rb') as reader:
+        handle = msvcrt.get_osfhandle(reader.fileno())
+        observed = guard.compare_file_handle(handle)['actual']
+    pinned = {key: observed[key] for key in ('sha256', 'volume_serial_64', 'file_id_128')}
+    pinned['path'] = path
+    return pinned
+
+
+def _repin(case, target):
+    case.guardian['source']['files'][target.name] = _sha256(target)
+
+
 class HostGuardianContractTests(unittest.TestCase):
+    def session(self, **changes):
+        transport = component(self)
+        options = arguments()
+        options.update(changes)
+        return transport.GuardianSessionV2(
+            fixture_manifest('guardian'), _fixture_policy(), **options
+        )
+
     def test_constructor_never_acquires_files_sockets_handles_or_processes(self):
-        loaded_module = component(self)
+        transport = component(self)
+        session_class = transport.GuardianSessionV2
         with (
             patch.object(
-                loaded_module, '_host_windows', side_effect=AssertionError('constructor native API')
+                transport, '_host_windows', side_effect=AssertionError('constructor native API')
             ),
             patch.object(
-                loaded_module.subprocess, 'Popen', side_effect=AssertionError('constructor Popen')
+                transport.subprocess, 'Popen', side_effect=AssertionError('constructor Popen')
             ),
             patch('builtins.open', side_effect=AssertionError('constructor file')),
             patch('socket.socketpair', side_effect=AssertionError('constructor socket pair')),
             patch.object(
-                loaded_module.GuardianSessionV2,
-                '_prepare_guards',
-                side_effect=AssertionError('constructor files'),
+                session_class, '_prepare_guards', side_effect=AssertionError('constructor files')
             ),
-            patch.object(
-                loaded_module.GuardianSessionV2,
-                '_pair',
-                side_effect=AssertionError('constructor sockets'),
-            ),
+            patch.object(session_class, '_pair', side_effect=AssertionError('constructor sockets')),
         ):
-            holder = self.session()
-        self.assertIsNone(holder._api)
-        self.assertEqual(holder._guards, [])
-        self.assertEqual(holder._socket_records, [])
-        self.assertIsNone(holder._loop)
-        self.assertIsNone(holder._process)
-
-    def session(self, **changes):
-        loaded_module = component(self)
-        return loaded_module.GuardianSessionV2(
-            fixture_manifest('guardian'),
-            {'version': 1, 'bootstrap': fixture_manifest('trial'), 'scratch': r'C:\scratch'},
-            **{**arguments(), **changes},
-        )
+            owner = self.session()
+        self.assertIsNone(owner._api)
+        self.assertEqual(owner._guards, [])
+        self.assertEqual(owner._socket_records, [])
+        self.assertIsNone(owner._loop)
+        self.assertIsNone(owner._process)
 
     def test_closed_construction_does_not_launch_or_claim_a_process_incarnation(self):
-        loaded_module = component(self)
-        warden, rule_set, opts = (
-            fixture_manifest('guardian'),
-            {'version': 1, 'bootstrap': fixture_manifest('trial'), 'scratch': r'C:\scratch'},
-            arguments(),
-        )
-        holder = loaded_module.GuardianSessionV2(warden, rule_set, **opts)
-        warden['source']['files'].clear()
-        rule_set['bootstrap']['entrypoint'] = 'guardian'
-        opts['image_policy']['sha256'] = '9' * 64
-        opts['invocations'].clear()
-        self.assertFalse(holder.closed)
-        self.assertIsNone(holder.worker_identity)
-        self.assertIsNone(holder.guardian_identity)
-        self.assertTrue(inspect.iscoroutinefunction(holder.start))
-        self.assertTrue(inspect.iscoroutinefunction(holder.aclose))
+        transport = component(self)
+        guardian = fixture_manifest('guardian')
+        policy = _fixture_policy()
+        options = arguments()
+        owner = transport.GuardianSessionV2(guardian, policy, **options)
+        # Mutating the caller's inputs afterwards must not reach the session.
+        guardian['source']['files'].clear()
+        policy['bootstrap']['entrypoint'] = 'guardian'
+        options['image_policy']['sha256'] = '9' * 64
+        options['invocations'].clear()
+        self.assertFalse(owner.closed)
+        self.assertIsNone(owner.worker_identity)
+        self.assertIsNone(owner.guardian_identity)
+        self.assertTrue(inspect.iscoroutinefunction(owner.start))
+        self.assertTrue(inspect.iscoroutinefunction(owner.aclose))
 
-    def test_sync_or_unbounded_authorization_callback_declines(self):
-        for hook in (None, lambda value: {'decision': 'allow'}):
-            with self.subTest(callback=hook), self.assertRaises((ValueError, TypeError)):
-                self.session(persist_before_allow=hook)
-        for value in (True, math.inf, 0, 61):
-            with self.subTest(timeout=value), self.assertRaises((ValueError, TypeError)):
-                self.session(timeout=value)
-        for value in (True, math.inf, 0, 301):
-            with self.subTest(lifetime_timeout=value), self.assertRaises((ValueError, TypeError)):
-                self.session(lifetime_timeout=value)
+    def test_sync_or_unbounded_authorization_callback_refuses(self):
+        def sync_allow(value):
+            return {'decision': 'allow'}
 
-    def test_ambiguous_purposes_replayed_nonces_and_metadata_additional_fields_decline(self):
-        deltas = [
-            {'image_policy': {**arguments()['image_policy'], 'config_pin': {}}},
-            {'launch_nonce': '2' * 64},
-            {'invocations': [{'purpose': 'ambient', 'nonce': '3' * 64}]},
-            {
-                'invocations': [
-                    {'purpose': 'query', 'nonce': '2' * 64},
-                    {'purpose': 'query', 'nonce': '3' * 64},
-                ]
-            },
-        ]
-        for delta in deltas:
-            with self.subTest(change=delta), self.assertRaises((ValueError, TypeError)):
-                self.session(**delta)
-
-    def test_guardian_manifest_may_not_select_worker_or_cross_runtime(self):
-        loaded_module = component(self)
-        rule_set = {'version': 1, 'bootstrap': fixture_manifest('trial'), 'scratch': r'C:\scratch'}
-        for warden in (fixture_manifest('trial'), fixture_manifest('guardian')):
-            if warden['entrypoint'] == 'guardian':
-                warden['runtime']['dll']['file_id_128'] = '9' * 32
+        for callback in (None, sync_allow):
+            with self.subTest(callback=callback), self.assertRaises((ValueError, TypeError)):
+                self.session(persist_before_allow=callback)
+        for timeout in (True, math.inf, 0, 61):
+            with self.subTest(timeout=timeout), self.assertRaises((ValueError, TypeError)):
+                self.session(timeout=timeout)
+        for lifetime in (True, math.inf, 0, 301):
             with (
-                self.subTest(guardian=warden['entrypoint']),
+                self.subTest(lifetime_timeout=lifetime),
                 self.assertRaises((ValueError, TypeError)),
             ):
-                loaded_module.GuardianSessionV2(warden, rule_set, **arguments())
+                self.session(lifetime_timeout=lifetime)
 
-    def test_present_v1_entrypoint_remains_available(self):
-        loaded_module = component(self)
-        self.assertTrue(inspect.isasyncgenfunction(loaded_module.execute_worker))
-        self.assertTrue(inspect.isasyncgenfunction(loaded_module.execute_worker_v2))
+    def test_ambiguous_purposes_replayed_nonces_and_metadata_extra_fields_refuse(self):
+        image_with_extra = dict(arguments()['image_policy'], config_pin={})
+        two_queries = [
+            {'purpose': 'query', 'nonce': '2' * 64},
+            {'purpose': 'query', 'nonce': '3' * 64},
+        ]
+        refused = (
+            {'image_policy': image_with_extra},
+            {'launch_nonce': '2' * 64},
+            {'invocations': [{'purpose': 'ambient', 'nonce': '3' * 64}]},
+            {'invocations': two_queries},
+        )
+        for change in refused:
+            with self.subTest(change=change), self.assertRaises((ValueError, TypeError)):
+                self.session(**change)
 
-    def test_control_decode_declines_twin_keys_noncanonical_additional_and_alien_binding(self):
-        loaded_module = component(self)
-        item_value = {
+    def test_guardian_manifest_cannot_select_worker_or_cross_runtime(self):
+        transport = component(self)
+        worker_manifest = fixture_manifest('trial')
+        crossed_runtime = fixture_manifest('guardian')
+        crossed_runtime['runtime']['dll']['file_id_128'] = '9' * 32
+        for guardian in (worker_manifest, crossed_runtime):
+            with (
+                self.subTest(guardian=guardian['entrypoint']),
+                self.assertRaises((ValueError, TypeError)),
+            ):
+                transport.GuardianSessionV2(guardian, _fixture_policy(), **arguments())
+
+    def test_existing_v1_entrypoint_remains_available(self):
+        transport = component(self)
+        self.assertTrue(inspect.isasyncgenfunction(transport.execute_worker))
+        self.assertTrue(inspect.isasyncgenfunction(transport.execute_worker_v2))
+
+    def test_control_decode_refuses_duplicate_keys_noncanonical_extra_and_foreign_binding(self):
+        transport = component(self)
+        decode = transport._decode_guardian_control2
+        sealed = {
             'version': 2,
             'type': 'stdio_sealed',
             'sequence': 2,
@@ -185,213 +262,198 @@ class HostGuardianContractTests(unittest.TestCase):
             'worker_birth': 400,
             'all_data_pipes_closed': True,
         }
-
-        def unparsed(item):
-            return json.dumps(
-                item, sort_keys=True, separators=(',', ':'), ensure_ascii=True
-            ).encode('ascii')
-
-        opts = {
+        expected = {
             'launch_nonce': '1' * 64,
             'expected_sequence': 2,
             'invocations': arguments()['invocations'],
-            'worker_identity': {'worker_pid': 300, 'worker_birth': 400},
+            'worker_identity': dict(WORKER_IDENTITY),
         }
-        decoded = loaded_module._decode_guardian_control2(unparsed(item_value), **opts)
-        self.assertEqual(decoded, item_value)
+        decoded = decode(_canonical(sealed), **expected)
+        self.assertEqual(decoded, sealed)
+        # The decoded value is a fresh copy every time.
         decoded['worker_pid'] = 1
-        self.assertEqual(
-            loaded_module._decode_guardian_control2(unparsed(item_value), **opts), item_value
+        self.assertEqual(decode(_canonical(sealed), **expected), sealed)
+        too_deep = b'{"x":' + b'[' * 33 + b'0' + b']' * 33 + b'}'
+        malformed = (
+            b' ' + _canonical(sealed),
+            _canonical(sealed)[:-1] + b',"version":2}',
+            _canonical({**sealed, 'sequence': True}),
+            _canonical({**sealed, 'version': 2.0}),
+            _canonical({**sealed, 'worker_birth': 401}),
+            _canonical({**sealed, 'unexpected': 'private'}),
+            _canonical({**sealed, 'all_data_pipes_closed': 1}),
+            too_deep,
         )
-        invalid = [
-            b' ' + unparsed(item_value),
-            unparsed(item_value)[:-1] + b',"version":2}',
-            unparsed({**item_value, 'sequence': True}),
-            unparsed({**item_value, 'version': 2.0}),
-            unparsed({**item_value, 'worker_birth': 401}),
-            unparsed({**item_value, 'unexpected': 'private'}),
-            unparsed({**item_value, 'all_data_pipes_closed': 1}),
-            b'{"x":' + b'[' * 33 + b'0' + b']' * 33 + b'}',
-        ]
-        for frame in invalid:
-            with self.subTest(packet=frame[:40]), self.assertRaises((ValueError, OSError)):
-                loaded_module._decode_guardian_control2(frame, **opts)
+        for packet in malformed:
+            with self.subTest(packet=packet[:40]), self.assertRaises((ValueError, OSError)):
+                decode(packet, **expected)
 
-    def test_distinct_genuine_file_owners_all_close_despite_recycled_python_ids(self):
-        holder = self.session()
-        with tempfile.TemporaryFile() as sample:
-            # Every open owns its own native handle. Letting go of an already closed
-            # Python wrapper must not be taken as permission to skip a different native close.
-            for unused in range(128):
-                consumer = os.fdopen(os.dup(sample.fileno()), 'rb')
-                holder._close_stream(consumer)
-                self.assertTrue(consumer.closed, 'new native file owner was skipped')
-                del consumer
+    def test_distinct_real_file_owners_all_close_despite_recycled_python_ids(self):
+        owner = self.session()
+        with tempfile.TemporaryFile() as backing:
+            # Each dup is its own native owner. A recycled Python id of an already
+            # closed wrapper must never let the session skip closing a new one.
+            for _ in range(128):
+                reader = os.fdopen(os.dup(backing.fileno()), 'rb')
+                owner._close_stream(reader)
+                self.assertTrue(reader.closed, 'new native file owner was skipped')
+                del reader
 
 
 class HostGuardianFlowTests(unittest.IsolatedAsyncioTestCase):
     def owner(self):
-        loaded_module = component(self)
-        return loaded_module.GuardianSessionV2(
-            fixture_manifest('guardian'),
-            {'version': 1, 'bootstrap': fixture_manifest('trial'), 'scratch': r'C:\scratch'},
-            **arguments(),
+        transport = component(self)
+        return transport.GuardianSessionV2(
+            fixture_manifest('guardian'), _fixture_policy(), **arguments()
         )
 
     def local_owner(self):
-        holder = self.owner()
-        holder._loop = asyncio.get_running_loop()
-        holder._deadline = holder._loop.time() + 30
-        holder._packets, holder._pending_publish, holder._final_drained = deque(), {}, None
-        holder._available, holder._space = asyncio.Event(), asyncio.Event()
-        holder._offer = None
-        return holder
+        session = self.owner()
+        _arm_on_running_loop(session)
+        session._offer = None
+        return session
 
-    async def test_cancelled_thread_task_never_releases_guards_or_disappears_on_reattempt(self):
-        loaded_module = component(self)
-        holder = self.local_owner()
-        launched, let_go, done_flag = threading.Event(), threading.Event(), threading.Event()
-        shut = []
-        holder._guards.append(SimpleNamespace(close=lambda: shut.append(True)))
+    async def test_cancelled_thread_task_never_releases_guards_or_disappears_on_retry(self):
+        transport = component(self)
+        session = self.local_owner()
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        closed = []
+        session._guards.append(_recording_guard(closed))
 
-        def work():
-            launched.set()
-            let_go.wait(8)
-            done_flag.set()
+        def blocking_work():
+            started.set()
+            release.wait(8)
+            finished.set()
 
-        current_operation = holder._task(asyncio.to_thread(work))
+        operation = session._task(asyncio.to_thread(blocking_work))
         try:
-            while not launched.is_set():
-                await asyncio.sleep(0.001)
-            current_operation.cancel()
+            await _wait_set(started)
+            operation.cancel()
             with self.assertRaises(asyncio.CancelledError):
-                await current_operation
-            self.assertFalse(done_flag.is_set())
-            for unused in range(2):
-                with self.assertRaises(loaded_module.GuardianSessionV2CleanupError):
-                    await holder.aclose()
-                self.assertFalse(holder.closed)
-                self.assertEqual(shut, [])
-                self.assertIn(current_operation, holder._tasks)
+                await operation
+            self.assertFalse(finished.is_set())
+            # The thread is still running, so every close attempt must refuse.
+            for _ in range(2):
+                with self.assertRaises(transport.GuardianSessionV2CleanupError):
+                    await session.aclose()
+                self.assertFalse(session.closed)
+                self.assertEqual(closed, [])
+                self.assertIn(operation, session._tasks)
         finally:
-            let_go.set()
-            while not done_flag.is_set():
-                await asyncio.sleep(0.001)
-            loaded_module._HOST_V2_RETAINED.discard(holder)
+            release.set()
+            await _wait_set(finished)
+            transport._HOST_V2_RETAINED.discard(session)
 
-    async def test_cancelled_actual_control_receive_is_sticky_unrecognized(self):
-        loaded_module = component(self)
-        holder = self.local_owner()
-        pair = holder._pair('control')
-        shut = []
-        holder._guards.append(SimpleNamespace(close=lambda: shut.append(True)))
-        holder._guardian_task = holder._task(holder._guardian_loop())
+    async def test_cancelled_actual_control_receive_is_sticky_unknown(self):
+        transport = component(self)
+        session = self.local_owner()
+        endpoints = session._pair('control')
+        closed = []
+        session._guards.append(_recording_guard(closed))
+        session._guardian_task = session._task(session._guardian_loop())
         try:
             await asyncio.sleep(0.01)
-            holder._guardian_task.cancel()
-            await asyncio.gather(holder._guardian_task, return_exceptions=True)
-            for unused in range(2):
-                with self.assertRaises(loaded_module.GuardianSessionV2CleanupError):
-                    await holder.aclose()
-                self.assertFalse(holder.closed)
-                self.assertEqual(shut, [])
-                self.assertIn(holder._guardian_task, holder._tasks)
+            session._guardian_task.cancel()
+            await asyncio.gather(session._guardian_task, return_exceptions=True)
+            for _ in range(2):
+                with self.assertRaises(transport.GuardianSessionV2CleanupError):
+                    await session.aclose()
+                self.assertFalse(session.closed)
+                self.assertEqual(closed, [])
+                self.assertIn(session._guardian_task, session._tasks)
         finally:
-            for entry_point in pair:
-                if entry_point.fileno() >= 0:
-                    entry_point.close()
-            loaded_module._HOST_V2_RETAINED.discard(holder)
+            for endpoint in endpoints:
+                if endpoint.fileno() >= 0:
+                    endpoint.close()
+            transport._HOST_V2_RETAINED.discard(session)
 
-    async def test_actual_socket_configuration_failure_holds_both_endpoint_owners(self):
-        holder = self.local_owner()
-        pristine = socket.socketpair
-        endpoints = []
+    async def test_actual_socket_configuration_failure_keeps_both_endpoint_owners(self):
+        session = self.local_owner()
+        real_socketpair = socket.socketpair
+        created = []
 
-        def pair():
-            observed_value = pristine()
-            endpoints.extend(observed_value)
-            return observed_value
+        def tracked_socketpair():
+            pair = real_socketpair()
+            created.extend(pair)
+            return pair
 
         try:
             with (
-                patch.object(socket, 'socketpair', side_effect=pair),
+                patch.object(socket, 'socketpair', side_effect=tracked_socketpair),
                 patch.object(
                     socket.socket,
                     'set_inheritable',
                     side_effect=OSError('engineering_configuration_failure'),
                 ),
+                self.assertRaises(OSError),
             ):
-                with self.assertRaises(OSError):
-                    holder._pair('control')
-            await holder.aclose()
-            self.assertTrue(holder.closed)
-            self.assertEqual(len(endpoints), 2)
-            self.assertTrue(all(entry_point.fileno() < 0 for entry_point in endpoints))
+                session._pair('control')
+            await session.aclose()
+            self.assertTrue(session.closed)
+            self.assertEqual(len(created), 2)
+            self.assertTrue(all(endpoint.fileno() < 0 for endpoint in created))
         finally:
-            for entry_point in endpoints:
-                if entry_point.fileno() >= 0:
-                    entry_point.close()
+            for endpoint in created:
+                if endpoint.fileno() >= 0:
+                    endpoint.close()
 
-    async def test_sluggish_consumer_and_close_preserve_bounded_defensive_observations(self):
-        holder = self.owner()
-        holder._packets, holder._pending_publish, holder._final_drained = deque(), {}, None
-        holder._available, holder._space = asyncio.Event(), asyncio.Event()
-        holder._worker_identity = {'worker_pid': 300, 'worker_birth': 400}
-        for position in range(15):
-            await holder._publish(
-                'worker',
-                position + 1,
-                {'type': 'engine_event', 'event': {'type': 'usage', 'index': position}},
-            )
-        helper_proc = asyncio.create_task(
-            holder._publish(
-                'worker', 16, {'type': 'engine_event', 'event': {'type': 'usage', 'index': 15}}
-            )
-        )
-        warden = asyncio.create_task(holder._publish('guardian', 1, {'type': 'image_observed'}))
+    async def test_slow_consumer_and_close_preserve_bounded_defensive_observations(self):
+        session = self.owner()
+        _reset_queues(session)
+        session._worker_identity = dict(WORKER_IDENTITY)
+        for index in range(15):
+            await session._publish('worker', index + 1, _usage_event(index=index))
+        # The queue is full now: the next worker and guardian packets have to wait.
+        worker = asyncio.create_task(session._publish('worker', 16, _usage_event(index=15)))
+        guardian = asyncio.create_task(session._publish('guardian', 1, {'type': 'image_observed'}))
         await asyncio.sleep(0)
-        self.assertFalse(helper_proc.done())
-        self.assertFalse(warden.done())
-        self.assertEqual(len(holder.closing_observations), 17)
-        holder._stop()
-        self.assertEqual(await asyncio.gather(helper_proc, warden), [False, False])
-        await holder._publish('guardian', 2, {'type': 'drained'})
-        seen = holder.closing_observations
-        self.assertEqual(len(seen), 18)
-        self.assertEqual([p['sequence'] for p in seen], list(range(1, 19)))
-        self.assertEqual(sum(p['body']['type'] == 'engine_event' for p in seen), 16)
-        seen[0]['body']['event'].clear()
-        self.assertEqual(holder.closing_observations[0]['body']['event']['type'], 'usage')
+        self.assertFalse(worker.done())
+        self.assertFalse(guardian.done())
+        self.assertEqual(len(session.closing_observations), 17)
+        session._stop()
+        self.assertEqual(await asyncio.gather(worker, guardian), [False, False])
+        await session._publish('guardian', 2, {'type': 'drained'})
+        observed = session.closing_observations
+        self.assertEqual(len(observed), 18)
+        self.assertEqual([packet['sequence'] for packet in observed], list(range(1, 19)))
+        engine_events = [p for p in observed if p['body']['type'] == 'engine_event']
+        self.assertEqual(len(engine_events), 16)
+        # Observations are handed out as copies.
+        observed[0]['body']['event'].clear()
+        self.assertEqual(session.closing_observations[0]['body']['event']['type'], 'usage')
 
-    async def test_guardian_terminal_without_worker_completion_declines_after_queued_usage(self):
-        loaded_module = component(self)
-        holder = self.owner()
-        holder._loop = asyncio.get_running_loop()
-        holder._deadline = holder._loop.time() + 30
-        holder._packets, holder._pending_publish, holder._final_drained = deque(), {}, None
-        holder._available, holder._space = asyncio.Event(), asyncio.Event()
-        holder._worker_identity = {'worker_pid': 300, 'worker_birth': 400}
-        holder.native_drained = True
-        holder._guardian_task = asyncio.create_task(asyncio.sleep(0))
-        await holder._guardian_task
-        await holder._publish(
-            'worker', 1, {'type': 'engine_event', 'event': {'type': 'usage', 'tokens': 3}}
-        )
-        await holder._publish('guardian', 2, {'type': 'drained'})
-        self.assertEqual(len(holder.closing_observations), 2)
-        self.assertEqual((await holder.receive())['body']['event']['tokens'], 3)
-        self.assertEqual((await holder.receive())['body']['type'], 'drained')
-        with self.assertRaises(loaded_module.GuardianSessionV2Error):
-            await asyncio.wait_for(holder.receive(), 0.05)
-        self.assertFalse(holder._worker_complete)
+    async def test_guardian_terminal_without_worker_completion_refuses_after_queued_usage(self):
+        transport = component(self)
+        session = self.owner()
+        _arm_on_running_loop(session)
+        session._worker_identity = dict(WORKER_IDENTITY)
+        session.native_drained = True
+        session._guardian_task = asyncio.create_task(asyncio.sleep(0))
+        await session._guardian_task
+        await session._publish('worker', 1, _usage_event(tokens=3))
+        await session._publish('guardian', 2, {'type': 'drained'})
+        self.assertEqual(len(session.closing_observations), 2)
+        first = await session.receive()
+        self.assertEqual(first['body']['event']['tokens'], 3)
+        second = await session.receive()
+        self.assertEqual(second['body']['type'], 'drained')
+        with self.assertRaises(transport.GuardianSessionV2Error):
+            await asyncio.wait_for(session.receive(), 0.05)
+        self.assertFalse(session._worker_complete)
 
-    async def test_actual_short_file_writes_finished_public_bootstrap_and_zero_none_decline(self):
-        holder = self.owner()
-        message_body = b'bootstrap-framing\x00' + bytes(range(256)) * 4
+    async def test_actual_short_file_writes_complete_public_bootstrap_and_zero_none_refuse(self):
+        session = self.owner()
+        payload = b'bootstrap-framing\x00' + bytes(range(256)) * 4
 
         class ShortWriter:
+            """Writes at most 17 bytes a call; the second call may report `failure`."""
+
             def __init__(self, file, failure=None):
-                self.file, self.failure, self.calls = file, failure, 0
+                self.file = file
+                self.failure = failure
+                self.calls = 0
 
             def write(self, data):
                 self.calls += 1
@@ -402,29 +464,31 @@ class HostGuardianFlowTests(unittest.IsolatedAsyncioTestCase):
             def flush(self):
                 self.file.flush()
 
-        with tempfile.TemporaryFile() as destination:
-            writer = ShortWriter(destination, False)
-            holder._process = SimpleNamespace(stdin=writer)
-            holder._write_public(message_body)
-            destination.seek(0)
-            self.assertEqual(destination.read(), message_body)
+        with tempfile.TemporaryFile() as sink:
+            writer = ShortWriter(sink, False)
+            session._process = SimpleNamespace(stdin=writer)
+            session._write_public(payload)
+            sink.seek(0)
+            self.assertEqual(sink.read(), payload)
             self.assertGreater(writer.calls, 1)
         for failure in (0, None):
-            with self.subTest(failure=failure), tempfile.TemporaryFile() as destination:
-                holder._process = SimpleNamespace(stdin=ShortWriter(destination, failure))
+            with self.subTest(failure=failure), tempfile.TemporaryFile() as sink:
+                session._process = SimpleNamespace(stdin=ShortWriter(sink, failure))
                 with self.assertRaises(OSError):
-                    holder._write_public(message_body)
+                    session._write_public(payload)
 
-    async def test_iterator_abort_resolves_accounting_then_retains_received_and_queued_packets(
+    async def test_iterator_cancel_settles_accounting_then_preserves_received_and_queued_packets(
         self,
     ):
-        loaded_module = component(self)
-        accounting, release_accounting = asyncio.Event(), asyncio.Event()
-        tardy, release_late = asyncio.Event(), asyncio.Event()
-        kept = []
+        transport = component(self)
+        accounting_entered = asyncio.Event()
+        accounting_release = asyncio.Event()
+        closing_entered = asyncio.Event()
+        closing_release = asyncio.Event()
+        retained = []
 
-        class Session:
-            def __init__(self, *positional, **named):
+        class StartRequestedSession:
+            def __init__(self, *args, **kwargs):
                 self.closed = False
 
             async def start(self, startup):
@@ -441,114 +505,221 @@ class HostGuardianFlowTests(unittest.IsolatedAsyncioTestCase):
 
             @property
             def closing_observations(self):
-                return (
-                    {
-                        'sequence': 2,
-                        'body': {'type': 'engine_event', 'event': {'type': 'usage', 'tokens': 3}},
-                    },
-                )
+                queued_usage = {'sequence': 2, 'body': _usage_event(tokens=3)}
+                return (queued_usage,)
 
-        async def earlier():
-            accounting.set()
-            await release_accounting.wait()
+        async def slow_accounting():
+            accounting_entered.set()
+            await accounting_release.wait()
 
-        async def shutting(observations):
-            kept.extend(observations)
-            tardy.set()
-            await release_late.wait()
+        async def slow_closing(observations):
+            retained.extend(observations)
+            closing_entered.set()
+            await closing_release.wait()
 
-        with patch.object(loaded_module, 'GuardianSessionV2', Session):
-            iterator = loaded_module.execute_worker_v2(
+        with patch.object(transport, 'GuardianSessionV2', StartRequestedSession):
+            iterator = transport.execute_worker_v2(
                 'trial',
                 {'deadline_at': time.time() + 30, 'capability_hash': 'c' * 64},
                 {'trial_id': 'engineering', 'attempt': 1, 'path': r'C:\scratch'},
                 config_pin={},
                 workspace_root=r'C:\scratch',
                 brain_id='engineering',
-                before_engine_start=earlier,
+                before_engine_start=slow_accounting,
                 guardian_manifest={},
                 policy={},
                 image_policy={},
                 launch_nonce='1' * 64,
                 invocations=[],
                 persist_before_allow=persist,
-                on_closing_observations=shutting,
+                on_closing_observations=slow_closing,
                 environment={},
             )
             reading = asyncio.create_task(anext(iterator))
-            await accounting.wait()
+            await accounting_entered.wait()
+            # A cancel during accounting waits for accounting to settle...
             reading.cancel()
             await asyncio.sleep(0)
             self.assertFalse(reading.done())
-            release_accounting.set()
-            await tardy.wait()
+            accounting_release.set()
+            # ...and a second cancel waits for the closing evidence to be kept.
+            await closing_entered.wait()
             reading.cancel()
             await asyncio.sleep(0)
             self.assertFalse(reading.done())
-            release_late.set()
+            closing_release.set()
             with self.assertRaises(asyncio.CancelledError):
                 await reading
-            self.assertEqual([p['sequence'] for p in kept], [1, 2])
-            self.assertEqual(kept[1]['body']['event']['tokens'], 3)
+            self.assertEqual([packet['sequence'] for packet in retained], [1, 2])
+            self.assertEqual(retained[1]['body']['event']['tokens'], 3)
 
 
-_WORKER_STUB = r"""import asyncio,base64,hashlib,json,os,socket,subprocess,sys
-from improvement_native_protocol import decode_startup2,worker_binding
+# Engineering worker run by the real guardian. It adopts the private channel, walks
+# the four declared image invocations against an inert cmd.exe copy, asks for the
+# engine start, then reports one marker event and completes. Its marker event line
+# is replaced by text in other suites, so keep that dict literal exactly as it is.
+_WORKER_STUB = r"""import asyncio
+import base64
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+
+from improvement_native_protocol import decode_startup2, worker_binding
 from improvement_private_channel import PrivateWorkerChannelV2
 from improvement_native_capture import NativeDebugInvocation
 from improvement_image_channel import ImageMetadataChannel
-p=decode_startup2(sys.stdin.buffer.readline(8*1024*1024+1))
-os.environ.clear();os.environ.update(p['environment'])
-b=worker_binding(p);sock=socket.fromshare(base64.b64decode(p['private_share'],validate=True));sock.setblocking(False)
-private=None
-def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode('utf-8')
+
+startup = decode_startup2(sys.stdin.buffer.readline(8 * 1024 * 1024 + 1))
+os.environ.clear()
+os.environ.update(startup['environment'])
+binding = worker_binding(startup)
+shared = socket.fromshare(base64.b64decode(startup['private_share'], validate=True))
+shared.setblocking(False)
+private = None
+CREATE_FLAGS = 0x08000006
+
+
+def canonical(value):
+    text = json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    return text.encode('utf-8')
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
 async def send(body):
- await private.send(body)
+    await private.send(body)
+
+
 async def receive():
- return (await private.receive())['body']
-class Process:
- def __init__(self,p):self.p=p;self.pid=p.pid
- async def wait(self):return await asyncio.to_thread(self.p.wait)
- async def aclose(self):await self.wait()
-async def opener(argv,**kwargs):
- return Process(subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-  creationflags=kwargs['creationflags'],env=dict(os.environ),cwd=os.getcwd()))
-async def native(item):
- argv=[SELECTED,'/d','/c','echo INERT_HOST_V2_MARKER']
- proof={}
- def validate(args):
-  if args[1]!=subprocess.list2cmdline(argv) or args[5]!=0x08000006:return False
-  proof.update(version=1,basis='engineering_actual_create_arguments',argv_hash=hashlib.sha256(canonical(argv)).hexdigest(),
-   command_hash=hashlib.sha256(args[1].encode('utf-8')).hexdigest())
-  return True
- channel=ImageMetadataChannel(socket.fromshare(base64.b64decode(item['share'],validate=True)),role='worker',nonce=item['nonce'],
-  worker_pid=p['worker_pid'],worker_birth=p['worker_birth'],timeout=8,close_timeout=8)
- async def ack(frame):
-  await send({'type':'dispatch_observed','purpose':item['purpose'],'nonce':item['nonce'],
-   'native_pid':frame['native_pid'],'native_birth':frame['native_birth'],'dispatch':proof,
-   'dispatch_hash':hashlib.sha256(canonical(proof)).hexdigest()})
-  return await channel.exchange(frame)
- purpose='sdk_query' if item['purpose']=='query' else 'isolated_preflight'
- try:
-  async with NativeDebugInvocation(opener,purpose=purpose,nonce=item['nonce'],validate_create=validate,image_ack=ack) as owner:
-   proc=await owner.open_process(argv);await proc.wait()
- finally:await channel.aclose()
+    packet = await private.receive()
+    return packet['body']
+
+
+class Child:
+    def __init__(self, popen):
+        self.popen = popen
+        self.pid = popen.pid
+
+    async def wait(self):
+        return await asyncio.to_thread(self.popen.wait)
+
+    async def aclose(self):
+        await self.wait()
+
+
+async def opener(argv, **kwargs):
+    popen = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=kwargs['creationflags'],
+        env=dict(os.environ),
+        cwd=os.getcwd(),
+    )
+    return Child(popen)
+
+
+async def run_image(item):
+    argv = [SELECTED, '/d', '/c', 'echo INERT_HOST_V2_MARKER']
+    proof = {}
+
+    def validate(create_args):
+        if create_args[1] != subprocess.list2cmdline(argv) or create_args[5] != CREATE_FLAGS:
+            return False
+        proof.update(
+            version=1,
+            basis='engineering_actual_create_arguments',
+            argv_hash=digest(canonical(argv)),
+            command_hash=digest(create_args[1].encode('utf-8')),
+        )
+        return True
+
+    image_socket = socket.fromshare(base64.b64decode(item['share'], validate=True))
+    channel = ImageMetadataChannel(
+        image_socket,
+        role='worker',
+        nonce=item['nonce'],
+        worker_pid=startup['worker_pid'],
+        worker_birth=startup['worker_birth'],
+        timeout=8,
+        close_timeout=8,
+    )
+
+    async def acknowledge(frame):
+        await send(
+            {
+                'type': 'dispatch_observed',
+                'purpose': item['purpose'],
+                'nonce': item['nonce'],
+                'native_pid': frame['native_pid'],
+                'native_birth': frame['native_birth'],
+                'dispatch': proof,
+                'dispatch_hash': digest(canonical(proof)),
+            }
+        )
+        return await channel.exchange(frame)
+
+    purpose = 'sdk_query' if item['purpose'] == 'query' else 'isolated_preflight'
+    try:
+        async with NativeDebugInvocation(
+            opener,
+            purpose=purpose,
+            nonce=item['nonce'],
+            validate_create=validate,
+            image_ack=acknowledge,
+        ) as capture:
+            child = await capture.open_process(argv)
+            await child.wait()
+    finally:
+        await channel.aclose()
+
+
 async def main():
- global private
- private=PrivateWorkerChannelV2(sock,binding=b,role='worker',timeout=8,close_timeout=8)
- await send({'type':'endpoints_adopted'})
- for item in p['images'][:2]:await native(item)
- ident=b['identity']
- await send({'type':'worker_ready',**ident,'capability_hash':p['request']['capability_hash']})
- await native(p['images'][2])
- await native(p['images'][3])
- await send({'type':'engine_start_requested',**ident})
- if (await receive())!={'type':'engine_start_ack',**ident}:raise ValueError('ACK')
- await send({'type':'engine_event',**ident,'event':{'type':'engineering_marker','content':'PRIVATE_ENGINE_MARKER'}})
- await send({'type':'worker_complete',**ident,'fixture_events':[],'tool_denials':[]})
- await private.aclose()
+    global private
+    private = PrivateWorkerChannelV2(
+        shared, binding=binding, role='worker', timeout=8, close_timeout=8
+    )
+    await send({'type': 'endpoints_adopted'})
+    images = startup['images']
+    for item in images[:2]:
+        await run_image(item)
+    identity = binding['identity']
+    capability = startup['request']['capability_hash']
+    await send({'type': 'worker_ready', **identity, 'capability_hash': capability})
+    await run_image(images[2])
+    await run_image(images[3])
+    await send({'type': 'engine_start_requested', **identity})
+    if (await receive()) != {'type': 'engine_start_ack', **identity}:
+        raise ValueError('ACK')
+    marker = {'type':'engineering_marker','content':'PRIVATE_ENGINE_MARKER'}
+    await send({'type': 'engine_event', **identity, 'event': marker})
+    await send({'type': 'worker_complete', **identity, 'fixture_events': [], 'tool_denials': []})
+    await private.aclose()
+
+
 asyncio.run(main())
 """
+
+_WORKER_CLOSE = '    await private.aclose()\n\n\nasyncio.run(main())\n'
+
+_COPIED_SOURCES = (
+    'improvement_native_bootstrap.py',
+    'improvement_native_lifetime.py',
+    'improvement_native_image.py',
+    'improvement_fixed_worker_launch.py',
+    'improvement_native_capture.py',
+    'improvement_native_capture_win32.py',
+    'improvement_image_channel.py',
+    'improvement_blobs.py',
+    'improvement_native_protocol.py',
+    'improvement_private_channel.py',
+)
 
 
 @unittest.skipUnless(
@@ -558,87 +729,55 @@ class HostGuardianWindowsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.mod = component(self)
         from improvement_native_bootstrap import _runtime_paths
-        from improvement_native_image import ImageReadGuard
         from improvement_sandbox import worker_environment
-        import msvcrt
 
-        short = Path(os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'Temp'
-        self.temp = tempfile.TemporaryDirectory(prefix='jh2-', dir=short)
+        # A short temp root keeps every guarded path well inside MAX_PATH.
+        local_app_data = os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))
+        self.temp = tempfile.TemporaryDirectory(prefix='jh2-', dir=Path(local_app_data) / 'Temp')
         self.root = Path(self.temp.name)
-        self.source, self.packages = self.root / 's', self.root / 'p'
+        self.source = self.root / 's'
+        self.packages = self.root / 'p'
         self.source.mkdir()
         self.packages.mkdir()
-        for path in (
-            self.packages / 'win32',
-            self.packages / 'win32/lib',
-            self.packages / 'pywin32_system32',
-        ):
-            path.mkdir(exist_ok=True)
+        for folder in ('win32', 'win32/lib', 'pywin32_system32'):
+            (self.packages / folder).mkdir(exist_ok=True)
         self.scratch = self.root / 'scratch'
         self.scratch.mkdir()
         self.private_home = self.root / 'PRIVATE_AUTH_HOME'
         self.private_home.mkdir()
         self.selected = self.root / 'inert.exe'
         shutil.copyfile(Path(os.environ['SystemRoot']) / 'System32/cmd.exe', self.selected)
-        labels = (
-            'improvement_native_bootstrap.py',
-            'improvement_native_lifetime.py',
-            'improvement_native_image.py',
-            'improvement_fixed_worker_launch.py',
-            'improvement_native_capture.py',
-            'improvement_native_capture_win32.py',
-            'improvement_image_channel.py',
-            'improvement_blobs.py',
-            'improvement_native_protocol.py',
-            'improvement_private_channel.py',
-        )
-        for label in labels:
-            shutil.copyfile(SERVER / label, self.source / label)
-        (self.source / 'improvement_worker.py').write_text(
-            'SELECTED=' + repr(str(self.selected)) + '\n' + _WORKER_STUB, encoding='utf-8'
-        )
+        for name in _COPIED_SOURCES:
+            shutil.copyfile(SERVER / name, self.source / name)
+        worker_text = 'SELECTED=' + repr(str(self.selected)) + '\n' + _WORKER_STUB
+        (self.source / 'improvement_worker.py').write_text(worker_text, encoding='utf-8')
 
-        def anchor(path):
-            checksum = hashlib.sha256(Path(path).read_bytes()).hexdigest()
-            with ImageReadGuard(path, checksum) as guard, open(path, 'rb') as consumer:
-                observed_value = guard.compare_file_handle(msvcrt.get_osfhandle(consumer.fileno()))[
-                    'actual'
-                ]
-            return {
-                lookup_key: observed_value[lookup_key]
-                for lookup_key in ('sha256', 'volume_serial_64', 'file_id_128')
-            } | {'path': path}
-
+        source_digests = {path.name: _sha256(path) for path in self.source.iterdir()}
+        runtime = {name: _pin(path) for name, path in _runtime_paths().items()}
         self.guardian = {
             'version': 1,
             'entrypoint': 'guardian',
-            'runtime': {label: anchor(path) for label, path in _runtime_paths().items()},
-            'source': {
-                'root': str(self.source),
-                'files': {
-                    p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                    for p in self.source.iterdir()
-                },
-            },
+            'runtime': runtime,
+            'source': {'root': str(self.source), 'files': source_digests},
             'imports': {'site_packages': str(self.packages), 'files': {}},
         }
         self.policy = {
             'version': 1,
             'scratch': str(self.scratch),
-            'bootstrap': {**self.guardian, 'entrypoint': 'trial'},
+            'bootstrap': dict(self.guardian, entrypoint='trial'),
         }
         self.invocations = [
-            {'purpose': intent, 'nonce': str(position + 2) * 64}
-            for position, intent in enumerate(
-                ('adapter_version', 'auth_status', 'sdk_version', 'query')
-            )
+            {'purpose': purpose, 'nonce': str(position + 2) * 64}
+            for position, purpose in enumerate(WINDOWS_PURPOSES)
         ]
-        self.joins, self.packets, self.owners = [], [], []
+        self.joins = []
+        self.packets = []
+        self.owners = []
         self.options = {
             'image_policy': {
                 'version': 1,
                 'path': str(self.selected),
-                'sha256': hashlib.sha256(self.selected.read_bytes()).hexdigest(),
+                'sha256': _sha256(self.selected),
             },
             'fences': [str(self.root / 'brain.lock'), str(self.root / 'attempt.lock')],
             'launch_nonce': '1' * 64,
@@ -649,15 +788,16 @@ class HostGuardianWindowsTests(unittest.IsolatedAsyncioTestCase):
             'persist_before_allow': self.persist,
         }
         self.identity = {'trial_id': 'engineering', 'attempt': 1, 'input_hash': 'a' * 64}
+        request = {
+            'version': 1,
+            'config_pin': {'engineering': True},
+            'workspace_root': str(self.root),
+            'receipt': {**self.identity, 'path': str(self.scratch)},
+            'capability_hash': 'c' * 64,
+        }
         self.startup = {
             'kind': 'trial',
-            'request': {
-                'version': 1,
-                'config_pin': {'engineering': True},
-                'workspace_root': str(self.root),
-                'receipt': {**self.identity, 'path': str(self.scratch)},
-                'capability_hash': 'c' * 64,
-            },
+            'request': request,
             'environment': worker_environment(self.scratch, auth_home=self.private_home),
         }
         self.addAsyncCleanup(self.cleanup)
@@ -665,146 +805,96 @@ class HostGuardianWindowsTests(unittest.IsolatedAsyncioTestCase):
     async def persist(self, joined):
         self.joins.append(copy.deepcopy(joined))
         self.assertEqual(joined['dispatch']['basis'], 'engineering_actual_create_arguments')
+        # Mutating what we were handed must not change what the session recorded.
         joined['native_pid'] = 1
         joined['dispatch']['basis'] = 'caller_mutation'
         return {'decision': 'allow', 'durable_evidence_hash': 'd' * 64}
 
     def owner(self, **changes):
-        holder = self.mod.GuardianSessionV2(
-            self.guardian, self.policy, **{**self.options, **changes}
-        )
-        self.owners.append(holder)
-        return holder
-
-    async def finalize_unrecognized_engineering_resources(self, owner, children):
-        # Standalone fixture finalizer. It is deliberately not evidence of product cleanup.
-        # Each child below comes straight from this test's own Popen result, never from a bare PID.
-        for subproc in children:
-            if subproc.stdin and not subproc.stdin.closed:
-                subproc.stdin.close()
-            await asyncio.to_thread(subproc.wait, timeout=8)
-        waiting = [job for job in owner._tasks if not job.done()]
-        if waiting:
-            unused, waiting = await asyncio.wait(waiting, timeout=8)
-            self.assertFalse(waiting)
-        for log_entry in owner._socket_records:
-            if log_entry['socket'].fileno() >= 0:
-                log_entry['socket'].close()
-        for subproc in children:
-            for flow in (subproc.stdin, subproc.stdout, subproc.stderr):
-                if flow and not flow.closed:
-                    flow.close()
-            if not subproc._handle.closed:
-                subproc._handle.Close()
-        for guard in reversed(owner._guards):
-            guard.close()
-        self.mod._HOST_V2_RETAINED.discard(owner)
-
-    async def test_incomplete_public_bootstrap_failure_supplies_stdin_eof_but_never_claims_flush(
-        self,
-    ):
-        holder = self.mod.GuardianSessionV2(self.guardian, self.policy, **self.options)
-
-        def partial(raw):
-            holder._process.stdin.write(raw[:2])
-            holder._process.stdin.flush()
-            raise OSError('engineering_partial_bootstrap')
-
-        try:
-            with patch.object(holder, '_write_public', side_effect=partial):
-                with self.assertRaises(self.mod.GuardianSessionV2CleanupError):
-                    await holder.start(self.startup)
-            self.assertTrue(
-                holder._process.stdin.closed, 'partial framed bootstrap requires owned EOF'
-            )
-            await asyncio.to_thread(holder._process.wait, timeout=8)
-            self.assertFalse(holder.closed)
-            self.assertFalse(holder.native_drained)
-            self.assertTrue(holder._guards)
-            with self.assertRaises(self.mod.GuardianSessionV2CleanupError):
-                await holder.aclose()
-        finally:
-            await self.finalize_unrecognized_engineering_resources(
-                holder, [holder._process] if holder._process else []
-            )
-
-    async def test_actual_popen_success_then_boundary_exception_retains_acquisition_unrecognized(
-        self,
-    ):
-        holder = self.mod.GuardianSessionV2(self.guardian, self.policy, **self.options)
-        pristine, children = self.mod.subprocess.Popen, []
-
-        def boundary(*positional, **named):
-            subproc = pristine(*positional, **named)
-            children.append(subproc)
-            raise OSError('engineering_after_actual_popen_success')
-
-        try:
-            with patch.object(self.mod.subprocess, 'Popen', side_effect=boundary):
-                with self.assertRaises(self.mod.GuardianSessionV2CleanupError):
-                    await holder.start(self.startup)
-            self.assertEqual(len(children), 1)
-            self.assertIsNone(holder._process)
-            self.assertFalse(holder.closed)
-            self.assertTrue(holder._guards)
-            with self.assertRaises(self.mod.GuardianSessionV2CleanupError):
-                await holder.aclose()
-        finally:
-            await self.finalize_unrecognized_engineering_resources(holder, children)
+        options = dict(self.options)
+        options.update(changes)
+        session = self.mod.GuardianSessionV2(self.guardian, self.policy, **options)
+        self.owners.append(session)
+        return session
 
     async def cleanup(self):
-        for holder in self.owners:
+        for session in self.owners:
             try:
-                await holder.aclose()
+                await session.aclose()
             except BaseException:
-                self.cleanup_diagnostic(holder)
+                self.cleanup_diagnostic(session)
                 raise
         self.temp.cleanup()
 
     def cleanup_diagnostic(self, owner):
-        # Only the function, the line and booleans are kept; startup output and stderr stay private.
-        failure = (
-            owner._cleanup_task.exception()
-            if owner._cleanup_task and owner._cleanup_task.done()
-            else None
-        )
+        # Only function names, line numbers and flags: never private startup or stderr.
+        task = owner._cleanup_task
+        error = task.exception() if task and task.done() else None
+        frames = []
+        if error:
+            frames = [
+                (frame.name, frame.lineno) for frame in traceback.extract_tb(error.__traceback__)
+            ]
+        control_done = owner._guardian_task.done() if owner._guardian_task else None
         print(
             'HOST_V2_CLEANUP',
-            type(failure).__name__,
-            [(entry.name, entry.lineno) for entry in traceback.extract_tb(failure.__traceback__)]
-            if failure
-            else [],
+            type(error).__name__,
+            frames,
             'drained',
             owner.native_drained,
             'stopped',
             owner._stopped,
             'control_done',
-            owner._guardian_task.done() if owner._guardian_task else None,
+            control_done,
             'failure_type',
             type(owner._failure).__name__,
         )
 
+    async def finalize_unknown_engineering_resources(self, owner, children):
+        # A fixture-only finalizer, NOT proof of product cleanup. Every child comes
+        # from this test's own Popen return value, never from a PID lookup.
+        for child in children:
+            if child.stdin and not child.stdin.closed:
+                child.stdin.close()
+            await asyncio.to_thread(child.wait, timeout=8)
+        pending = [task for task in owner._tasks if not task.done()]
+        if pending:
+            _, still_pending = await asyncio.wait(pending, timeout=8)
+            self.assertFalse(still_pending)
+        for record in owner._socket_records:
+            if record['socket'].fileno() >= 0:
+                record['socket'].close()
+        for child in children:
+            for stream in (child.stdin, child.stdout, child.stderr):
+                if stream and not stream.closed:
+                    stream.close()
+            if not child._handle.closed:
+                child._handle.Close()
+        for guard in reversed(owner._guards):
+            guard.close()
+        self.mod._HOST_V2_RETAINED.discard(owner)
+
+    async def _receive_until(self, session, last_type):
+        """Collect packets, ACK the engine start, and stop after `last_type` arrives."""
+        while True:
+            packet = await session.receive()
+            self.packets.append(packet)
+            kind = packet['body']['type']
+            if kind == 'engine_start_requested' and last_type != kind:
+                await session.send_worker({'type': 'engine_start_ack', **self.identity})
+            if kind == last_type:
+                return
+
     async def consume(self, owner):
         while True:
-            frame = await owner.receive()
-            self.packets.append(frame)
-            self.assertEqual(frame['sequence'], len(self.packets))
-            self.assertEqual(
-                set(frame),
-                {
-                    'version',
-                    'sequence',
-                    'source',
-                    'source_sequence',
-                    'launch_nonce',
-                    'worker_pid',
-                    'worker_birth',
-                    'body',
-                },
-            )
-            if frame['body']['type'] == 'engine_start_requested':
+            packet = await owner.receive()
+            self.packets.append(packet)
+            self.assertEqual(packet['sequence'], len(self.packets))
+            self.assertEqual(set(packet), PACKET_FIELDS)
+            kind = packet['body']['type']
+            if kind == 'engine_start_requested':
                 await owner.send_worker({'type': 'engine_start_ack', **self.identity})
-            if frame['body']['type'] == 'worker_complete':
+            if kind == 'worker_complete':
                 break
         try:
             await owner.aclose()
@@ -812,156 +902,196 @@ class HostGuardianWindowsTests(unittest.IsolatedAsyncioTestCase):
             self.cleanup_diagnostic(owner)
             raise
 
-    async def test_true_three_actor_private_startup_join_and_actual_terminal_flush(self):
-        holder = self.owner()
-        # Constructor arguments are snapshotted, so later mutation must not matter once a process starts.
+    def _saw_engine_event(self):
+        return any(packet['body']['type'] == 'engine_event' for packet in self.packets)
+
+    async def test_partial_public_bootstrap_failure_supplies_stdin_eof_but_never_claims_drain(self):
+        session = self.mod.GuardianSessionV2(self.guardian, self.policy, **self.options)
+
+        def write_two_bytes_then_fail(raw):
+            session._process.stdin.write(raw[:2])
+            session._process.stdin.flush()
+            raise OSError('engineering_partial_bootstrap')
+
+        try:
+            with (
+                patch.object(session, '_write_public', side_effect=write_two_bytes_then_fail),
+                self.assertRaises(self.mod.GuardianSessionV2CleanupError),
+            ):
+                await session.start(self.startup)
+            self.assertTrue(
+                session._process.stdin.closed, 'partial framed bootstrap requires owned EOF'
+            )
+            await asyncio.to_thread(session._process.wait, timeout=8)
+            self.assertFalse(session.closed)
+            self.assertFalse(session.native_drained)
+            self.assertTrue(session._guards)
+            with self.assertRaises(self.mod.GuardianSessionV2CleanupError):
+                await session.aclose()
+        finally:
+            children = [session._process] if session._process else []
+            await self.finalize_unknown_engineering_resources(session, children)
+
+    async def test_actual_popen_success_then_boundary_exception_retains_acquisition_unknown(self):
+        session = self.mod.GuardianSessionV2(self.guardian, self.policy, **self.options)
+        real_popen = self.mod.subprocess.Popen
+        children = []
+
+        def spawn_then_fail(*args, **kwargs):
+            children.append(real_popen(*args, **kwargs))
+            raise OSError('engineering_after_actual_popen_success')
+
+        try:
+            with (
+                patch.object(self.mod.subprocess, 'Popen', side_effect=spawn_then_fail),
+                self.assertRaises(self.mod.GuardianSessionV2CleanupError),
+            ):
+                await session.start(self.startup)
+            self.assertEqual(len(children), 1)
+            self.assertIsNone(session._process)
+            self.assertFalse(session.closed)
+            self.assertTrue(session._guards)
+            with self.assertRaises(self.mod.GuardianSessionV2CleanupError):
+                await session.aclose()
+        finally:
+            await self.finalize_unknown_engineering_resources(session, children)
+
+    async def test_true_three_actor_private_startup_join_and_actual_terminal_drain(self):
+        session = self.owner()
+        # The constructor took its own snapshot, so these edits must not matter.
         self.guardian['source']['files']['improvement_worker.py'] = '0' * 64
         self.options['image_policy']['sha256'] = '0' * 64
         api = self.mod._host_windows()
-        pristine, sources = api.duplicate, []
+        real_duplicate = api.duplicate
+        duplicated_from = []
 
-        def duplicate(*positional):
-            sources.append(positional[0])
-            return pristine(*positional)
+        def record_duplicate(*args):
+            duplicated_from.append(args[0])
+            return real_duplicate(*args)
 
-        with patch.object(api, 'duplicate', side_effect=duplicate):
-            await holder.start(self.startup)
-        self.assertEqual(len(sources), 4)
-        self.assertTrue(all(item_value == int(holder._process._handle) for item_value in sources))
-        self.assertNotEqual(holder.guardian_identity['guardian_pid'], os.getpid())
-        self.assertNotEqual(
-            holder.worker_identity['worker_pid'], holder.guardian_identity['guardian_pid']
-        )
-        await self.consume(holder)
-        self.assertEqual(
-            [entry['purpose'] for entry in self.joins],
-            [entry['purpose'] for entry in self.invocations],
-        )
-        self.assertTrue(holder.closed)
-        for file_path in self.options['fences']:
-            folder = Path(file_path + '.native')
-            self.assertFalse(folder.exists() and any(folder.iterdir()))
-        self.assertTrue(any(frame['body']['type'] == 'engine_event' for frame in self.packets))
+        with patch.object(api, 'duplicate', side_effect=record_duplicate):
+            await session.start(self.startup)
+        self.assertEqual(len(duplicated_from), 4)
+        guardian_handle = int(session._process._handle)
+        self.assertTrue(all(handle == guardian_handle for handle in duplicated_from))
+        guardian_pid = session.guardian_identity['guardian_pid']
+        self.assertNotEqual(guardian_pid, os.getpid())
+        self.assertNotEqual(session.worker_identity['worker_pid'], guardian_pid)
+        await self.consume(session)
+        joined_purposes = [join['purpose'] for join in self.joins]
+        self.assertEqual(joined_purposes, [item['purpose'] for item in self.invocations])
+        self.assertTrue(session.closed)
+        for fence in self.options['fences']:
+            native_dir = Path(fence + '.native')
+            self.assertFalse(native_dir.exists() and any(native_dir.iterdir()))
+        self.assertTrue(self._saw_engine_event())
 
-    async def test_waiting_durable_append_may_not_authorize_after_close(self):
-        held, let_go = asyncio.Event(), asyncio.Event()
+    async def test_pending_durable_append_cannot_authorize_after_close(self):
+        append_started = asyncio.Event()
+        append_release = asyncio.Event()
 
-        async def waiting(joined):
+        async def slow_append(joined):
             self.joins.append(joined)
-            held.set()
-            await let_go.wait()
+            append_started.set()
+            await append_release.wait()
             return {'decision': 'allow', 'durable_evidence_hash': 'd' * 64}
 
-        holder = self.owner(persist_before_allow=waiting)
-        await holder.start(self.startup)
-        await asyncio.wait_for(held.wait(), 8)
-        shutting = asyncio.create_task(holder.aclose())
+        session = self.owner(persist_before_allow=slow_append)
+        await session.start(self.startup)
+        await asyncio.wait_for(append_started.wait(), 8)
+        closing = asyncio.create_task(session.aclose())
         await asyncio.sleep(0.01)
-        let_go.set()
-        await shutting
-        self.assertTrue(holder.closed)
-        self.assertFalse(any(frame['body']['type'] == 'engine_event' for frame in self.packets))
+        append_release.set()
+        await closing
+        self.assertTrue(session.closed)
+        self.assertFalse(self._saw_engine_event())
 
-    async def test_ambiguous_stop_send_needs_actual_flush_and_retains_genuine_guardian_exit_code(
+    async def test_ambiguous_stop_send_needs_actual_drain_and_preserves_real_guardian_exit_code(
         self,
     ):
-        held, let_go = asyncio.Event(), asyncio.Event()
+        append_started = asyncio.Event()
+        append_release = asyncio.Event()
 
-        async def waiting(joined):
-            held.set()
-            await let_go.wait()
+        async def slow_append(joined):
+            append_started.set()
+            await append_release.wait()
             return {'decision': 'allow', 'durable_evidence_hash': 'd' * 64}
 
-        # The engineering guardian exits with 17 only after its genuine native drain has finished.
-        destination = self.source / 'improvement_native_lifetime.py'
-        with destination.open('a', encoding='utf-8') as produced:
-            produced.write('\nif __name__ == "__main__": raise SystemExit(17)\n')
-        self.guardian['source']['files'][destination.name] = hashlib.sha256(
-            destination.read_bytes()
-        ).hexdigest()
-        holder = self.owner(persist_before_allow=waiting)
-        await holder.start(self.startup)
-        await asyncio.wait_for(held.wait(), 8)
-        pristine = holder._send_command
+        # This engineering guardian exits with 17, but only after its real native drain.
+        lifetime = self.source / 'improvement_native_lifetime.py'
+        with lifetime.open('a', encoding='utf-8') as script:
+            script.write('\nif __name__ == "__main__": raise SystemExit(17)\n')
+        _repin(self, lifetime)
+        session = self.owner(persist_before_allow=slow_append)
+        await session.start(self.startup)
+        await asyncio.wait_for(append_started.wait(), 8)
+        real_send = session._send_command
 
-        async def ambiguous(kind, **extra):
-            outcome = await pristine(kind, **extra)
+        async def stop_then_report_failure(kind, **extra):
+            result = await real_send(kind, **extra)
             if kind == 'stop':
-                let_go.set()
+                append_release.set()
                 raise OSError('engineering_post_send_ambiguity')
-            return outcome
+            return result
 
         try:
-            with patch.object(holder, '_send_command', side_effect=ambiguous):
-                await holder.aclose()
+            with patch.object(session, '_send_command', side_effect=stop_then_report_failure):
+                await session.aclose()
         finally:
-            let_go.set()
-            # The guardian's independent reader stays held even when an assertion fails.
-            await asyncio.wait_for(holder._drained_event.wait(), 8)
-        self.assertTrue(holder.closed)
-        self.assertEqual(holder._process.returncode, 17)
+            append_release.set()
+            # The guardian reader survives the failed send and still sees the drain.
+            await asyncio.wait_for(session._drained_event.wait(), 8)
+        self.assertTrue(session.closed)
+        self.assertEqual(session._process.returncode, 17)
 
-    async def test_finished_worker_gets_bounded_natural_flush_before_any_stop(self):
-        let_go = self.scratch / 'engineering-release'
-        destination = self.source / 'improvement_worker.py'
-        content_text = destination.read_text(encoding='utf-8')
-        content_text = content_text.replace(
-            ' await private.aclose()\n',
-            ' while not os.path.exists('
-            + repr(str(let_go))
-            + '): await asyncio.sleep(.005)\n await private.aclose()\n',
+    async def test_completed_worker_gets_bounded_natural_drain_before_any_stop(self):
+        release_file = self.scratch / 'engineering-release'
+        worker = self.source / 'improvement_worker.py'
+        held_close = (
+            '    while not os.path.exists('
+            + repr(str(release_file))
+            + '):\n        await asyncio.sleep(.005)\n'
+            + _WORKER_CLOSE
         )
-        destination.write_text(content_text, encoding='utf-8')
-        self.guardian['source']['files'][destination.name] = hashlib.sha256(
-            destination.read_bytes()
-        ).hexdigest()
-        holder = self.owner()
-        await holder.start(self.startup)
-        while True:
-            frame = await holder.receive()
-            self.packets.append(frame)
-            if frame['body']['type'] == 'engine_start_requested':
-                await holder.send_worker({'type': 'engine_start_ack', **self.identity})
-            if frame['body']['type'] == 'worker_complete':
-                break
-        self.assertFalse(holder.native_drained)
-        self.assertFalse(holder._api.terminal(holder._slots['process'].value))
-        stops = []
-        pristine = holder._send_command
+        worker_text = worker.read_text(encoding='utf-8')
+        worker.write_text(worker_text.replace(_WORKER_CLOSE, held_close), encoding='utf-8')
+        _repin(self, worker)
+        session = self.owner()
+        await session.start(self.startup)
+        await self._receive_until(session, 'worker_complete')
+        self.assertFalse(session.native_drained)
+        self.assertFalse(session._api.terminal(session._slots['process'].value))
+        drained_at_stop = []
+        real_send = session._send_command
 
-        async def track(kind, **extra):
+        async def record_stop(kind, **extra):
             if kind == 'stop':
-                stops.append(holder.native_drained)
-            return await pristine(kind, **extra)
+                drained_at_stop.append(session.native_drained)
+            return await real_send(kind, **extra)
 
-        with patch.object(holder, '_send_command', side_effect=track):
-            shutting = asyncio.create_task(holder.aclose())
+        with patch.object(session, '_send_command', side_effect=record_stop):
+            closing = asyncio.create_task(session.aclose())
             try:
                 await asyncio.sleep(0.025)
                 self.assertEqual(
-                    stops, [], 'completed live worker was stopped before bounded natural drain'
+                    drained_at_stop,
+                    [],
+                    'completed live worker was stopped before bounded natural drain',
                 )
             finally:
-                let_go.write_bytes(b'engineering-only')
-                await shutting
-        self.assertTrue(holder.native_drained)
-        self.assertTrue(holder.closed)
-        self.assertEqual(stops, [])
+                release_file.write_bytes(b'engineering-only')
+                await closing
+        self.assertTrue(session.native_drained)
+        self.assertTrue(session.closed)
+        self.assertEqual(drained_at_stop, [])
 
     async def test_before_engine_accounting_ack_remains_separate_from_image_authorization(self):
-        holder = self.owner()
-        await holder.start(self.startup)
-        while True:
-            frame = await holder.receive()
-            self.packets.append(frame)
-            if frame['body']['type'] == 'engine_start_requested':
-                break
-        self.assertEqual(
-            [entry['purpose'] for entry in self.joins],
-            ['adapter_version', 'auth_status', 'sdk_version', 'query'],
-        )
-        await holder.aclose()
-        self.assertFalse(any(frame['body']['type'] == 'engine_event' for frame in self.packets))
+        session = self.owner()
+        await session.start(self.startup)
+        await self._receive_until(session, 'engine_start_requested')
+        self.assertEqual([join['purpose'] for join in self.joins], list(WINDOWS_PURPOSES))
+        await session.aclose()
+        self.assertFalse(self._saw_engine_event())
 
 
 if __name__ == '__main__':

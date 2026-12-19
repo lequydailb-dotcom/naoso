@@ -1,125 +1,116 @@
-"""`env.example` phải MÁY đọc được: chỉ TÊN=giá trị, không một dòng chú thích nào.
+"""`env.example` must be MACHINE-readable: NAME=value lines only, not a single comment.
 
-    python tests/run.py env_example
+Run with: python tests/run.py env_example
 
-Lỗi thật, và đây là lần thứ HAI. Các nền tảng deploy (Docker Manager của
-Hostinger, bảng Environment của những chỗ tương tự) tự quét file cấu hình
-trong repo rồi đổ nguyên nội dung vào ô Environment. Chúng cắt MỌI dòng có
-dấu `=` tại dấu `=` đầu tiên và coi vế trái là tên biến. Dòng chú thích cũng
-bị cắt như thường, nên:
+A real bug, and the SECOND time. Deploy platforms (Hostinger's Docker Manager, the Environment
+panel of similar hosts) scan the config files of a repo and pour their content straight into the
+Environment box. They split EVERY line containing `=` at its first `=` and treat the left side as
+the variable name. Comment lines get split just the same, so:
 
-    # ==========================================   ->  tên biến là "#"
-    # NAOTA_HOST=127.0.0.1                         ->  tên biến là "# NAOTA_HOST"
-    # Mặc định: bind KHÔNG phải loopback -> tự bật  ->  cắt ở dấu "=" giữa câu
+    # ==========================================   ->  the variable is named "#"
+    # NAOTA_HOST=127.0.0.1                         ->  the variable is named "# NAOTA_HOST"
+    # Mặc định: bind KHÔNG phải loopback -> tự bật  ->  cut at the "=" mid-sentence
 
-Bản `env.example` trước có 25 dòng chú thích chứa dấu `=`; ba dòng `# ===`
-trùng tên nên gộp lại còn một, ra đúng **23 biến đỏ "Tên biến không hợp
-lệ"** mà gặp mỗi lần dựng máy mới. Không hỏng gì về chức năng, nhưng nền
-tảng CHẶN deploy cho tới khi xoá tay hết.
+The previous `env.example` had 25 comment lines with an `=`; three `# ===` lines shared a name
+and collapsed into one, giving exactly **23 red "invalid variable name" entries** on every new
+machine. Nothing broke functionally, but the platform BLOCKED the deploy until each was deleted
+by hand.
 
-Lần chữa thứ nhất (0.5x, xem CHANGELOG) là ĐỔI TÊN file `.env.example` thành
-`env.example` để trình quét bỏ qua. Nó không đủ: vẫn còn đường người dùng tự
-mở file rồi dán vào ô Environment, và một trình quét khác có thể bắt cả tên
-không có dấu chấm đầu. Chữa lần này đi vào nội dung: **file không còn gì để
-hiểu sai.**
+The first fix (0.5x, see CHANGELOG) RENAMED `.env.example` to `env.example` so the scanner would
+skip it. Not enough: people can still open the file and paste it into the Environment box, and
+another scanner may pick up names without a leading dot. This fix goes into the content: **the
+file has nothing left to misread.**
 
-Phần giải thích từng biến KHÔNG mất đi, nó nằm ở `docs/16-cau-hinh-env.md`
-(bản tiếng Anh:
-`docs/en/16-env-configuration.md`) - một tài liệu 241 dòng có bảng, đầy đủ hơn hẳn khối chú
-thích cũ, và là nơi người ta thật sự tra cứu.
+The per-variable explanations are not lost; they live in `docs/16-cau-hinh-env.md` (English:
+`docs/en/16-env-configuration.md`), a 241-line document with tables, far more complete than the
+old comment block and the place people actually look things up.
 
-Vì sao là phép thử chứ không phải một dòng nhắc trong tài liệu: khối chú
-thích đó mọc lại rất tự nhiên. Ai thêm một biến mới đều muốn giải thích nó
-ngay tại chỗ, và không ai nhớ tới cái ô Environment của một nền tảng deploy
-mình không dùng.
+Why a test rather than a note in the docs: that comment block grows back naturally. Whoever adds
+a variable wants to explain it right there, and nobody remembers the Environment box of a deploy
+platform they do not use.
 """
 
 from _paths import ROOT  # noqa: E402,F401
 import re
 import sys
 
-_failures = []
+failed_checks = []
 
 
-def expect(name, cond, them=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ((f'  [{them}]') if them and not cond else ''))
-    if not cond:
-        _failures.append(name)
+def check(label, passed, detail=''):
+    note = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failed_checks.append(label)
 
 
-_DONG_HOP_LE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=.*$')
+ASSIGNMENT_LINE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=.*$')
+VALID_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
-_path = ROOT / 'env.example'
-expect('có file env.example', _path.is_file())
-_raw = _path.read_text(encoding='utf-8')
-_line = _raw.splitlines()
+example_path = ROOT / 'env.example'
+check('env.example exists', example_path.is_file())
+raw_text = example_path.read_text(encoding='utf-8')
+lines = raw_text.splitlines()
+filled_lines = [line for line in lines if line.strip()]
 
 
-# ============================================================
-# 1) Luật chính: mọi dòng đều là TÊN=giá trị, hoặc trống
-# ============================================================
+def numbered(predicate):
+    return [(number, line) for number, line in enumerate(lines, start=1) if predicate(line)]
 
-_xau = [(index + 1, d) for index, d in enumerate(_line) if d.strip() and not _DONG_HOP_LE.match(d)]
-expect(f'mọi dòng đều dạng TÊN=giá trị (sai: {_xau[:3]})', not _xau)
 
-_co_thich = [(index + 1, d) for index, d in enumerate(_line) if d.lstrip().startswith('#')]
-expect(f'KHÔNG còn dòng chú thích nào (còn: {_co_thich[:3]})', not _co_thich)
+# Part 1, the main rule: every line is NAME=value or blank.
+malformed = numbered(lambda line: line.strip() and not ASSIGNMENT_LINE.match(line))
+check(f'every line has the NAME=value shape (bad: {malformed[:3]})', not malformed)
 
-expect(
-    'không có dòng nào bắt đầu bằng khoảng trắng (trình quét cắt sai vế trái)',
-    not [d for d in _line if d != d.lstrip()],
+comments = numbered(lambda line: line.lstrip().startswith('#'))
+check(f'NO comment line is left (still there: {comments[:3]})', not comments)
+
+check(
+    'no line starts with whitespace (the scanner would cut the left side wrong)',
+    not [line for line in lines if line != line.lstrip()],
 )
 
 
-# ============================================================
-# 2) Mô phỏng ĐÚNG cách trình quét ngây thơ đọc file
-# ============================================================
+# Part 2: replay EXACTLY how a naive scanner reads the file.
 #
-# Đây là phần soi thật: dựng lại thuật toán đã sinh ra 23 biến đỏ, rồi khẳng
-# định nó không còn sinh ra tên nào sai. Mô phỏng chứ không chỉ kiểm cú
-# pháp, vì luật ở mục 1 có thể đúng mà vẫn ra tên xấu nếu file lỡ có ký tự
-# lạ.
+# This is the real probe: rebuild the algorithm that produced the 23 red variables and confirm it
+# now yields no bad name. A replay rather than a syntax check, because the rule in part 1 could
+# pass while an odd character still produced a bad name.
 
 
-def _quet_ngay_tho(text):
-    """Cắt MỌI dòng có dấu `=` tại dấu `=` đầu tiên, trả về danh sách tên biến."""
-    label = []
-    for d in text.splitlines():
-        if '=' in d:
-            label.append(d.split('=', 1)[0])
-    return label
+def naive_scan(text):
+    """Split EVERY line containing `=` at its first `=` and return the would-be variable names."""
+    return [line.split('=', 1)[0] for line in text.splitlines() if '=' in line]
 
 
-_TEN_HOP_LE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
-_label = _quet_ngay_tho(_raw)
-_ten_xau = [t for t in _label if not _TEN_HOP_LE.match(t)]
-expect(f'trình quét ngây thơ KHÔNG sinh tên biến sai nào (sai: {_ten_xau[:5]})', not _ten_xau)
-expect('và nó vẫn đọc ra đủ các biến thật', len(_label) == len([d for d in _line if d.strip()]))
+def bad_names(names):
+    return [name for name in names if not VALID_NAME.match(name)]
 
-# Bản CŨ phải làm phép thử này đỏ, nếu không thì phép thử không chứng minh
-# được gì.
-_ban_cu = '# ==========================\n# NAOTA_HOST=127.0.0.1\nWORKSPACE_NAME=NAOTA\n'
-expect(
-    'CANARY: mô phỏng bắt được đúng kiểu hỏng của bản cũ',
-    [t for t in _quet_ngay_tho(_ban_cu) if not _TEN_HOP_LE.match(t)] == ['# ', '# NAOTA_HOST'],
+
+scanned = naive_scan(raw_text)
+scanned_bad = bad_names(scanned)
+check(f'the naive scanner produces NO bad variable name (bad: {scanned_bad[:5]})', not scanned_bad)
+check('and it still reads every real variable', len(scanned) == len(filled_lines))
+
+# The OLD shape must turn this probe red, otherwise the probe proves nothing.
+OLD_SHAPE = '# ==========================\n# NAOTA_HOST=127.0.0.1\nWORKSPACE_NAME=NAOTA\n'
+check(
+    "CANARY: the replay catches the old version's exact failure",
+    bad_names(naive_scan(OLD_SHAPE)) == ['# ', '# NAOTA_HOST'],
 )
 
 
-# ============================================================
-# 3) Nội dung: chỉ những biến ĐẶT TƯỜNG MINH cũng vô hại
-# ============================================================
+# Part 3, content: only variables that are harmless when set EXPLICITLY.
 #
-# Vì sao không liệt kê lại mọi biến trong file mẫu: `install.sh` chép nguyên
-# file này thành
-# `.env`, và Docker Compose đọc `.env` để thay ${...}. Một biến nằm trong đó là nó ĐƯỢC ĐẶT
-# THẬT, ghi đè giá trị mà Docker tự chọn. Đặt sẵn `NAOTA_HOST=127.0.0.1` là
-# container nghe loopback rồi không ai vào được - đúng cảnh mà dòng mẫu
-# đã-comment sinh ra để tránh, và là lý do cả khối cũ phải comment. Bỏ chú
-# thích đi thì cách duy nhất còn đúng là KHÔNG liệt kê chúng nữa, chỉ giữ
-# những biến mà đặt tường minh cũng ra đúng mặc định.
+# Why not list every variable in the sample: `install.sh` copies this file verbatim to `.env`,
+# and Docker Compose reads `.env` to fill ${...}. A variable present there IS SET FOR REAL and
+# overrides what Docker would choose. Shipping `NAOTA_HOST=127.0.0.1` makes the container listen
+# on loopback where nobody can reach it, the very situation the commented sample line existed to
+# avoid, and why the whole old block had to be commented. With comments gone, the only correct
+# option is to NOT list them and keep only variables whose explicit value equals the default.
 
-_bien = dict(d.split('=', 1) for d in _line if d.strip())
-_CAM = (
+variables = dict(line.split('=', 1) for line in filled_lines)
+MUST_NOT_PRESET = (
     'NAOTA_HOST',
     'NAOTA_PORT',
     'NAOTA_STATE_DIR',
@@ -130,30 +121,33 @@ _CAM = (
     'NAOTA_REQUIRE_LOGIN',
     'NAOTA_SECURE_COOKIE',
 )
-for _c in _CAM:
-    expect(f'KHÔNG đặt sẵn {_c} (đặt tường minh là ghi đè thứ Docker tự chọn)', _c not in _bien)
+for forbidden in MUST_NOT_PRESET:
+    check(
+        f'{forbidden} is NOT preset (an explicit value overrides what Docker picks)',
+        forbidden not in variables,
+    )
 
-expect(
-    'không đặt sẵn mật khẩu quản trị nào (install.sh tự sinh rồi ghi vào .env)',
-    'NAOTA_ADMIN_PASSWORD' not in _bien,
+check(
+    'no admin password is preset (install.sh generates one and writes it to .env)',
+    'NAOTA_ADMIN_PASSWORD' not in variables,
 )
-expect('vẫn còn các biến hiển thị cơ bản', 'WORKSPACE_NAME' in _bien and 'USER_NAME' in _bien)
-expect('vẫn còn cấu hình giọng đọc', 'TTS_VOICE' in _bien and 'TTS_RATE' in _bien)
+check(
+    'the basic display variables remain', 'WORKSPACE_NAME' in variables and 'USER_NAME' in variables
+)
+check('the voice settings remain', 'TTS_VOICE' in variables and 'TTS_RATE' in variables)
 
 
-# ============================================================
-# 4) Phần giải thích phải còn chỗ khác, không được mất
-# ============================================================
+# Part 4: the explanations must live on somewhere else.
+docs_dir = ROOT / 'docs'
+vi_doc = docs_dir / '16-cau-hinh-env.md'
+en_doc = docs_dir / 'en' / '16-env-configuration.md'
+check('the environment variable reference (VI) still exists', vi_doc.is_file())
+check('the environment variable reference (EN) still exists', en_doc.is_file())
 
-_doc_vi = ROOT / 'docs' / '16-cau-hinh-env.md'
-_doc_en = ROOT / 'docs' / 'en' / '16-env-configuration.md'
-expect('tài liệu tra cứu biến môi trường (VI) vẫn còn', _doc_vi.is_file())
-expect('tài liệu tra cứu biến môi trường (EN) vẫn còn', _doc_en.is_file())
-
-_vi = _doc_vi.read_text(encoding='utf-8') if _doc_vi.is_file() else ''
-# Mỗi biến từng được giải thích trong khối chú thích cũ phải tìm được ở tài
-# liệu, kẻo lần dọn này là xoá mất kiến thức chứ không phải chuyển chỗ.
-for _b in (
+vi_text = vi_doc.read_text(encoding='utf-8') if vi_doc.is_file() else ''
+# Every variable the old comment block explained must be findable in the doc, or this cleanup
+# would have deleted knowledge instead of moving it.
+DOCUMENTED = (
     'NAOTA_HOST',
     'NAOTA_PORT',
     'NAOTA_REQUIRE_LOGIN',
@@ -171,17 +165,19 @@ for _b in (
     'BRAIN_PATH',
     'NAOTA_STATE_DIR',
     'NAOTA_ENABLE_USER_PLUGINS',
-):
-    expect(f'{_b} vẫn được giải thích trong docs/16-cau-hinh-env.md', _b in _vi)
+)
+for documented in DOCUMENTED:
+    check(f'{documented} is still explained in docs/16-cau-hinh-env.md', documented in vi_text)
 
-expect(
-    'README chỉ đúng chỗ tra cứu đầy đủ',
-    '16-cau-hinh-env' in (ROOT / 'docs' / 'i18n' / 'vi' / 'README.md').read_text(encoding='utf-8')
-    and '16-env-configuration' in (ROOT / 'README.en.md').read_text(encoding='utf-8'),
+vi_readme = (docs_dir / 'i18n' / 'vi' / 'README.md').read_text(encoding='utf-8')
+en_readme = (ROOT / 'README.en.md').read_text(encoding='utf-8')
+check(
+    'the README points at the full reference',
+    '16-cau-hinh-env' in vi_readme and '16-env-configuration' in en_readme,
 )
 
 print()
-if _failures:
-    print(f'THẤT BẠI {len(_failures)}: {_failures}')
+if failed_checks:
+    print(f'THẤT BẠI {len(failed_checks)}: {failed_checks}')
     sys.exit(1)
 print('OK - test_env_example_may_doc_duoc: tất cả pass')

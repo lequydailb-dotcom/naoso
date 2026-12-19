@@ -1,59 +1,85 @@
-/* The chat composer's model picker lists connected providers only.
- * model-routing-spec 2.6: hide every provider that still needs a login or key.
- * The assistant's model list (studio.js) keeps the locked rows, so the option is opt-in.
+/*
+ * The model picker under the chat box lists connected providers only.
+ *
+ *   node tests/js/test_model_list_chi_nha_ket_noi.js
+ *
+ * model-routing-spec 2.6: every provider that still needs a sign-in or a key is hidden there.
+ * The assistant's model list (studio.js) keeps the locked rows, which is why this is an option
+ * the caller turns on.
  */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const ROOT = path.resolve(__dirname, '..', '..');
-let hong = 0;
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) hong++;
+
+const DASHBOARD = path.resolve(__dirname, '..', '..', 'dashboard');
+
+let failureCount = 0;
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failureCount++;
 }
 
-const sandbox = {
-  window: { t: (k) => 'T:' + k, ic: (n) => '<i data-ic="' + n + '"></i>' },
-  fetch: async () => ({ json: async () => ({ models: ['m1', 'm2'] }) }),
-  console,
-  Date,
-  Promise,
-  setTimeout,
-};
-sandbox.globalThis = sandbox;
-vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(ROOT, 'dashboard', 'model-list.js'), 'utf8'), sandbox);
-const ML = sandbox.window.NaotaModelList;
-const PROVS = [
+// Run model-list.js in a sandbox whose fetch answers every provider with two models.
+function loadModelList() {
+  const sandbox = {
+    window: {
+      t: (key) => 'T:' + key,
+      ic: (name) => `<i data-ic="${name}"></i>`,
+    },
+    fetch: async () => ({ json: async () => ({ models: ['m1', 'm2'] }) }),
+    console,
+    Date,
+    Promise,
+    setTimeout,
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(DASHBOARD, 'model-list.js'), 'utf8'), sandbox);
+  return sandbox.window.NaotaModelList;
+}
+
+const providers = [
   { id: 'a', label: 'Connected A', configured: true },
   { id: 'b', label: 'Locked B', configured: false },
 ];
 
-(async () => {
-  let h = await ML.render({ providers: PROVS, expanded: 'a', connectedOnly: true });
+async function main() {
+  const modelList = loadModelList();
+  const render = (options) => modelList.render({ providers, ...options });
+
+  const connectedOnly = await render({ expanded: 'a', connectedOnly: true });
   check(
-    'connectedOnly: locked provider is not listed',
-    !h.includes('Locked B') && !h.includes('data-goto="models"'),
+    'connectedOnly: the locked provider is left out',
+    !connectedOnly.includes('Locked B') && !connectedOnly.includes('data-goto="models"'),
   );
   check(
-    'connectedOnly: connected provider still listed with its models',
-    h.includes('Connected A') && h.includes('data-model="m1"'),
+    'connectedOnly: the connected provider is listed with its models',
+    connectedOnly.includes('Connected A') && connectedOnly.includes('data-model="m1"'),
   );
-  h = await ML.render({ providers: PROVS, expanded: '', filter: 'locked', connectedOnly: true });
-  check("connectedOnly: searching a locked provider's name finds nothing", !h.includes('Locked B'));
-  h = await ML.render({ providers: PROVS, expanded: 'a' });
+
+  const searched = await render({ expanded: '', filter: 'locked', connectedOnly: true });
   check(
-    'default (assistant list): locked provider still shown with its way out',
-    h.includes('Locked B') && h.includes('data-goto="models"'),
+    "connectedOnly: searching for a locked provider's name finds nothing",
+    !searched.includes('Locked B'),
   );
-  const picker = fs.readFileSync(path.join(ROOT, 'dashboard', 'model-picker.js'), 'utf8');
+
+  const assistantList = await render({ expanded: 'a' });
   check(
-    'the chat composer asks for connected providers only',
-    /connectedOnly:\s*true/.test(picker),
+    'by default (the assistant list) the locked provider stays, with its way to connect',
+    assistantList.includes('Locked B') && assistantList.includes('data-goto="models"'),
   );
-  if (hong) {
-    console.log('\nTHAT BAI ' + hong);
+
+  const pickerSource = fs.readFileSync(path.join(DASHBOARD, 'model-picker.js'), 'utf8');
+  check(
+    'the chat picker asks for connected providers only',
+    /connectedOnly:\s*true/.test(pickerSource),
+  );
+
+  if (failureCount) {
+    console.log(`\nTHAT BAI ${failureCount}`);
     process.exit(1);
   }
   console.log('\nOK - test_model_list_chi_nha_ket_noi');
-})();
+}
+
+main();

@@ -1,129 +1,126 @@
-/* Mở file .md từ tab Thư mục ở trang Trò chuyện (desktop): trình sửa bên TRÁI, khung
-   chat co thành CỘT PHẢI như màn Naota - hội thoại trên, ô nhập dưới đáy cột (đã chỉnh:
-   bản xếp chồng dọc trước đó để chat nằm TRÊN trình sửa theo thứ tự DOM, nhìn
-   ngược). Kèm nút thu khung chat phải - co vào bên phải, có nhớ. Màn hẹp giữ lối cũ
-   (trình sửa chiếm chỗ) vì không đủ chỗ.
+/* Desktop Chat page, .md file opened from the Folders tab: the editor takes the LEFT side and
+   the chat shrinks into a RIGHT column like the Naota screen, conversation on top and the input
+   along the bottom. (An earlier vertical stack put the chat ABOVE the editor because of DOM
+   order, which read backwards.) A button folds the right column away and the choice is
+   remembered. Narrow screens keep the old behaviour, editor only, since there is no room.
 
        node tests/js/test_sua_md_giu_khung_chat.js
 */
 const fs = require('fs');
 const path = require('path');
 
-const root = path.join(__dirname, '..', '..');
-const cjs = fs.readFileSync(path.join(root, 'dashboard', 'console.js'), 'utf8');
-const html = fs.readFileSync(path.join(root, 'dashboard', 'index.html'), 'utf8');
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const consoleSource = fs.readFileSync(path.join(dashboardDir, 'console.js'), 'utf8');
+const indexHtml = fs.readFileSync(path.join(dashboardDir, 'index.html'), 'utf8');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-// Bóc đúng khối CSS của trang Trò chuyện (_injectChatCss) để không bắt nhầm
-// .fm-page.edit-on của trang Tệp tin - trang đó vẫn ẩn phần duyệt như cũ.
-const a = cjs.indexOf('function _injectChatCss()');
-const b = cjs.indexOf('function _neoCuon', a);
-const CSS = cjs.slice(a, b);
-check('tìm thấy _injectChatCss', a !== -1 && b > a);
+// Only the Chat page stylesheet (_injectChatCss) is searched, so the Files page rule
+// .fm-page.edit-on, which still hides its browser pane, cannot produce a false match.
+const cssStart = consoleSource.indexOf('function _injectChatCss()');
+const cssEnd = consoleSource.indexOf('function _neoCuon', cssStart);
+const chatCss = consoleSource.slice(cssStart, cssEnd);
+check('_injectChatCss found', cssStart !== -1 && cssEnd > cssStart);
 
-// ---- 1. Bố cục desktop: trình sửa trái, HỘI THOẠI cột phải, Ô NHẬP trải dài dưới ----
+const cssHas = (rule) => chatCss.indexOf(rule) !== -1;
+const cssLacks = (rule) => chatCss.indexOf(rule) === -1;
+const consoleHas = (text) => consoleSource.indexOf(text) !== -1;
+
+// ---- Desktop layout: editor left, conversation right, input spanning the bottom
 check(
-  'edit-on desktop chuyển sang grid 2 cột (trình sửa + cột hội thoại phải)',
+  'edit-on on desktop becomes a two-column grid (editor + conversation column)',
   /\.chatpage-main\.edit-on\{ display:grid;[\s\S]{0,160}grid-template-columns:minmax\(0,1fr\) 340px/.test(
-    CSS,
+    chatCss,
   ),
 );
 check(
-  'trình sửa nằm cột TRÁI',
-  CSS.indexOf('.chatpage-main.edit-on > .chatpage-edit{ grid-row:2; grid-column:1') !== -1,
+  'editor sits in the LEFT column',
+  cssHas('.chatpage-main.edit-on > .chatpage-edit{ grid-row:2; grid-column:1'),
 );
 check(
-  'slot tan vào lưới (display:contents) để từng con nhận ô riêng',
-  CSS.indexOf('.chatpage-main.edit-on > .chatpage-slot{ display:contents; }') !== -1,
+  'the slot dissolves into the grid (display:contents) so each child gets its own cell',
+  cssHas('.chatpage-main.edit-on > .chatpage-slot{ display:contents; }'),
 );
 check(
-  'HỘI THOẠI đứng cột phải',
-  CSS.indexOf(
-    '.chatpage-main.edit-on > .chatpage-slot > .transcript{ grid-row:2; grid-column:2',
-  ) !== -1,
+  'conversation sits in the right column',
+  cssHas('.chatpage-main.edit-on > .chatpage-slot > .transcript{ grid-row:2; grid-column:2'),
 );
 check(
-  'Ô NHẬP trải dài TOÀN BỀ RỘNG dưới cùng (không nhét vào cột 340px)',
-  CSS.indexOf(
-    '.chatpage-main.edit-on > .chatpage-slot > .hud-voice{ grid-row:6; grid-column:1 / -1; }',
-  ) !== -1,
+  'input spans the FULL width at the bottom (not squeezed into 340px)',
+  cssHas('.chatpage-main.edit-on > .chatpage-slot > .hud-voice{ grid-row:6; grid-column:1 / -1; }'),
 );
-// The background-work pill moved to the header status line, so it no longer has a row here.
+// The background-work pill now lives in the header status line, so it has no row here.
 check(
-  'thanh model + file chip cũng vắt ngang đáy như màn Naota',
-  CSS.indexOf(
+  'model bar and file chips also span the bottom like the Naota screen',
+  cssHas(
     '.chatpage-main.edit-on > .chatpage-slot > .model-bar{ grid-row:5; grid-column:1 / -1; }',
-  ) !== -1 &&
-    CSS.indexOf(
+  ) &&
+    cssHas(
       '.chatpage-main.edit-on > .chatpage-slot > .attach-bar{ grid-row:4; grid-column:1 / -1; }',
-    ) !== -1 &&
-    CSS.indexOf('.chatpage-slot > .bg-strip') === -1,
+    ) &&
+    cssLacks('.chatpage-slot > .bg-strip'),
 );
 check(
-  'bỏ trần 900px của slot trong chế độ này',
-  CSS.indexOf('.chatpage-main.edit-on > .chatpage-slot > *{ max-width:none; }') !== -1,
+  "the slot's 900px cap is lifted in this mode",
+  cssHas('.chatpage-main.edit-on > .chatpage-slot > *{ max-width:none; }'),
 );
 check(
-  'thanh tiêu đề vắt ngang cả hai cột',
-  CSS.indexOf('.chatpage-main.edit-on > .chatpage-bar{ grid-row:1; grid-column:1 / -1; }') !== -1,
+  'title bar spans both columns',
+  cssHas('.chatpage-main.edit-on > .chatpage-bar{ grid-row:1; grid-column:1 / -1; }'),
 );
 
-// ---- 2. Nút thu khung hội thoại phải (co vào bên phải, có nhớ) ----
+// ---- Fold button for the right column (folds to the right, remembered)
 check(
-  'có nút thu .cedit-thu-btn và nút mở lại .cedit-expand trong CSS',
-  CSS.indexOf('.cedit-thu-btn') !== -1 && CSS.indexOf('.cedit-expand') !== -1,
+  'CSS has the fold button .cedit-thu-btn and the reopen button .cedit-expand',
+  cssHas('.cedit-thu-btn') && cssHas('.cedit-expand'),
 );
 check(
-  'trạng thái thu: cột hội thoại còn dải 44px',
-  CSS.indexOf('.chatpage-main.edit-on.echat-thu{ grid-template-columns:minmax(0,1fr) 44px; }') !==
-    -1,
+  'folded: the conversation column shrinks to a 44px strip',
+  cssHas('.chatpage-main.edit-on.echat-thu{ grid-template-columns:minmax(0,1fr) 44px; }'),
 );
 check(
-  'thu chỉ ẩn CỘT HỘI THOẠI - ô nhập vẫn trải dài (không display:none cả slot)',
+  'folding hides only the conversation; the input still spans (the slot is not display:none)',
   /\.chatpage-main\.edit-on\.echat-thu > \.chatpage-slot > \.transcript,\s*\.chatpage-main\.edit-on\.echat-thu > \.chatpage-slot > \.cedit-thu-btn\{ display:none; \}/.test(
-    CSS,
+    chatCss,
   ),
 );
 check(
-  'icon lật gương thành panel-right (bộ icon chưa có panel-right)',
-  /\.cedit-thu-btn svg, \.cedit-expand svg\{ transform:scaleX\(-1\); \}/.test(CSS),
+  'icon is mirrored into panel-right (the icon set has no panel-right)',
+  /\.cedit-thu-btn svg, \.cedit-expand svg\{ transform:scaleX\(-1\); \}/.test(chatCss),
 );
 check(
-  'JS gắn nút + nhớ localStorage naota_editchat_thu',
-  /localStorage\.setItem\(['"]naota_editchat_thu['"]/.test(cjs) &&
+  'JS adds the button and remembers it in localStorage naota_editchat_thu',
+  /localStorage\.setItem\(['"]naota_editchat_thu['"]/.test(consoleSource) &&
     /const (\w+) = document\.createElement\(['"]button['"]\);\s*\1\.className = ['"]cedit-thu-btn['"]/.test(
-      cjs,
+      consoleSource,
     ),
 );
 
-// ---- 3. Màn hẹp giữ lối cũ, trang Tệp tin không vạ lây ----
+// ---- Narrow screens keep the old way, and the Files page is unaffected
 check(
-  'màn hẹp vẫn ẩn khung chat (không đủ chỗ)',
+  'narrow screens still hide the chat (no room)',
   /@media \(max-width:860px\)\{[\s\S]{0,200}\.chatpage-main\.edit-on > \.chatpage-slot\{ display:none; \}/.test(
-    CSS,
+    chatCss,
   ),
 );
 check(
-  'trình sửa vẫn hiện khi edit-on',
-  CSS.indexOf('.chatpage-main.edit-on > .chatpage-edit{ display:flex; }') !== -1,
+  'editor is shown while edit-on',
+  cssHas('.chatpage-main.edit-on > .chatpage-edit{ display:flex; }'),
 );
 check(
-  'trang Tệp tin không bị vạ lây (fm-page vẫn ẩn phần duyệt)',
-  cjs.indexOf('.fm-page.edit-on>.fm-browse{display:none}') !== -1,
+  'Files page unaffected (fm-page still hides its browser pane)',
+  consoleHas('.fm-page.edit-on>.fm-browse{display:none}'),
 );
-check(
-  'console.js đã bump ?v= (>= 114)',
-  Number((html.match(/console\.js\?v=(\d+)/) || [])[1] || 0) >= 114,
-);
+const consoleVersion = Number((indexHtml.match(/console\.js\?v=(\d+)/) || [])[1] || 0);
+check('console.js ?v= bumped (>= 114)', consoleVersion >= 114);
 
 console.log();
-if (fails.length) {
-  console.log('THAT BAI ' + fails.length + ': ' + fails.join(', '));
+if (failed.length) {
+  console.log('FAILED ' + failed.length + ': ' + failed.join(', '));
   process.exit(1);
 }
-console.log('OK - test_sua_md_giu_khung_chat: tat ca pass');
+console.log('OK - test_sua_md_giu_khung_chat: all passed');

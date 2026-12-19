@@ -108,12 +108,13 @@ check(
 );
 check(
   'Ctrl or Cmd+Enter saves (plain Enter too in the one-line mode), Escape closes',
-  /e\.key === "Enter" && \(e\.ctrlKey \|\| e\.metaKey \|\| o\.singleLine\)/.test(DLG_SRC) &&
-    /e\.key === "Escape"/.test(DLG_SRC),
+  /wantsSave = event\.ctrlKey \|\| event\.metaKey \|\| options\.singleLine/.test(DLG_SRC) &&
+    /event\.key === 'Enter' && wantsSave/.test(DLG_SRC) &&
+    /event\.key === 'Escape'/.test(DLG_SRC),
 );
 check(
   'a tap outside never throws away a change',
-  /ted-scrim"\)\.onclick = function \(\) \{\s*if \(!pending\(/.test(DLG_SRC),
+  /ted-scrim'\)\.onclick = \(\) => \(change\(true\) \? field\.focus\(\) : finish\(false\)\)/.test(DLG_SRC),
 );
 
 // ---- 3. Pages and search ----

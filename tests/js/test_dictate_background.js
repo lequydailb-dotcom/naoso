@@ -1,27 +1,38 @@
-/* A recording keeps going when the owner switches tab or app.
-
-       node tests/js/test_dictate_background.js
-
-   Owner report: dictating, then Alt Tab to another page stopped the recording. The owner wants it to run on in the
-   background, on a computer and on a phone. These cases pin it:
-   1. The main chat composer no longer stops the recording when the page is hidden.
-   2. A recognizer run the browser cuts while the page is hidden is parked (no error, still listening) and starts
-      again when the page is visible, keeping the words heard before.
-   3. A normal end in the background (a computer keeps listening there) restarts at once, as before.
-   4. A phone recorder the system stopped in the background keeps its audio; the mic reopens on return and both
-      pieces are heard and joined on stop.
-   5. A recorder that is already inactive when stop is pressed still hands over its audio (it used to be dropped). */
+/*
+ * Dictation keeps recording while the owner is in another tab or app.
+ *
+ *   node tests/js/test_dictate_background.js
+ *
+ * The owner dictated, pressed Alt Tab to another page, and the recording stopped. It should go on
+ * in the background, on a computer as on a phone. The cases:
+ *   1. The main chat composer no longer stops recording when the page is hidden.
+ *   2. A recognizer run cut by the browser while hidden is parked (no error, still listening) and
+ *      restarted once the page is visible, keeping the words heard so far.
+ *   3. A normal end in the background (a computer keeps listening there) restarts at once, as
+ *      it always did.
+ *   4. A phone recorder stopped by the system in the background keeps its audio; the mic reopens
+ *      on return and both pieces are transcribed and joined when stop is pressed.
+ *   5. A recorder that is already inactive when stop is pressed still hands over its audio
+ *      (it used to be thrown away).
+ */
 const fs = require('fs');
 const path = require('path');
 const ROOT = path.join(__dirname, '../..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const DICTATE_PATH = path.join(ROOT, 'dashboard/dictate.js');
+
+const failedNames = [];
+function check(name, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${name}`);
+  if (!passed) failedNames.push(name);
 }
-const tick = async (n) => {
-  for (let i = 0; i < (n || 3); i++) await new Promise((r) => setTimeout(r, 0));
-};
+
+async function flush(rounds = 3) {
+  for (let round = 0; round < rounds; round++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
+
+const last = (list) => list[list.length - 1];
 
 const MAC = {
   userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130',
@@ -34,258 +45,264 @@ const IPHONE = {
   maxTouchPoints: 5,
 };
 
-// ───────── fakes ─────────
-const listeners = {};
+// ---------- page visibility ----------
+const docListeners = {};
 global.document = {
   hidden: false,
   documentElement: { getAttribute: () => 'vi' },
-  addEventListener(t, f) {
-    (listeners[t] = listeners[t] || []).push(f);
+  addEventListener(type, fn) {
+    if (!docListeners[type]) docListeners[type] = [];
+    docListeners[type].push(fn);
   },
-  removeEventListener(t, f) {
-    listeners[t] = (listeners[t] || []).filter((x) => x !== f);
+  removeEventListener(type, fn) {
+    docListeners[type] = (docListeners[type] || []).filter((other) => other !== fn);
   },
 };
-function setHidden(h) {
-  document.hidden = h;
-  (listeners.visibilitychange || []).slice().forEach((f) => f());
+function setPageHidden(hidden) {
+  document.hidden = hidden;
+  [...(docListeners.visibilitychange || [])].forEach((fn) => fn());
 }
 
-let runs = [],
-  recorders = [],
-  mics = [],
-  ear = '',
-  uploads = 0;
-class FakeSR {
+// ---------- speech and audio fakes; `fake` holds what each case inspects ----------
+const fake = { runs: [], recorders: [], mics: [], ear: '', uploads: 0 };
+
+const endSoon = (target) => Promise.resolve().then(() => target.onend && target.onend());
+
+class FakeSpeechRecognition {
   constructor() {
-    runs.push(this);
+    fake.runs.push(this);
     this.at = Date.now();
   }
   start() {}
   stop() {
-    Promise.resolve().then(() => this.onend && this.onend());
+    endSoon(this);
   }
   abort() {
-    Promise.resolve().then(() => this.onend && this.onend());
+    endSoon(this);
   }
   say(text) {
-    this.onresult({
-      resultIndex: 0,
-      results: [Object.assign([{ transcript: text }], { isFinal: true })],
-    });
+    const finalResult = Object.assign([{ transcript: text }], { isFinal: true });
+    this.onresult({ resultIndex: 0, results: [finalResult] });
   }
 }
-class FakeRecorder {
+
+class FakeMediaRecorder {
   constructor() {
     this.state = 'inactive';
     this.mimeType = 'audio/mp4';
-    recorders.push(this);
+    fake.recorders.push(this);
   }
   start() {
     this.state = 'recording';
   }
-  // What the phone does in the background: the recorder stops by itself, its audio arrives, nobody listens to onstop.
+  // What a phone does in the background: the recorder halts on its own, its audio is delivered,
+  // and nobody is waiting on onstop.
   systemStop() {
     this.state = 'inactive';
-    this.ondataavailable && this.ondataavailable({ data: new Blob([new Uint8Array(4000)]) });
-    this.onstop && this.onstop();
+    if (this.ondataavailable) this.ondataavailable({ data: new Blob([new Uint8Array(4000)]) });
+    if (this.onstop) this.onstop();
   }
   stop() {
     this.state = 'inactive';
     Promise.resolve().then(() => this.systemStop());
   }
 }
-function setNav(nav) {
+
+function openMicStream() {
+  const track = {
+    readyState: 'live',
+    stop() {
+      this.readyState = 'ended';
+    },
+  };
+  const stream = { getTracks: () => [track], track };
+  fake.mics.push(stream);
+  return Promise.resolve(stream);
+}
+
+function useDevice(device) {
   Object.defineProperty(globalThis, 'navigator', {
-    value: Object.assign({}, nav, {
-      mediaDevices: {
-        getUserMedia: () => {
-          const track = {
-            readyState: 'live',
-            stop() {
-              this.readyState = 'ended';
-            },
-          };
-          const s = { getTracks: () => [track], track };
-          mics.push(s);
-          return Promise.resolve(s);
-        },
-      },
-    }),
+    value: { ...device, mediaDevices: { getUserMedia: openMicStream } },
     configurable: true,
     writable: true,
   });
 }
-global.window = { SpeechRecognition: FakeSR };
-global.MediaRecorder = FakeRecorder;
+
+const jsonReply = (body) => Promise.resolve({ json: () => Promise.resolve(body) });
+
+global.window = { SpeechRecognition: FakeSpeechRecognition };
+global.MediaRecorder = FakeMediaRecorder;
 global.fetch = (url, init) => {
-  const u = String(url);
-  if (u.indexOf('/stt/fix') !== -1)
-    return Promise.resolve({
-      json: () => Promise.resolve({ ok: true, text: JSON.parse(init.body).text }),
-    });
-  if (u.indexOf('/voice/ear') !== -1)
-    return Promise.resolve({ json: () => Promise.resolve({ kind: ear }) });
-  uploads++;
-  const n = uploads;
-  return Promise.resolve({ json: () => Promise.resolve({ ok: true, text: 'phần ' + n }) });
+  const target = String(url);
+  if (target.includes('/stt/fix')) return jsonReply({ ok: true, text: JSON.parse(init.body).text });
+  if (target.includes('/voice/ear')) return jsonReply({ kind: fake.ear });
+  fake.uploads += 1;
+  return jsonReply({ ok: true, text: 'phần ' + fake.uploads });
 };
-function fresh() {
-  delete require.cache[require.resolve(path.join(ROOT, 'dashboard/dictate.js'))];
-  return require(path.join(ROOT, 'dashboard/dictate.js'));
+
+// A fresh copy of dictate.js, warmed up, so each case starts from a clean module.
+async function loadDictate() {
+  delete require.cache[require.resolve(DICTATE_PATH)];
+  const Dictate = require(DICTATE_PATH);
+  await Dictate.warm();
+  return Dictate;
 }
 
-(async () => {
-  // 1. The composer itself no longer stops on a hidden page.
-  const comp = fs.readFileSync(path.join(ROOT, 'dashboard/composer-dictate.js'), 'utf8');
+function checkComposerSource() {
+  const composer = fs.readFileSync(path.join(ROOT, 'dashboard/composer-dictate.js'), 'utf8');
   check(
     'composer-dictate.js does not stop the recording when the page is hidden',
-    !/document\.hidden\)\s*stop\(\)/.test(comp),
+    !/document\.hidden\)\s*stop\(\)/.test(composer),
   );
+}
 
-  // 2. Computer, Web Speech only: the browser cuts the run in the background, it comes back on return.
-  setNav(MAC);
-  ear = '';
-  runs = [];
-  recorders = [];
-  mics = [];
-  let D = fresh();
-  await D.warm();
-  let states = [],
-    texts = [],
-    errors = [];
-  let d = D.create({
-    onText: (t, f) => texts.push([t, f]),
-    onState: (s) => states.push(s),
-    onError: (c) => errors.push(c),
+// A computer on Web Speech only: the browser cuts the run in the background, it returns later.
+async function checkComputerCutRun() {
+  useDevice(MAC);
+  Object.assign(fake, { ear: '', runs: [], recorders: [], mics: [] });
+  const Dictate = await loadDictate();
+  const states = [];
+  const texts = [];
+  const errors = [];
+  const dictation = Dictate.create({
+    onText: (text, isFinal) => texts.push([text, isFinal]),
+    onState: (state) => states.push(state),
+    onError: (code) => errors.push(code),
     polish: false,
   });
-  d.start();
-  await tick();
-  runs[0].say('xin chào');
-  setHidden(true);
-  runs[0].onerror({ error: 'network' });
-  runs[0].onend();
-  await tick();
+  dictation.start();
+  await flush();
+  const firstRun = fake.runs[0];
+  firstRun.say('xin chào');
+  setPageHidden(true);
+  firstRun.onerror({ error: 'network' });
+  firstRun.onend();
+  await flush();
   check('hidden: a run cut by the browser reports no error', errors.length === 0);
   check(
     'hidden: the recording is still on and listening',
-    d.active() && states[states.length - 1] === 'listening',
+    dictation.active() && last(states) === 'listening',
   );
-  check('hidden: no tight restart loop while away', runs.length === 1);
-  setHidden(false);
-  await tick();
-  check('visible again: a new run starts by itself', runs.length === 2);
-  runs[1].say('Naota');
-  check(
-    'visible again: the words heard before are kept',
-    texts[texts.length - 1][0] === 'xin chào Naota',
-  );
-  d.stop();
-  await tick(5);
+  check('hidden: no tight restart loop while away', fake.runs.length === 1);
+  setPageHidden(false);
+  await flush();
+  check('visible again: a new run starts by itself', fake.runs.length === 2);
+  fake.runs[1].say('Naota');
+  check('visible again: the words heard before are kept', last(texts)[0] === 'xin chào Naota');
+  dictation.stop();
+  await flush(5);
   check(
     'stop after the round trip gives the whole sentence',
-    states[states.length - 1] === 'idle' &&
-      texts[texts.length - 1][0] === 'xin chào Naota' &&
-      texts[texts.length - 1][1] === true,
+    last(states) === 'idle' && last(texts)[0] === 'xin chào Naota' && last(texts)[1] === true,
   );
+}
 
-  // 3. A normal end while hidden (the browser keeps listening there) restarts straight away.
-  runs = [];
-  states = [];
-  texts = [];
-  D = fresh();
-  await D.warm();
-  d = D.create({ onText: (t) => texts.push(t), onState: (s) => states.push(s), polish: false });
-  d.start();
-  await tick();
-  runs[0].say('một');
-  runs[0].at -= 5000;
-  setHidden(true);
-  // The run lived for a while, then ended on silence: not an interruption.
+// A normal end while hidden (the browser keeps listening there) restarts straight away.
+async function checkComputerNormalEnd() {
+  fake.runs = [];
+  const Dictate = await loadDictate();
+  const states = [];
+  const texts = [];
+  const dictation = Dictate.create({
+    onText: (text) => texts.push(text),
+    onState: (state) => states.push(state),
+    polish: false,
+  });
+  dictation.start();
+  await flush();
+  const firstRun = fake.runs[0];
+  firstRun.say('một');
+  firstRun.at -= 5000;
+  setPageHidden(true);
+  // The run lived for a while and then ended on silence, which is not an interruption.
   const realNow = Date.now;
   Date.now = () => realNow() + 5000;
-  runs[0].onend();
+  firstRun.onend();
   Date.now = realNow;
-  check('hidden: a normal end restarts at once', runs.length === 2 && d.active());
-  runs[1].say('hai');
-  setHidden(false);
-  await tick();
+  check('hidden: a normal end restarts at once', fake.runs.length === 2 && dictation.active());
+  fake.runs[1].say('hai');
+  setPageHidden(false);
+  await flush();
   check(
     'hidden: words keep coming in the background',
-    texts[texts.length - 1] === 'một hai' && runs.length === 2,
+    last(texts) === 'một hai' && fake.runs.length === 2,
   );
-  d.stop();
-  await tick(5);
+  dictation.stop();
+  await flush(5);
+}
 
-  // 4. iPhone with an upload ear: the system stops the recorder in the background, the mic reopens on return.
-  setNav(IPHONE);
-  ear = 'upload';
-  runs = [];
-  recorders = [];
-  mics = [];
-  uploads = 0;
-  D = fresh();
-  await D.warm();
-  states = [];
-  texts = [];
-  errors = [];
-  d = D.create({
-    onText: (t, f) => texts.push([t, f]),
-    onState: (s) => states.push(s),
-    onError: (c) => errors.push(c),
+// An iPhone with an upload ear: the system halts the recorder in the background and the mic
+// reopens on return.
+async function checkPhoneRecorder() {
+  useDevice(IPHONE);
+  Object.assign(fake, { ear: 'upload', runs: [], recorders: [], mics: [], uploads: 0 });
+  const Dictate = await loadDictate();
+  const states = [];
+  const texts = [];
+  const errors = [];
+  const dictation = Dictate.create({
+    onText: (text, isFinal) => texts.push([text, isFinal]),
+    onState: (state) => states.push(state),
+    onError: (code) => errors.push(code),
     onStream: () => {},
     polish: false,
   });
-  d.start();
-  await tick();
-  check('iPhone with an ear records only', recorders.length === 1 && runs.length === 0);
-  setHidden(true);
-  recorders[0].systemStop();
-  mics[0].track.readyState = 'ended';
-  await tick();
-  setHidden(false);
-  await tick(5);
+  dictation.start();
+  await flush();
+  check('iPhone with an ear records only', fake.recorders.length === 1 && fake.runs.length === 0);
+  setPageHidden(true);
+  fake.recorders[0].systemStop();
+  fake.mics[0].track.readyState = 'ended';
+  await flush();
+  setPageHidden(false);
+  await flush(5);
   check(
     'visible again: a second recorder is running',
-    recorders.length === 2 && recorders[1].state === 'recording',
+    fake.recorders.length === 2 && fake.recorders[1].state === 'recording',
   );
   check(
     'visible again: still listening, no error',
-    states[states.length - 1] === 'listening' && errors.length === 0,
+    last(states) === 'listening' && errors.length === 0,
   );
-  d.stop();
-  await tick(10);
+  dictation.stop();
+  await flush(10);
   check(
     'stop: both pieces are heard and joined',
-    uploads === 2 && texts.length && texts[texts.length - 1][0] === 'phần 1 phần 2',
+    fake.uploads === 2 && texts.length && last(texts)[0] === 'phần 1 phần 2',
   );
+}
 
-  // 5. Recorder already inactive when stop is pressed, page never came back to visible in between.
-  recorders = [];
-  mics = [];
-  uploads = 0;
-  states = [];
-  texts = [];
-  D = fresh();
-  await D.warm();
-  d = D.create({
-    onText: (t, f) => texts.push([t, f]),
-    onState: (s) => states.push(s),
+// The recorder is already inactive when stop is pressed and the page never became visible between.
+async function checkInactiveRecorderOnStop() {
+  Object.assign(fake, { recorders: [], mics: [], uploads: 0 });
+  const Dictate = await loadDictate();
+  const texts = [];
+  const states = [];
+  const dictation = Dictate.create({
+    onText: (text, isFinal) => texts.push([text, isFinal]),
+    onState: (state) => states.push(state),
     polish: false,
   });
-  d.start();
-  await tick();
-  recorders[0].systemStop();
-  d.stop();
-  await tick(10);
+  dictation.start();
+  await flush();
+  fake.recorders[0].systemStop();
+  dictation.stop();
+  await flush(10);
   check(
     'a recorder stopped by the system still hands over its audio',
-    uploads === 1 && texts.length && texts[texts.length - 1][0] === 'phần 1',
+    fake.uploads === 1 && texts.length && last(texts)[0] === 'phần 1',
   );
+}
 
-  if (fails.length) {
-    console.log('\n' + fails.length + ' failed');
+(async () => {
+  checkComposerSource();
+  await checkComputerCutRun();
+  await checkComputerNormalEnd();
+  await checkPhoneRecorder();
+  await checkInactiveRecorderOnStop();
+
+  if (failedNames.length) {
+    console.log(`\n${failedNames.length} failed`);
     process.exit(1);
   }
   console.log('\nall ok');

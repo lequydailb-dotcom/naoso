@@ -35,7 +35,7 @@ import re
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable
 
 import fastyaml
 import kept
@@ -46,7 +46,7 @@ import turn_context
 import yaml
 from config import STATE_DIR
 
-PROJECT_ROOT = Path(__file__).parent.parent
+PROJECT_ROOT = Path(__file__).parents[1]
 BUNDLED_DIR = PROJECT_ROOT / 'system' / 'plugins'
 # Plugins the owner installed for the whole machine, visible from every brain.
 GLOBAL_DIR = STATE_DIR / 'plugins'
@@ -94,7 +94,7 @@ _RESERVED_TOOLS = {
 PLUGIN_SERVER = 'naota-plugins'
 
 
-def grant_patterns(names) -> List[str]:
+def grant_patterns(names) -> list[str]:
     """Allowlist entries that hand a restricted background session these plugin tools and no more.
 
     Background work below Full access runs with a fixed allowlist (Read, Write, Edit...) and without
@@ -103,7 +103,7 @@ def grant_patterns(names) -> List[str]:
     messaging. Each name is granted under both server names it can arrive by: the SDK engine's own
     in-process server and the hub (`mcp__naota__<name>`). The tool's min_mode is still compared with
     the session level when it is called, so a grant never raises a level."""
-    patterns: List[str] = []
+    patterns: list[str] = []
     for raw in names or ():
         tool = str(raw or '').strip()
         if not _TOOL_RE.match(tool):
@@ -115,7 +115,7 @@ def grant_patterns(names) -> List[str]:
     return patterns
 
 
-def granted_plugin_tools(allowed) -> set:
+def granted_plugin_tools(allowed) -> set[str]:
     """Tool names an allowlist grants through the in-process plugin server (see grant_patterns)."""
     prefix = f'mcp__{PLUGIN_SERVER}__'
     granted = set()
@@ -128,10 +128,10 @@ def granted_plugin_tools(allowed) -> set:
 
 _lock = threading.Lock()
 # Loaded plugins per brain key: {"sig", "plugins": [LoadedPlugin], "hooks": {event: [cb]}, "errors"}.
-_cache: Dict[str, dict] = {}
+_cache: dict[str, dict] = {}
 
 
-def valid_slug(s: Any) -> bool:
+def valid_slug(s: object) -> bool:
     return bool(_SLUG_RE.match(str(s or '')))
 
 
@@ -168,7 +168,7 @@ def global_plugins_dir() -> Path:
 # the cache expires by itself. Callers edit the returned dicts and save them back, so the cache
 # always hands out deep copies.
 _STATE_CACHE = {'sig': None, 'data': None}
-_MANIFEST_CACHE: dict = {}
+_MANIFEST_CACHE: dict[str, dict] = {}
 
 # Stamp for "the file does not exist". plugins.json is only written the first time the owner flips a
 # bundled plugin, so on most installs it is absent, and that answer has to be cacheable too.
@@ -179,10 +179,8 @@ def _file_stamp(path: Path):
     """(mtime_ns, size); _MISSING when there is no such file; None on any other error (not cached)."""
     try:
         info = path.stat()
-    except FileNotFoundError:
-        return _MISSING
-    except OSError:
-        return None
+    except OSError as exc:
+        return _MISSING if isinstance(exc, FileNotFoundError) else None
     return (info.st_mtime_ns, info.st_size)
 
 
@@ -212,19 +210,18 @@ def _write_state(state: dict) -> None:
 
 
 # --- Finding plugins (manifests only, no plugin code runs here) ---
-def vault_plugins_dir(vault_root: Optional[str]) -> Optional[Path]:
+def vault_plugins_dir(vault_root: str | None) -> Path | None:
     """The brain's plugin folder: <root>/plugins, or the older <root>/Naota/plugins when only that one
     exists. The returned folder may not exist yet."""
     if not vault_root:
         return None
-    flat = Path(vault_root) / 'plugins'
-    nested = Path(vault_root) / 'Naota' / 'plugins'
-    if not flat.is_dir() and nested.is_dir():
-        return nested
-    return flat
+    brain = Path(vault_root)
+    current, legacy = brain / 'plugins', brain / 'Naota' / 'plugins'
+    use_legacy = not current.is_dir() and legacy.is_dir()
+    return legacy if use_legacy else current
 
 
-def _pack_plugin_dirs() -> List[tuple]:
+def _pack_plugin_dirs() -> list[tuple]:
     """[(slug, folder, pack_id)] for the plugins of every enabled pack; [] if packs cannot be read."""
     try:
         import packs
@@ -235,18 +232,23 @@ def _pack_plugin_dirs() -> List[tuple]:
         return []
 
 
-def _entry_file(pdir: Path) -> Optional[Path]:
+def _entry_file(pdir: Path) -> Path | None:
     return next((pdir / name for name in _ENTRY_FILES if (pdir / name).is_file()), None)
 
 
-def _plugin_folders(base) -> List[Path]:
+def _plugin_folders(base) -> list[Path]:
     """Sub-folders of `base` that carry an entry file, by name; [] when `base` is not a folder."""
-    if not base or not Path(base).is_dir():
+    root = Path(base) if base else None
+    if root is None or not root.is_dir():
         return []
-    return [d for d in sorted(Path(base).iterdir()) if d.is_dir() and _entry_file(d) is not None]
+    return [
+        child
+        for child in sorted(root.iterdir())
+        if child.is_dir() and _entry_file(child) is not None
+    ]
 
 
-def _iter_plugin_dirs(vault_root: Optional[str]):
+def _iter_plugin_dirs(vault_root: str | None):
     """Yield (source, folder) once per slug, source being bundled, pack, user or vault.
 
     A slug found again in a later source replaces the earlier folder but keeps its position. Packs sit
@@ -254,7 +256,7 @@ def _iter_plugin_dirs(vault_root: Optional[str]):
     holds exactly. A pack replacing a bundled plugin is refused much earlier, by the installer (see
     `_slug_bundled`). User and pack plugins do not depend on the brain, so every brain and every engine
     sees them."""
-    winners: Dict[str, tuple] = {}
+    winners: dict[str, tuple] = {}
     for folder in _plugin_folders(BUNDLED_DIR):
         winners[folder.name] = ('bundled', folder)
     for slug, folder, _pack_id in _pack_plugin_dirs():
@@ -277,7 +279,7 @@ def _slug_bundled() -> set:
         return set()
 
 
-def _theo_ngon_ngu(manifest: dict, khoa: str, goc: str) -> str:
+def _theo_ngon_ngu(manifest: dict, field: str, original: str) -> str:
     """Display name or description in the viewing device's interface language.
 
     Same convention as SKILL.md: `name_<code>` / `description_<code>` beside the original. Missing a
@@ -289,12 +291,12 @@ def _theo_ngon_ngu(manifest: dict, khoa: str, goc: str) -> str:
         current = localefmt.ngon_ngu_giao_dien()
         if current != lang_registry.MAC_DINH:
             for code in (current, lang_registry.DU_PHONG_GIAO_DIEN):
-                translated = manifest.get(f'{khoa}_{code}')
+                translated = manifest.get(f'{field}_{code}')
                 if isinstance(translated, str) and translated.strip():
                     return translated.strip()
     except Exception:
         pass
-    return goc
+    return original
 
 
 def _manifest_path(pdir: Path) -> Path:
@@ -303,7 +305,7 @@ def _manifest_path(pdir: Path) -> Path:
     return preferred if preferred.is_file() else pdir / _MANIFEST_FILES[1]
 
 
-def _read_manifest(pdir: Path) -> Tuple[dict, str]:
+def _read_manifest(pdir: Path) -> tuple[dict, str]:
     path = _manifest_path(pdir)
     if not path.is_file():
         return {}, ''
@@ -352,15 +354,15 @@ def _effective_enabled(source: str, slug: str, manifest: dict) -> bool:
     return True if slug in (state.get('enabled') or []) else wanted
 
 
-def describe(vault_root: Optional[str] = None) -> List[dict]:
+def describe(vault_root: str | None = None) -> list[dict]:
     """What the Plugins page, the index and the API show for every plugin. Runs no plugin code; load
     errors appear once the plugins have been loaded at least once."""
     load_errors = (_cache.get(_key(vault_root)) or {}).get('errors') or {}
     user_ok = _env_user_enabled()
-    rows: List[dict] = []
-    for source, pdir in _iter_plugin_dirs(vault_root):
-        slug = pdir.name
-        manifest, manifest_error = _read_manifest(pdir)
+    rows: list[dict] = []
+    for source, folder in _iter_plugin_dirs(vault_root):
+        slug = folder.name
+        manifest, manifest_error = _read_manifest(folder)
         wanted = _effective_enabled(source, slug, manifest)
         user_installed = source in ('user', 'vault')
         # Packs skip the env opt-out: they went through the installer, where someone looked and
@@ -392,7 +394,7 @@ def describe(vault_root: Optional[str] = None) -> List[dict]:
                 'removed': _is_removed(slug),
                 'page': f'/ext/{slug}/{page}' if serves_page else '',
                 'error': manifest_error or load_errors.get(slug, ''),
-                'dir': str(pdir),
+                'dir': str(folder),
             }
         )
     return rows
@@ -403,18 +405,18 @@ class PluginContext:
     """Handed to register(ctx). Collects the plugin's tools, hooks and routes, and offers a private
     data folder plus calls into other Naota tools."""
 
-    def __init__(self, slug: str, source: str, plugin_dir: Path, vault_root: Optional[str]):
+    def __init__(self, slug: str, source: str, plugin_dir: Path, vault_root: str | None):
         self.slug = slug
         self.source = source
         self.dir = Path(plugin_dir)
         self.vault_root = vault_root
         self.state_dir = STATE_DIR
-        self._tools: List[dict] = []
-        self._hooks: Dict[str, List[Callable]] = {}
-        self._on_unload: List[Callable] = []
-        self._http: List[dict] = []
-        self._well_known: Dict[str, Callable] = {}
-        self._webhook_handlers: Dict[str, dict] = {}
+        self._tools: list[dict] = []
+        self._hooks: dict[str, list[Callable]] = {}
+        self._on_unload: list[Callable] = []
+        self._http: list[dict] = []
+        self._well_known: dict[str, Callable] = {}
+        self._webhook_handlers: dict[str, dict] = {}
 
     @property
     def data_dir(self) -> Path:
@@ -429,13 +431,13 @@ class PluginContext:
         name: str,
         description: str,
         handler: Callable,
-        schema: Optional[dict] = None,
-        parameters: Optional[dict] = None,
+        schema: dict | None = None,
+        parameters: dict | None = None,
         min_mode: str = 'readonly',
-        check_fn: Optional[Callable] = None,
+        check_fn: Callable | None = None,
         emoji: str = '',
-        visible_fn: Optional[Callable] = None,
-        op_modes: Optional[dict] = None,
+        visible_fn: Callable | None = None,
+        op_modes: dict | None = None,
         op_key: str = 'op',
     ) -> None:
         """Offer one tool to every engine. handler(args: dict, ctx) -> str, plain or async.
@@ -560,7 +562,7 @@ class PluginContext:
         self,
         name: str,
         handler: Callable,
-        schema: Optional[dict] = None,
+        schema: dict | None = None,
         min_mode: str = 'full',
         description: str = '',
         ai: bool = False,
@@ -611,7 +613,7 @@ class PluginContext:
         handler: Callable,
         min_mode: str = 'full',
         description: str = '',
-        schema: Optional[dict] = None,
+        schema: dict | None = None,
         ai: bool = False,
         idempotent: bool = True,
     ) -> None:
@@ -626,14 +628,14 @@ class PluginContext:
             idempotent=idempotent,
         )
 
-    async def call_tool(self, name: str, args: Optional[dict] = None) -> str:
+    async def call_tool(self, name: str, args: dict | None = None) -> str:
         """Call another tool Naota lists: `await ctx.call_tool("inbox_reply", {...})`. The call meets
         the same permission guard as a model's call, at this run's level capped by the min_mode of the
         tool or handler now running. Returns the tool's text or "ERROR: ..." (refused, unknown,
         broken)."""
         return await plugin_tool_calls.call(name, args, self.vault_root)
 
-    def call_tool_sync(self, name: str, args: Optional[dict] = None, timeout: float = 150.0) -> str:
+    def call_tool_sync(self, name: str, args: dict | None = None, timeout: float = 150.0) -> str:
         """call_tool for a plain (non-async) event handler, which runs on a worker thread."""
         return plugin_tool_calls.call_sync(name, args, self.vault_root, timeout)
 
@@ -677,11 +679,11 @@ class LoadedPlugin:
 
 
 # --- Loading (this is where plugin code runs), cached by signature ---
-def _key(vault_root: Optional[str], scope_vault: bool = True) -> str:
+def _key(vault_root: str | None, scope_vault: bool = True) -> str:
     return f'{vault_root or ""}|{scope_vault}'
 
 
-def _signature(vault_root: Optional[str], scope_vault: bool = True) -> tuple:
+def _signature(vault_root: str | None, scope_vault: bool = True) -> tuple:
     """Fingerprint telling when plugins must be loaded again: the env switch, plugins.json, the pack
     signature and the stamps of every manifest and entry file.
 
@@ -692,8 +694,8 @@ def _signature(vault_root: Optional[str], scope_vault: bool = True) -> tuple:
     return _SIGS.get((vault_root, bool(scope_vault)))
 
 
-def _signature_now(vault_root: Optional[str], scope_vault: bool = True) -> tuple:
-    parts: List[Any] = [_env_user_enabled()]
+def _signature_now(vault_root: str | None, scope_vault: bool = True) -> tuple:
+    parts: list[Any] = [_env_user_enabled()]
     try:
         parts.append(_STATE_PATH.stat().st_mtime)
     except OSError:
@@ -705,16 +707,17 @@ def _signature_now(vault_root: Optional[str], scope_vault: bool = True) -> tuple
         parts.append(packs.signature())
     except Exception:
         parts.append(None)
-    for source, pdir in _iter_plugin_dirs(vault_root if scope_vault else None):
-        for filename in _MANIFEST_FILES + _ENTRY_FILES:
+    scope = vault_root if scope_vault else None
+    for source, folder in _iter_plugin_dirs(scope):
+        for filename in (*_MANIFEST_FILES, *_ENTRY_FILES):
             try:
-                info = (pdir / filename).stat()
+                info = (folder / filename).stat()
             except OSError:
                 continue
             # Size rides along with mtime because a file can be rewritten with its mtime kept. Not
             # airtight (same mtime and size still slips through); the real lock is the code digest
             # compared at load time, see `_digest_thu_muc`.
-            parts.append((source, pdir.name, filename, info.st_mtime, info.st_size))
+            parts.append((source, folder.name, filename, info.st_mtime, info.st_size))
     return tuple(parts)
 
 
@@ -778,7 +781,7 @@ def _owning_pack(pdir: Path) -> str:
     return next((pack_id for _slug, folder, pack_id in _pack_plugin_dirs() if folder == pdir), '')
 
 
-def _pack_duoc_nap(pdir: Path) -> Tuple[bool, str]:
+def _pack_duoc_nap(pdir: Path) -> tuple[bool, str]:
     """May this pack plugin run its code? (yes, '') or (no, the reason).
 
     Both conditions ask the same question: did a person look at this code and agree?
@@ -819,7 +822,7 @@ def _pack_duoc_nap(pdir: Path) -> Tuple[bool, str]:
     return True, ''
 
 
-def _admission(source: str, slug: str, pdir: Path, user_ok: bool) -> Tuple[bool, str]:
+def _admission(source: str, slug: str, pdir: Path, user_ok: bool) -> tuple[bool, str]:
     """Whether an enabled plugin may run its code here: (True, '') or (False, error for its card,
     '' when it is simply off on this machine)."""
     if source in ('user', 'vault') and not user_ok:
@@ -833,7 +836,7 @@ def _admission(source: str, slug: str, pdir: Path, user_ok: bool) -> Tuple[bool,
     return True, ''
 
 
-def _entry_to_load(source: str, pdir: Path, user_ok: bool) -> Tuple[Optional[Path], dict, str]:
+def _entry_to_load(source: str, pdir: Path, user_ok: bool) -> tuple[Path | None, dict, str]:
     """(entry file, manifest, error). No entry and no error: the plugin is off here, quietly."""
     manifest, problem = _read_manifest(pdir)
     if problem:
@@ -843,45 +846,45 @@ def _entry_to_load(source: str, pdir: Path, user_ok: bool) -> Tuple[Optional[Pat
     admitted, problem = _admission(source, pdir.name, pdir, user_ok)
     if not admitted:
         return None, manifest, problem
-    entry = _entry_file(pdir)
-    return entry, manifest, '' if entry else 'thiếu plugin.py'
+    entry_path = _entry_file(pdir)
+    return entry_path, manifest, '' if entry_path else 'thiếu plugin.py'
 
 
 def _run_register(slug, source, pdir, vault_root, entry, manifest) -> LoadedPlugin:
-    ctx = PluginContext(slug, source, pdir, vault_root)
-    module = _import_entry(slug, source, entry)
-    register = getattr(module, 'register', None)
+    context = PluginContext(slug, source, pdir, vault_root)
+    register = getattr(_import_entry(slug, source, entry), 'register', None)
     if not callable(register):
         raise AttributeError('thiếu hàm register(ctx)')
-    register(ctx)
-    return LoadedPlugin(ctx, manifest)
+    register(context)
+    return LoadedPlugin(context, manifest)
 
 
-def _load_all(vault_root: Optional[str], scope_vault: bool = True) -> dict:
+def _load_all(vault_root: str | None, scope_vault: bool = True) -> dict:
     """Load every enabled plugin for this brain, or return the cached result while nothing changed.
 
     scope_vault=False leaves out the brain's own plugin folder (bundled, pack and global only) while
     every loaded PluginContext still receives the real vault_root. The two meanings used to share one
     argument, which left plugins blind to their brain (see plugin_tools)."""
     cache_key = _key(vault_root, scope_vault)
-    sig = _signature(vault_root, scope_vault)
+    fingerprint = _signature(vault_root, scope_vault)
     with _lock:
         cached = _cache.get(cache_key)
-        if cached and cached.get('sig') == sig:
+        if cached and cached.get('sig') == fingerprint:
             return cached
-        loaded: List[LoadedPlugin] = []
-        hooks: Dict[str, List[Callable]] = {}
-        errors: Dict[str, str] = {}
+        loaded: list[LoadedPlugin] = []
+        hooks: dict[str, list[Callable]] = {}
+        errors: dict[str, str] = {}
         user_ok = _env_user_enabled()
-        for source, pdir in _iter_plugin_dirs(vault_root if scope_vault else None):
-            slug = pdir.name
-            entry, manifest, problem = _entry_to_load(source, pdir, user_ok)
+        scope = vault_root if scope_vault else None
+        for source, folder in _iter_plugin_dirs(scope):
+            slug = folder.name
+            entry, manifest, problem = _entry_to_load(source, folder, user_ok)
             if problem:
                 errors[slug] = problem
             if entry is None:
                 continue
             try:
-                plugin = _run_register(slug, source, pdir, vault_root, entry, manifest)
+                plugin = _run_register(slug, source, folder, vault_root, entry, manifest)
             except Exception as exc:
                 errors[slug] = f'{type(exc).__name__}: {exc}'
                 print(f'[plugins] failed to load {slug!r}: {exc}', file=sys.stderr)
@@ -889,7 +892,7 @@ def _load_all(vault_root: Optional[str], scope_vault: bool = True) -> dict:
             loaded.append(plugin)
             for event, callbacks in plugin.hooks.items():
                 hooks.setdefault(event, []).extend(callbacks)
-        fresh = {'sig': sig, 'plugins': loaded, 'hooks': hooks, 'errors': errors}
+        fresh = {'sig': fingerprint, 'plugins': loaded, 'hooks': hooks, 'errors': errors}
         _cache[cache_key] = fresh
         return fresh
 
@@ -900,7 +903,7 @@ def _safe_relative_path(value: str) -> bool:
     return bool(_ROUTE_PATH_RE.match(value)) and not {'.', '..'} & set(value.split('/'))
 
 
-def _page_of(manifest: dict) -> Optional[str]:
+def _page_of(manifest: dict) -> str | None:
     """Relative path of the plugin's own page declared as `page:` in plugin.yaml ('' is its root), or
     None when none is declared. The Plugins page uses it for the "Open page" button."""
     if 'page' not in (manifest or {}):
@@ -909,7 +912,7 @@ def _page_of(manifest: dict) -> Optional[str]:
     return None if page and not _safe_relative_path(page) else page
 
 
-def _http_plugins() -> List['LoadedPlugin']:
+def _http_plugins() -> list['LoadedPlugin']:
     """Loaded plugins allowed to serve routes, from ONE load that does not depend on the brain. With a
     copy per brain, a plugin's in-memory state (pending requests, one-time codes) would sit in one copy
     while the next request reached another."""
@@ -950,7 +953,7 @@ def tim_http(slug: str, duong: str, method: str = ''):
     return _find_route(serving, renamed, route, method)
 
 
-def find_webhook_handler(vault_root: Optional[str], slug: str, name: str) -> Optional[dict]:
+def find_webhook_handler(vault_root: str | None, slug: str, name: str) -> dict | None:
     """Event handler `name` of the enabled plugin `slug` as this brain sees it (its own vault
     plugins plus bundled, pack and global ones): {"handler", "ctx", "min_mode", "schema", "ai",
     "idempotent"}, or None when absent or off. Another brain's vault plugin is never found."""
@@ -970,7 +973,7 @@ def find_webhook_handler(vault_root: Optional[str], slug: str, name: str) -> Opt
     return None
 
 
-def webhook_handlers(vault_root: Optional[str] = None) -> List[dict]:
+def webhook_handlers(vault_root: str | None = None) -> list[dict]:
     """Event handlers a webhook of this brain may pick from (listed on the dashboard)."""
     choices = []
     for plugin in _load_all(vault_root)['plugins']:
@@ -989,16 +992,13 @@ def webhook_handlers(vault_root: Optional[str] = None) -> List[dict]:
     return choices
 
 
-def tim_well_known(ten: str):
-    """(plugin, handler) serving /.well-known/<ten>, or None. The first plugin loaded keeps a name."""
-    return next(
-        (
-            (plugin, plugin.well_known[ten])
-            for plugin in _http_plugins()
-            if plugin.well_known.get(ten)
-        ),
-        None,
-    )
+def tim_well_known(name: str):
+    """(plugin, handler) serving /.well-known/<name>, or None; the first plugin loaded keeps it."""
+    for plugin in _http_plugins():
+        handler = plugin.well_known.get(name)
+        if handler:
+            return plugin, handler
+    return None
 
 
 def _split_ext_path(path: str):
@@ -1064,11 +1064,13 @@ def _min_mode_ok(min_mode: str, mode: str) -> bool:
     return ranks.get(allowed, 2) >= ranks.get(min_mode, 0)
 
 
-def _strongest(*modes: str) -> str:
+def _highest_level(*levels: str) -> str:
     """Highest of the given levels (readonly < safe < full); readonly when none is valid."""
-    ranks = mcp_catalog.PERM_RANK
-    known = [m for m in modes if m in VALID_MIN_MODE]
-    return max(known, key=lambda m: ranks.get(m, 0)) if known else 'readonly'
+    valid = [level for level in levels if level in VALID_MIN_MODE]
+    if not valid:
+        return 'readonly'
+    rank = mcp_catalog.PERM_RANK
+    return max(valid, key=lambda level: rank.get(level, 0))
 
 
 def _required_mode(tool: dict, args) -> str:
@@ -1080,7 +1082,7 @@ def _required_mode(tool: dict, args) -> str:
         return floor
     op = str((args or {}).get(tool.get('op_key') or 'op') or '').strip().lower()
     levels = (per_op[op],) if op in per_op else tuple(per_op.values())
-    return _strongest(floor, *levels)
+    return _highest_level(floor, *levels)
 
 
 async def _maybe_await(value):
@@ -1111,7 +1113,7 @@ _SCHEDULE_UPDATE_REFUSAL = (
 )
 
 
-def _chatbot_turn() -> bool:
+def _customer_bot_turn() -> bool:
     """True when the current turn belongs to a dedicated chatbot, i.e. someone other than the owner
     is steering the model. main.py stamps `bot_id` on the turn; the model cannot set it."""
     try:
@@ -1137,7 +1139,7 @@ def _op_of(name: str, args: dict) -> str:
     return str(args.get('op') or fallback).strip().lower()
 
 
-def _chatbot_queue_refusal(name: str, args: dict, mode: str) -> str:
+def _bot_queue_refusal(name: str, args: dict, mode: str) -> str:
     """The refusal when a chatbot below Full access tries to leave model-run work for later, else ''.
 
     Capping that work's level (`_cap_job_level`) was not enough. A job a customer queued through a
@@ -1146,7 +1148,9 @@ def _chatbot_queue_refusal(name: str, args: dict, mode: str) -> str:
     fetch, memory): one message was a way out of the bot's sandbox. Below Full access a bot may now
     leave only a reminder that SAYS its text at the set time (notify_only), with no model or tool
     behind it. A bot the owner raised to Full access, and every owner turn, queue work as before."""
-    if name not in _QUEUE_TOOLS or not _chatbot_turn():
+    if name not in _QUEUE_TOOLS:
+        return ''
+    if not _customer_bot_turn():
         return ''
     level_text = str(mode or '').strip().lower()
     if level_text == 'gated' or _run_level(level_text) == 'full':
@@ -1167,7 +1171,7 @@ def _cap_job_level(name: str, args: dict, mode: str):
     Below Full, the level argument becomes the weaker of what was asked (missing means the tool's
     default, Full) and the run's own level. `naota_schedule op=update` is refused outright: it would
     rewrite the prompt of a job the owner may have created at Full."""
-    refusal = _chatbot_queue_refusal(name, args, mode)
+    refusal = _bot_queue_refusal(name, args, mode)
     if refusal:
         return args, refusal
     field = _JOB_LEVEL_FIELD.get(name)
@@ -1190,7 +1194,7 @@ def _cap_job_level(name: str, args: dict, mode: str):
     return capped, ''
 
 
-async def _precheck(name: str, args, mode: str, needed: str, check_fn) -> Optional[str]:
+async def _precheck(name: str, args, mode: str, needed: str, readiness) -> str | None:
     """Text to return instead of running the tool, or None to go ahead."""
     if str(mode or '').strip().lower() == 'gated' and needed != 'readonly':
         # A gated Team step. A plugin tool that writes or acts needs the owner's approval of this
@@ -1198,20 +1202,20 @@ async def _precheck(name: str, args, mode: str, needed: str, check_fn) -> Option
         # queueing work that later runs at Full. Read-only tools just run.
         import team_gate
 
-        approved, why = await asyncio.to_thread(
+        approved, reason = await asyncio.to_thread(
             team_gate.hub_check, name, args or {}, f'plugin: {name}'
         )
         if not approved:
-            return why
+            return reason
     elif not _min_mode_ok(needed, mode):
         kind = 'ghi/hành động' if needed == 'safe' else 'nguy hiểm (chỉ chế độ full)'
         return (
             f"ERROR: tool '{name}' cần mức quyền cao hơn ({needed}) - thao tác {kind} "
             f'bị chặn ở chế độ hiện tại. Nâng chế độ chạy nếu thật sự cần.'
         )
-    if check_fn:
+    if readiness:
         try:
-            blocker = await _maybe_await(check_fn())
+            blocker = await _maybe_await(readiness())
         except Exception as exc:
             return f"ERROR: kiểm tra điều kiện tool '{name}' lỗi: {type(exc).__name__}: {exc}"
         if blocker:
@@ -1249,32 +1253,32 @@ async def _execute(name: str, handler, ctx, mode: str, needed: str, args):
         # An outside action (send, post, order) happens once per Kanban job, even when the job reruns.
         import once_ledger
 
-        result = await once_ledger.run(name, args or {}, runner)
+        outcome = await once_ledger.run(name, args or {}, runner)
     else:
-        result = await runner(args)
+        outcome = await runner(args)
     if needed != 'readonly':
         # Whatever this call delivered to a chat (photo, file, text) is not sent there again at the
         # end of the turn. Matched by what the arguments name, never by the tool's name.
         import delivery_ledger
 
-        delivery_ledger.note_call(args or {}, result, base_dir=getattr(ctx, 'vault_root', None))
-    elif not str(result).startswith('ERROR:'):
+        delivery_ledger.note_call(args or {}, outcome, base_dir=getattr(ctx, 'vault_root', None))
+    elif not str(outcome).startswith('ERROR:'):
         # A product photo a read-only tool (a POS pack, say) returns during a bot turn may be sent to
         # that chat (bot_images); a link that came in through the arguments never is.
         import bot_images
 
-        bot_images.note_tool_result(result, args)
-    return result
+        bot_images.note_tool_result(outcome, args)
+    return outcome
 
 
-def _make_call(tool: dict, ctx: PluginContext, mode: str):
+def _make_call(tool: dict, ctx: PluginContext, mode: str) -> Callable:
     """Wrap one plugin handler as `async call(args)`: level gate, check_fn, job-level cap, and no
     exception ever escapes."""
     handler = tool['handler']
     check_fn = tool.get('check_fn')
     name = tool['name']
 
-    async def _call(args):
+    async def call(args):
         needed = _required_mode(tool, args)
         refusal = await _precheck(name, args, mode, needed, check_fn)
         if refusal is not None:
@@ -1284,7 +1288,7 @@ def _make_call(tool: dict, ctx: PluginContext, mode: str):
             return refusal
         return await _execute(name, handler, ctx, mode, needed, args)
 
-    return _call
+    return call
 
 
 def _run_unload_callbacks(ctx, slug: str) -> int:
@@ -1312,7 +1316,7 @@ def unload(slug: str) -> dict:
     cleanup path, and a cleanup that throws leaves exactly the half-done state it exists to end."""
     slug = str(slug or '').strip()
     report = {'ok': True, 'callbacks': 0, 'modules': 0}
-    if not slug:
+    if slug == '':
         return report
     suffix = f'_{_module_suffix(slug)}'
     with _lock:
@@ -1339,15 +1343,11 @@ def set_removed(slug: str, removed: bool) -> dict:
     Works for every source, bundled included, which is the whole point: the owner can clear out the
     defaults and a later update does not bring them back."""
     slug = str(slug or '').strip()
-    if not slug:
+    if slug == '':
         return {'ok': False, 'error': localefmt.chu('thiếu slug', 'missing slug')}
     state = _read_state()
-    removed_slugs = set(state.get('removed') or [])
-    if removed:
-        removed_slugs.add(slug)
-    else:
-        removed_slugs.discard(slug)
-    state['removed'] = sorted(removed_slugs)
+    others = set(state.get('removed') or []) - {slug}
+    state['removed'] = sorted(others | {slug} if removed else others)
     _write_state(state)
     if removed:
         # Removing stops the plugin for real, it does not merely vanish from the list.
@@ -1359,7 +1359,7 @@ def set_removed(slug: str, removed: bool) -> dict:
 _EFFECT_OF_LEVEL = {'readonly': 'read', 'safe': 'write', 'full': 'danger'}
 
 
-def _visible_here(tool: dict, vault_root: Optional[str]) -> bool:
+def _visible_here(tool: dict, vault_root: str | None) -> bool:
     check = tool.get('visible_fn')
     if check is None:
         return True
@@ -1374,8 +1374,8 @@ def _visible_here(tool: dict, vault_root: Optional[str]) -> bool:
 
 
 def plugin_tools(
-    mode: str = 'full', vault_root: Optional[str] = None, *, scope_vault: bool = True
-) -> Tuple[List[dict], Dict[str, dict]]:
+    mode: str = 'full', vault_root: str | None = None, *, scope_vault: bool = True
+) -> tuple[list[dict], dict[str, dict]]:
     """(tool specs, routes) from every loaded plugin, merged by mcp_hub into discover_all.
     A spec is {fn, server: 'naota', name, description, schema, ...}; a route is {fn: {'call': ...}}.
 
@@ -1383,14 +1383,14 @@ def plugin_tools(
     scope_vault=False skips the brain's own plugins (bundled and global only) while contexts still see
     vault_root; one None used to mean both things and left plugins blind to their brain."""
     loaded = _load_all(vault_root, scope_vault)
-    specs: List[dict] = []
-    route: Dict[str, dict] = {}
+    specs: list[dict] = []
+    routes: dict[str, dict] = {}
     for plugin in loaded['plugins']:
         for tool in plugin.tools:
-            fn = tool['name']
-            if fn in _RESERVED_TOOLS or fn in route:
+            tool_name = tool['name']
+            if tool_name in _RESERVED_TOOLS or tool_name in routes:
                 print(
-                    f"[plugins] tool '{fn}' ({plugin.slug}) has a name already taken, skipped",
+                    f"[plugins] tool '{tool_name}' ({plugin.slug}) has a name already taken, skipped",
                     file=sys.stderr,
                 )
                 continue
@@ -1407,9 +1407,9 @@ def plugin_tools(
             # connected while the hub still served every tool (a user reported "cannot place orders").
             specs.append(
                 {
-                    'fn': fn,
+                    'fn': tool_name,
                     'server': 'naota',
-                    'name': fn,
+                    'name': tool_name,
                     'description': description,
                     'schema': tool['schema'],
                     'namespace': plugin.slug,
@@ -1419,8 +1419,8 @@ def plugin_tools(
             )
             # Advertise the highest level any op of the tool can reach, so neither the registry nor a
             # fast path ever files a tool that can write under read-only.
-            top = _strongest(tool['min_mode'], *(tool.get('op_modes') or {}).values())
-            route[fn] = {
+            top = _highest_level(tool['min_mode'], *(tool.get('op_modes') or {}).values())
+            routes[tool_name] = {
                 'call': _make_call(tool, plugin.ctx, mode),
                 # Derived metadata for the Capability Registry; the dispatcher only reads `call`.
                 'source_type': 'plugin',
@@ -1430,17 +1430,17 @@ def plugin_tools(
                 'health': 'healthy',
             }
             if tool.get('op_modes'):
-                route[fn]['op_modes'] = dict(tool['op_modes'])
-    return specs, route
+                routes[tool_name]['op_modes'] = dict(tool['op_modes'])
+    return specs, routes
 
 
 # --- Hooks fired by mcp_hub around tool calls (only when one exists) ---
-def has_tool_hooks(vault_root: Optional[str] = None) -> bool:
+def has_tool_hooks(vault_root: str | None = None) -> bool:
     registered = _load_all(vault_root)['hooks']
     return bool(registered.get('pre_tool_call') or registered.get('post_tool_call'))
 
 
-async def _fire(event: str, vault_root: Optional[str], payload: dict) -> None:
+async def _fire(event: str, vault_root: str | None, payload: dict) -> None:
     """Fire an event and ignore what the callbacks return; for observing hooks (post_tool_call).
     A hook that may block goes through `_fire_pre` instead."""
     for callback in _load_all(vault_root)['hooks'].get(event, []):
@@ -1450,7 +1450,7 @@ async def _fire(event: str, vault_root: Optional[str], payload: dict) -> None:
             print(f'[plugins] hook {event} failed: {type(exc).__name__}: {exc}', file=sys.stderr)
 
 
-async def _fire_pre(vault_root: Optional[str], payload: dict) -> dict:
+async def _fire_pre(vault_root: str | None, payload: dict) -> dict:
     """Fire pre_tool_call and READ the answers: {"deny": str}, {"args": dict} or {}.
 
     Why it exists: wrap_with_hooks used to await `_fire("pre_tool_call")`, discard the result, and
@@ -1504,18 +1504,18 @@ def _turn_copy(turn):
     return dict(turn) if turn else None
 
 
-def wrap_with_hooks(fn: str, base_call: Callable, mode: str, vault_root: Optional[str]) -> Callable:
+def wrap_with_hooks(fn: str, base_call: Callable, mode: str, vault_root: str | None) -> Callable:
     """Wrap one route call (async base_call(args) -> result) with pre/post_tool_call.
 
     pre_tool_call can refuse the call or replace its arguments (see `_fire_pre`); post_tool_call only
     observes, since by then the tool has run."""
 
-    async def _wrapped(args):
+    async def wrapped(args):
         # Read when CALLED, never when the route is built: routes are cached and shared by every turn
         # (mcp_hub.discover_all), so a turn captured at build time would belong to someone else.
-        turn = turn_context.current()
+        speaker = turn_context.current()
         common = {'tool_name': fn, 'mode': mode, 'vault_root': vault_root}
-        verdict = await _fire_pre(vault_root, {**common, 'args': args, 'turn': turn})
+        verdict = await _fire_pre(vault_root, {**common, 'args': args, 'turn': speaker})
         if verdict.get('deny'):
             blocked = _blocked_message(fn, verdict['deny'])
             # post_tool_call still fires: an audit hook has to see refused calls too, or its log
@@ -1528,21 +1528,21 @@ def wrap_with_hooks(fn: str, base_call: Callable, mode: str, vault_root: Optiona
                     'args': args,
                     'result': blocked,
                     'denied': True,
-                    'turn': _turn_copy(turn),
+                    'turn': _turn_copy(speaker),
                 },
             )
             return blocked
         if isinstance(verdict.get('args'), dict):
             args = verdict['args']
-        result = await base_call(args)
+        outcome = await base_call(args)
         await _fire(
             'post_tool_call',
             vault_root,
-            {**common, 'args': args, 'result': result, 'turn': _turn_copy(turn)},
+            {**common, 'args': args, 'result': outcome, 'turn': _turn_copy(speaker)},
         )
-        return result
+        return outcome
 
-    return _wrapped
+    return wrapped
 
 
 # --- chatbot_turn_context: one line of operator context per chatbot turn ---
@@ -1583,7 +1583,7 @@ def clean_context_line(value: Any, limit: int = CHATBOT_CONTEXT_LINE_MAX) -> str
     return flat[: max(0, int(limit))].rstrip()
 
 
-def has_chatbot_context_hooks(vault_root: Optional[str] = None) -> bool:
+def has_chatbot_context_hooks(vault_root: str | None = None) -> bool:
     return bool(_load_all(vault_root)['hooks'].get(CHATBOT_TURN_CONTEXT))
 
 
@@ -1593,18 +1593,18 @@ async def _run_hook_with_deadline(callback: Callable, payload: dict, timeout: fl
     (Python cannot kill it) and whatever it returns later is dropped."""
     if inspect.iscoroutinefunction(callback):
         return await asyncio.wait_for(callback(**payload), timeout)
-    loop = asyncio.get_running_loop()
-    started = loop.time()
+    clock = asyncio.get_running_loop().time
+    started = clock()
     produced = await asyncio.wait_for(asyncio.to_thread(callback, **payload), timeout)
     if not inspect.isawaitable(produced):
         return produced
-    remaining = max(0.01, timeout - (loop.time() - started))
+    remaining = max(0.01, timeout - (clock() - started))
     return await asyncio.wait_for(produced, remaining)
 
 
 async def chatbot_turn_context(
-    vault_root: Optional[str], payload: dict, timeout: Optional[float] = None
-) -> List[str]:
+    vault_root: str | None, payload: dict, timeout: float | None = None
+) -> list[str]:
     """Fire chatbot_turn_context and return the cleaned lines in plugin load order; [] when nobody
     listens, the usual case. Never raises. `timeout` limits each callback; when omitted the module's
     CHATBOT_CONTEXT_TIMEOUT_S is looked up on every call, so tests and settings can change it."""
@@ -1621,7 +1621,7 @@ async def chatbot_turn_context(
             file=sys.stderr,
         )
         return []
-    lines: List[str] = []
+    collected: list[str] = []
     budget = CHATBOT_CONTEXT_TOTAL_MAX
     for callback in listeners:
         if budget <= 0:
@@ -1642,21 +1642,21 @@ async def chatbot_turn_context(
                 file=sys.stderr,
             )
             continue
-        line = clean_context_line(answer, min(CHATBOT_CONTEXT_LINE_MAX, budget))
-        if line:
-            lines.append(line)
-            budget -= len(line)
-    return lines
+        cleaned = clean_context_line(answer, min(CHATBOT_CONTEXT_LINE_MAX, budget))
+        if cleaned:
+            collected.append(cleaned)
+            budget -= len(cleaned)
+    return collected
 
 
-def fire_hook(event: str, vault_root: Optional[str] = None, **payload) -> None:
+def fire_hook(event: str, vault_root: str | None = None, **payload) -> None:
     """Fire one hook from plain synchronous code (tasks, loops). Best effort."""
     try:
-        loop = asyncio.get_running_loop()
+        running = asyncio.get_running_loop()
     except RuntimeError:
-        loop = None
-    if loop is not None and loop.is_running():
-        loop.create_task(_fire(event, vault_root, payload))
+        running = None
+    if running is not None and running.is_running():
+        running.create_task(_fire(event, vault_root, payload))
         return
     with contextlib.suppress(Exception):
         asyncio.run(_fire(event, vault_root, payload))
@@ -1675,19 +1675,19 @@ _GATED_NOTE = (
 )
 
 
-def set_enabled(slug: str, enabled: bool, vault_root: Optional[str] = None) -> dict:
+def set_enabled(slug: str, enabled: bool, vault_root: str | None = None) -> dict:
     """Switch one plugin on or off. Bundled: recorded in STATE_DIR/plugins.json (app files stay as
     shipped). User and vault: `enabled` is written into the plugin's own manifest.
     Returns {ok, source, gated, note}."""
     if not valid_slug(slug):
         return {'ok': False, 'error': localefmt.chu('slug không hợp lệ', 'invalid slug')}
     found = next(
-        ((source, pdir) for source, pdir in _iter_plugin_dirs(vault_root) if pdir.name == slug),
+        (pair for pair in _iter_plugin_dirs(vault_root) if pair[1].name == slug),
         None,
     )
     if found is None:
         return {'ok': False, 'error': localefmt.chu('không tìm thấy plugin', 'plugin not found')}
-    source, pdir = found
+    source, folder = found
     if not enabled:
         # Off has to mean STOPPED, not hidden; otherwise threads or sockets the plugin opened keep
         # running after the owner pressed Off.
@@ -1708,8 +1708,8 @@ def set_enabled(slug: str, enabled: bool, vault_root: Optional[str] = None) -> d
         invalidate()
         return {'ok': True, 'source': source, 'gated': False, 'note': ''}
     # User (global) and vault plugins keep the switch inside their own manifest.
-    manifest_file = _manifest_path(pdir)
-    manifest, problem = _read_manifest(pdir)
+    manifest_file = _manifest_path(folder)
+    manifest, problem = _read_manifest(folder)
     if problem:
         return {'ok': False, 'error': problem}
     manifest['enabled'] = bool(enabled)
@@ -1725,6 +1725,6 @@ def set_enabled(slug: str, enabled: bool, vault_root: Optional[str] = None) -> d
             ),
         }
     invalidate()
-    gated = bool(enabled and not _env_user_enabled())
+    gated = bool(enabled) and not _env_user_enabled()
     note = localefmt.chu(*_GATED_NOTE) if gated else ''
     return {'ok': True, 'source': source, 'gated': gated, 'note': note}

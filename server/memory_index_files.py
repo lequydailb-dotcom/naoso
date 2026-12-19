@@ -1,14 +1,14 @@
-"""Which files in a brain's memory/ folder are memory indexes.
+"""File nào trong thư mục memory/ của một bộ não là mục lục ký ức.
 
-MEMORY.md is the core index, preloaded before every chat turn, so a brain with many memories can split it: the core lines
-stay in MEMORY.md and the rest go to secondary index files in memory/. Before this module Naota only knew MEMORY.md, so
-the learn loop and the curator saw every memory listed elsewhere as "missing" and appended a duplicate line to MEMORY.md,
-pushing it back over NAOTA_MEMORY_INDEX_MAX.
+MEMORY.md là mục lục lõi, được nạp sẵn trước mỗi lượt chat, nên bộ não nhiều ký ức có thể tách nó ra:
+các dòng lõi ở lại MEMORY.md, phần còn lại sang các file mục lục phụ trong memory/. Trước khi có
+module này Naota chỉ biết MEMORY.md, nên vòng học và người tuyển chọn thấy mọi ký ức ghi ở chỗ khác
+là "thiếu" và chèn thêm một dòng trùng vào MEMORY.md, đẩy nó vượt NAOTA_MEMORY_INDEX_MAX trở lại.
 
-A secondary index is a Markdown file directly in memory/ that either declares `type: index` in its frontmatter or is named
-`muc-luc-*.md` (the convention a real brain already used). Lines in it follow MEMORY.md's format:
-`- [Title](facts/<slug>.md) - hook`. Only MEMORY.md is preloaded; the others are read when needed.
-"""
+Mục lục phụ là một file Markdown nằm thẳng trong memory/, hoặc khai `type: index` ở frontmatter, hoặc
+mang tên `muc-luc-*.md` (quy ước một bộ não thật đã dùng sẵn). Các dòng trong đó theo đúng dạng của
+MEMORY.md: `- [Tiêu đề](facts/<slug>.md) - gợi nhớ`. Chỉ MEMORY.md được nạp sẵn; các file kia đọc
+khi cần."""
 
 from __future__ import annotations
 
@@ -19,53 +19,59 @@ from typing import List
 CORE = 'MEMORY.md'
 _TYPE_INDEX = re.compile(r"^type:\s*['\"]?index['\"]?\s*$", re.M | re.I)
 _NAME_PREFIXES = ('muc-luc',)
+# Frontmatter chỉ cần đọc phần đầu file là đủ.
+_HEAD_CHARS = 800
 
 
 def _declares_index(path: Path) -> bool:
     try:
-        with open(path, encoding='utf-8', errors='replace') as fh:
-            head = fh.read(800)
+        with open(path, encoding='utf-8', errors='replace') as handle:
+            opening = handle.read(_HEAD_CHARS)
     except OSError:
         return False
-    if not head.startswith('---'):
+    if not opening.startswith('---'):
         return False
-    end = head.find('\n---', 3)
-    return end > 0 and bool(_TYPE_INDEX.search(head[3:end]))
+    closing_at = opening.find('\n---', 3)
+    if closing_at <= 0:
+        return False
+    return _TYPE_INDEX.search(opening[3:closing_at]) is not None
+
+
+def _is_secondary(path: Path) -> bool:
+    if path.name == CORE:
+        return False
+    return path.stem.casefold().startswith(_NAME_PREFIXES) or _declares_index(path)
 
 
 def secondary_indexes(mem_dir) -> List[Path]:
-    """Secondary index files, sorted by name. Never raises."""
-    d = Path(mem_dir)
-    out: List[Path] = []
+    """Các file mục lục phụ, xếp theo tên. Không bao giờ ném lỗi."""
+    folder = Path(mem_dir)
     try:
-        files = sorted(d.glob('*.md')) if d.is_dir() else []
+        candidates = sorted(folder.glob('*.md')) if folder.is_dir() else []
     except OSError:
-        return out
-    for f in files:
-        if f.name == CORE:
-            continue
-        if f.stem.casefold().startswith(_NAME_PREFIXES) or _declares_index(f):
-            out.append(f)
-    return out
+        return []
+    return [path for path in candidates if _is_secondary(path)]
 
 
 def index_files(mem_dir) -> List[Path]:
-    """MEMORY.md first (when it exists), then the secondary indexes."""
+    """MEMORY.md đứng đầu (khi có), rồi tới các mục lục phụ."""
     core = Path(mem_dir) / CORE
-    return ([core] if core.is_file() else []) + secondary_indexes(mem_dir)
+    leading = [core] if core.is_file() else []
+    return leading + secondary_indexes(mem_dir)
 
 
 def all_index_text(mem_dir) -> str:
-    """Every index file's text joined, MEMORY.md first. Used to ask "is this memory listed anywhere?"."""
-    parts = []
-    for f in index_files(mem_dir):
+    """Chữ của mọi file mục lục nối lại, MEMORY.md trước. Dùng để hỏi "ký ức này có được ghi ở đâu không"."""
+    texts = []
+    for path in index_files(mem_dir):
         try:
-            parts.append(f.read_text(encoding='utf-8', errors='replace'))
+            texts.append(path.read_text(encoding='utf-8', errors='replace'))
         except OSError:
             continue
-    return '\n'.join(parts)
+    return '\n'.join(texts)
 
 
 def listed(mem_dir, slug: str, text: str | None = None) -> bool:
-    """True when facts/<slug>.md is listed in MEMORY.md or any secondary index."""
-    return f'facts/{slug}.md' in (all_index_text(mem_dir) if text is None else text)
+    """True khi facts/<slug>.md có trong MEMORY.md hay một mục lục phụ nào đó."""
+    haystack = all_index_text(mem_dir) if text is None else text
+    return f'facts/{slug}.md' in haystack

@@ -1,98 +1,149 @@
-/* call-bar.js - THANH GỌI ngay trên khung chat (voice-call-spec mục 4).
+/* call-bar.js: the CALL BAR sitting right above the chat box (voice-call-spec section 4).
 
-   Bấm mic là gọi Naota; thanh này cho biết cuộc gọi đang ở đâu (đang nghe, Naota đang nói, đang
-   làm việc, đang chờ gọi tên, đang nối lại), đếm giờ, và có hai nút: tắt mic (Naota vẫn nói được)
-   và cúp máy. Lời hai bên vẫn chạy thành bong bóng chat thường nên bảng số, file, kết quả việc
-   hiện đầy đủ, thanh chỉ là phần điều khiển.
+   Pressing the mic calls Naota. This bar shows where the call stands (listening, Naota speaking,
+   working, waiting for its name, reconnecting), counts the time and carries two buttons: mute the
+   mic (Naota can still talk) and hang up. Both sides' words still arrive as ordinary chat bubbles,
+   so tables, files and job results show in full; the bar is only the controls.
 
-   Thanh nằm trong CHAT_NODE_IDS (console.js) nên sang trang Trò chuyện là đi theo khung chat.
-   Module không tự đọc trạng thái: app.js tính trạng thái thật (đạo diễn lượt nói, rào chú ý,
-   phiên Live) rồi gọi setState, giống luật orb chỉ vẽ qua capNhatOrb().
-   Ghi chú: KHÔNG dùng ký tự em dash. */
-(function (root) {
-  "use strict";
+   The bar is listed in CHAT_NODE_IDS (console.js), so it travels with the chat box to the Chat
+   page. It never reads state on its own: app.js works out the real state (turn director,
+   attention gate, Live session) and calls setState, the same rule as the orb, which only draws
+   through capNhatOrb(). */
+((host) => {
+	'use strict';
 
-  var STATE_KEYS = {
-    connecting: "call.connecting",
-    listening: "call.listening",
-    speaking: "call.speaking",
-    working: "call.working_plain",
-    waiting_wake: "call.waiting_wake",
-    reconnecting: "call.reconnecting",
-    muted: "call.muted",
-  };
+	// Call state -> i18n key of its label.
+	const STATE_KEYS = {
+		connecting: 'call.connecting',
+		listening: 'call.listening',
+		speaking: 'call.speaking',
+		working: 'call.working_plain',
+		waiting_wake: 'call.waiting_wake',
+		reconnecting: 'call.reconnecting',
+		muted: 'call.muted',
+	};
+	const TICK_MS = 1000;
 
-  function pad(n) { return (n < 10 ? "0" : "") + n; }
-  function clock(sec) {
-    sec = Math.max(0, Math.floor(sec));
-    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
-    return (h ? h + ":" + pad(m) : pad(m)) + ":" + pad(s);
-  }
+	const twoDigits = (value) => String(value).padStart(2, '0');
 
-  function create(opts) {
-    opts = opts || {};
-    var el = opts.el, doc = opts.document || root.document;
-    var t = opts.t || function (k) { return k; };
-    var now = opts.now || Date.now;
-    var setIntervalFn = opts.setInterval || root.setInterval, clearIntervalFn = opts.clearInterval || root.clearInterval;
-    var state = "connecting", detail = "", engine = "", muted = false, startedAt = 0, timer = null;
+	// Elapsed seconds as m:ss, or h:mm:ss past an hour.
+	function clock(seconds) {
+		const total = Math.max(0, Math.floor(seconds));
+		const hours = Math.floor(total / 3600);
+		const minutes = Math.floor((total % 3600) / 60);
+		const head = hours ? hours + ':' + twoDigits(minutes) : twoDigits(minutes);
+		return head + ':' + twoDigits(total % 60);
+	}
 
-    function span(cls) { var s = doc.createElement("span"); s.className = cls; return s; }
-    var dot = span("call-dot"), engineEl = span("call-engine"), stateEl = span("call-state"), clockEl = span("call-clock");
-    var muteBtn = doc.createElement("button"), hangBtn = doc.createElement("button");
-    muteBtn.type = hangBtn.type = "button";
-    muteBtn.className = "call-btn call-mute";
-    hangBtn.className = "call-btn call-hangup";
-    muteBtn.onclick = function () { if (opts.onMute) opts.onMute(!muted); };
-    hangBtn.onclick = function () { if (opts.onHangup) opts.onHangup(); };
-    if (el) {
-      el.innerHTML = "";
-      [dot, engineEl, stateEl, clockEl, muteBtn, hangBtn].forEach(function (n) { el.appendChild(n); });
-      el.setAttribute("role", "status");
-    }
+	function create(options) {
+		const opts = options || {};
+		const box = opts.el;
+		const doc = opts.document || host.document;
+		const translate = opts.t || ((key) => key);
+		const now = opts.now || Date.now;
+		const startTicking = opts.setInterval || host.setInterval;
+		const stopTicking = opts.clearInterval || host.clearInterval;
 
-    function render() {
-      if (!el) return;
-      var shown = muted ? "muted" : state;
-      el.dataset.state = shown;
-      engineEl.textContent = engine;
-      engineEl.hidden = !engine;
-      stateEl.textContent = (shown === "working" && detail) ? t("call.working", { tool: detail }) : t(STATE_KEYS[shown] || STATE_KEYS.listening);
-      clockEl.textContent = startedAt ? clock((now() - startedAt) / 1000) : "";
-      muteBtn.textContent = t(muted ? "call.unmute" : "call.mute");
-      muteBtn.setAttribute("aria-pressed", muted ? "true" : "false");
-      hangBtn.textContent = t("call.hangup");
-    }
+		const call = {
+			state: 'connecting',
+			detail: '',
+			engine: '',
+			muted: false,
+			startedAt: 0,
+			ticker: null,
+		};
 
-    return {
-      show: function (engineLabel) {
-        engine = engineLabel || "";
-        state = "connecting"; detail = ""; muted = false;
-        startedAt = now();
-        if (el) el.hidden = false;
-        if (timer) clearIntervalFn(timer);
-        timer = setIntervalFn(render, 1000);
-        render();
-      },
-      hide: function () {
-        if (timer) clearIntervalFn(timer);
-        timer = null; startedAt = 0; muted = false;
-        if (el) el.hidden = true;
-      },
-      setState: function (next, info) {
-        state = STATE_KEYS[next] ? next : "listening";
-        detail = info || "";
-        render();
-      },
-      setEngine: function (label) { engine = label || ""; render(); },
-      setMuted: function (value) { muted = !!value; render(); },
-      isVisible: function () { return !!(el && !el.hidden); },
-      state: function () { return muted ? "muted" : state; },
-      clock: clock,
-    };
-  }
+		const make = (tag, className) => {
+			const node = doc.createElement(tag);
+			node.className = className;
+			return node;
+		};
+		const dot = make('span', 'call-dot');
+		const engineLabel = make('span', 'call-engine');
+		const stateLabel = make('span', 'call-state');
+		const timeLabel = make('span', 'call-clock');
+		const muteButton = make('button', 'call-btn call-mute');
+		const hangupButton = make('button', 'call-btn call-hangup');
+		muteButton.type = 'button';
+		hangupButton.type = 'button';
+		muteButton.onclick = () => {
+			if (opts.onMute) opts.onMute(!call.muted);
+		};
+		hangupButton.onclick = () => {
+			if (opts.onHangup) opts.onHangup();
+		};
+		if (box) {
+			box.innerHTML = '';
+			for (const part of [dot, engineLabel, stateLabel, timeLabel, muteButton, hangupButton]) {
+				box.appendChild(part);
+			}
+			box.setAttribute('role', 'status');
+		}
 
-  var api = { create: create, clock: clock };
-  if (typeof module === "object" && module.exports) module.exports = api;
-  else root.NaotaCallBar = api;
-})(typeof window !== "undefined" ? window : globalThis);
+		const visibleState = () => (call.muted ? 'muted' : call.state);
+
+		function stateText(shown) {
+			if (shown === 'working' && call.detail)
+				return translate('call.working', { tool: call.detail });
+			return translate(STATE_KEYS[shown] || STATE_KEYS.listening);
+		}
+
+		function render() {
+			if (!box) return;
+			const shown = visibleState();
+			box.dataset.state = shown;
+			engineLabel.textContent = call.engine;
+			engineLabel.hidden = !call.engine;
+			stateLabel.textContent = stateText(shown);
+			timeLabel.textContent = call.startedAt ? clock((now() - call.startedAt) / 1000) : '';
+			muteButton.textContent = translate(call.muted ? 'call.unmute' : 'call.mute');
+			muteButton.setAttribute('aria-pressed', String(call.muted));
+			hangupButton.textContent = translate('call.hangup');
+		}
+
+		function stopClock() {
+			if (call.ticker) stopTicking(call.ticker);
+		}
+
+		return {
+			show(label) {
+				Object.assign(call, {
+					engine: label || '',
+					state: 'connecting',
+					detail: '',
+					muted: false,
+					startedAt: now(),
+				});
+				if (box) box.hidden = false;
+				stopClock();
+				call.ticker = startTicking(render, TICK_MS);
+				render();
+			},
+			hide() {
+				stopClock();
+				Object.assign(call, { ticker: null, startedAt: 0, muted: false });
+				if (box) box.hidden = true;
+			},
+			setState(next, info) {
+				call.state = STATE_KEYS[next] ? next : 'listening';
+				call.detail = info || '';
+				render();
+			},
+			setEngine(label) {
+				call.engine = label || '';
+				render();
+			},
+			setMuted(value) {
+				call.muted = !!value;
+				render();
+			},
+			isVisible: () => !!box && !box.hidden,
+			state: visibleState,
+			clock,
+		};
+	}
+
+	const api = { create, clock };
+	if (typeof module === 'object' && module.exports) module.exports = api;
+	else host.NaotaCallBar = api;
+})(typeof window !== 'undefined' ? window : globalThis);

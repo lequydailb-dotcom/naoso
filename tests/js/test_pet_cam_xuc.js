@@ -1,27 +1,30 @@
-/* Linh vật: thêm cảm xúc. NẠP THẬT pet.js rồi gọi API công khai, soi đôi mắt được vẽ.
-
-       node tests/js/test_pet_cam_xuc.js
-
-   Lỗi đã gặp hai chuyện:
-     1. Bật mic, nói vào, mà pet không tỏ ra là ĐÃ BẮT được giọng: "đang chờ nghe" và "đang
-        nghe thấy" là cùng một dáng mắt.
-     2. Tắt mic thì pet quá ít cảm xúc: bấm vào hay vừa trả lời xong đều trơ ra.
-   Test này khoá lại từng phản ứng, và khoá luôn luật quan trọng nhất: phản ứng KHÔNG được nói
-   dối trạng thái thật (đang nói mà nhảy cẫng lên giữa câu, đang lỗi mà cười).
-
-   KHÔNG dùng ký tự em dash. */
+/*
+ * Mascot emotions. Loads the REAL pet.js, drives its public API and inspects the eyes it draws.
+ *
+ *   node tests/js/test_pet_cam_xuc.js
+ *
+ * Two complaints led here:
+ *   1. With the mic on and someone talking, the pet never showed that it HAD caught the voice:
+ *      "waiting to hear" and "hearing" used the same eye shape.
+ *   2. With the mic off the pet had almost no feelings: a click or a finished answer got nothing.
+ * Each reaction is pinned below, together with the most important rule: a reaction must never
+ * contradict the real state (jumping for joy mid-sentence, smiling during an error).
+ *
+ * No em dash characters anywhere in this file.
+ */
 const fs = require('fs');
 const path = require('path');
 const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+
+const failedNames = [];
+function check(name, passed, detail) {
+  const extra = passed || detail === undefined ? '' : `  [${detail}]`;
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${name}${extra}`);
+  if (!passed) failedNames.push(name);
 }
 
-function nut() {
+// A do-nothing DOM element that still remembers its innerHTML.
+function stubElement() {
   return {
     _html: '',
     dataset: {},
@@ -31,28 +34,56 @@ function nut() {
     setAttribute() {},
     addEventListener() {},
     appendChild() {},
-    querySelector: () => nut(),
+    querySelector: () => stubElement(),
     querySelectorAll: () => [],
     getBoundingClientRect: () => ({ width: 72, height: 72, top: 0, left: 0 }),
     get innerHTML() {
       return this._html;
     },
-    set innerHTML(v) {
-      this._html = String(v);
+    set innerHTML(value) {
+      this._html = String(value);
     },
   };
 }
+
+// ---------- fake time ----------
+// Timeouts fire only once tick() moves the clock past their due time (a blink lasts 130 ms, an
+// animation is cleared after 900 ms), as in a browser, rather than at once or never.
 let now = 1000;
-const hangRaf = [];
-// Đồng hồ giả: setTimeout chạy khi nhip() đẩy thời gian qua mốc của nó (chớp mắt 130ms,
-// gỡ hoạt ảnh 900ms), giống hệt trình duyệt chứ không chạy ngay hay không bao giờ chạy.
-let hangHen = [];
-const henGio = (cb, ms) => {
-  hangHen.push({ luc: now + (ms || 0), cb });
-  return hangHen.length;
-};
-const created = [];
-const win = {
+const frameQueue = [];
+let timeoutQueue = [];
+
+function scheduleTimeout(callback, ms) {
+  timeoutQueue.push({ due: now + (ms || 0), callback });
+  return timeoutQueue.length;
+}
+
+function fireTimeoutsUntil(time) {
+  const due = timeoutQueue.filter((entry) => entry.due <= time);
+  timeoutQueue = timeoutQueue.filter((entry) => entry.due > time);
+  due.forEach((entry) => entry.callback());
+}
+
+// Run ONE pass of the draw loop at time `time`; every pass asks for the next one itself.
+function tick(time) {
+  now = time;
+  fireTimeoutsUntil(time);
+  frameQueue.splice(0).forEach((callback) => callback(time));
+}
+
+// The pet blinks at RANDOM (every 2.8 to 6 seconds, 130 ms each, reopened by a setTimeout). A
+// draw pass can land just as the eyes shut, and then the eyes are two flat lines instead of the
+// shape under test. In a browser the blink is over 130 ms later, so here the fake clock moves past
+// that span firing ONLY the timeouts (no draw pass) before the eyes are read. Without this the
+// test failed at random about once in 400 CI runs.
+function waitOutBlink() {
+  now += 140;
+  fireTimeoutsUntil(now);
+}
+
+// ---------- load pet.js into a fake page ----------
+const createdElements = [];
+const fakeWindow = {
   matchMedia: () => ({ matches: false, addEventListener() {} }),
   addEventListener() {},
   dispatchEvent() {},
@@ -60,24 +91,27 @@ const win = {
   innerHeight: 800,
   naotaTheme: { isLight: () => true, on() {} },
 };
-const doc = {
+const fakeDocument = {
   readyState: 'complete',
   addEventListener() {},
   querySelectorAll: () => [],
-  querySelector: () => nut(),
+  querySelector: () => stubElement(),
   getElementById: () => null,
-  body: nut(),
+  body: stubElement(),
   activeElement: null,
-  createElement: () => {
-    const e = nut();
-    // Giữ đúng MỘT đối tượng cho từng phần con, như DOM thật, để soi lại được sau này.
-    const con = {};
-    e.querySelector = (sel) => (con[sel] = con[sel] || nut());
-    created.push(e);
-    return e;
+  createElement() {
+    const element = stubElement();
+    // One object per child selector, as in a real DOM, so the test can look at it again later.
+    const children = {};
+    element.querySelector = (selector) => {
+      if (!children[selector]) children[selector] = stubElement();
+      return children[selector];
+    };
+    createdElements.push(element);
+    return element;
   },
 };
-new Function(
+const PAGE_GLOBALS = [
   'window',
   'document',
   'localStorage',
@@ -89,15 +123,16 @@ new Function(
   'FormData',
   'setTimeout',
   'clearTimeout',
-  fs.readFileSync(path.join(ROOT, 'dashboard', 'pet.js'), 'utf8'),
-)(
-  win,
-  doc,
+];
+const petSource = fs.readFileSync(path.join(ROOT, 'dashboard', 'pet.js'), 'utf8');
+new Function(...PAGE_GLOBALS, petSource)(
+  fakeWindow,
+  fakeDocument,
   { getItem: () => null, setItem() {} },
   () => Promise.reject(new Error('offline')),
-  (cb) => {
-    hangRaf.push(cb);
-    return hangRaf.length;
+  (callback) => {
+    frameQueue.push(callback);
+    return frameQueue.length;
   },
   () => {},
   { now: () => now },
@@ -105,194 +140,201 @@ new Function(
   function () {
     this.append = () => {};
   },
-  henGio,
+  scheduleTimeout,
   () => {},
 );
-const P = win.NaotaPet;
-const el = created[0];
-const mat = () => el.querySelector('.pet-eyes').innerHTML;
-// Chạy vòng vẽ MỘT nhịp ở thời điểm `t` (không chạy mãi: mỗi nhịp tự xin nhịp sau).
-function nhip(t) {
-  now = t;
-  const den = hangHen.filter((h) => h.luc <= t);
-  hangHen = hangHen.filter((h) => h.luc > t);
-  den.forEach((h) => h.cb());
-  const ds = hangRaf.splice(0);
-  ds.forEach((cb) => cb(t));
+
+const Pet = fakeWindow.NaotaPet;
+const petRoot = createdElements[0];
+const eyes = () => petRoot.querySelector('.pet-eyes').innerHTML;
+const rigTransform = () => petRoot.querySelector('.pet-rig').style.transform;
+const RESTING_EYES = /<ellipse rx="7\.2" ry="17\.5"\/>/;
+
+// 1. The mic catches a voice.
+Pet.setState('listening');
+const waitingEyes = eyes();
+Pet.setState('hearing');
+check(
+  'once a voice is caught the eyes DIFFER from waiting to hear',
+  eyes() !== waitingEyes && /rx="9\.6"/.test(eyes()),
+);
+check('the ring follows the hearing state', petRoot.dataset.state === 'hearing');
+Pet.react('nghe');
+tick(now + 100);
+check(
+  'more words caught make the whole face nod a little (scale)',
+  /scale\(/.test(rigTransform() || ''),
+  rigTransform(),
+);
+
+// 2. Thinking turns into writing when the answer starts flowing.
+Pet.setState('thinking');
+Pet.react('viet');
+check(
+  'the answer flowing in switches to writing',
+  petRoot.dataset.state === 'writing' && /cy="7"/.test(eyes()),
+);
+Pet.setState('idle');
+Pet.react('viet');
+check("'viet' changes nothing when the pet is not thinking", petRoot.dataset.state === 'idle');
+
+// 2b. A long think eventually shows the straining >< eyes.
+Pet.setState('idle');
+Pet.setState('thinking');
+const isStraining = () => /M-8 -9 L6 0 L-8 9/.test(eyes()) && /M8 -9 L-6 0 L8 9/.test(eyes());
+let strained = false;
+for (let pass = 0; pass < 40 && !strained; pass++) {
+  tick(now + 200);
+  strained = isStraining();
 }
-// Pet chớp mắt NGẪU NHIÊN (2,8 tới 6 giây một lần, mỗi lần 130ms, mở mắt lại bằng setTimeout). Một nhịp vẽ có thể rơi
-// đúng lúc vừa nhắm, và dáng mắt khi đó là hai vạch ngang chứ không phải dáng đang kiểm. Trong trình duyệt cái chớp qua
-// đi sau 130ms; ở đây cho đồng hồ giả chạy qua đúng chừng đó, CHỈ các hẹn giờ (không chạy vòng vẽ), rồi mới soi mắt.
-// Không có hàm này thì test đỏ ngẫu nhiên khoảng 1/400 lần chạy (CI).
-function hetChop() {
-  const t = now + 140;
-  now = t;
-  const den = hangHen.filter((h) => h.luc <= t);
-  hangHen = hangHen.filter((h) => h.luc > t);
-  den.forEach((h) => h.cb());
-}
-
-// ---- 1. Mic bắt được giọng ----
-P.setState('listening');
-const choNghe = mat();
-P.setState('hearing');
-check('đã bắt giọng thì mắt KHÁC lúc đang chờ nghe', mat() !== choNghe && /rx="9\.6"/.test(mat()));
-check('vành quay theo trạng thái hearing', el.dataset.state === 'hearing');
-P.react('nghe');
-nhip(now + 100);
+check('a long enough think reaches the straining >< eyes', strained);
 check(
-  'bắt thêm chữ thì cả mặt gật nhẹ (scale)',
-  /scale\(/.test(el.querySelector('.pet-rig').style.transform || ''),
-  el.querySelector('.pet-rig').style.transform,
+  'and sets data-mat=gang so CSS can shake the body',
+  petRoot.dataset.mat === 'gang',
+  petRoot.dataset.mat,
 );
 
-// ---- 2. Đang nghĩ -> đang viết khi chữ chảy về ----
-P.setState('thinking');
-P.react('viet');
+// 3. The answer is done.
+Pet.setState('speaking');
+const speakingEyes = eyes();
+Pet.react('xong');
 check(
-  'chữ trả lời chảy về thì chuyển sang viết',
-  el.dataset.state === 'writing' && /cy="7"/.test(mat()),
+  'no jump while READING aloud (never cut into a sentence being spoken)',
+  eyes() === speakingEyes && !petRoot.dataset.anim,
 );
-P.setState('idle');
-P.react('viet');
-check("không đang nghĩ thì 'viet' không đổi gì", el.dataset.state === 'idle');
-
-// ---- 2b. Đang nghĩ lâu thì có lúc GỒNG SỨC >< ----
-P.setState('idle');
-P.setState('thinking');
-let thayGang = false;
-for (let i = 1; i <= 40 && !thayGang; i++) {
-  nhip(now + 200);
-  thayGang = /M-8 -9 L6 0 L-8 9/.test(mat()) && /M8 -9 L-6 0 L8 9/.test(mat());
-}
-check('đang nghĩ đủ lâu thì mắt tới dáng >< gồng sức', thayGang);
-check('và gắn data-mat=gang để CSS cho thân rung', el.dataset.mat === 'gang', el.dataset.mat);
-
-// ---- 3. Trả lời xong ----
-P.setState('speaking');
-const dangNoi = mat();
-P.react('xong');
+Pet.setState('idle');
+tick(now + 16);
 check(
-  'đang ĐỌC thành tiếng thì chưa nhảy (không chen ngang câu đang nói)',
-  mat() === dangNoi && !el.dataset.anim,
+  'happy only after reading ends: smiling eyes',
+  /pet-line/.test(eyes()) && /Q0 -7/.test(eyes()),
+  eyes(),
 );
-P.setState('idle');
-nhip(now + 16);
-check('đọc xong mới vui: mắt cười', /pet-line/.test(mat()) && /Q0 -7/.test(mat()), mat());
-check('và nhảy lên một cái', el.dataset.anim === 'hop', el.dataset.anim);
-nhip(now + 2000);
-hetChop();
+check('and one little hop', petRoot.dataset.anim === 'hop', petRoot.dataset.anim);
+tick(now + 2000);
+waitOutBlink();
 check(
-  'hết phản ứng thì trả về đúng trạng thái nghỉ',
-  /<ellipse rx="7\.2" ry="17\.5"\/>/.test(mat()),
-  mat(),
+  'when the reaction ends it goes back to the true resting state',
+  RESTING_EYES.test(eyes()),
+  eyes(),
 );
-P.setState('thinking');
-P.react('xong');
-P.setState('error');
-P.setState('idle');
-nhip(now + 16);
-check('lượt LỖI thì không vui dù trước đó đã báo xong', !/Q0 -7/.test(mat()), mat());
+Pet.setState('thinking');
+Pet.react('xong');
+Pet.setState('error');
+Pet.setState('idle');
+tick(now + 16);
+check('an ERROR turn is not happy even after a done signal', !/Q0 -7/.test(eyes()), eyes());
 
-// ---- 4. Phản ứng tay ----
-P.react('click');
+// 4. Reactions to the hand.
+Pet.react('click');
+const drewFace = eyes() !== '';
+if (drewFace) tick(now + 16);
+check('a click shows a face and a squish', drewFace && petRoot.dataset.anim === 'squish');
+Pet.react('choang');
+waitOutBlink();
+check('rapid clicks make it dizzy', /M-8 -8 L8 8/.test(eyes()));
+
+// 5. Dozing off when nothing happens.
+tick(now + 5000);
+Pet.setState('idle');
+tick(now + 100000);
 check(
-  'bấm vào thì có biểu cảm và cú bẹp',
-  mat() !== '' && (nhip(now + 16), el.dataset.anim === 'squish'),
+  'a long idle stretch puts it to sleep',
+  petRoot.dataset.ngu === '1' && /M-9 6 H9/.test(eyes()),
+  eyes(),
 );
-P.react('choang');
-hetChop();
-check('bấm dồn dập thì chóng mặt', /M-8 -8 L8 8/.test(mat()));
+Pet.setState('thinking');
+check('work wakes it at once', petRoot.dataset.ngu === undefined);
 
-// ---- 5. Ngủ gật khi ngồi không ----
-nhip(now + 5000);
-P.setState('idle');
-nhip(now + 100000);
-check('ngồi không lâu thì ngủ gật', el.dataset.ngu === '1' && /M-9 6 H9/.test(mat()), mat());
-P.setState('thinking');
-check('có việc thì tỉnh ngay', el.dataset.ngu === undefined);
+// 6. The TWO EYES NEVER TOUCH.
+// Seen before: tucked against the screen edge, closed eyes became two flat strokes that met as
+// one line. Measured on the REAL markup the eye drawer produces, for every shape, tucked in or
+// not, at every eye size.
 
-// ---- 6. HAI MẮT KHÔNG DÍNH NHAU ----
-// Lỗi đã gặp: pet nép mép, mắt nhắm thành hai nét ngang chạm nhau thành một vạch.
-// Đo trên markup THẬT mà veMat() vẽ: mọi dáng mắt, cả nép lẫn đứng ngoài, mọi cỡ mắt.
-{
-  const dangMat = [
-    'idle',
-    'listening',
-    'hearing',
-    'thinking',
-    'writing',
-    'speaking',
-    'paused',
-    'reconnecting',
-    'error',
-  ];
-  const phanUng = ['click', 'choang', 'thuc', 'xong'];
-  function doKhe(html) {
-    // Mỗi mắt: <g transform="translate(X Y) scale(S)">...</g>. Bề ngang đo từ chính markup.
-    const g = [
-      ...html.matchAll(
-        /<g transform="translate\((-?[\d.]+) -?[\d.]+\)(?: scale\(([\d.]+)\))?">(.*?)<\/g>/g,
-      ),
-    ];
-    if (g.length !== 2) return null;
-    const rong = (m) => {
-      let r = 0;
-      const e = /<ellipse([^>]*)>/.exec(m);
-      if (e)
-        r =
-          Math.abs(+(/cx="(-?[\d.]+)"/.exec(e[1]) || [0, 0])[1]) +
-          +(/rx="([\d.]+)"/.exec(e[1]) || [0, 0])[1];
-      const d = /d="([^"]+)"/.exec(m);
-      if (d) {
-        for (const l of d[1].match(/[A-Za-z][^A-Za-z]*/g))
-          (l.slice(1).match(/-?[\d.]+/g) || []).map(Number).forEach((v, i) => {
-            if (l[0] === 'H' || i % 2 === 0) r = Math.max(r, Math.abs(v));
-          });
-        if (/pet-line/.test(m)) r += 3.5;
-      }
-      return r;
-    };
-    const [a, b] = g;
-    const sa = +(a[2] || 1),
-      sb = +(b[2] || 1);
-    return +b[1] - +a[1] - rong(a[3]) * sa - rong(b[3]) * sb;
+const ALL_STATES = [
+  'idle',
+  'listening',
+  'hearing',
+  'thinking',
+  'writing',
+  'speaking',
+  'paused',
+  'reconnecting',
+  'error',
+];
+const HAND_REACTIONS = ['click', 'choang', 'thuc', 'xong'];
+const EYE_GROUP =
+  /<g transform="translate\((-?[\d.]+) -?[\d.]+\)(?: scale\(([\d.]+)\))?">(.*?)<\/g>/g;
+
+// Half width of one eye's drawing, read from its ellipse and its path.
+function eyeHalfWidth(inner) {
+  let half = 0;
+  const ellipse = /<ellipse([^>]*)>/.exec(inner);
+  if (ellipse) {
+    const cx = +(/cx="(-?[\d.]+)"/.exec(ellipse[1]) || [0, 0])[1];
+    const rx = +(/rx="([\d.]+)"/.exec(ellipse[1]) || [0, 0])[1];
+    half = Math.abs(cx) + rx;
   }
-  let teNhat = Infinity,
-    oDau = '';
-  for (const ra of ['0', '1'])
-    for (const co of [0.8, 1, 1.25, 1.5]) {
-      el.dataset.out = ra;
-      P.setCfg({ eyeSize: co }, true);
-      const thu = (ten) => {
-        const k = doKhe(mat());
-        if (k !== null && k < teNhat) {
-          teNhat = k;
-          oDau = ten + ' ra=' + ra + ' co=' + co;
-        }
-      };
-      for (const s of dangMat) {
-        P.setState(s);
-        thu(s);
-        for (let i = 0; i < 6; i++) {
-          nhip(now + 700);
-          thu(s + '+nhip');
-        }
-      }
-      P.setState('idle');
-      for (const r of phanUng)
-        for (let i = 0; i < 12; i++) {
-          P.react(r);
-          thu(r);
-          nhip(now + 1800);
-        }
+  const pathData = /d="([^"]+)"/.exec(inner);
+  if (pathData) {
+    for (const command of pathData[1].match(/[A-Za-z][^A-Za-z]*/g)) {
+      const numbers = (command.slice(1).match(/-?[\d.]+/g) || []).map(Number);
+      numbers.forEach((value, index) => {
+        // x coordinates sit at even positions, and every H argument is an x.
+        if (command[0] === 'H' || index % 2 === 0) half = Math.max(half, Math.abs(value));
+      });
     }
-  check(
-    'hai mắt luôn hở ít nhất 5 đơn vị ở mọi dáng, mọi cỡ, cả lúc nép mép',
-    teNhat >= 5,
-    teNhat.toFixed(1) + ' tại ' + oDau,
+    if (/pet-line/.test(inner)) half += 3.5;
+  }
+  return half;
+}
+
+// Space between the right edge of the left eye and the left edge of the right eye, or null.
+function eyeGap(html) {
+  const groups = [...html.matchAll(EYE_GROUP)];
+  if (groups.length !== 2) return null;
+  const [left, right] = groups;
+  const leftScale = +(left[2] || 1);
+  const rightScale = +(right[2] || 1);
+  return (
+    +right[1] - +left[1] - eyeHalfWidth(left[3]) * leftScale - eyeHalfWidth(right[3]) * rightScale
   );
 }
 
-console.log(fails.length ? '\nFAIL: ' + fails.join(', ') : '\nTat ca OK');
-process.exit(fails.length ? 1 : 0);
+let narrowestGap = Infinity;
+let narrowestAt = '';
+for (const tucked of ['0', '1']) {
+  for (const size of [0.8, 1, 1.25, 1.5]) {
+    petRoot.dataset.out = tucked;
+    Pet.setCfg({ eyeSize: size }, true);
+    const measure = (label) => {
+      const gap = eyeGap(eyes());
+      if (gap === null || gap >= narrowestGap) return;
+      narrowestGap = gap;
+      narrowestAt = `${label} ra=${tucked} co=${size}`;
+    };
+    for (const state of ALL_STATES) {
+      Pet.setState(state);
+      measure(state);
+      for (let pass = 0; pass < 6; pass++) {
+        tick(now + 700);
+        measure(state + '+nhip');
+      }
+    }
+    Pet.setState('idle');
+    for (const reaction of HAND_REACTIONS) {
+      for (let round = 0; round < 12; round++) {
+        Pet.react(reaction);
+        measure(reaction);
+        tick(now + 1800);
+      }
+    }
+  }
+}
+check(
+  'the eyes stay at least 5 units apart in every shape and size, tucked in or not',
+  narrowestGap >= 5,
+  narrowestGap.toFixed(1) + ' tại ' + narrowestAt,
+);
+
+console.log(failedNames.length ? '\nFAIL: ' + failedNames.join(', ') : '\nTat ca OK');
+process.exit(failedNames.length ? 1 : 0);

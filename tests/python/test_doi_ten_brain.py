@@ -137,7 +137,7 @@ check('xoá vẫn theo tên THƯ MỤC như cũ', r.get('ok'), r)
 
 # ---- 3. Giao diện ----
 js = (ROOT / 'dashboard' / 'brains-ui.js').read_text(encoding='utf-8')
-check('ô chọn brain hiện label', '(b.label || b.name) + n' in js)
+check('ô chọn brain hiện label', 'const shown = brain.label || brain.name;' in js)
 lenh = (ROOT / 'dashboard' / 'chat-lenh.js').read_text(encoding='utf-8')
 check(
     'lệnh /brain trong chat nhận cả tên thư mục cũ',
@@ -159,7 +159,7 @@ check(
 # rename moved from a button beside the picker onto each brain's row inside the picker panel.
 check(
     'đổi tên gọi đúng endpoint với địa chỉ của chính dòng đó',
-    'post("/brains/label", { brain: value' in js,
+    "post('/brains/label', { brain: value" in js,
 )
 bp = (ROOT / 'dashboard' / 'brain-picker.js').read_text(encoding='utf-8')
 check(

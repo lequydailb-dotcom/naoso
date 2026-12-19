@@ -1,113 +1,131 @@
-"""An image a connection tool returns is saved in the brain, so the owner can see it in the chat.
+"""Save images returned by connection tools into the brain so the owner can see them in chat.
 
-An MCP tool may answer with an `image` content block (base64 `data` plus `mimeType`): Playwright's
-browser_take_screenshot does, and so do chart and design tools. `mcp_client._format_result` used to turn that
-block into JSON text. The model got a few hundred KB of base64 it could not look at, and the chat showed nothing,
-so the owner never saw the screenshot they asked for (owner's report, 2026-11-16).
+An MCP tool can reply with an `image` content block (base64 `data` and a `mimeType`): Playwright's
+browser_take_screenshot does, as do chart and design tools. `mcp_client._format_result` once turned
+that block into JSON text, handing the model hundreds of KB of base64 it could not view while the
+chat showed nothing, so the owner never got the screenshot they had asked for (reported 2026-11-16).
 
-During a model's tool call the hub says which brain the call belongs to (`saving_to`, set in
-`mcp_hub._shaped_call`). Inside that scope an image block is written under `<attachments>/tool-images/` of that
-brain and replaced by one line: the relative path and the `![...](path)` that the chat renders inline, the same
-convention `naota_generate_image` uses. Everywhere else (an internal caller, no brain, unknown or broken data) the
-block is left exactly as before.
-"""
-
-from __future__ import annotations
+While a model's tool call runs, the hub declares which brain it belongs to (`saving_to`, entered in
+`mcp_hub._shaped_call`). Within that scope an image block is written to `<attachments>/tool-images/`
+of the brain and swapped for a single line holding the relative path and the `![...](path)` the
+chat shows inline, as `naota_generate_image` does. Anywhere else (internal callers, no brain,
+unknown or damaged data) the block passes through untouched."""
 
 import base64
-import binascii
-import contextvars
 import os
 import re
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 SUBDIR = 'tool-images'
-MAX_BYTES = 25 * 1024 * 1024  # a full-page screenshot is a few MB; anything bigger is not a preview
+# A full-page screenshot weighs a few MB; anything heavier is no preview.
+MAX_BYTES = 25 << 20
 
-# (vault root, tool name) of the model's tool call running in this context; empty outside one.
-_scope = contextvars.ContextVar('naota_tool_image_scope', default=('', ''))
+# (vault root, tool name) of the model tool call active in this context; blank outside one.
+_active = ContextVar('naota_tool_image_scope', default=('', ''))
 
-# The bytes decide the type, not the declared mimeType. SVG is left out on purpose: it can carry script.
-_SIGNATURES = (
-    (b'\x89PNG\r\n\x1a\n', 'png'),
-    (b'\xff\xd8\xff', 'jpg'),
-    (b'GIF87a', 'gif'),
-    (b'GIF89a', 'gif'),
-)
-_ATTACHMENTS_RE = re.compile(r'^(\d+\s*[-_.]\s*)?attachments$', re.IGNORECASE)
+# The bytes decide the type, never the declared mimeType. No SVG on purpose: it can carry script.
+_MAGIC_PREFIXES = {
+    b'\x89PNG\r\n\x1a\n': 'png',
+    b'\xff\xd8\xff': 'jpg',
+    b'GIF87a': 'gif',
+    b'GIF89a': 'gif',
+}
+_ATTACHMENTS_NAME_RE = re.compile(r'^(\d+\s*[-_.]\s*)?attachments$', re.IGNORECASE)
+_SLUG_JUNK_RE = re.compile(r'[^a-z0-9_-]+')
+_SLUG_MAX = 60
 
 
 @contextmanager
 def saving_to(vault_root, tool=''):
-    """Inside this block an image block from a tool is saved into `vault_root`. An empty root changes nothing."""
-    token = _scope.set((str(vault_root or ''), str(tool or '')))
+    """Within this block a tool's image block is stored in `vault_root`; a blank root changes nothing."""
+    marker = _active.set((str(vault_root or ''), str(tool or '')))
     try:
         yield
     finally:
-        _scope.reset(token)
+        _active.reset(marker)
 
 
-def current():
-    return _scope.get()
+def current() -> tuple[str, str]:
+    return _active.get()
 
 
-def _kind(raw: bytes) -> str:
-    for magic, ext in _SIGNATURES:
-        if raw.startswith(magic):
-            return ext
-    if raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
-        return 'webp'
-    return ''
+def _image_type(raw: bytes) -> str:
+    found = next((ext for magic, ext in _MAGIC_PREFIXES.items() if raw.startswith(magic)), '')
+    if not found and raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
+        found = 'webp'
+    return found
 
 
-def _attachments_dir(vault: Path) -> Path:
-    """The brain's attachments folder ("attachments", "Attachments", "05 - Attachments"), like image_gen."""
+def _attachments_folder(vault: Path) -> Path:
+    """The brain's attachments folder ("attachments", "Attachments", "05 - Attachments"), as image_gen finds it."""
     try:
-        for name in sorted(os.listdir(vault)):
-            if _ATTACHMENTS_RE.match(name.strip()) and (vault / name).is_dir():
-                return vault / name
+        entries = sorted(os.listdir(vault))
     except OSError:
-        pass
+        entries = []
+    for entry in entries:
+        candidate = vault / entry
+        if _ATTACHMENTS_NAME_RE.match(entry.strip()) and candidate.is_dir():
+            return candidate
     return vault / 'attachments'
 
 
-def _slug(tool: str) -> str:
-    return re.sub(r'[^a-z0-9_-]+', '-', tool.lower()).strip('-')[:60] or 'tool'
+def _tool_slug(tool: str) -> str:
+    slug = _SLUG_JUNK_RE.sub('-', tool.lower()).strip('-')
+    return slug[:_SLUG_MAX] or 'tool'
 
 
-def note_for(block) -> str | None:
-    """The line that replaces an image block, or None to leave the block as it was."""
-    vault, tool = _scope.get()
-    if not vault or not isinstance(block, dict) or block.get('type') != 'image':
-        return None
-    if not str(block.get('mimeType') or '').lower().startswith('image/'):
-        return None
-    data = block.get('data')
-    if not isinstance(data, str) or not data:
-        return None
+def _encoded_payload(block) -> str:
+    """The base64 text of an image block that claims an image type, "" for anything else."""
+    if not isinstance(block, dict) or block.get('type') != 'image':
+        return ''
+    declared = str(block.get('mimeType') or '').lower()
+    payload = block.get('data')
+    usable = declared.startswith('image/') and isinstance(payload, str)
+    return payload if usable else ''
+
+
+def _decoded(block) -> bytes:
+    """Raw bytes of an acceptable image block; b"" when there are none or too many."""
+    payload = _encoded_payload(block)
     try:
-        raw = base64.b64decode(''.join(data.split()), validate=True)
-    except (binascii.Error, ValueError):
-        return None
-    ext = _kind(raw)
-    if not ext or len(raw) > MAX_BYTES:
-        return None
-    root = Path(vault)
-    if not root.is_dir():
-        return None  # never create a brain folder that is not there
-    folder = _attachments_dir(root) / SUBDIR
-    path = folder / f"{_slug(tool)}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.{ext}"
+        raw = base64.b64decode(''.join(payload.split()), validate=True)
+    except ValueError:  # binascii.Error is a ValueError
+        raw = b''
+    return raw if len(raw) <= MAX_BYTES else b''
+
+
+def _store(folder: Path, target: Path, raw: bytes) -> bool:
     try:
-        folder.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(raw)
-    except OSError:
+        os.makedirs(folder, exist_ok=True)
+        target.write_bytes(raw)
+    except OSError:  # unwritable brain: leave the block as it was
+        return False
+    return True
+
+
+def note_for(block: object) -> str | None:
+    """Text that takes the place of an image block, or None to keep the block unchanged."""
+    vault, tool = _active.get()
+    raw = _decoded(block) if vault else b''
+    ext = _image_type(raw) if raw else ''
+    brain = Path(vault)
+    # Never create a brain folder that does not exist.
+    if ext == '' or not brain.is_dir():
         return None
-    rel = os.path.relpath(path, root).replace(os.sep, '/')
-    alt = 'screenshot' if 'screenshot' in tool.lower() else 'image'
+    folder = _attachments_folder(brain).joinpath(SUBDIR)
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    target = folder / f'{_tool_slug(tool)}-{stamp}-{uuid.uuid4().hex[:6]}.{ext}'
+    if not _store(folder, target, raw):
+        return None
+    relative = os.path.relpath(target, brain).replace(os.sep, '/')
+    alt_text = 'screenshot' if 'screenshot' in tool.lower() else 'image'
+    size_kb = max(1, len(raw) // 1024)
     return (
-        f'[Image from this tool saved in the brain: {rel} ({max(1, len(raw) // 1024)} KB). The owner sees it '
-        f'only if you show it: put ![{alt}]({rel}) in your reply. To look at it yourself, open {path}]'
+        f'[Image from this tool saved in the brain: {relative} ({size_kb} KB). The owner sees it '
+        f'only if you show it: put ![{alt_text}]({relative}) in your reply. '
+        f'To look at it yourself, open {target}]'
     )

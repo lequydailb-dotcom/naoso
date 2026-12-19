@@ -1,185 +1,182 @@
-/* Bản vá kho lưu trữ cho trang .html chia sẻ - CHẠY THẬT đoạn script đó, không soi chữ.
+/* Storage patch injected into shared .html pages. This test RUNS the script rather than grepping it.
  *
  *       node tests/js/test_kho_luu_tru_trang_chia_se.js
  *
- * Đoạn script nằm trong `server/share_render.py` (POLYFILL_LUU_TRU) vì nó do máy chủ chèn vào
- * trang lúc phục vụ. Nhưng nó là JavaScript, và thứ đáng canh ở đây là HÀNH VI chứ không phải
- * sự có mặt của một chuỗi ký tự:
+ * The script lives in `server/share_render.py` (POLYFILL_LUU_TRU) because the server injects it into
+ * the page while serving. It is plain JavaScript though, and what matters is how it behaves:
  *
- *   - Kho hỏng (gốc "null" trong hộp cách ly) thì phải thay bằng kho tạm ĐẦY ĐỦ. Thiếu một
- *     hàm như `key` hay `length` là thư viện nào đó duyệt kho sẽ nổ, và nổ đúng kiểu khó truy
- *     ra vì mọi thứ khác chạy bình thường.
- *   - Kho THẬT dùng được thì phải giữ nguyên. Vá đè lên kho thật là dữ liệu người dùng đã lưu
- *     bỗng biến mất sau một bản cập nhật, không một lời báo nào.
- *   - Lượt thăm dò không được để lại rác trong kho của người ta.
+ *   - A broken storage (a sandbox with a "null" origin) must be swapped for a COMPLETE in-memory
+ *     stand-in. Leave out `key` or `length` and any library that walks the storage crashes, in a way
+ *     that is hard to trace because everything else keeps working.
+ *   - A real storage that works must be left alone. Patching over it would silently wipe whatever the
+ *     user saved, right after an update.
+ *   - The probe write must not leave junk behind in the user's storage.
  *
- * Phần chèn vào đâu trong trang, và route /s/ có dùng nó không, do
- * tests/python/test_chia_se_kho_luu_tru.py canh. */
+ * Where the patch is inserted and whether the /s/ route uses it is covered by
+ * tests/python/test_chia_se_kho_luu_tru.py. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const PY = fs.readFileSync(path.join(ROOT, 'server', 'share_render.py'), 'utf8');
+const repoRoot = path.join(__dirname, '..', '..');
+const shareRenderPy = fs.readFileSync(path.join(repoRoot, 'server', 'share_render.py'), 'utf8');
 
-const fails = [];
-const check = (ten, ok, them) => {
-  console.log(
-    (ok ? 'ok   ' : 'FAIL ') + ten + (ok || them === undefined ? '' : '  [' + them + ']'),
-  );
-  if (!ok) fails.push(ten);
-};
-
-// Bóc đoạn script ra khỏi hằng Python. Canary ngay dưới: bóc hụt thì mọi phép thử sau đều
-// chạy trên chuỗi rỗng và báo xanh mãi mãi.
-const m = PY.match(/POLYFILL_LUU_TRU = """<script>[\s\S]*?\n([\s\S]*?)<\/script>\n"""/);
-const JS = m ? m[1] : '';
-check('bóc được đoạn script trong share_render.py', JS.length > 200, JS.length + ' ký tự');
-check('CANARY: đoạn bóc ra đúng là bản vá (có lượt thăm dò)', JS.includes('__naota_thu__'));
-
-/** Chạy bản vá trong một `window` giả rồi trả lại chính window đó. */
-function chay(window) {
-  const ctx = vm.createContext({ window: window, Object: Object });
-  ctx.globalThis = ctx;
-  vm.runInContext(JS, ctx);
-  return window;
+const failed = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
 }
 
-// ============================================================
-// 1. Kho HỎNG (gốc "null"): thay bằng kho tạm trong bộ nhớ
-// ============================================================
-const hong = {};
-for (const ten of ['localStorage', 'sessionStorage']) {
-  Object.defineProperty(hong, ten, {
+// Pull the script body out of the Python constant. The canary right after guards the extraction: if it
+// came back empty, every later case would run against nothing and stay green forever.
+const scriptMatch = shareRenderPy.match(
+  /POLYFILL_LUU_TRU = """<script>[\s\S]*?\n([\s\S]*?)<\/script>\n"""/,
+);
+const patchJs = scriptMatch ? scriptMatch[1] : '';
+check('script extracted from share_render.py', patchJs.length > 200, patchJs.length + ' ký tự');
+check(
+  'CANARY: what was extracted is the patch (it has the probe)',
+  patchJs.includes('__naota_thu__'),
+);
+
+/** Run the patch against a fake `window` and hand that same window back. */
+function applyPatch(fakeWindow) {
+  const sandbox = vm.createContext({ window: fakeWindow, Object: Object });
+  sandbox.globalThis = sandbox;
+  vm.runInContext(patchJs, sandbox);
+  return fakeWindow;
+}
+
+const throws = (fn) => {
+  try {
+    fn();
+    return false;
+  } catch (error) {
+    return true;
+  }
+};
+
+// ---------- 1. Broken storage ("null" origin): replaced by an in-memory stand-in ----------
+const deniedWindow = {};
+for (const name of ['localStorage', 'sessionStorage']) {
+  Object.defineProperty(deniedWindow, name, {
+    configurable: true,
     get() {
       throw new Error('SecurityError: Access is denied for this document');
     },
-    configurable: true,
   });
 }
-let nem = false;
-try {
-  void hong.localStorage;
-} catch (e) {
-  nem = true;
-}
-check('CANARY: window giả thật sự ném lỗi khi chạm vào kho', nem);
-
-chay(hong);
-let sauKhiVa = true;
-try {
-  void hong.localStorage;
-} catch (e) {
-  sauKhiVa = false;
-}
-check('vá xong thì chạm vào localStorage KHÔNG còn ném lỗi', sauKhiVa);
 check(
-  'sessionStorage cũng được vá',
+  'CANARY: the fake window really throws when storage is touched',
+  throws(() => void deniedWindow.localStorage),
+);
+
+applyPatch(deniedWindow);
+check(
+  'after the patch, touching localStorage no longer throws',
+  !throws(() => void deniedWindow.localStorage),
+);
+check(
+  'sessionStorage is patched too',
   (() => {
     try {
-      return !!hong.sessionStorage;
-    } catch (e) {
+      return !!deniedWindow.sessionStorage;
+    } catch (error) {
       return false;
     }
   })(),
 );
 
-const kho = hong.localStorage;
-kho.setItem('tong', 'toi');
-kho.setItem('loc', 'tuan-nay');
-check('ghi rồi đọc lại đúng giá trị', kho.getItem('tong') === 'toi');
-check('khoá chưa có trả về null (không phải undefined)', kho.getItem('chua-co') === null);
-check('length đếm đúng', kho.length === 2, kho.length);
-check('key(i) trả về tên khoá', kho.key(0) === 'tong' && kho.key(1) === 'loc');
-check('key ngoài phạm vi trả về null', kho.key(9) === null && kho.key(-1) === null);
-kho.setItem('tong', 'sang');
-check('ghi đè không đẻ thêm khoá', kho.getItem('tong') === 'sang' && kho.length === 2);
-kho.setItem('so', 12);
-check('giá trị luôn thành chuỗi (đúng như kho thật)', kho.getItem('so') === '12');
-kho.removeItem('loc'); // còn lại "tong" và "so"
-check('xoá được một khoá', kho.getItem('loc') === null && kho.length === 2, kho.length);
-kho.clear();
-check('clear dọn sạch', kho.length === 0 && kho.getItem('tong') === null);
-// Hai kho phải TÁCH BIỆT: chung một túi thì đóng tab xong dữ liệu "phiên" vẫn còn lẫn sang.
-hong.localStorage.setItem('chung', 'a');
+const memory = deniedWindow.localStorage;
+memory.setItem('tong', 'toi');
+memory.setItem('loc', 'tuan-nay');
+check('a written value reads back unchanged', memory.getItem('tong') === 'toi');
+check('a missing key gives null, not undefined', memory.getItem('chua-co') === null);
+check('length counts the keys', memory.length === 2, memory.length);
+check('key(i) returns the key name', memory.key(0) === 'tong' && memory.key(1) === 'loc');
+check('an out-of-range key() gives null', memory.key(9) === null && memory.key(-1) === null);
+
+memory.setItem('tong', 'sang');
+check('overwriting adds no new key', memory.getItem('tong') === 'sang' && memory.length === 2);
+
+memory.setItem('so', 12);
+check('values are always stored as strings, like real storage', memory.getItem('so') === '12');
+
+memory.removeItem('loc'); // "tong" and "so" remain
 check(
-  'localStorage và sessionStorage là hai kho riêng',
-  hong.sessionStorage.getItem('chung') === null,
-);
-// Kho thật không có prototype chung với Object nên `"toString" in kho` là false. Dùng một
-// object thường làm túi chứa thì `getItem("toString")` trả về một HÀM - đủ để một đoạn mã
-// vô tội nhận nhầm là dữ liệu đã lưu.
-check(
-  'khoá lạ trùng tên thuộc tính của Object vẫn trả null',
-  hong.localStorage.getItem('toString') === null && hong.localStorage.getItem('__proto__') === null,
+  'one key can be removed',
+  memory.getItem('loc') === null && memory.length === 2,
+  memory.length,
 );
 
-// ============================================================
-// 2. Kho THẬT dùng được: không đụng vào
-// ============================================================
-function khoThat() {
-  const m2 = {};
+memory.clear();
+check('clear empties it', memory.length === 0 && memory.getItem('tong') === null);
+
+// The two storages must be SEPARATE: one shared bag would let "session" data outlive the tab.
+deniedWindow.localStorage.setItem('chung', 'a');
+check(
+  'localStorage and sessionStorage are distinct stores',
+  deniedWindow.sessionStorage.getItem('chung') === null,
+);
+
+// Real storage has no Object prototype behind it, so `"toString" in storage` is false. A plain object
+// used as the bag would make `getItem("toString")` return a FUNCTION, which innocent code could mistake
+// for saved data.
+check(
+  'a key named like an Object property still gives null',
+  deniedWindow.localStorage.getItem('toString') === null &&
+    deniedWindow.localStorage.getItem('__proto__') === null,
+);
+
+// ---------- 2. Working real storage: left untouched ----------
+function makeRealStorage() {
+  const entries = {};
   return {
     THAT: true,
-    setItem(k, v) {
-      m2[k] = String(v);
+    getItem: (key) => (key in entries ? entries[key] : null),
+    setItem: (key, value) => {
+      entries[key] = String(value);
     },
-    getItem(k) {
-      return k in m2 ? m2[k] : null;
+    removeItem: (key) => {
+      delete entries[key];
     },
-    removeItem(k) {
-      delete m2[k];
-    },
-    _soKhoa() {
-      return Object.keys(m2).length;
-    },
+    _soKhoa: () => Object.keys(entries).length,
   };
 }
-const tot = { localStorage: khoThat(), sessionStorage: khoThat() };
-tot.localStorage.setItem('da-luu-tu-truoc', 'quan-trong');
-chay(tot);
-check('kho thật được GIỮ NGUYÊN, không bị thay bằng kho tạm', tot.localStorage.THAT === true);
-check('dữ liệu đã lưu còn nguyên', tot.localStorage.getItem('da-luu-tu-truoc') === 'quan-trong');
+const healthyWindow = { localStorage: makeRealStorage(), sessionStorage: makeRealStorage() };
+healthyWindow.localStorage.setItem('da-luu-tu-truoc', 'quan-trong');
+applyPatch(healthyWindow);
+const realStorage = healthyWindow.localStorage;
+check('the real storage is KEPT, not swapped for the stand-in', realStorage.THAT === true);
+check('previously saved data is intact', realStorage.getItem('da-luu-tu-truoc') === 'quan-trong');
 check(
-  'lượt thăm dò không để lại rác',
-  tot.localStorage.getItem('__naota_thu__') === null && tot.localStorage._soKhoa() === 1,
-  tot.localStorage._soKhoa(),
+  'the probe leaves no junk behind',
+  realStorage.getItem('__naota_thu__') === null && realStorage._soKhoa() === 1,
+  realStorage._soKhoa(),
 );
 
-// ============================================================
-// 3. Kho có mặt nhưng GHI THÌ NỔ (Safari riêng tư, hết hạn mức)
-// ============================================================
-// Chỉ kiểm tra `window.localStorage` tồn tại là bỏ lọt đúng ca này, và bỏ lọt thì script của
-// trang vẫn chết y như cũ - lần này ở câu setItem đầu tiên.
-const dayTui = {
-  localStorage: {
-    getItem() {
-      return null;
-    },
-    setItem() {
+// ---------- 3. Storage exists but every write throws (Safari private mode, quota full) ----------
+// Checking only that `window.localStorage` exists misses exactly this case, and then the page script
+// dies just as before, this time on its first setItem.
+function makeFullStorage() {
+  return {
+    HONG: true,
+    getItem: () => null,
+    setItem: () => {
       throw new Error('QuotaExceededError');
     },
-    removeItem() {},
-    HONG: true,
-  },
-  sessionStorage: {
-    getItem() {
-      return null;
-    },
-    setItem() {
-      throw new Error('QuotaExceededError');
-    },
-    removeItem() {},
-    HONG: true,
-  },
-};
-chay(dayTui);
-check('kho ghi vào là nổ cũng được thay bằng kho tạm', dayTui.localStorage.HONG === undefined);
-dayTui.localStorage.setItem('a', '1');
-check('và kho tạm đó ghi được thật', dayTui.localStorage.getItem('a') === '1');
+    removeItem: () => {},
+  };
+}
+const quotaWindow = { localStorage: makeFullStorage(), sessionStorage: makeFullStorage() };
+applyPatch(quotaWindow);
+check('a storage that throws on write is swapped too', quotaWindow.localStorage.HONG === undefined);
+quotaWindow.localStorage.setItem('a', '1');
+check('and the stand-in really accepts writes', quotaWindow.localStorage.getItem('a') === '1');
 
-if (fails.length) {
-  console.log(`\nFAIL ${fails.length} muc: ` + fails.join(', '));
+if (failed.length) {
+  console.log(`\nFAIL ${failed.length} muc: ` + failed.join(', '));
   process.exit(1);
 }
 console.log('\nOK - test_kho_luu_tru_trang_chia_se: tat ca pass');

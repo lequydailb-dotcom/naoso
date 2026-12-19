@@ -1,122 +1,130 @@
-// Chữ stream từng mẩu không còn dựng lại cả câu trả lời mỗi mẩu.
+// Streaming pieces are batched: the whole answer is no longer re-rendered for every piece.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const source = fs.readFileSync('dashboard/app.js', 'utf8');
+const appSource = fs.readFileSync('dashboard/app.js', 'utf8');
 
-const a = source.indexOf('const streamPaintDelay');
-const b = source.indexOf('function cancelStreamPaint');
-assert.ok(a > 0 && b > a, 'helpers present');
-const helpers = source.slice(a, source.indexOf('\n}\n', b) + 3);
+const helpersStart = appSource.indexOf('const streamPaintDelay');
+const cancelAt = appSource.indexOf('function cancelStreamPaint');
+assert.ok(helpersStart > 0 && cancelAt > helpersStart, 'helpers present');
+const helperSource = appSource.slice(helpersStart, appSource.indexOf('\n}\n', cancelAt) + 3);
 
-let now = 0,
-  timers = [],
-  ve = 0,
-  cuon = 0;
-const ctx = {
-  Date: { now: () => now },
-  setTimeout: (fn, ms) => {
-    timers.push({ fn, at: now + ms });
-    return timers.length;
+// Fake clock and timer queue, reset before every case.
+let clock = 0;
+let queuedTimers = [];
+let renderCount = 0;
+let scrollCount = 0;
+
+const sandbox = {
+  Date: { now: () => clock },
+  setTimeout: (callback, delay) => {
+    queuedTimers.push({ callback, dueAt: clock + delay });
+    return queuedTimers.length;
   },
-  clearTimeout: (id) => {
-    if (timers[id - 1]) timers[id - 1].fn = null;
+  clearTimeout: (timerId) => {
+    const timer = queuedTimers[timerId - 1];
+    if (timer) timer.callback = null;
   },
-  markdownToHtml: (s) => {
-    ve++;
-    return s;
+  markdownToHtml: (markdown) => {
+    renderCount++;
+    return markdown;
   },
   stickToBottom: () => {
-    cuon++;
+    scrollCount++;
   },
 };
-vm.createContext(ctx);
+vm.createContext(sandbox);
+// `const` would stay local to the script, so turn the first one into `var` and export both
+// helpers onto the sandbox.
 vm.runInContext(
-  helpers.replace(/^const /m, 'var ') +
+  helperSource.replace(/^const /m, 'var ') +
     '\nthis.henVeStream=scheduleStreamPaint;this.huyVeStream=cancelStreamPaint;',
-  ctx,
+  sandbox,
 );
-function chay(den) {
-  for (const t of timers)
-    if (t.fn && t.at <= den) {
-      const f = t.fn;
-      t.fn = null;
-      now = t.at;
-      f();
-    }
-  now = den;
-}
-function bong() {
-  const inner = { innerHTML: '' };
-  return { isConnected: true, dataset: {}, querySelector: () => inner, inner };
+
+// Moves the clock to `until`, firing every pending timer that falls due on the way.
+function advanceTo(until) {
+  for (const timer of queuedTimers) {
+    if (!timer.callback || timer.dueAt > until) continue;
+    const callback = timer.callback;
+    timer.callback = null;
+    clock = timer.dueAt;
+    callback();
+  }
+  clock = until;
 }
 
-let failures = 0;
-function test(name, fn) {
-  now = 1000;
-  timers = [];
-  ve = 0;
-  cuon = 0;
+function attachedBubble() {
+  const body = { innerHTML: '' };
+  return { isConnected: true, dataset: {}, querySelector: () => body, body };
+}
+
+let failureCount = 0;
+function test(description, body) {
+  clock = 1000;
+  queuedTimers = [];
+  renderCount = 0;
+  scrollCount = 0;
   try {
-    fn();
-    console.log('ok', name);
-  } catch (e) {
-    failures++;
-    console.error('FAIL', name, e.message);
+    body();
+    console.log('ok', description);
+  } catch (err) {
+    failureCount++;
+    console.error('FAIL', description, err.message);
   }
 }
 
-test('2.700 mau trong 10 giay chi ve vai chuc lan, khong phai moi mau', () => {
-  const t = { text: '', bubble: bong() };
-  for (let i = 0; i < 2700; i++) {
-    t.text += 'abc';
-    ctx.henVeStream(t);
-    chay(now + 4);
+test('2,700 pieces over about 10 seconds render a few dozen times, not once per piece', () => {
+  const turn = { text: '', bubble: attachedBubble() };
+  for (let piece = 0; piece < 2700; piece++) {
+    turn.text += 'abc';
+    sandbox.henVeStream(turn);
+    advanceTo(clock + 4);
   }
-  chay(now + 1000);
-  assert.ok(ve < 200, 'renders ' + ve);
-  assert.equal(t.bubble.inner.innerHTML, t.text, 'last render holds the whole text');
-  assert.equal(ve, cuon);
+  advanceTo(clock + 1000);
+  assert.ok(renderCount < 200, 'renders ' + renderCount);
+  assert.equal(turn.bubble.body.innerHTML, turn.text, 'last render holds the whole text');
+  assert.equal(renderCount, scrollCount);
 });
 
-test('mau dau tien hien ngay, khong cho', () => {
-  const t = { text: 'Chao', bubble: bong() };
-  ctx.henVeStream(t);
-  assert.equal(ve, 1);
-  assert.equal(t.bubble.inner.innerHTML, 'Chao');
+test('the first piece is drawn at once, without waiting', () => {
+  const turn = { text: 'Chao', bubble: attachedBubble() };
+  sandbox.henVeStream(turn);
+  assert.equal(renderCount, 1);
+  assert.equal(turn.bubble.body.innerHTML, 'Chao');
 });
 
-test('huy truoc khi chot luot thi nhip hen khong ve de len ban cuoi', () => {
-  const t = { text: 'a', bubble: bong() };
-  ctx.henVeStream(t); // ve ngay
-  t.text += 'b';
-  ctx.henVeStream(t); // hen
-  ctx.huyVeStream(t);
-  t.bubble.inner.innerHTML = 'BAN CUOI';
-  chay(now + 1000);
-  assert.equal(t.bubble.inner.innerHTML, 'BAN CUOI');
-  assert.equal(ve, 1);
+test('cancelling before the turn finalizes stops a queued render from overwriting the final text', () => {
+  const turn = { text: 'a', bubble: attachedBubble() };
+  sandbox.henVeStream(turn); // drawn immediately
+  turn.text += 'b';
+  sandbox.henVeStream(turn); // queued for later
+  sandbox.huyVeStream(turn);
+  turn.bubble.body.innerHTML = 'BAN CUOI';
+  advanceTo(clock + 1000);
+  assert.equal(turn.bubble.body.innerHTML, 'BAN CUOI');
+  assert.equal(renderCount, 1);
 });
 
-test('bong bong da roi khung thi khong cuon', () => {
-  const t = { text: 'x', bubble: bong() };
-  t.bubble.isConnected = false;
-  ctx.henVeStream(t);
-  assert.equal(ve, 1);
-  assert.equal(cuon, 0);
+test('a bubble that has left the page does not scroll', () => {
+  const turn = { text: 'x', bubble: attachedBubble() };
+  turn.bubble.isConnected = false;
+  sandbox.henVeStream(turn);
+  assert.equal(renderCount, 1);
+  assert.equal(scrollCount, 0);
 });
 
-test('nhanh stream va chot luot goi dung ham gom', () => {
-  const i = source.indexOf("pkt.type === 'stream'");
-  const j = source.indexOf("pkt.type === 'response'", i);
-  const nhanh = source.slice(i, j);
-  assert.ok(nhanh.includes('scheduleStreamPaint(run)'));
+test('the stream branch and the finalize step call the batching helpers', () => {
+  const streamAt = appSource.indexOf("pkt.type === 'stream'");
+  const responseAt = appSource.indexOf("pkt.type === 'response'", streamAt);
+  const streamBranch = appSource.slice(streamAt, responseAt);
+  assert.ok(streamBranch.includes('scheduleStreamPaint(run)'));
   assert.ok(
-    !nhanh.includes('markdownToHtml(run.text'),
+    !streamBranch.includes('markdownToHtml(run.text'),
     'stream branch must not rebuild the whole answer per piece',
   );
-  const k = source.indexOf('const answerText = askStripped', j);
-  assert.ok(source.slice(j, k).includes('cancelStreamPaint(run)'));
+  const finalizeAt = appSource.indexOf('const answerText = askStripped', responseAt);
+  assert.ok(appSource.slice(responseAt, finalizeAt).includes('cancelStreamPaint(run)'));
 });
 
-if (failures) process.exit(1);
+if (failureCount) process.exit(1);

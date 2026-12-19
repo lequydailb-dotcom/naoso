@@ -1,134 +1,140 @@
-/* Bấm một đường dẫn file trong chat: file sửa được thì MỞ RA SỬA, thư mục mới về trang Tệp tin.
+/* Đường dẫn file trong chat: bấm vào file sửa được thì mở trình sửa, bấm vào thư mục thì sang
+   trang Tệp tin.
 
        node tests/js/test_mo_file_tu_chat.js
 
-   Lỗi đã gặp: Naota xuất ra file .html rồi gửi link trong chat, muốn bấm vào là
-   sửa được ngay, "nhưng thi thoảng nó vẫn bị gửi về folder của quản lý file".
+   Anh Vương gặp: Naota làm xong file .html và gửi link trong chat, anh muốn bấm là sửa ngay
+   "nhưng thi thoảng nó vẫn bị gửi về folder của quản lý file".
 
-   NGUYÊN NHÂN, và đây là thứ test này canh: cùng MỘT thẻ <a> có HAI đường đi tới đích.
+   Gốc lỗi (test canh đúng điểm này): một thẻ <a> có hai cách dẫn tới đích.
+     - Bấm thường: chat-render.js bắt cú bấm, gọi moFileVault(), mở trình sửa.
+     - Deep-link #open=: Ctrl+bấm, bấm chuột giữa ra tab mới, hay F5 khi hash còn trên URL;
+       console.js đọc hash lúc khởi động.
+   Cách thứ hai từng gọi thẳng openFilesAt() nên rơi vào thư mục. Hai cách theo hai luật, vì thế
+   cùng một file .html lúc sửa được lúc không. Nay cả hai cùng qua openVaultPath().
 
-     1. Cú bấm thường  -> chat-render.js bắt được -> moFileVault() -> trình sửa.
-     2. Deep-link #open= -> Ctrl/chuột giữa mở tab mới, hoặc F5 khi hash còn trên URL
-                         -> console.js đọc hash lúc boot.
-
-   Đường 2 trước đây gọi thẳng openFilesAt() nên đổ vào THƯ MỤC. Hai đường, hai luật, nên cùng
-   một file .html lúc mở ra sửa được lúc thì không - đúng chữ "thi thoảng". Nay cả hai cùng gọi
-   openVaultPath().
-
-   Hành vi đã ĐO trong Chromium thật trước khi chốt (mdToHtml + click thật, console.js giả lập):
-     exports/bao-cao.html  -> class nt-floc     title "Mở ra sửa"              -> NaotaOpenVaultPath
-     notes/ghi-chu.md      -> class nt-floc     title "Mở ra sửa"              -> NaotaOpenVaultPath
-     anh/hinh.png          -> class nt-fdownload title "Tải file về"           -> (tải, không mở)
-     exports/              -> class nt-floc     title "Mở vị trí trong Tệp tin" -> NaotaOpenFiles
-     Naota/loops           -> class nt-floc     title "Mở vị trí trong Tệp tin" -> NaotaOpenFiles
-   CI chỉ có node nên file này khoá phần hợp đồng đọc được từ mã nguồn. */
+   Đã thử trong Chromium thật trước khi chốt (mdToHtml, bấm thật, console.js giả):
+     exports/bao-cao.html   nt-floc, "Mở ra sửa", tới NaotaOpenVaultPath
+     notes/ghi-chu.md       nt-floc, "Mở ra sửa", tới NaotaOpenVaultPath
+     anh/hinh.png           nt-fdownload, "Tải file về", tải xuống chứ không mở
+     exports/               nt-floc, "Mở vị trí trong Tệp tin", tới NaotaOpenFiles
+     Naota/loops            nt-floc, "Mở vị trí trong Tệp tin", tới NaotaOpenFiles
+   CI chỉ có node, nên ở đây chỉ khoá phần thỏa thuận đọc được từ mã nguồn. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const CONSOLE = D('console.js');
-const CR = D('chat-render.js');
-// chu tieng Viet cua giao dien da doi vao tu dien i18n, nen kiem mot chuoi
-// literal trong .js khong con dung. Cach kiem gio phai du HAI VE: file giao dien goi DUNG
-// khoa, va khoa do trong vi.json mang DUNG cau can co.
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const load = (...parts) => fs.readFileSync(path.join(dashboardDir, ...parts), 'utf8');
+const consoleJs = load('console.js');
+const chatRenderJs = load('chat-render.js');
+// Chữ giao diện nay nằm trong từ điển i18n. Muốn chắc một câu hiện đúng thì phải kiểm hai đầu:
+// mã gọi đúng khoá, và khoá đó trong vi.json có đúng câu.
+const viDict = JSON.parse(load('i18n', 'vi.json'));
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
 
-// ============================================================
-// 1. Một quyết định dùng chung, không phải hai bản sao
-// ============================================================
-check('console.js có openVaultPath', /function openVaultPath\s*\(/.test(CONSOLE));
-check(
-  'và phơi ra cho nơi khác gọi',
-  /window\.NaotaOpenVaultPath\s*=\s*openVaultPath/.test(CONSOLE),
-);
-check(
-  'CANARY: deep-link #open= đi qua openVaultPath, KHÔNG phải openFilesAt ' +
-    '(đây chính là đường đổ vào thư mục)',
-  /#open=\(\.\+\)\$\/\.exec[\s\S]{0,400}?openVaultPath\(decodeURIComponent/.test(CONSOLE),
-);
-check(
-  'chat-render ưu tiên đúng hàm đó thay vì tự có luật riêng',
-  /const openBrainFile = [\s\S]{0,400}?window\.NaotaOpenVaultPath/.test(CR),
-);
+// Thân hàm openVaultPath trong console.js, rỗng nếu không thấy.
+const openVaultBody = (consoleJs.match(/function openVaultPath\s*\([\s\S]*?\n\t\}/) || [''])[0];
+// Câu hiện ra phải khớp cả hai đầu: chat-render gọi khoá, vi.json chứa câu.
+const labelWired = (key, sentence) => chatRenderJs.includes(key) && viDict[key].includes(sentence);
 
-// ============================================================
-// 2. Luật chọn: file sửa được -> trình sửa; thư mục -> trang Tệp tin
-// ============================================================
-const than = (CONSOLE.match(/function openVaultPath\s*\([\s\S]*?\n\t\}/) || [''])[0];
-check(
-  'nhận ra thư mục bằng dấu chấm trong tên (cùng luật openFilesAt)',
-  /laThuMuc/.test(than) && /indexOf\(['"]\.['"]\)\s*<\s*0/.test(than),
-);
-check(
-  'file sửa được thì mở TRÌNH SỬA',
-  /VT_TEXT_EXTS\.includes\(\w+\)/.test(than) && /NaotaOpenNote/.test(than),
-);
-check('màn hẹp rơi về modal file-editor chứ không bỏ cuộc', /NaotaEditFile/.test(than));
-check(
-  'CANARY: về trang Tệp tin chỉ là ĐƯỜNG LUI cuối cùng, không phải mặc định',
-  than.lastIndexOf('openFilesAt') > than.lastIndexOf('NaotaEditFile'),
-);
-check(
-  '.html nằm trong danh sách sửa được của trình sửa cây',
-  /VT_TEXT_EXTS = \[[^\]]*['"]\.html['"]/.test(CONSOLE),
-);
+function oneSharedDecision() {
+  check('console.js định nghĩa openVaultPath', /function openVaultPath\s*\(/.test(consoleJs));
+  check(
+    'openVaultPath được gắn ra window cho file khác gọi',
+    /window\.NaotaOpenVaultPath\s*=\s*openVaultPath/.test(consoleJs),
+  );
+  check(
+    'CANARY: deep-link #open= gọi openVaultPath, không gọi openFilesAt (lối từng rơi vào thư mục)',
+    /#open=\(\.\+\)\$\/\.exec[\s\S]{0,400}?openVaultPath\(decodeURIComponent/.test(consoleJs),
+  );
+  check(
+    'chat-render dùng chính hàm đó thay vì luật riêng',
+    /const openBrainFile = [\s\S]{0,400}?window\.NaotaOpenVaultPath/.test(chatRenderJs),
+  );
+}
 
-// ============================================================
-// 3. Chữ trên link phải đúng việc cú bấm đó LÀM
-// ============================================================
-check('có phân biệt đuôi sửa được khi đặt title', /var EDITABLE_TYPES\s*=/.test(CR));
-check(
-  "file sửa được -> 'Mở ra sửa'",
-  CR.includes('crender.open_edit') && VI['crender.open_edit'].includes('Mở ra sửa'),
-);
-check(
-  "thư mục -> 'Mở vị trí trong Tệp tin'",
-  CR.includes('crender.open_loc') && VI['crender.open_loc'].includes('Mở vị trí trong Tệp tin'),
-);
-check(
-  "CANARY: không còn dán một câu 'mở vị trí' cho MỌI thứ (bấm .html mà hứa mở thư mục)",
-  !/class="nt-floc[^"]*"[^']*title="Mo vi tri trong Tep tin"/.test(CR),
-);
-check(
-  'html + htm đều tính là sửa được',
-  /html\?/.test(CR) || /\bhtml\b[\s\S]{0,40}\bhtm\b/.test(CR),
-);
+function routingRules() {
+  check(
+    'thư mục được nhận ra vì tên không có dấu chấm (như openFilesAt)',
+    /laThuMuc/.test(openVaultBody) && /indexOf\(['"]\.['"]\)\s*<\s*0/.test(openVaultBody),
+  );
+  check(
+    'file sửa được thì vào trình sửa',
+    /VT_TEXT_EXTS\.includes\(\w+\)/.test(openVaultBody) && /NaotaOpenNote/.test(openVaultBody),
+  );
+  check(
+    'màn hẹp chuyển sang modal file-editor, không bỏ ngang',
+    /NaotaEditFile/.test(openVaultBody),
+  );
+  check(
+    'CANARY: sang trang Tệp tin chỉ là lối lui cuối, không phải mặc định',
+    openVaultBody.lastIndexOf('openFilesAt') > openVaultBody.lastIndexOf('NaotaEditFile'),
+  );
+  check(
+    'trình sửa cây nhận .html là file sửa được',
+    /VT_TEXT_EXTS = \[[^\]]*['"]\.html['"]/.test(consoleJs),
+  );
+}
 
-// ============================================================
-// 4. Ảnh/pdf/zip vẫn là TẢI VỀ, không lôi vào trình sửa
-// ============================================================
-check('vẫn giữ nhánh tải file cho ảnh/video/pdf/nén', /var DOWNLOAD_TYPES\s*=/.test(CR));
-check(
-  'CANARY: .html KHÔNG bị xếp vào nhóm tải về',
-  /var DOWNLOAD_TYPES\s*=/.test(CR) && !/DOWNLOAD_TYPES =\s*[^\n]*\bhtml\b/.test(CR),
+// Chữ trên link phải nói đúng việc cú bấm sẽ làm.
+function linkTitles() {
+  check('title phân biệt đuôi sửa được', /var EDITABLE_TYPES\s*=/.test(chatRenderJs));
+  check("file sửa được mang chữ 'Mở ra sửa'", labelWired('crender.open_edit', 'Mở ra sửa'));
+  check(
+    "thư mục mang chữ 'Mở vị trí trong Tệp tin'",
+    labelWired('crender.open_loc', 'Mở vị trí trong Tệp tin'),
+  );
+  check(
+    "CANARY: không còn gắn một câu 'mở vị trí' cho mọi link (link .html lại hứa mở thư mục)",
+    !/class="nt-floc[^"]*"[^']*title="Mo vi tri trong Tep tin"/.test(chatRenderJs),
+  );
+  check(
+    'cả html lẫn htm đều sửa được',
+    /html\?/.test(chatRenderJs) || /\bhtml\b[\s\S]{0,40}\bhtm\b/.test(chatRenderJs),
+  );
+}
+
+function downloadsAndImages() {
+  check(
+  'ảnh, video, pdf, file nén vẫn đi nhánh tải về',
+  /var DOWNLOAD_TYPES\s*=/.test(chatRenderJs),
 );
-// ảnh đi tới openVaultPath (wikilink [[hinh.png]], deep-link #open=) trước đây rơi
-// xuống openFilesAt, tức là ĐỔI TRANG sang Tệp tin. Ở trang Cộng sự cú bấm đó ném người dùng
-// ra khỏi cuộc trò chuyện đang mở với trợ lý, chỉ để xem một tấm ảnh. Nay mở lightbox tại chỗ.
-check(
-  'ảnh mở lightbox tại chỗ chứ không đổi trang',
-  /VT_IMG_EXTS\.includes\(\w+\) && window\.NaotaLightbox/.test(than) &&
-    /window\.NaotaLightbox\.open\(_vtRaw\(\w+\), \w+\)/.test(than),
-);
-check(
-  'CANARY: nhánh ảnh đứng TRƯỚC đường lui về trang Tệp tin',
-  than.lastIndexOf('NaotaLightbox') < than.lastIndexOf('openFilesAt'),
-);
-check(
-  'lightbox là bản CÓ SẴN của chat-render, không dựng khung xem thứ hai',
-  /window\.NaotaLightbox = \{ open: openOverlay/.test(CR),
-);
+  check(
+    'CANARY: .html không nằm trong nhóm tải về',
+    /var DOWNLOAD_TYPES\s*=/.test(chatRenderJs) &&
+      !/DOWNLOAD_TYPES =\s*[^\n]*\bhtml\b/.test(chatRenderJs),
+  );
+  // Ảnh tới openVaultPath (wikilink [[hinh.png]], deep-link #open=) từng rơi xuống openFilesAt và
+  // đổi hẳn sang trang Tệp tin; ở trang Cộng sự, việc đó kéo người dùng khỏi cuộc trò chuyện chỉ
+  // để xem một tấm ảnh. Nay ảnh mở lightbox ngay tại chỗ.
+  check(
+    'ảnh mở lightbox tại chỗ, không đổi trang',
+    /VT_IMG_EXTS\.includes\(\w+\) && window\.NaotaLightbox/.test(openVaultBody) &&
+      /window\.NaotaLightbox\.open\(_vtRaw\(\w+\), \w+\)/.test(openVaultBody),
+  );
+  check(
+    'CANARY: nhánh ảnh nằm trước lối lui về trang Tệp tin',
+    openVaultBody.lastIndexOf('NaotaLightbox') < openVaultBody.lastIndexOf('openFilesAt'),
+  );
+  check(
+    'lightbox dùng lại bản của chat-render, không có khung xem thứ hai',
+    /window\.NaotaLightbox = \{ open: openOverlay/.test(chatRenderJs),
+  );
+}
+
+oneSharedDecision();
+routingRules();
+linkTitles();
+downloadsAndImages();
 
 console.log();
-if (fails.length) {
-  console.log(fails.length + ' test HỎNG: ' + fails.join(', '));
+if (failed.length) {
+  console.log(failed.length + ' test HỎNG: ' + failed.join(', '));
   process.exit(1);
 }
 console.log('OK - test_mo_file_tu_chat: tất cả pass');

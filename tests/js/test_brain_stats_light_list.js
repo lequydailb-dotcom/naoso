@@ -1,113 +1,109 @@
-// The three counts on the home screen (agents, skills, workflows) only need the LENGTH of each list, so the agent list
-// is asked for without system prompts (speed review, item A4: the full list was 75 KB gzipped against 4 KB).
+// Home screen counters (agents, skills, workflows) need nothing but how long each list is.
+// So the agents request must skip the system prompts: in the speed review (item A4) the full
+// payload weighed 75 KB gzipped, the light one 4 KB.
 // Run: node tests/js/test_brain_stats_light_list.js
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const ROOT = path.join(__dirname, '..', '..');
-const read = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
 
-let fails = 0;
-function check(name, cond, info) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (!cond && info ? '  [' + info + ']' : ''));
-  if (!cond) fails++;
+const repoRoot = path.join(__dirname, '..', '..');
+const readDashboard = (name) => fs.readFileSync(path.join(repoRoot, 'dashboard', name), 'utf8');
+
+let failureCount = 0;
+function check(label, passed, detail) {
+  const note = !passed && detail ? '  [' + detail + ']' : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failureCount++;
 }
 
-const APP = read('app.js');
-const start = APP.indexOf('async function loadBrainStats()');
-const end = APP.indexOf('window.loadBrainStats = loadBrainStats', start);
-check('loadBrainStats is found in app.js', start !== -1 && end > start);
-const SRC = APP.slice(start, end);
+const appSource = readDashboard('app.js');
+const fnStart = appSource.indexOf('async function loadBrainStats()');
+const fnEnd = appSource.indexOf('window.loadBrainStats = loadBrainStats', fnStart);
+check('app.js still defines loadBrainStats', fnStart !== -1 && fnEnd > fnStart);
+const fnBody = appSource.slice(fnStart, fnEnd);
 
-// Run the real function body against a fake server.
-const asked = [];
-const shown = {};
-const lists = {
-  agents: { agents: [{ slug: 'a' }, { slug: 'b' }, { slug: 'c' }] },
+const BRAIN = '/brains/My Brain';
+const LIGHT_QUERY = /[?&]prompt=0(&|$)/;
+
+// Canned server replies, keyed by the first path segment of the request.
+const replies = {
   skills: { skills: [{ slug: 's1' }, { slug: 's2' }] },
   workflows: { workflows: [{ slug: 'w1' }] },
+  agents: { agents: [{ slug: 'a' }, { slug: 'b' }, { slug: 'c' }] },
 };
-const fakeFetch = (url) => {
-  asked.push(url);
-  const kind = url.split('?')[0].slice(1);
-  return Promise.resolve({ json: () => Promise.resolve(lists[kind] || {}) });
-};
-const load = new Function(
-  'fetch',
-  'currentBrainPath',
-  'setStatValue',
-  SRC + '\nreturn loadBrainStats;',
-)(
-  fakeFetch,
-  () => '/brains/My Brain',
-  (id, n) => {
-    shown[id] = n;
-  },
-);
+const requestedUrls = [];
+const statValues = {};
 
-(async () => {
-  await load();
-  const agentUrl = asked.find((u) => u.startsWith('/agents')) || '';
-  check('three reads, one per list', asked.length === 3, asked.join(' '));
-  check(
-    'the agent list is asked for without system prompts',
-    /[?&]prompt=0(&|$)/.test(agentUrl),
-    agentUrl,
-  );
-  check(
-    'no read of the full agent list is left',
-    !asked.some((u) => u.startsWith('/agents') && !/[?&]prompt=0(&|$)/.test(u)),
-  );
-  check(
-    'the brain is still sent, encoded',
-    agentUrl.indexOf('brain=' + encodeURIComponent('/brains/My Brain')) !== -1,
-    agentUrl,
-  );
-  check(
-    'the counts shown are the list lengths',
-    shown.statAgents === 3 && shown.statSkills === 2 && shown.statWorkflows === 1,
-    JSON.stringify(shown),
-  );
+function fakeServer(url) {
+  requestedUrls.push(url);
+  const listName = url.split('?')[0].slice(1);
+  const payload = replies[listName] || {};
+  return Promise.resolve({ json: () => Promise.resolve(payload) });
+}
 
-  // The "/" menu and the + menu ask for the same list at start-up. The same address lets fetch-gop.js answer all of
-  // them with one request instead of adding a second one.
-  global.window = { location: { origin: 'http://x' } };
-  const gop = require(path.join(ROOT, 'dashboard', 'fetch-gop.js'));
-  const slashUrl = '/agents' + '?prompt=0&brain=' + encodeURIComponent('/brains/My Brain');
-  check(
-    'chat-slash.js still builds the address this test compares with',
-    read('chat-slash.js').indexOf("'?prompt=0&brain='") !== -1,
-  );
-  check(
-    'the address is one fetch-gop.js shares',
-    gop.khoaGop(agentUrl, undefined, 'http://x') !== '',
-  );
-  check(
-    'it shares one request with the "/" menu',
-    gop.khoaGop(agentUrl, undefined, 'http://x') === gop.khoaGop(slashUrl, undefined, 'http://x'),
-    agentUrl + ' vs ' + slashUrl,
-  );
+function recordStat(id, value) {
+  statValues[id] = value;
+}
 
-  // A failed read leaves a zero, never an exception that would stop the other two counts.
-  asked.length = 0;
-  const failing = new Function(
+// Compile the real function body with our stand-ins for its three globals.
+function buildLoader(fetchImpl, brainPathImpl) {
+  const factory = new Function(
     'fetch',
     'currentBrainPath',
     'setStatValue',
-    SRC + '\nreturn loadBrainStats;',
-  )(
-    (url) => (url.startsWith('/agents') ? Promise.reject(new Error('offline')) : fakeFetch(url)),
-    () => 'brain',
-    (id, n) => {
-      shown[id] = n;
-    },
+    fnBody + '\nreturn loadBrainStats;',
   );
-  await failing();
+  return factory(fetchImpl, brainPathImpl, recordStat);
+}
+
+(async () => {
+  await buildLoader(fakeServer, () => BRAIN)();
+
+  const agentsUrl = requestedUrls.find((u) => u.startsWith('/agents')) || '';
+  check('exactly one request per list', requestedUrls.length === 3, requestedUrls.join(' '));
+  check('agents are requested in the light form', LIGHT_QUERY.test(agentsUrl), agentsUrl);
   check(
-    'a failed agent read shows 0 and keeps the other counts',
-    shown.statAgents === 0 && shown.statSkills === 2,
+    'no heavy agents request remains',
+    !requestedUrls.some((u) => u.startsWith('/agents') && !LIGHT_QUERY.test(u)),
+  );
+  check(
+    'brain path is still passed and URL-encoded',
+    agentsUrl.indexOf('brain=' + encodeURIComponent(BRAIN)) !== -1,
+    agentsUrl,
+  );
+  check(
+    'each counter equals its list length',
+    statValues.statAgents === 3 && statValues.statSkills === 2 && statValues.statWorkflows === 1,
+    JSON.stringify(statValues),
   );
 
-  console.log(fails ? '\n' + fails + ' failed' : '\nall passed');
-  process.exit(fails ? 1 : 0);
+  // At start-up the "/" menu and the + menu want this same list. When the address matches,
+  // fetch-gop.js folds them all into one network request instead of firing another.
+  global.window = { location: { origin: 'http://x' } };
+  const coalescer = require(path.join(repoRoot, 'dashboard', 'fetch-gop.js'));
+  const slashMenuUrl = '/agents' + '?prompt=0&brain=' + encodeURIComponent(BRAIN);
+  const groupKey = (url) => coalescer.khoaGop(url, undefined, 'http://x');
+  check(
+    'chat-slash.js still builds the URL this test mirrors',
+    readDashboard('chat-slash.js').indexOf("'?prompt=0&brain='") !== -1,
+  );
+  check('fetch-gop.js can coalesce this URL', groupKey(agentsUrl) !== '');
+  check(
+    'it rides the same request as the "/" menu',
+    groupKey(agentsUrl) === groupKey(slashMenuUrl),
+    agentsUrl + ' vs ' + slashMenuUrl,
+  );
+
+  // One list failing must leave a zero behind, not throw and block the remaining counters.
+  requestedUrls.length = 0;
+  const offlineAgents = (url) =>
+    url.startsWith('/agents') ? Promise.reject(new Error('offline')) : fakeServer(url);
+  await buildLoader(offlineAgents, () => 'brain')();
+  check(
+    'agents failing shows 0 while other counters stay',
+    statValues.statAgents === 0 && statValues.statSkills === 2,
+  );
+
+  console.log(failureCount ? '\n' + failureCount + ' failed' : '\nall passed');
+  process.exit(failureCount ? 1 : 0);
 })();

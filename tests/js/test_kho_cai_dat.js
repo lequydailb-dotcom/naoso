@@ -1,134 +1,141 @@
-// Kho cai dat: nap that packs.js roi GOI that ham cua no.
+// Kho cài đặt (dashboard/packs.js): nạp module thật và gọi thật các hàm nó đưa ra.
+// Run: node tests/js/test_kho_cai_dat.js
 //
-//     node tests/js/test_kho_cai_dat.js
+// Khác với phần lớn test JS trong thư mục này: chúng dò CHỮ trong mã nguồn bằng regex, nên biết
+// khi ai đó xoá mất một đoạn, nhưng không thấy lỗi lúc chạy. Từng có lần biến `_loaiCho` được
+// dùng ở hai chỗ mà chưa bao giờ khai báo: `node --check` qua, test dò chữ qua, test Python qua,
+// CI xanh, vậy mà bấm nút "Kho cài đặt" lần đầu là ReferenceError. Chỉ mở trình duyệt mới thấy.
 //
-// Vi sao file nay ton tai, va vi sao no khac moi test JS con lai trong thu muc nay:
-//
-// Moi test JS o day deu la canary quet VAN BAN nguon bang regex. Kieu do bat duoc "ai do xoa
-// mat co che X", nhung MU hoan toan truoc loi thuc thi. Da tra gia that: bien
-// `_loaiCho` duoc dung o hai cho nhung khong bao gio khai bao. `node --check` xanh (dung cu
-// phap), canary xanh (chuoi van con do), bo test Python xanh, CI xanh - va nut "Kho cai dat"
-// nem ReferenceError ngay lan bam dau tien. Chi khi mo trinh duyet ra bam moi thay.
-//
-// Nen test nay NAP module va GOI ham, chu khong doc chuoi. Khong co jsdom trong repo (khong
-// co package.json, khong co node_modules) nen DOM la ban gia toi thieu - du de module chay
-// het phan dinh nghia va du de goi cac ham da phoi ra.
+// Vì vậy ở đây ta chạy module và gọi hàm. Repo không có jsdom (không package.json, không
+// node_modules), nên DOM chỉ là bản giả tối thiểu: đủ để module chạy hết phần khai báo và đủ
+// để gọi các hàm nó đưa ra ngoài.
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const repoRoot = path.resolve(__dirname, '..', '..');
+const dashboardPath = (name) => path.join(repoRoot, 'dashboard', name);
+const readDashboard = (name) => fs.readFileSync(dashboardPath(name), 'utf8');
+
+const failedLabels = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedLabels.push(label);
 }
 
-// ---- DOM gia toi thieu ----
-function moiTruong() {
-  const daGo = [];
-  const win = {
+// Chạy fn, trả về lỗi nó ném (hoặc null). Có lỗi thì in kèm thông báo để dễ dò.
+function errorFrom(fn) {
+  try {
+    fn();
+    return null;
+  } catch (err) {
+    return err;
+  }
+}
+function showError(err) {
+  if (err) console.log('     ->', err.message);
+}
+
+// window và document giả. `navigated` ghi lại mọi trang mà store Alpine được bảo chuyển tới.
+function buildFakePage() {
+  const navigated = [];
+  const fakeWindow = {
     ic: () => '',
-    Alpine: { store: () => ({ go: (id) => daGo.push(id) }) },
+    Alpine: { store: () => ({ go: (pageId) => navigated.push(pageId) }) },
   };
-  const doc = {
+  const blankElement = () => ({
+    style: {},
+    classList: { add() {}, remove() {} },
+    querySelectorAll: () => [],
+    appendChild() {},
+  });
+  const fakeDocument = {
     getElementById: () => null,
     querySelector: () => null,
     querySelectorAll: () => [],
-    createElement: () => ({
-      style: {},
-      classList: { add() {}, remove() {} },
-      querySelectorAll: () => [],
-      appendChild() {},
-    }),
+    createElement: blankElement,
     body: { appendChild() {} },
   };
-  return { win, doc, daGo };
+  return { fakeWindow, fakeDocument, navigated };
 }
 
-const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8');
-const { win, doc, daGo } = moiTruong();
+const packsSource = readDashboard('packs.js');
+const { fakeWindow, fakeDocument, navigated } = buildFakePage();
 
-// Trong trinh duyet, `window.Alpine` VA `Alpine` la mot. Ma nguon o day (va ca console.js)
-// viet theo doi do: `window.Alpine && Alpine.store(...)`. Hop cat phai dung mo hinh do, neu
-// khong thi test do vi mot the gioi khong ton tai - va do gia con te hon xanh gia, no day
-// nguoi ta di sua ma dang chay dung.
-const _alpineCu = globalThis.Alpine;
-globalThis.Alpine = win.Alpine;
+// Trên trình duyệt `window.Alpine` và `Alpine` trần là một, và mã (cả console.js) viết dựa vào
+// điều đó: `window.Alpine && Alpine.store(...)`. Hộp cát phải giống y vậy; nếu không test sẽ đỏ
+// vì một môi trường không có thật, mà đỏ oan còn tệ hơn xanh oan vì nó khiến người ta sửa mã
+// đang chạy đúng.
+const savedGlobalAlpine = globalThis.Alpine;
+globalThis.Alpine = fakeWindow.Alpine;
 
-let loiNap = null;
-try {
-  new Function('window', 'document', 'fetch', SRC)(win, doc, () => Promise.resolve({}));
-} catch (e) {
-  loiNap = e;
-}
-check('packs.js nap duoc, khong nem loi luc dinh nghia', !loiNap);
-if (loiNap) console.log('     ->', loiNap.message);
+const loadError = errorFrom(() => {
+  const runPacks = new Function('window', 'document', 'fetch', packsSource);
+  runPacks(fakeWindow, fakeDocument, () => Promise.resolve({}));
+});
+check('packs.js loads without throwing while defining itself', !loadError);
+showError(loadError);
 
-const P = win.NaotaPacks || {};
+const packs = fakeWindow.NaotaPacks || {};
 check(
-  'phoi ra render / moKho / LOAI',
-  typeof P.render === 'function' && typeof P.moKho === 'function' && !!P.LOAI,
+  'exports render, moKho and LOAI',
+  typeof packs.render === 'function' && typeof packs.moKho === 'function' && !!packs.LOAI,
 );
 
-// Day la loi that da xay ra: moKho nem ReferenceError vi mot bien chua khai bao.
-let loiMo = null;
-try {
-  P.moKho('skill');
-} catch (e) {
-  loiMo = e;
-}
-check('goi moKho THAT SU chay, khong nem loi', !loiMo);
-if (loiMo) console.log('     ->', loiMo.message);
-check('va no dieu huong sang trang kho', daGo.includes('packs'));
+// Lỗi từng xảy ra thật: moKho ném ReferenceError vì một biến chưa khai báo.
+const openError = errorFrom(() => packs.moKho('skill'));
+check('calling moKho really runs and does not throw', !openError);
+showError(openError);
+check('and it navigates to the store page', navigated.includes('packs'));
 
-let loiLa = null;
-try {
-  P.moKho('khong-co-that');
-} catch (e) {
-  loiLa = e;
-}
-check('loai la cung khong lam vo, van mo kho', !loiLa && daGo.length === 2);
-
-// ---- Hai bang phai khop nhau ----
-// console.js noi trang nao ung voi loai nao; packs.js noi loai nao co nhan gi. Hai bang o hai
-// file, va lech nhau thi tab dan sang kho voi mot loai khong ton tai - im lang, khong bao loi.
-const CON = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const khoiLoaiKho = (CON.match(/const LOAI_KHO = \{([\s\S]*?)\};/) || [])[1] || '';
-const loaiTuConsole = [...khoiLoaiKho.matchAll(/:\s*['"]([a-z]+)['"]/g)].map((m) => m[1]);
-// Ba trang, khong phai nam: hai trang Tro ly va Quy trinh da gop vao trang Cong su, va trang
-// do tu co nut Naota Store rieng (workspace.js goi thang NaotaPacks.moKho theo tab dang mo),
-// nen no khong di qua bang LOAI_KHO nay.
-check('console.js khai du ba trang nang luc di qua hang tab kho', loaiTuConsole.length === 3);
+const unknownKindError = errorFrom(() => packs.moKho('khong-co-that'));
 check(
-  'moi loai console.js tro toi deu co trong bang cua packs.js',
-  loaiTuConsole.length > 0 &&
-    loaiTuConsole.every((k) => Object.prototype.hasOwnProperty.call(P.LOAI, k)),
-);
-check(
-  "bang loai co ca nam loai cong 'bundle' lam cho roi",
-  ['agent', 'skill', 'workflow', 'tool', 'connector', 'bundle'].every((k) =>
-    Object.prototype.hasOwnProperty.call(P.LOAI, k),
-  ),
+  'an unknown kind breaks nothing and still opens the store',
+  !unknownKindError && navigated.length === 2,
 );
 
-globalThis.Alpine = _alpineCu;
+// Hai bảng ở hai file phải khớp nhau: console.js nói trang nào ứng với loại nào, packs.js nói
+// loại nào có nhãn gì. Lệch nhau thì tab dẫn sang kho với một loại không có, và không báo gì.
+const consoleSource = readDashboard('console.js');
+const storeKindBlock = (consoleSource.match(/const LOAI_KHO = \{([\s\S]*?)\};/) || [])[1] || '';
+const kindsFromConsole = Array.from(storeKindBlock.matchAll(/:\s*['"]([a-z]+)['"]/g), (hit) => hit[1]);
+const packsKnows = (kind) => Object.prototype.hasOwnProperty.call(packs.LOAI, kind);
 
-// ---- Ngon ngu: `NaotaI18n.lang` la HAM ----
-// Quen cap ngoac thi `v[lang]` tra bang mot object ham, luon truot, va MOI ten goi roi ve
-// tieng Anh trong giao dien tieng Viet. Hong lang le: van co chu de hien nen trong nhu goi
-// khai thieu ban dich, chu khong nhu mot loi. Da xay ra that trong packs.js tu 0.55.22.
-for (const f of ['packs.js', 'console.js', 'studio.js', 'chatbots.js']) {
-  const p = path.join(ROOT, 'dashboard', f);
-  if (!fs.existsSync(p)) continue;
-  const s = fs.readFileSync(p, 'utf8');
-  // Bat `NaotaI18n.lang` khong theo sau boi `(`. Cho phep `lang:` (khai bao trong i18n).
-  const xau = [...s.matchAll(/NaotaI18n\.lang(?!\s*\()/g)];
-  check(`${f} goi NaotaI18n.lang() co ngoac, khong lay ham lam chuoi`, xau.length === 0);
+// Ba trang chứ không phải năm: Trợ lý và Quy trình đã nhập vào trang Cộng sự, trang này có nút
+// Naota Store riêng (workspace.js gọi thẳng NaotaPacks.moKho theo tab đang mở), nên không cần
+// đi qua bảng LOAI_KHO.
+check(
+  'console.js maps exactly three capability pages to store tabs',
+  kindsFromConsole.length === 3,
+);
+check(
+  'every kind named in console.js exists in the packs.js table',
+  kindsFromConsole.length > 0 && kindsFromConsole.every(packsKnows),
+);
+check(
+  "kind table has all five kinds plus the catch-all 'bundle'",
+  ['agent', 'skill', 'workflow', 'tool', 'connector', 'bundle'].every(packsKnows),
+);
+
+globalThis.Alpine = savedGlobalAlpine;
+
+// `NaotaI18n.lang` là HÀM. Quên cặp ngoặc thì `v[lang]` tra bằng chính cái hàm, không bao giờ
+// trúng, và mọi tên đều rơi về tiếng Anh trên giao diện tiếng Việt. Hỏng âm thầm: vẫn có chữ hiện
+// ra nên trông như gói thiếu bản dịch chứ không như lỗi. Đã gặp thật trong packs.js từ 0.55.22.
+for (const fileName of ['packs.js', 'console.js', 'studio.js', 'chatbots.js']) {
+  const filePath = dashboardPath(fileName);
+  if (!fs.existsSync(filePath)) continue;
+  const source = fs.readFileSync(filePath, 'utf8');
+  // Bắt `NaotaI18n.lang` không có `(` theo sau. Dạng `lang:` (khai báo trong i18n) vẫn được.
+  const bareUses = Array.from(source.matchAll(/NaotaI18n\.lang(?!\s*\()/g));
+  check(
+    `${fileName} calls NaotaI18n.lang() with parentheses, never the bare function`,
+    bareUses.length === 0,
+  );
 }
 
 console.log('');
-if (fails.length) {
-  console.log(`FAIL - test_kho_cai_dat: ${fails.length} loi: ${fails.join('; ')}`);
+if (failedLabels.length) {
+  console.log(`FAIL - test_kho_cai_dat: ${failedLabels.length} loi: ${failedLabels.join('; ')}`);
   process.exit(1);
 }
 console.log('OK - test_kho_cai_dat: tat ca pass');

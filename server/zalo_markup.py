@@ -1,179 +1,203 @@
-"""Zalo's tag markup must never reach a chat as text.
+"""Keep Zalo's tag markup out of chats, and turn Markdown replies into Zalo text styles.
 
-Zalo writes a tag as `<a_mention href="zm://Profile/100000001_mention">@Vương</a_mention>`. Zalo on a computer hides
-that markup, Zalo on a phone shows it as code. A model copies it from the messages it reads, sometimes whole and
-sometimes broken (seen on a phone: `@Name href="zm://Profile/0000000000_mention">@Name Surname</a_mention>`). Only the "@Name" part is kept; the real tag is added by the send path (`--mention`).
+A Zalo tag is written `<a_mention href="zm://Profile/100000001_mention">@Vương</a_mention>`. Zalo on
+a computer hides that markup but Zalo on a phone prints it as code. Models copy it from the
+messages they read, sometimes complete and sometimes mangled (seen on a phone:
+`@Name href="zm://Profile/0000000000_mention">@Name Surname</a_mention>`). Only the "@Name" part
+survives here; the real tag is attached by the send path (`--mention`).
 
-Kept free of other imports so the MCP pool can call it on every Zalo send without loading the channel module.
-"""
+No other imports, so the MCP pool can run this on every Zalo send without loading the channel."""
+
 from __future__ import annotations
 
 import re
 
-# `</a_mention>` directly followed by another tag: two names would end up glued ("@A@B").
-_ADJACENT = re.compile(r"</a_mention\s*>\s*(?=<a_mention\b)", re.IGNORECASE)
-_OPEN = re.compile(r"<a_mention\b[^>]*>", re.IGNORECASE)
-_CLOSE = re.compile(r"</a_mention\s*>", re.IGNORECASE)
-# What is left when the start of an opening tag was lost: `href="zm://Profile/..._mention">`, often glued to the
-# previous name. `zm://` keeps it specific to Zalo's own links.
-_ORPHAN_HREF = re.compile(r"""\s*href\s*=\s*["']zm://[^"'>]*["']\s*>""", re.IGNORECASE)
-# Tags cut off before their ">" (the "@Name" that follows stays).
-_CUT = re.compile(r"</?a_mention\b[^>@]*", re.IGNORECASE)
+_FLAGS = re.IGNORECASE
+# A closing tag right before another opening one: the two names would run together ("@A@B").
+_BACK_TO_BACK = re.compile(r'</a_mention\s*>\s*(?=<a_mention\b)', _FLAGS)
+_OPENING_TAG = re.compile(r'<a_mention\b[^>]*>', _FLAGS)
+_CLOSING_TAG = re.compile(r'</a_mention\s*>', _FLAGS)
+# The leftover of an opening tag whose start went missing, `href="zm://Profile/..._mention">`,
+# often stuck to the name before it. Requiring `zm://` limits it to Zalo's own links.
+_LOOSE_HREF = re.compile(r"""\s*href\s*=\s*["']zm://[^"'>]*["']\s*>""", _FLAGS)
+# A tag cut short before its ">" (the "@Name" after it is kept).
+_HALF_TAG = re.compile(r'</?a_mention\b[^>@]*', _FLAGS)
 
-# MCP tools that send text into a Zalo chat, and the argument keys that carry that text.
-SEND_TOOLS = ("zalo_send_message", "zalo_send_link", "zalo_send_mention")
-TEXT_KEYS = ("text", "message", "content", "caption")
+# The MCP tools that put text into a Zalo chat, and the argument names holding that text.
+SEND_TOOLS = ('zalo_send_message', 'zalo_send_link', 'zalo_send_mention')
+TEXT_KEYS = ('text', 'message', 'content', 'caption')
 
 
-def _space_if_glued(m: "re.Match") -> str:
-    s = m.string
-    before = s[m.start() - 1] if m.start() > 0 else ""
-    after = s[m.end()] if m.end() < len(s) else ""
-    return " " if before and not before.isspace() and after and not after.isspace() else ""
+def _gap(match: re.Match) -> str:
+    """A single space when the removed piece sat between two non-space characters."""
+    whole = match.string
+    left = whole[match.start() - 1 : match.start()]
+    right = whole[match.end() : match.end() + 1]
+    return ' ' if left.strip() and right.strip() else ''
 
 
 def strip_mention_markup(text: str) -> str:
-    """`text` without Zalo's tag markup, whole or broken; the "@Name" between the tags stays."""
-    s = str(text or "")
-    low = s.lower()
-    if "a_mention" not in low and "zm://" not in low:
-        return s
-    s = _ADJACENT.sub("</a_mention> ", s)
-    s = _OPEN.sub("", s)
-    s = _CLOSE.sub("", s)
-    s = _ORPHAN_HREF.sub(_space_if_glued, s)
-    return _CUT.sub("", s)
+    """`text` with Zalo's tag markup removed, whole or broken; the "@Name" inside stays."""
+    cleaned = str(text or '')
+    folded = cleaned.lower()
+    if 'a_mention' in folded or 'zm://' in folded:
+        cleaned = _BACK_TO_BACK.sub('</a_mention> ', cleaned)
+        cleaned = _CLOSING_TAG.sub('', _OPENING_TAG.sub('', cleaned))
+        cleaned = _HALF_TAG.sub('', _LOOSE_HREF.sub(_gap, cleaned))
+    return cleaned
 
 
 def clean_send_args(tool: str, args):
-    """Arguments of a Zalo send tool with the markup removed from the text; anything else is returned as is."""
-    if not isinstance(args, dict) or str(tool or "") not in SEND_TOOLS:
-        return args
-    out = dict(args)
-    for k in TEXT_KEYS:
-        if isinstance(out.get(k), str):
-            out[k] = strip_mention_markup(out[k])
-    return out
+    """A Zalo send tool's arguments with the markup taken out of the text; anything else as is."""
+    if isinstance(args, dict) and str(tool or '') in SEND_TOOLS:
+        args = {
+            key: strip_mention_markup(value)
+            if key in TEXT_KEYS and isinstance(value, str)
+            else value
+            for key, value in args.items()
+        }
+    return args
 
 
-# ---- Markdown -> Zalo text styles ------------------------------------------------------------------------
-# Zalo draws bold, italic, underline, strikethrough, four colours and two sizes when a message carries `styles`
-# (`[{start, len, st}]`, zca-js TextStyle), but shows Markdown symbols as typed. A bot reply written in Markdown
-# ("**85.000đ**") reached customers with the stars (other assistants sent coloured, formatted messages and
-# customers could not tell a bot from a person). `to_zalo` turns the reply into the plain text Zalo shows plus the
-# styles to send with it. Positions count UTF-16 units like JavaScript: an emoji is 2.
+# ---- Markdown to Zalo text styles ---------------------------------------------------------------
+# A message that carries `styles` (`[{start, len, st}]`, zca-js TextStyle) can be bold, italic,
+# underlined, struck through, in four colours and two sizes, yet Zalo prints Markdown symbols
+# literally. Bot replies in Markdown ("**85.000đ**") reached customers with the stars showing, while
+# other assistants sent neat coloured messages a customer could not tell from a person's.
+# `to_zalo` gives the plain text Zalo should show plus the styles to send along. Positions are in
+# UTF-16 units, as in JavaScript: an emoji counts 2.
 #
-# Besides Markdown, `{red:...}`, `{orange:...}`, `{yellow:...}`, `{green:...}`, `{big:...}` and `{small:...}` colour
-# or resize a span, the same syntax as `naota-zalo msg send --md`. Names are those of `naota-zalo msg send --style`.
-STYLE_NAMES = ("bold", "italic", "underline", "strikethrough", "red", "orange", "yellow", "green", "big", "small")
+# On top of Markdown, `{red:...}`, `{orange:...}`, `{yellow:...}`, `{green:...}`, `{big:...}` and
+# `{small:...}` colour or resize a span, the syntax of `naota-zalo msg send --md`. The names match
+# those of `naota-zalo msg send --style`.
+STYLE_NAMES = (
+    'bold',
+    'italic',
+    'underline',
+    'strikethrough',
+    'red',
+    'orange',
+    'yellow',
+    'green',
+    'big',
+    'small',
+)
 MAX_STYLES = 60
 
-_INLINE = re.compile(
-    r"\{(?P<cname>red|orange|yellow|green|big|small):(?P<cbody>[^{}\n]+?)\}"
-    r"|\*\*(?P<b1>(?!\s).+?(?<!\s))\*\*"
-    r"|__(?P<b2>(?!\s)[^_\n]+?(?<!\s))__"
-    r"|~~(?P<s>(?!\s).+?(?<!\s))~~"
-    r"|(?<![\w*])\*(?P<i1>(?!\s)[^*\n]+?(?<!\s))\*(?![\w*])"
-    r"|(?<![\w_])_(?P<i2>(?!\s)[^_\n]+?(?<!\s))_(?![\w_])"
-    r"|`(?P<code>[^`\n]+)`"
-    r"|\[(?P<ltext>[^\]\n]+)\]\((?P<lurl>https?://[^)\s]+)\)")
-_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
-_BULLET = re.compile(r"^(\s*)[-*+]\s+(?=\S)")
-_FENCE = re.compile(r"^\s*```")
-_STRAY = re.compile(r"\*\*|~~")
+_SPAN_PATTERNS = (
+    r'\{(?P<cname>red|orange|yellow|green|big|small):(?P<cbody>[^{}\n]+?)\}',
+    r'\*\*(?P<b1>(?!\s).+?(?<!\s))\*\*',
+    r'__(?P<b2>(?!\s)[^_\n]+?(?<!\s))__',
+    r'~~(?P<s>(?!\s).+?(?<!\s))~~',
+    r'(?<![\w*])\*(?P<i1>(?!\s)[^*\n]+?(?<!\s))\*(?![\w*])',
+    r'(?<![\w_])_(?P<i2>(?!\s)[^_\n]+?(?<!\s))_(?![\w_])',
+    r'`(?P<code>[^`\n]+)`',
+    r'\[(?P<ltext>[^\]\n]+)\]\((?P<lurl>https?://[^)\s]+)\)',
+)
+_SPAN = re.compile('|'.join(_SPAN_PATTERNS))
+_TITLE_LINE = re.compile(r'^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$')
+_LIST_ITEM = re.compile(r'^(\s*)[-*+]\s+(?=\S)')
+_CODE_FENCE = re.compile(r'^\s*```')
+_UNPAIRED = re.compile(r'\*\*|~~')
+# Characters without which a reply cannot contain any markup handled here.
+_MARKUP_CHARS = '*_~`#[{-+'
 
 
-def _u16(s: str) -> int:
-    return len(s.encode("utf-16-le")) // 2
+def _u16(text: str) -> int:
+    return len(text.encode('utf-16-le')) // 2
 
 
-def _inline(text: str, base: int, out: list, styles: list) -> int:
-    """Append the plain form of one line to `out`; styles get absolute UTF-16 positions from `base`. Returns the new
-    position."""
-    pos = base
-    last = 0
-    for m in _INLINE.finditer(text):
-        lead = text[last:m.start()]
-        out.append(lead)
-        pos += _u16(lead)
-        last = m.end()
-        g = m.groupdict()
-        if g["lurl"]:
-            s = f"{g['ltext']} ({g['lurl']})"
-            out.append(s)
-            pos += _u16(s)
-            continue
-        if g["code"] is not None:
-            out.append(g["code"])
-            pos += _u16(g["code"])
-            continue
-        name, body = ((g["cname"], g["cbody"]) if g["cname"] else
-                      ("bold", g["b1"] or g["b2"]) if (g["b1"] or g["b2"]) else
-                      ("strikethrough", g["s"]) if g["s"] else ("italic", g["i1"] or g["i2"]))
-        start = pos
-        pos = _inline(body, pos, out, styles)      # styles nest: **{red:Giảm 50%}**
-        if pos > start:
-            styles.append((start, pos - start, name))
-    tail = text[last:]
-    out.append(tail)
-    return pos + _u16(tail)
+class _Composer:
+    """Collects the plain text and the styles, tracking the UTF-16 offset as it goes."""
+
+    def __init__(self) -> None:
+        self.pieces: list[str] = []
+        self.styles: list[tuple] = []
+        self.offset = 0
+
+    def put(self, text: str) -> None:
+        self.pieces.append(text)
+        self.offset += _u16(text)
+
+    def styled(self, name: str, write) -> None:
+        """Run write(), then style whatever it added; spans nest, as in **{red:Giảm 50%}**."""
+        begin = self.offset
+        write()
+        if self.offset > begin:
+            self.styles.append((begin, self.offset - begin, name))
+
+    def line(self, text: str) -> None:
+        """One line of inline Markdown."""
+        done = 0
+        for found in _SPAN.finditer(text):
+            self.put(text[done : found.start()])
+            done = found.end()
+            parts = found.groupdict()
+            if parts['lurl']:
+                self.put(f'{parts["ltext"]} ({parts["lurl"]})')
+            elif parts['code'] is not None:
+                self.put(parts['code'])
+            else:
+                name, inner = _span_style(parts)
+                self.styled(name, lambda inner=inner: self.line(inner))
+        self.put(text[done:])
+
+
+def _span_style(parts: dict) -> tuple:
+    if parts['cname']:
+        return parts['cname'], parts['cbody']
+    if parts['b1'] or parts['b2']:
+        return 'bold', parts['b1'] or parts['b2']
+    if parts['s']:
+        return 'strikethrough', parts['s']
+    return 'italic', parts['i1'] or parts['i2']
 
 
 def to_zalo(text: str) -> tuple:
-    """`(plain text, [(start, length, style name), ...])` for a Markdown reply. Text without Markdown comes back as is
-    with no styles. Headings become a bold line, `- item` becomes `• item`, links become "text (url)", code fences and
-    backticks are dropped; a `**` or `~~` left without its pair (a long reply cut in two) is removed."""
-    s = str(text or "")
-    if not any(c in s for c in "*_~`#[{-+"):
-        return s, []
-    out: list = []
-    styles: list = []
-    pos = 0
-    lines = s.split("\n")
-    for i, line in enumerate(lines):
-        if _FENCE.match(line):
-            line = ""
-        h = _HEADING.match(line)
-        if h:
-            start = pos
-            pos = _inline(h.group(1), pos, out, styles)
-            if pos > start:
-                styles.append((start, pos - start, "bold"))
-        else:
-            b = _BULLET.match(line)
-            if b:
-                lead = b.group(1) + "• "
-                out.append(lead)
-                pos += _u16(lead)
-                line = line[b.end():]
-            pos = _inline(line, pos, out, styles)
-        if i < len(lines) - 1:
-            out.append("\n")
-            pos += 1
-    plain = "".join(out)
-    if _STRAY.search(plain):
+    """`(plain text, [(start, length, style name), ...])` for a Markdown reply.
+
+    Text with no Markdown is returned unchanged with no styles. A heading turns into a bold line,
+    `- item` into `• item`, a link into "text (url)"; code fences and backticks go away, and a
+    `**` or `~~` with no partner (a long reply split in two) is removed."""
+    source = str(text or '')
+    if not any(ch in source for ch in _MARKUP_CHARS):
+        return source, []
+    composer = _Composer()
+    for index, raw in enumerate(source.split('\n')):
+        if index:
+            composer.put('\n')
+        current = '' if _CODE_FENCE.match(raw) else raw
+        title = _TITLE_LINE.match(current)
+        if title:
+            composer.styled('bold', lambda title=title: composer.line(title.group(1)))
+            continue
+        item = _LIST_ITEM.match(current)
+        if item:
+            composer.put(item.group(1) + '• ')
+            current = current[item.end() :]
+        composer.line(current)
+    plain, styles = ''.join(composer.pieces), composer.styles
+    if _UNPAIRED.search(plain):
         plain, styles = _drop_stray(plain, styles)
-    styles.sort()
-    return plain, styles[:MAX_STYLES]
+    return plain, sorted(styles)[:MAX_STYLES]
 
 
 def _drop_stray(plain: str, styles: list) -> tuple:
-    """Remove unpaired `**`/`~~` from the converted text and move the styles that sit after or around them."""
-    cuts = []                       # (UTF-16 position in `plain`, UTF-16 length removed)
-    for m in _STRAY.finditer(plain):
-        cuts.append((_u16(plain[:m.start()]), 2))
+    """Delete unpaired `**` / `~~` from the converted text, shifting the styles at or past them."""
+    # UTF-16 offset of each removed pair of characters within `plain`.
+    removed_at = [_u16(plain[: found.start()]) for found in _UNPAIRED.finditer(plain)]
 
-    def moved(p: int) -> int:
-        return p - sum(n for at, n in cuts if at < p)
+    def shifted(position: int) -> int:
+        return position - 2 * sum(1 for at in removed_at if at < position)
 
-    fixed = []
-    for start, ln, name in styles:
-        a, b = moved(start), moved(start + ln)
-        if b > a:
-            fixed.append((a, b - a, name))
-    return _STRAY.sub("", plain), fixed
+    kept = []
+    for begin, length, name in styles:
+        new_begin, new_end = shifted(begin), shifted(begin + length)
+        if new_end > new_begin:
+            kept.append((new_begin, new_end - new_begin, name))
+    return _UNPAIRED.sub('', plain), kept
 
 
 def plain_text(text: str) -> str:
-    """What Zalo shows for `text` once it went out through `to_zalo`."""
+    """What Zalo displays for `text` after it went through `to_zalo`."""
     return to_zalo(text)[0]

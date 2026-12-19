@@ -1,268 +1,369 @@
-/* status-line.js - the header status line.
- *
- * the empty middle of the header becomes a status line, like a phone's. Three layers share it:
- *   - background work (background-strip.js draws #bgStrip): the whole line while something runs;
- *   - a new notice (#statusNotice): slides over the whole line, text only (no tag, no Open button, so the most text
- *     fits), stays 8 seconds (6 on a phone, where it covers the menu and the bell too), stands still while the pointer
- *     is on it, then slides away and the bell's count nods;
- *   - an appointment about to start (#statusAppt): from its reminder until it starts the line counts it down
- *     ("K9 team call · 19:30 · in 12 min") and the work pill shrinks to a chip on the right.
- *
- * Which notices slide down (the owner approved these rules on the design page):
- *   1. only what rings the bell's "Mine" tab: unread, not filtered by Naota Core or by "Not needed". News (releases)
- *      lives in /notifications, not the inbox, so it never slides;
- *   2. not a result of the chat the owner is looking at: it already landed in that chat;
- *   3. three or more waiting at once become one line, "5 new: a · b · c", that opens the bell.
- * A press on a notice opens it like the bell does (its chat, or the task on the Tasks page for a reminder from "Mine");
- * the X hides it early and leaves it unread in the bell.
- */
-(function () {
-  "use strict";
+// status-line.js: the status line in the middle of the header.
+//
+// The header's empty middle works like a phone's status bar. Three layers take turns on it:
+//   - background work (#bgStrip, drawn by background-strip.js) fills the line while a job runs;
+//   - a fresh notice (#statusNotice) slides across the whole line. It is text only (no tag and
+//     no Open button, so as much text as possible fits), stays 8 seconds (6 on a phone, where it
+//     also covers the menu and the bell), holds still while the pointer rests on it, then slides
+//     off and the bell's count gives a nod;
+//   - an appointment about to begin (#statusAppt): from its reminder until it starts, the line
+//     counts it down ("K9 team call · 19:30 · in 12 min") and the work pill shrinks to a chip on
+//     the right.
+//
+// Which notices slide down (rules the owner approved on the design page):
+//   1. only those that light the bell's "Mine" tab: unread, not filtered by Naota Core or by
+//      "Not needed". News about releases lives in /notifications, not in the inbox, so it never
+//      slides;
+//   2. never a result of the chat the owner is looking at, since it already landed there;
+//   3. three or more at once become a single line, "5 new: a · b · c", which opens the bell.
+// Pressing a notice opens it as the bell would (its chat, or the task on the Tasks page for a
+// reminder from "Mine"); the X hides it early and leaves it unread in the bell.
+(() => {
+	'use strict';
 
-  var HOLD_MS = 8000;
-  var HOLD_PHONE_MS = 6000;
-  var GATHER_MS = 600;      // notices a moment apart are gathered before deciding "one" or "a group"
-  var GROUP_AT = 3;
-  var NEXT_GAP_MS = 550;
-  var APPT_POLL_MS = 60000;
-  var APPT_TICK_MS = 15000;
+	const HOLD_MS = 8000;
+	const HOLD_PHONE_MS = 6000;
+	// Notices arriving close together are collected first, then shown as one or as a group.
+	const COLLECT_MS = 600;
+	const GROUP_AT = 3;
+	const PAUSE_BETWEEN_MS = 550;
+	const APPT_POLL_MS = 60000;
+	const APPT_REDRAW_MS = 15000;
+	const SLIDE_OUT_MS = 420;
+	const MIN_HOLD_LEFT_MS = 500;
 
-  /* Pure parts, tested under node (tests/js/test_status_line.js). */
+	// Pure helpers, covered under node by tests/js/test_status_line.js.
 
-  // The inbox items that are new notices for the line. `seen` collects every id met, so each item is judged once.
-  function pickNew(items, seen, viewingSid) {
-    var out = [];
-    (items || []).forEach(function (x) {
-      if (!x || x.id == null) return;
-      var id = String(x.id);
-      if (seen.has(id)) return;
-      seen.add(id);
-      if (x.read || x.filtered || x.hidden) return;                              // rule 1
-      if (viewingSid && x.session_id && String(x.session_id) === String(viewingSid)) return;   // rule 2
-      out.push(x);
-    });
-    return out;
-  }
+	const sameChat = (item, sid) =>
+		!!(sid && item.session_id && String(item.session_id) === String(sid));
 
-  // What to show next from the waiting queue (it is emptied as it is shown). Rule 3: three or more become one line.
-  function plan(queue) {
-    if (!queue || !queue.length) return null;
-    if (queue.length >= GROUP_AT) return { kind: "group", items: queue.splice(0, queue.length) };
-    return { kind: "one", items: [queue.shift()] };
-  }
+	// Records an id in `known`; true only the first time it is met, so an item is judged once.
+	const firstSight = (known, item) =>
+		!!item && item.id != null && !known.has(String(item.id)) && !!known.add(String(item.id));
 
-  // Whole minutes left until an appointment starts (rounded up, so "in 1 min" until the very start).
-  function minutesLeft(startTs, nowMs) {
-    return Math.max(0, Math.ceil((Number(startTs) * 1000 - nowMs) / 60000));
-  }
+	// New notices among inbox items: rule 1 drops read, filtered and hidden ones, rule 2 drops
+	// the results of the chat on screen.
+	const pickNew = (list, known, openSid) =>
+		(list || []).filter(
+			(item) =>
+				firstSight(known, item) &&
+				!(item.read || item.filtered || item.hidden) &&
+				!sameChat(item, openSid),
+		);
 
-  // The appointment the line counts down: the soonest one that has not started yet.
-  function nextAppt(items, nowMs) {
-    var list = (items || []).filter(function (x) { return x && Number(x.start_ts) * 1000 > nowMs; });
-    list.sort(function (a, b) { return a.start_ts - b.start_ts; });
-    return list[0] || null;
-  }
+	// The next thing to show, taken out of the waiting queue. Rule 3: three or more become one.
+	const plan = (waiting) => {
+		const size = waiting ? waiting.length : 0;
+		if (size === 0) return null;
+		return size < GROUP_AT
+			? { kind: 'one', items: [waiting.shift()] }
+			: { kind: 'group', items: waiting.splice(0, size) };
+	};
 
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = { pickNew: pickNew, plan: plan, minutesLeft: minutesLeft, nextAppt: nextAppt, GROUP_AT: GROUP_AT };
-  }
-  if (typeof document === "undefined") return;
+	// Whole minutes until an appointment begins, rounded up, so it reads "in 1 min" until the start.
+	const minutesLeft = (start, now) => Math.max(0, Math.ceil((Number(start) * 1000 - now) / 60000));
 
-  function t(key, vars) { return window.t ? window.t(key, vars) : key; }
-  function byId(id) { return document.getElementById(id); }
-  function esc(v) {
-    return String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
-  function phone() { return !!(window.matchMedia && window.matchMedia("(max-width: 860px)").matches); }
+	// The appointment to count down: the earliest one still in the future.
+	const nextAppt = (list, now) =>
+		(list || []).reduce(
+			(soonest, item) =>
+				item &&
+				Number(item.start_ts) * 1000 > now &&
+				(soonest === null || item.start_ts - soonest.start_ts < 0)
+					? item
+					: soonest,
+			null,
+		);
 
-  // The chat the owner is looking at right now: the open session, only while the chat is on screen.
-  function viewingSid() {
-    if (document.hidden) return "";
-    try {
-      var nav = window.Alpine && window.Alpine.store("nav");
-      if (nav && nav.active && nav.active !== "home" && nav.active !== "chat") return "";
-    } catch (e) {}
-    try { return (window.NaotaSessions && window.NaotaSessions.current()) || ""; } catch (e) { return ""; }
-  }
+	if (typeof module === 'object' && module.exports) {
+		module.exports = { pickNew, plan, minutesLeft, nextAppt, GROUP_AT };
+	}
+	if (typeof document !== 'object') return;
 
-  var seen = new Set(), primed = false, queue = [], gatherTimer = null;
-  var showing = null, holdTimer = null, holdLeft = 0, holdStart = 0, hideTimer = null;
+	const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+	const esc = (value) =>
+		(value == null ? '' : String(value)).replace(/[&<>"]/g, (ch) => ESCAPES[ch]);
+	const tr = (key, vars) => (window.t ? window.t(key, vars) : key);
+	const el = (id) => document.getElementById(id);
+	const onPhone = () => !!window.matchMedia && window.matchMedia('(max-width: 860px)').matches;
+	const inboxApi = () => window.NaotaInbox || null;
 
-  function onInbox(ev) {
-    var items = (ev && ev.detail && ev.detail.items) || [];
-    if (!primed) {
-      // The first load only learns what is already there: an old unread notice is in the bell, not news.
-      items.forEach(function (x) { if (x && x.id != null) seen.add(String(x.id)); });
-      primed = true;
-      return;
-    }
-    var fresh = pickNew(items, seen, viewingSid());
-    if (fresh.some(function (x) { return x.source === "mytask"; })) pollAppt();
-    if (!fresh.length) return;
-    // The owner has the bell open: the notice is right there in the list.
-    if (window.NaotaInbox && window.NaotaInbox.isOpen && window.NaotaInbox.isOpen()) return;
-    // Oldest first, so they show in the order they came.
-    fresh.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
-    queue = queue.concat(fresh);
-    clearTimeout(gatherTimer);
-    gatherTimer = setTimeout(pump, GATHER_MS);
-  }
+	// What `read` returns, or '' when it throws or finds nothing.
+	const attempt = (read) => {
+		let found = '';
+		try {
+			found = read() || '';
+		} catch (ignored) {}
+		return found;
+	};
 
-  function pump() {
-    if (showing || document.hidden) return;
-    // Judged again at show time: the tab may have been hidden when they came (rule 2 could not apply) or the owner
-    // may have read them since.
-    var vs = viewingSid(), have = (window.NaotaInbox && window.NaotaInbox.items && window.NaotaInbox.items()) || [];
-    queue = queue.filter(function (x) {
-      var now = have.filter(function (y) { return String(y.id) === String(x.id); })[0];
-      return !(now && now.read) && !(vs && x.session_id && String(x.session_id) === String(vs));
-    });
-    var p = plan(queue);
-    if (!p) return;
-    show(p);
-  }
+	// The chat on screen right now: the open session, and only while the chat page is visible.
+	const openChatSid = () => {
+		const page = attempt(() => window.Alpine && (window.Alpine.store('nav') || {}).active);
+		const chatShown = !document.hidden && (!page || page === 'home' || page === 'chat');
+		return chatShown ? attempt(() => window.NaotaSessions && window.NaotaSessions.current()) : '';
+	};
 
-  function noticeHtml(p) {
-    var x = '<button type="button" class="stl-x" data-stl-x aria-label="' + esc(t("sl.hide")) + '" title="' +
-      esc(t("sl.hide")) + '">&times;</button><span class="stl-bar" aria-hidden="true"></span>';
-    if (p.kind === "group") {
-      var titles = p.items.map(function (it) { return lines(it).title; }).join(" · ");
-      return '<span class="stl-count">' + esc(t("sl.more", { count: p.items.length })) + '</span>' +
-        '<span class="stl-txt" title="' + esc(titles) + '">' + esc(titles) + "</span>" + x;
-    }
-    var l = lines(p.items[0]);
-    return '<span class="stl-txt" title="' + esc(l.title + (l.sub ? ". " + l.sub : "")) + '"><b>' + esc(l.title) + "</b>" +
-      (l.sub ? "&nbsp;&nbsp;" + esc(l.sub) : "") + "</span>" + x;
-  }
-  function lines(item) {
-    if (window.NaotaInbox && window.NaotaInbox.lines) return window.NaotaInbox.lines(item);
-    return { title: String((item && item.title) || ""), sub: String((item && item.summary) || "") };
-  }
+	const known = new Set();
+	let primed = false;
+	let queue = [];
+	let collectTimer = null;
+	let current = null; // the plan on screen
+	let holdTimer = null;
+	let holdLeft = 0;
+	let holdFrom = 0;
+	let clearTimer = null;
+	let upcoming = [];
 
-  function show(p) {
-    var n = byId("statusNotice");
-    if (!n) return;
-    clearTimeout(hideTimer);
-    showing = p;
-    n.innerHTML = noticeHtml(p);
-    n.hidden = false;
-    n.tabIndex = 0;
-    n.classList.remove("show", "paused");
-    holdLeft = phone() ? HOLD_PHONE_MS : HOLD_MS;
-    n.style.setProperty("--stl-hold", holdLeft + "ms");
-    void n.offsetWidth;   // let the browser draw the closed state first, so the slide plays
-    n.classList.add("show");
-    hold();
-  }
-  function hold() { clearTimeout(holdTimer); holdStart = Date.now(); holdTimer = setTimeout(hide, holdLeft); }
-  function pause() {
-    if (!showing) return;
-    clearTimeout(holdTimer);
-    holdLeft = Math.max(500, holdLeft - (Date.now() - holdStart));
-    var n = byId("statusNotice");
-    if (n) n.classList.add("paused");
-  }
-  function resume() {
-    if (!showing) return;
-    var n = byId("statusNotice");
-    if (n) n.classList.remove("paused");
-    hold();
-  }
-  function hide() {
-    clearTimeout(holdTimer);
-    if (!showing) return;
-    showing = null;
-    var n = byId("statusNotice");
-    if (n) {
-      n.classList.remove("show", "paused");
-      hideTimer = setTimeout(function () { if (!showing) { n.hidden = true; n.innerHTML = ""; } }, 420);
-    }
-    bumpBell();
-    setTimeout(pump, NEXT_GAP_MS);
-  }
-  function bumpBell() {
-    var b = byId("notificationBadge");
-    if (!b || b.hidden) return;
-    b.classList.remove("bump");
-    void b.offsetWidth;
-    b.classList.add("bump");
-  }
-  function openShowing() {
-    var p = showing;
-    if (!p) return;
-    hide();
-    var inbox = window.NaotaInbox;
-    if (!inbox) return;
-    if (p.kind === "group") { if (inbox.open) inbox.open(); return; }
-    if (inbox.openItem) inbox.openItem(p.items[0].id);
-  }
+	const collectSoon = () => {
+		clearTimeout(collectTimer);
+		collectTimer = setTimeout(showNext, COLLECT_MS);
+	};
 
-  /* Appointment countdown. */
-  var appts = [];
-  function pollAppt() {
-    fetch("/my-tasks/next", { cache: "no-store", credentials: "same-origin" })
-      .then(function (r) { return r.json(); })
-      .then(function (d) { appts = (d && d.ok && Array.isArray(d.items)) ? d.items : []; drawAppt(); })
-      .catch(function () {});
-  }
-  var CLOCK = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
-  function drawAppt() {
-    var el = byId("statusAppt"), line = byId("statusLine");
-    if (!el || !line) return;
-    var now = Date.now(), a = nextAppt(appts, now);
-    if (!a) {
-      if (!el.hidden) { el.hidden = true; el.innerHTML = ""; }
-      line.classList.remove("has-appt");
-      return;
-    }
-    var left = minutesLeft(a.start_ts, now);
-    el.hidden = false;
-    el.title = t("sl.appt_hint");
-    el.dataset.id = a.id || "";
-    el.dataset.brain = a.brain_ui || "";
-    el.innerHTML = CLOCK + '<span class="sa-title">' + esc(a.title) + '</span><span class="sa-at">' + esc(a.time) +
-      '</span><span class="sa-left">' + esc(left > 0 ? t("sl.left_min", { n: left }) : t("sl.left_now")) + "</span>";
-    line.classList.add("has-appt");
-  }
+	// With the bell open a notice is already in plain view.
+	const bellOpen = () => {
+		const api = inboxApi();
+		return !!(api && api.isOpen && api.isOpen());
+	};
 
-  function init() {
-    var n = byId("statusNotice"), a = byId("statusAppt");
-    if (!n) return;
-    // This file loads lazily (nap-cham.js), often after the inbox's first load: learn what is already there.
-    var have = window.NaotaInbox && window.NaotaInbox.items && window.NaotaInbox.items();
-    if (have) onInbox({ detail: { items: have } });
-    window.addEventListener("naota:inbox", onInbox);
-    n.addEventListener("click", function (e) {
-      e.stopPropagation();
-      if (e.target && e.target.closest && e.target.closest("[data-stl-x]")) { hide(); return; }
-      openShowing();
-    });
-    n.addEventListener("keydown", function (e) {
-      if (e.target !== n) return;
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openShowing(); }
-      if (e.key === "Escape") hide();
-    });
-    n.addEventListener("mouseenter", pause);
-    n.addEventListener("mouseleave", resume);
-    n.addEventListener("focusin", pause);
-    n.addEventListener("focusout", resume);
-    if (a) a.addEventListener("click", function () {
-      if (window.NaotaInbox && window.NaotaInbox.openTask) window.NaotaInbox.openTask(a.dataset.id, a.dataset.brain);
-    });
-    document.addEventListener("visibilitychange", function () {
-      if (document.hidden) return;
-      pollAppt();
-      clearTimeout(gatherTimer);
-      gatherTimer = setTimeout(pump, GATHER_MS);
-    });
-    window.addEventListener("naota:i18n", drawAppt);
-    pollAppt();
-    setInterval(function () { if (!document.hidden) pollAppt(); }, APPT_POLL_MS);
-    setInterval(drawAppt, APPT_TICK_MS);
-  }
+	const byArrival = (a, b) => (a.ts || 0) - (b.ts || 0);
 
-  window.NaotaStatusLine = { hide: hide, refreshAppt: pollAppt };
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
-  else init();
+	function handleInbox(event) {
+		const list = (event && event.detail && event.detail.items) || [];
+		// The first load only records what is there: an old unread notice belongs in the bell.
+		const fresh = pickNew(list, known, primed ? openChatSid() : '');
+		if (!primed) {
+			primed = true;
+			return;
+		}
+		if (fresh.some((item) => item.source === 'mytask')) loadAppts();
+		if (fresh.length === 0 || bellOpen()) return;
+		// Oldest first, so they appear in the order they arrived.
+		queue.push(...fresh.sort(byArrival));
+		collectSoon();
+	}
+
+	// The inbox's current copy of a queued item says it has been read since it arrived.
+	const readSince = (item, latest) => {
+		const copy = latest.find((other) => String(other.id) === String(item.id));
+		return !!(copy && copy.read);
+	};
+
+	function showNext() {
+		if (current || document.hidden) return;
+		// Judge again now: the tab may have been hidden when they arrived (so rule 2 could not
+		// apply), or the owner may have read them meanwhile.
+		const sid = openChatSid();
+		const api = inboxApi();
+		const latest = (api && api.items && api.items()) || [];
+		queue = queue.filter((item) => !readSince(item, latest) && !sameChat(item, sid));
+		const next = plan(queue);
+		if (next) show(next);
+	}
+
+	const textOf = (item) => {
+		const api = inboxApi();
+		const raw = item || {};
+		return api && api.lines
+			? api.lines(item)
+			: { title: String(raw.title || ''), sub: String(raw.summary || '') };
+	};
+
+	const closeButton = () => {
+		const label = esc(tr('sl.hide'));
+		return (
+			`<button type="button" class="stl-x" data-stl-x aria-label="${label}" title="${label}">` +
+			'&times;</button><span class="stl-bar" aria-hidden="true"></span>'
+		);
+	};
+
+	const textSpan = (hint, inner) => `<span class="stl-txt" title="${esc(hint)}">${inner}</span>`;
+
+	const groupHtml = (items) => {
+		const joined = items.map((item) => textOf(item).title).join(' · ');
+		const count = esc(tr('sl.more', { count: items.length }));
+		return `<span class="stl-count">${count}</span>` + textSpan(joined, esc(joined));
+	};
+
+	const singleHtml = (item) => {
+		const { title, sub } = textOf(item);
+		const extra = sub ? '&nbsp;&nbsp;' + esc(sub) : '';
+		return textSpan(sub ? `${title}. ${sub}` : title, `<b>${esc(title)}</b>${extra}`);
+	};
+
+	const noticeHtml = (shown) =>
+		(shown.kind === 'group' ? groupHtml(shown.items) : singleHtml(shown.items[0])) + closeButton();
+
+	function show(next) {
+		const box = el('statusNotice');
+		if (!box) return;
+		clearTimeout(clearTimer);
+		current = next;
+		holdLeft = onPhone() ? HOLD_PHONE_MS : HOLD_MS;
+		box.innerHTML = noticeHtml(next);
+		box.hidden = false;
+		box.tabIndex = 0;
+		box.classList.remove('show', 'paused');
+		box.style.setProperty('--stl-hold', holdLeft + 'ms');
+		// Reading the width makes the browser paint the closed state, so the slide animates.
+		void box.offsetWidth;
+		box.classList.add('show');
+		startHold();
+	}
+
+	const stopHold = () => clearTimeout(holdTimer);
+
+	function startHold() {
+		stopHold();
+		holdFrom = Date.now();
+		holdTimer = setTimeout(hide, holdLeft);
+	}
+
+	const setPaused = (on) => el('statusNotice')?.classList.toggle('paused', on);
+
+	function pause() {
+		if (current === null) return;
+		stopHold();
+		holdLeft = Math.max(MIN_HOLD_LEFT_MS, holdLeft - (Date.now() - holdFrom));
+		setPaused(true);
+	}
+
+	function resume() {
+		if (current === null) return;
+		setPaused(false);
+		startHold();
+	}
+
+	// Once the slide out is over, empty the box unless another notice took it meanwhile.
+	const emptyLater = (box) =>
+		setTimeout(() => current || Object.assign(box, { hidden: true, innerHTML: '' }), SLIDE_OUT_MS);
+
+	function hide() {
+		stopHold();
+		if (current === null) return;
+		current = null;
+		const box = el('statusNotice');
+		box?.classList.remove('show', 'paused');
+		if (box) clearTimer = emptyLater(box);
+		bumpBell();
+		setTimeout(showNext, PAUSE_BETWEEN_MS);
+	}
+
+	function bumpBell() {
+		const badge = el('notificationBadge');
+		if (!badge || badge.hidden) return;
+		badge.classList.remove('bump');
+		// Restart the animation from its first frame.
+		void badge.offsetWidth;
+		badge.classList.add('bump');
+	}
+
+	function openCurrent() {
+		const shown = current;
+		const inbox = inboxApi();
+		if (shown === null) return;
+		hide();
+		if (inbox && shown.kind === 'group') inbox.open?.();
+		else inbox?.openItem?.(shown.items[0].id);
+	}
+
+	// The countdown to the next appointment.
+
+	const CLOCK_SVG =
+		'<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/>' +
+		'<path d="M12 7v5l3 2"/></svg>';
+	const ignore = () => {};
+
+	const takeAppts = (data) => {
+		upcoming = data && data.ok && Array.isArray(data.items) ? data.items : [];
+		renderAppt();
+	};
+
+	const loadAppts = () =>
+		fetch('/my-tasks/next', { cache: 'no-store', credentials: 'same-origin' })
+			.then((res) => res.json())
+			.then(takeAppts)
+			.catch(ignore);
+
+	const apptHtml = (appt, minutes) =>
+		[
+			CLOCK_SVG,
+			`<span class="sa-title">${esc(appt.title)}</span>`,
+			`<span class="sa-at">${esc(appt.time)}</span>`,
+			`<span class="sa-left">${esc(minutes > 0 ? tr('sl.left_min', { n: minutes }) : tr('sl.left_now'))}</span>`,
+		].join('');
+
+	function fillAppt(box, appt, now) {
+		box.hidden = false;
+		box.title = tr('sl.appt_hint');
+		box.dataset.id = appt.id || '';
+		box.dataset.brain = appt.brain_ui || '';
+		box.innerHTML = apptHtml(appt, minutesLeft(appt.start_ts, now));
+	}
+
+	function renderAppt() {
+		const box = el('statusAppt');
+		const line = el('statusLine');
+		if (!box || !line) return;
+		const now = Date.now();
+		const appt = nextAppt(upcoming, now);
+		line.classList.toggle('has-appt', !!appt);
+		if (appt) fillAppt(box, appt, now);
+		else if (!box.hidden) Object.assign(box, { hidden: true, innerHTML: '' });
+	}
+
+	function onNoticeClick(event) {
+		const target = event.target;
+		const onClose = !!(target && target.closest && target.closest('[data-stl-x]'));
+		event.stopPropagation();
+		(onClose ? hide : openCurrent)();
+	}
+
+	function onNoticeKey(box, event) {
+		if (event.target !== box) return;
+		if (event.key === 'Escape') return hide();
+		if (event.key !== 'Enter' && event.key !== ' ') return;
+		event.preventDefault();
+		openCurrent();
+	}
+
+	const NOTICE_EVENTS = [
+		['mouseenter', pause],
+		['mouseleave', resume],
+		['focusin', pause],
+		['focusout', resume],
+	];
+
+	function wireNotice(box) {
+		box.addEventListener('click', onNoticeClick);
+		box.addEventListener('keydown', (event) => onNoticeKey(box, event));
+		NOTICE_EVENTS.forEach(([name, handler]) => box.addEventListener(name, handler));
+	}
+
+	const openApptTask = (apptBox) =>
+		inboxApi()?.openTask?.(apptBox.dataset.id, apptBox.dataset.brain);
+
+	function start() {
+		const box = el('statusNotice');
+		const apptBox = el('statusAppt');
+		if (!box) return;
+		// nap-cham.js loads this file late, usually after the inbox's first load: catch up on it.
+		const loaded = window.NaotaInbox && window.NaotaInbox.items && window.NaotaInbox.items();
+		if (loaded) handleInbox({ detail: { items: loaded } });
+		window.addEventListener('naota:inbox', handleInbox);
+		wireNotice(box);
+		apptBox?.addEventListener('click', () => openApptTask(apptBox));
+		document.addEventListener(
+			'visibilitychange',
+			() => document.hidden || (loadAppts(), collectSoon()),
+		);
+		window.addEventListener('naota:i18n', renderAppt);
+		loadAppts();
+		setInterval(() => document.hidden || loadAppts(), APPT_POLL_MS);
+		setInterval(renderAppt, APPT_REDRAW_MS);
+	}
+
+	window.NaotaStatusLine = { hide, refreshAppt: loadAppts };
+	if (document.readyState !== 'loading') start();
+	else document.addEventListener('DOMContentLoaded', start);
 })();

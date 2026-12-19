@@ -1,43 +1,51 @@
 #!/usr/bin/env python3
-"""Check that the four subscription brains are installed, the way Naota itself sees them.
+"""Confirm the four subscription brains are installed, judged exactly as Naota judges them.
 
-    <install dir>/.venv/bin/python packaging/check_brains.py      (Windows: .venv\\Scripts\\python.exe)
+Run it with the install's own interpreter:
+    <install dir>/.venv/bin/python packaging/check_brains.py
+    (on Windows the interpreter is .venv\\Scripts\\python.exe)
 
-Uses the server's own finders (PATH plus the vendor install folders it also searches), so a
-CLI that the installer put somewhere off PATH still counts when Naota would find it, and one
-Naota would miss fails here. The desktop-installers workflow runs it after a fresh install.
-Exit code 1 lists what is missing.
-"""
+The check calls the server's own finders, which look on PATH and in the vendor install folders
+the server also searches. A CLI the installer placed off PATH therefore passes when Naota would
+find it, and one Naota would miss fails here. The desktop-installers workflow runs this right
+after a fresh install; the exit code is 1 when something is missing, with the names listed."""
+
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
+SERVER_DIR = Path(__file__).resolve().parent.parent / 'server'
+sys.path.insert(0, str(SERVER_DIR))
 
-from antigravity_cli import find_antigravity_cli  # noqa: E402
-from claude_cli import find_claude_cli, find_codex_cli  # noqa: E402
-from grok_cli import find_grok_cli  # noqa: E402
+import antigravity_cli  # noqa: E402
+import claude_cli  # noqa: E402
+import grok_cli  # noqa: E402
 
-BRAINS = (
-    ("Claude Code", find_claude_cli),
-    ("Codex (ChatGPT)", find_codex_cli),
-    ("Antigravity CLI", find_antigravity_cli),
-    ("Grok Build", find_grok_cli),
-)
+BRAINS = [
+    ('Claude Code', claude_cli.find_claude_cli),
+    ('Codex (ChatGPT)', claude_cli.find_codex_cli),
+    ('Antigravity CLI', antigravity_cli.find_antigravity_cli),
+    ('Grok Build', grok_cli.find_grok_cli),
+]
+
+
+def _report_line(label: str, location) -> str:
+    status = 'ok     ' if location else 'MISSING'
+    return f'{status} {label}: {location or "-"}'
 
 
 def main() -> int:
-    missing = []
-    for name, finder in BRAINS:
-        path = finder()
-        print(f"{'ok     ' if path else 'MISSING'} {name}: {path or '-'}")
-        if not path:
-            missing.append(name)
-    if missing:
-        print("Missing: " + ", ".join(missing))
-        return 1
-    print("All four brains installed.")
-    return 0
+    absent = []
+    for label, locate in BRAINS:
+        location = locate()
+        print(_report_line(label, location))
+        if not location:
+            absent.append(label)
+    if absent:
+        print('Missing: ' + ', '.join(absent))
+    else:
+        print('All four brains installed.')
+    return 1 if absent else 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__ == '__main__':
+    raise SystemExit(main())

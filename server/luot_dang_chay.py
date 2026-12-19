@@ -1,156 +1,205 @@
-"""Sổ lượt chat ĐANG CHẠY theo brain: để tool giao việc biết người đang hỏi là ai.
+"""Registry of chat turns running right now, per brain, so delegation tools know who asked.
 
-Vì sao cần: việc nền giao từ chat (tool `naota_task`) báo kết quả về đúng khung chat nhờ trường
-`chat_id`. Trường đó trước đây hoàn toàn trông vào model tự chép từ khối "KÊNH HỘI THOẠI HIỆN
-TẠI". Model quên (chuyện thường với model nhỏ, hay khi lượt dài) là kết quả rơi về ID Telegram
-đầu tiên, máy chưa đấu Telegram thì mất hút. Đây là lỗi số một khiến người
-dùng "giao việc rồi không thấy gì".
+Background work handed off from chat (tool `naota_task`) reports back to the right chat through
+its `chat_id`. That field used to depend entirely on the model copying it from the "KÊNH HỘI
+THOẠI HIỆN TẠI" block. When the model forgot (common for small models or long turns), the result
+went to the first Telegram id, or vanished on a machine without Telegram: the top reason for "I
+delegated it and never saw anything".
 
-Tool chạy qua hub, có khi trong một tiến trình khác (Claude Code / Codex gọi /hub/mcp qua HTTP),
-nên không có cách nào đọc biến ngữ cảnh của lượt. Nhưng máy chủ biết lượt nào đang chạy trên
-brain nào. Nên: lượt chat ghi tên vào sổ lúc bắt đầu, gạch lúc xong; tool thiếu `chat_id` thì
-hỏi sổ. Chỉ điền khi CHẮC: đúng một khung chat đang chạy trên brain đó. Hai khung cùng chạy thì
-không đoán, giữ cảnh báo cũ.
+Tools run through the hub, sometimes in another process (Claude Code or Codex calling /hub/mcp
+over HTTP), so they cannot read the turn's context variables. The server does know which turns
+run on which brain, though. So a chat turn registers when it starts and unregisters when it ends,
+and a tool without `chat_id` asks here. It is only filled in when certain: exactly one chat
+running on that brain. With two chats at once nothing is guessed and the old warning stays.
 
-Thuần bộ nhớ, không khoá: mọi lời gọi đều trên cùng event loop của máy chủ.
-"""
+Memory only and lock free: every call happens on the server's single event loop."""
+
 from __future__ import annotations
 
 import os
 import time
 import uuid
-from typing import Dict
 
-_DANG: Dict[str, dict] = {}
-# Sổ SỐNG riêng cho vòng đời lượt (review mã bàn giao vòng 2, P2-1): chỉ `ket_thuc` (gọi trong finally của lượt) mới gỡ,
-# KHÔNG dọn theo tuổi. _DANG ở trên dọn theo tuổi vì chỉ dùng để ĐOÁN người giao việc; tuổi bản ghi không chứng minh
-# lượt đã dừng, nên không được dùng để quyết định quyền thực thi.
-_SONG: Dict[str, dict] = {}
-TUOI_TOI_DA = 3 * 3600      # lượt kẹt quá lâu (không ai gạch) thì coi như đã chết
+# Turns used for GUESSING who delegated. Entries older than TUOI_TOI_DA are swept, since the age of
+# an entry does not prove the turn stopped.
+_DANG: dict[str, dict] = {}
+# Turns that are provably alive: only `ket_thuc` (called from the turn's finally) removes an entry,
+# never age. This one, not _DANG, decides whether a turn still holds execution rights.
+_LIVE: dict[str, dict] = {}
+TUOI_TOI_DA = 3 * 3600  # a turn nobody unregistered for this long is treated as dead
 
 
-def _chuan(vault) -> str:
-    v = str(vault or "").strip()
-    if not v:
-        return ""
+def _brain_key(vault) -> str:
+    """A comparable form of a brain path ('' when none was given)."""
+    text = str(vault or '').strip()
+    if not text:
+        return ''
     try:
-        return os.path.normcase(os.path.realpath(v))
+        return os.path.normcase(os.path.realpath(text))
     except Exception:
-        return v
+        return text
 
 
-def bat_dau(chat_id: str, vault, msg_id: int = 0, user_text: str = "") -> str:
-    """Ghi một lượt đang chạy. Trả khoá để `ket_thuc` gạch đúng lượt này.
+def bat_dau(chat_id: str, vault, msg_id: int = 0, user_text: str = '') -> str:
+    """Register a running turn and return the key `ket_thuc` needs to remove exactly this one.
 
-    `msg_id` + `user_text` (Resonance M2): id tin nhắn người dùng trong kho phiên và đúng lời họ viết.
-    Tool lập mục tiêu dùng id làm khoá chống trùng và dùng lời để kiểm câu căn cứ. Kênh chưa truyền
-    id thì để 0, và tool đó từ chối tạo mục tiêu thay vì đoán."""
-    khoa = uuid.uuid4().hex
-    if str(chat_id or "").strip():
-        _DANG[khoa] = {"chat_id": str(chat_id).strip(), "vault": _chuan(vault), "at": time.time(),
-                       "msg_id": int(msg_id or 0), "user_text": str(user_text or "")}
-        _SONG[khoa] = {"chat_id": str(chat_id).strip(), "msg_id": int(msg_id or 0)}
-    return khoa
+    `msg_id` and `user_text` are the id of the user's message in the session store and their own
+    words. The goal tool uses the id to avoid duplicates and the words to check its stated reason;
+    a channel that has no id passes 0 and that tool refuses rather than guessing.
+    """
+    key = uuid.uuid4().hex
+    chat = str(chat_id or '').strip()
+    if chat:
+        message = int(msg_id or 0)
+        _DANG[key] = {
+            'chat_id': chat,
+            'vault': _brain_key(vault),
+            'at': time.time(),
+            'msg_id': message,
+            'user_text': str(user_text or ''),
+        }
+        _LIVE[key] = {'chat_id': chat, 'msg_id': message}
+    return key
 
 
-def has_turn(chat_id: str) -> bool:
+def has_turn(chat: str) -> bool:
     """A turn is running in this chat right now (keep-warm never pings a busy chat)."""
-    cid = str(chat_id or "").strip()
-    return bool(cid) and any(v.get("chat_id") == cid for v in list(_DANG.values()))
+    wanted = str(chat or '').strip()
+    return bool(wanted) and any(turn.get('chat_id') == wanted for turn in list(_DANG.values()))
 
 
-def ket_thuc(khoa: str) -> None:
-    _DANG.pop(str(khoa or ""), None)
-    _SONG.pop(str(khoa or ""), None)
+def ket_thuc(key: str) -> None:
+    """Unregister the turn registered under `key` (unknown keys are ignored)."""
+    for registry in (_DANG, _LIVE):
+        registry.pop(str(key or ''), None)
 
 
 def _caller_chat():
-    """Ai đang gọi tool, theo ngữ cảnh lượt do HOST gắn (turn_context), không theo lời model.
+    """Who is calling the tool, from the turn context the HOST attached, never from the model.
 
-    Trả `None` khi không có ngữ cảnh nào (engine chưa mang được khoá lượt, hoặc việc nền chạy trần), còn lại là
-    chat_id chắc chắn: `web:<phiên>` cho lượt chat dashboard, "" cho mọi lượt khác (Kanban, nhắc hẹn, nhóm, chatbot,
-    Telegram...): những lượt đó giữ đúng chat_id model truyền, như naota_schedule vẫn làm.
+    None when there is no context at all (the engine could not carry the turn key, or bare
+    background work). Otherwise a certain answer: `web:<session>` for a dashboard chat turn, and
+    '' for every other kind of turn (Kanban, reminders, teams, chatbots, Telegram...), which keep
+    exactly the chat_id the model passed, as naota_schedule does.
 
-    Việc nền của một đơn hàng từng tạo lịch nhắc, tool đoán người nhận là khung chat duy nhất
-    đang chạy, nên thẻ "Nhắc hẹn" rơi vào một cuộc trò chuyện chẳng liên quan. Lượt nền biết mình là ai thì không
-    bao giờ được mượn khung chat của người khác."""
+    A background job of an order once created a reminder, the tool guessed the only running chat,
+    and the reminder card landed in an unrelated conversation. A turn that knows who it is must
+    never borrow somebody else's chat.
+    """
     try:
-        import turn_context
-        t = turn_context.current()
-    except Exception:  # noqa: BLE001 - không đọc được thì coi như không có ngữ cảnh
-        return None
-    if not t:
-        return None
-    if t.get("kenh") == "dashboard":
-        sid = str(t.get("session_id") or t.get("chat_id") or "").strip()
-        return ("web:" + sid) if sid and not sid.startswith("web:") else sid
-    return ""
+        from turn_context import current
+
+        context = current()
+    except Exception:  # noqa: BLE001 - unreadable context counts as no context
+        context = None
+    return _chat_of(context) if context else None
+
+
+def _chat_of(context: dict) -> str:
+    """The certain chat id of a turn context: `web:<session>` on the dashboard, '' elsewhere."""
+    if context.get('kenh') != 'dashboard':
+        return ''
+    session = str(context.get('session_id') or context.get('chat_id') or '').strip()
+    if session and not session.startswith('web:'):
+        return 'web:' + session
+    return session
 
 
 def _background_running(vault) -> bool:
-    """Brain này đang có việc nền (loop, nhắc hẹn, việc Kanban) chạy. Lời gọi không mang ngữ cảnh lượt lúc đó có thể
-    đến từ chính việc nền ấy, nên không đoán (memory_control.background_writer là chỗ cả ba bộ chạy cùng đánh dấu)."""
+    """Background work (loop, reminder, Kanban job) is running on this brain right now.
+
+    A call without turn context may then come from that very job, so nothing is guessed.
+    `memory_control.background_writer` is where all three runners mark themselves.
+    """
     try:
-        import memory_control
-        return memory_control.background_active(vault)
-    except Exception:  # noqa: BLE001
+        from memory_control import background_active
+
+        return background_active(vault)
+    except Exception:  # noqa: BLE001 - unknown means no background work to fence off
         return False
 
 
-def doan_chat_id(vault, now: float = 0.0) -> str:
-    """chat_id của khung chat DUY NHẤT đang chạy trên brain này, không chắc thì "".
+def _sweep(now: float) -> None:
+    """Drop guessing entries older than TUOI_TOI_DA."""
+    moment = now or time.time()
+    expired = [key for key, turn in _DANG.items() if moment - turn['at'] > TUOI_TOI_DA]
+    for key in expired:
+        _DANG.pop(key, None)
 
-    Lượt có ngữ cảnh thì dùng ngữ cảnh (không đoán). Không có ngữ cảnh mà brain đang chạy việc nền thì cũng không
-    đoán: thà để kết quả về hộp thư và Naota Core còn hơn nhét vào khung chat của người không hề giao việc."""
-    known = _caller_chat()
-    if known is not None:
-        return known
-    if _background_running(vault):
-        return ""
-    now = now or time.time()
-    for k in [k for k, v in _DANG.items() if now - v["at"] > TUOI_TOI_DA]:
-        _DANG.pop(k, None)
-    v = _chuan(vault)
-    ung = {x["chat_id"] for x in _DANG.values() if not v or not x["vault"] or x["vault"] == v}
-    return ung.pop() if len(ung) == 1 else ""
+
+def _turns_on(vault) -> list:
+    """Registered turns that may belong to `vault` (an entry or a query without brain matches all)."""
+    brain = _brain_key(vault)
+    return [
+        turn for turn in _DANG.values() if not brain or not turn['vault'] or turn['vault'] == brain
+    ]
+
+
+def doan_chat_id(vault, now: float = 0.0) -> str:
+    """The chat_id of the ONE chat running on this brain, '' when that is not certain.
+
+    A turn with context uses it, no guess. Without context, while the brain runs background work,
+    nothing is guessed either: the result had better go to the inbox and Naota Core than into the
+    chat of someone who never delegated anything.
+    """
+    caller = _caller_chat()
+    if caller is None and not _background_running(vault):
+        _sweep(now)
+        chats = {turn['chat_id'] for turn in _turns_on(vault)}
+        caller = next(iter(chats)) if len(chats) == 1 else ''
+    return caller or ''
 
 
 def doan_luot(vault, now: float = 0.0):
-    """Lượt DUY NHẤT đang chạy trên brain này: {chat_id, msg_id, user_text}. Không chắc thì None.
+    """The ONE turn running on this brain as {chat_id, msg_id, user_text}, None when unsure.
 
-    Chặt hơn `doan_chat_id`: phải đúng một lượt (không chỉ một khung chat), vì tool lập mục tiêu cần biết
-    đúng TIN NHẮN nào chứ không chỉ khung chat nào. Cùng hàng rào với `doan_chat_id`: lượt nền không mượn lượt chat."""
-    known = _caller_chat()
-    if known == "" or (known is None and _background_running(vault)):
+    Stricter than `doan_chat_id`: it needs exactly one turn, not just one chat, because the goal
+    tool must know which MESSAGE it answers. The same fence applies: background turns never borrow
+    a chat turn.
+    """
+    caller = _caller_chat()
+    fenced = caller == '' or (caller is None and _background_running(vault))
+    if not fenced:
+        _sweep(now)
+    turns = [] if fenced else _turns_on(vault)
+    return _public_view(turns[0]) if len(turns) == 1 else None
+
+
+def _public_view(turn: dict) -> dict:
+    return {
+        'chat_id': turn['chat_id'],
+        'msg_id': int(turn.get('msg_id') or 0),
+        'user_text': turn.get('user_text') or '',
+    }
+
+
+def dang_chay(chat: str, msg_id: int) -> bool:
+    """Whether the turn of exactly this message (chat plus message id) still runs in this process.
+
+    Resonance uses it to know whether a chat turn still holds its hand-off rights. It reads the
+    live registry, which only loses an entry when the turn really ends (`ket_thuc` in a finally),
+    never by age. After a restart the registry is empty: no turn of the old process still runs.
+    """
+    wanted = str(chat or '').strip()
+    message = int(msg_id or 0)
+    return bool(wanted and message) and any(
+        turn['chat_id'] == wanted and turn['msg_id'] == message for turn in _LIVE.values()
+    )
+
+
+def loi_cua_luot(chat_id: str, msg_id: int, vault) -> str | None:
+    """The user's words for exactly this turn (chat, message id and brain), or None when gone.
+
+    It is looked up by the key the turn context carries, unlike `doan_luot` which guesses the
+    brain's only turn, so two turns running side by side never read each other's words.
+    """
+    chat = str(chat_id or '').strip()
+    message = int(msg_id or 0)
+    if not (chat and message):
         return None
-    now = now or time.time()
-    for k in [k for k, x in _DANG.items() if now - x["at"] > TUOI_TOI_DA]:
-        _DANG.pop(k, None)
-    v = _chuan(vault)
-    ung = [x for x in _DANG.values() if not v or not x["vault"] or x["vault"] == v]
-    if len(ung) != 1:
-        return None
-    x = ung[0]
-    return {"chat_id": x["chat_id"], "msg_id": int(x.get("msg_id") or 0), "user_text": x.get("user_text") or ""}
-
-
-def dang_chay(chat_id: str, msg_id: int) -> bool:
-    """Lượt của ĐÚNG tin nhắn này (khung chat + id tin) còn đang chạy trên tiến trình này không. Resonance dùng để biết
-    lượt chat còn giữ quyền bàn giao (review mã bàn giao, P1-2 và vòng 2 P2-1). Đọc sổ SỐNG: chỉ gỡ khi lượt kết thúc
-    thật (`ket_thuc` trong finally), không theo tuổi. Server khởi động lại thì sổ rỗng: không lượt nào của tiến trình
-    cũ còn chạy."""
-    cid, mid = str(chat_id or "").strip(), int(msg_id or 0)
-    return bool(cid and mid) and any(x["chat_id"] == cid and x["msg_id"] == mid for x in _SONG.values())
-
-
-def loi_cua_luot(chat_id: str, msg_id: int, vault) -> "str | None":
-    """Lời người dùng của ĐÚNG lượt (khung chat + id tin + brain), đọc theo khoá mà ngữ cảnh lượt (`turn_context`) mang
-    tới; None khi lượt đó không còn trong sổ. Khác `doan_luot`: không đoán "lượt duy nhất của brain", nên hai lượt chạy
-    song song không đọc nhầm lời của nhau (Resonance A1, tool naota_goal)."""
-    cid, mid, v = str(chat_id or "").strip(), int(msg_id or 0), _chuan(vault)
-    if not cid or not mid:
-        return None
-    for x in _DANG.values():
-        if x["chat_id"] == cid and int(x.get("msg_id") or 0) == mid and (not v or not x["vault"] or x["vault"] == v):
-            return str(x.get("user_text") or "")
-    return None
+    words = (
+        str(turn.get('user_text') or '')
+        for turn in _turns_on(vault)
+        if turn['chat_id'] == chat and int(turn.get('msg_id') or 0) == message
+    )
+    return next(words, None)

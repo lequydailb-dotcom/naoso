@@ -12,6 +12,7 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
+import re
 import tempfile
 import time
 
@@ -318,9 +319,13 @@ html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
 check('the ChatGPT card has the Codex update box', 'id="codexUpd"' in js)
 check(
     'CANARY: opening the Models page looks for new versions (auto=1)',
-    'NaotaCliUpdates.load(el, true' in js and '"/cli/updates" + (auto ? "?auto=1" : "")' in cu,
+    'NaotaCliUpdates.load(el, true' in js
+    and re.search(r"""['"]/cli/updates['"] \+ \(auto \? ['"]\?auto=1['"] : ['"]{2}\)""", cu),
 )
-check('the update button posts /codex/update', 'fetch("/codex/update"' in cu)
+check(
+    'the update button posts /codex/update',
+    re.search(r"""fetch(Json)?\(['"]/codex/update['"]""", cu),
+)
 check(
     'cli-updates.js loads with the lazy group models, not at start-up',
     '"/static/cli-updates.js?v=' in html

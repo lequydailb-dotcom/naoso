@@ -118,21 +118,21 @@ check(
 check(
   'popover: quick ranges, two months (one on phones), from -> to, Close and Apply',
   /class="dr-pre"/.test(DRS) &&
-    /phone \? month\(st\.y, st\.m \+ 1, "lr"\)/.test(DRS) &&
+    /phone\s*\?\s*drawMonth\(year, month \+ 1, 'lr'\)/.test(DRS) &&
     /dr-close/.test(DRS) &&
     /dr-apply/.test(DRS) &&
-    /role", "dialog"/.test(DRS),
+    /'role', 'dialog'/.test(DRS),
 );
 check(
   'future days cannot be picked; a second click before the first swaps the ends',
-  /c\.iso > today \? " disabled"/.test(DRS) &&
-    /b\.dataset\.d < st\.from\) \{ st\.to = st\.from; st\.from = b\.dataset\.d; \}/.test(DRS),
+  /cell\.iso > today \? ' disabled'/.test(DRS) &&
+    /day < state\.from\) \{\s*state\.to = state\.from;\s*state\.from = day;\s*\}/.test(DRS),
 );
 check(
   'Apply stays off until both ends are picked; Escape and a click outside close it',
-  /\(st\.preset \|\| \(st\.from && st\.to\) \? "" : " disabled"\)/.test(DRS) &&
-    /e\.key === "Escape"/.test(DRS) &&
-    /document\.addEventListener\("mousedown", outside, true\)/.test(DRS),
+  /state\.preset \|\| \(state\.from && state\.to\) \? '' : ' disabled'/.test(DRS) &&
+    /event\.key !== 'Escape'\) return/.test(DRS) &&
+    /document\.addEventListener\('mousedown', outside, true\)/.test(DRS),
 );
 check("the inbox's own outside-click and Escape leave an open picker alone", /\.dr-pop/.test(CV));
 check(
@@ -147,7 +147,7 @@ check(
 );
 
 // ---- 5. keys ----
-const used = [...new Set([...DRS.matchAll(/"(dr\.[a-z0-9_]+)"/g)].map((m) => m[1]))];
+const used = [...new Set([...DRS.matchAll(/["'](dr\.[a-z0-9_]+)["']/g)].map((m) => m[1]))];
 const miss = used.filter((k) => !VI[k] || !EN[k]);
 check(
   `every dr.* key used (${used.length}) is in vi and en`,

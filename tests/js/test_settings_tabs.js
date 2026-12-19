@@ -1,134 +1,164 @@
-/* Old navigation targets must select the right Settings tab, including while already
-   on Settings. Moving between tabs must preserve the static controls and their handlers. */
+/* Legacy page ids still have to land on the right Settings tab, also when Settings is already
+   open. Switching tabs inside Settings must keep the static controls and their handlers alive. */
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const src = fs.readFileSync(path.join(__dirname, '../../dashboard/console.js'), 'utf8');
-const railCtx = { ICON: {}, GICON: {}, t: (k) => k };
-vm.createContext(railCtx);
-vm.runInContext(
-  src.slice(src.indexOf('\tconst RAIL_ITEMS ='), src.indexOf('\tconst VIEW_META =')) +
-    '\nglobalThis.groups = railGroups(); globalThis.menu = railMenu();',
-  railCtx,
-);
-// 1.3.0: one flat column; Models, Settings and Account close it (as in 1.2.1). Update is only the button by the
-// version at the foot (one place per item), so it is in no list at all; the foot menu holds the advanced pages.
-assert.deepEqual(
-  Array.from(railCtx.groups.at(-1).items, (i) => i.id),
-  ['models', 'settings', 'account'],
-);
-assert.deepEqual(
-  Array.from(railCtx.menu.main, (i) => i.id),
-  [],
-);
-assert.deepEqual(
-  Array.from(railCtx.menu.adv, (i) => i.id),
-  ['terminal', 'plugins', 'webhooks', 'logins', 'share'],
-);
-const onRail = railCtx.groups.flatMap((g) => g.items).map((i) => i.id);
-assert.ok(
-  !onRail.some((id) => ['pet', 'usage', 'chatbots'].includes(id)),
-  'legacy targets must not reappear through the ungrouped-items fallback',
-);
-assert.ok(
-  !onRail.some((id) => ['logs', 'terminal'].includes(id)),
-  'menu pages must not show twice',
-);
-function fn(name) {
-  const start = src.search(new RegExp('\t(?:async )?function ' + name + '\\('));
-  assert.ok(start >= 0, 'missing ' + name);
-  return src.slice(start, src.indexOf('\n\t}', start) + 3);
+
+const consoleSource = fs.readFileSync(path.join(__dirname, '../../dashboard/console.js'), 'utf8');
+
+// Cut out the body of one top-level function of console.js (tab indent, ends at "\n\t}").
+function extractFunction(name) {
+  const start = consoleSource.search(new RegExp('\t(?:async )?function ' + name + '\\('));
+  assert.ok(start >= 0, 'console.js has no function ' + name);
+  return consoleSource.slice(start, consoleSource.indexOf('\n\t}', start) + 3);
 }
-const nav = { active: 'home', settingsTab: 'general' };
-const rendered = [];
-const ctx = {
-  Alpine: { store: () => nav },
+const idsOf = (items) => Array.from(items, (item) => item.id);
+
+// Part 1: the sidebar layout.
+const railSandbox = { ICON: {}, GICON: {}, t: (key) => key };
+vm.createContext(railSandbox);
+const railBlock = consoleSource.slice(
+  consoleSource.indexOf('\tconst RAIL_ITEMS ='),
+  consoleSource.indexOf('\tconst VIEW_META ='),
+);
+vm.runInContext(
+  railBlock + '\nglobalThis.groups = railGroups(); globalThis.menu = railMenu();',
+  railSandbox,
+);
+
+// Since 1.3.0 the sidebar is one flat column ending in Models, Settings, Account (as in 1.2.1).
+// Update is just the button next to the version in the footer (each item lives in one place), so
+// no list carries it; the footer menu holds the advanced pages.
+assert.deepEqual(idsOf(railSandbox.groups.at(-1).items), ['models', 'settings', 'account']);
+assert.deepEqual(idsOf(railSandbox.menu.main), []);
+assert.deepEqual(idsOf(railSandbox.menu.adv), [
+  'terminal',
+  'plugins',
+  'webhooks',
+  'logins',
+  'share',
+]);
+
+const railIds = railSandbox.groups.flatMap((group) => group.items).map((item) => item.id);
+assert.ok(
+  !railIds.some((id) => ['pet', 'usage', 'chatbots'].includes(id)),
+  'retired page ids must not come back through the fallback for ungrouped items',
+);
+assert.ok(
+  !railIds.some((id) => ['logs', 'terminal'].includes(id)),
+  'pages in the footer menu must not also appear on the sidebar',
+);
+
+// Part 2: navigateTo with old ids and with Settings tabs.
+const navState = { active: 'home', settingsTab: 'general' };
+const renderLog = [];
+const navSandbox = {
+  Alpine: { store: () => navState },
   TRANG_GOP: { runtime: 'usage' },
   TRANG_CUOI_KEY: 'naota_last_page',
   localStorage: { setItem() {} },
   window: {},
   document: { body: { classList: { toggle() {} } } },
   _pageLeave: null,
-  renderPage: (id) => rendered.push([id, nav.settingsTab]),
+  renderPage: (id) => renderLog.push([id, navState.settingsTab]),
   refreshModelUi() {},
   parkQuickSet() {},
   recomputeGraph() {},
   _tabHoiThoaiCho: '',
 };
-vm.createContext(ctx);
-vm.runInContext(fn('navigateTo'), ctx);
-for (const [target, tab] of [
+vm.createContext(navSandbox);
+vm.runInContext(extractFunction('navigateTo'), navSandbox);
+const navigate = (...args) => navSandbox.navigateTo(...args);
+
+// [old page id, Settings tab it should open]
+const legacyTargets = [
   ['usage', 'usage'],
   ['pet', 'pet'],
   ['runtime', 'usage'],
-]) {
-  ctx.navigateTo(target);
-  assert.equal(nav.active, 'settings', target + ' must highlight Settings in the sidebar');
-  assert.equal(nav.settingsTab, tab);
-  assert.deepEqual(rendered.at(-1), ['settings', tab]);
-}
-ctx.navigateTo('settings', true, 'voice');
-assert.equal(nav.settingsTab, 'voice');
-const count = rendered.length;
-ctx.navigateTo('settings', true, 'voice');
-assert.equal(rendered.length, count, 'clicking the current tab must not reset its form');
-ctx.navigateTo('settings');
-assert.equal(nav.settingsTab, 'general', 'sidebar Settings opens General');
-ctx.navigateTo('settings', true, 'invalid');
-assert.equal(nav.settingsTab, 'general', 'unknown tab falls back to General');
-ctx.navigateTo('settings', true, 'updates');
-assert.equal(nav.active, 'logs', 'the old Settings > Update tab now opens the Update page');
-for (const target of ['share', 'account', 'logs']) {
-  ctx.navigateTo(target);
-  assert.equal(nav.active, target, target + ' stays a separate page');
+];
+for (const [target, expectedTab] of legacyTargets) {
+  navigate(target);
+  assert.equal(navState.active, 'settings', target + ' should highlight Settings in the sidebar');
+  assert.equal(navState.settingsTab, expectedTab);
+  assert.deepEqual(renderLog.at(-1), ['settings', expectedTab]);
 }
 
-// Clone-and-replace of cviewBody must first return borrowed controls to their holder.
-// Otherwise a same-page tab switch detaches #quickSet and future visits cannot find it.
-const holder = {
+navigate('settings', true, 'voice');
+assert.equal(navState.settingsTab, 'voice');
+const rendersBefore = renderLog.length;
+navigate('settings', true, 'voice');
+assert.equal(
+  renderLog.length,
+  rendersBefore,
+  'clicking the tab already open must not reset its form',
+);
+
+navigate('settings');
+assert.equal(navState.settingsTab, 'general', 'Settings from the sidebar opens General');
+navigate('settings', true, 'invalid');
+assert.equal(navState.settingsTab, 'general', 'an unknown tab falls back to General');
+navigate('settings', true, 'updates');
+assert.equal(navState.active, 'logs', 'the former Settings > Update tab now opens the Update page');
+
+for (const target of ['share', 'account', 'logs']) {
+  navigate(target);
+  assert.equal(navState.active, target, target + ' remains a page of its own');
+}
+
+// Part 3: renderPage swaps cviewBody for a clone. Before that it must hand borrowed controls back
+// to their holder, or a tab switch on the same page detaches #quickSet and later visits lose it.
+const quickSetHolder = {
   appendChild(node) {
     node.parentNode = this;
   },
 };
-let oldBody;
-const controls = { parentNode: null, value: 'unchanged', onchange: () => 'still wired' };
-const parent = {
+const quickSet = { parentNode: null, value: 'unchanged', onchange: () => 'still wired' };
+let currentBody;
+const bodyParent = {
   replaceChild(fresh) {
-    assert.equal(controls.parentNode, holder, 'controls were detached before being parked');
-    oldBody = fresh;
+    assert.equal(quickSet.parentNode, quickSetHolder, 'controls were detached before being parked');
+    currentBody = fresh;
   },
 };
-oldBody = { cloneNode: () => ({ parentNode: parent, removeAttribute() {} }), parentNode: parent };
-controls.parentNode = oldBody;
-const renderCtx = {
-  body: () => oldBody,
+currentBody = {
+  cloneNode: () => ({ parentNode: bodyParent, removeAttribute() {} }),
+  parentNode: bodyParent,
+};
+quickSet.parentNode = currentBody;
+
+const elementsById = { quickSet, quickSetHolder };
+const renderSandbox = {
+  body: () => currentBody,
   _renderGen: 0,
   STUDIO_PAGES: [],
   NHOM_TRANG: {},
-  window: {}, // renderPage first looks up the page's lazy code group (nap-cham.js)
-  document: {
-    getElementById: (id) =>
-      id === 'quickSet' ? controls : id === 'quickSetHolder' ? holder : null,
-  },
+  // renderPage first looks up the lazily loaded code group of the page (nap-cham.js).
+  window: {},
+  document: { getElementById: (id) => (Object.hasOwn(elementsById, id) ? elementsById[id] : null) },
   renderSettingsPage() {},
   renderSettings() {},
 };
-vm.createContext(renderCtx);
-vm.runInContext(fn('parkQuickSet') + '\n' + fn('renderPage'), renderCtx);
+vm.createContext(renderSandbox);
+vm.runInContext(
+  extractFunction('parkQuickSet') + '\n' + extractFunction('renderPage'),
+  renderSandbox,
+);
+
 (async () => {
-  await renderCtx.renderPage('settings');
-  assert.equal(controls.value, 'unchanged');
-  assert.equal(controls.onchange(), 'still wired');
-  // the voice card no longer has its own OpenAI key field (the key lives on the Models
-  // page) nor a Save button; every field saves on change (test_voice_settings_simple.js).
+  await renderSandbox.renderPage('settings');
+  assert.equal(quickSet.value, 'unchanged');
+  assert.equal(quickSet.onchange(), 'still wired');
+  // The voice card dropped its own OpenAI key field (the key now lives on the Models page) and its
+  // Save button; every field saves on change (see test_voice_settings_simple.js).
   assert.ok(
-    !src.includes('getElementById("vpOaKey")') && !src.includes('getElementById("vpSave")'),
-    'voice card must not keep a second OpenAI key field',
+    !consoleSource.includes('getElementById("vpOaKey")') &&
+      !consoleSource.includes('getElementById("vpSave")'),
+    'the voice card must not bring back a second OpenAI key field',
   );
   console.log('OK - settings aliases, same-page tab navigation, and preserved controls');
-})().catch((e) => {
-  console.error(e);
+})().catch((error) => {
+  console.error(error);
   process.exitCode = 1;
 });

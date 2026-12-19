@@ -221,26 +221,32 @@ def _reads_identically(heard: list, proposed: list) -> bool:
     """A short word may only be replaced by English words that a Vietnamese speaker reads exactly
     like what was heard ("mên" -> "main"). Vietnamese replacements keep the old wall: "vâng"
     never becomes "Vân"."""
-    try:
-        if not proposed or not _all_english(proposed):
-            return False
-        spoken = nghe_sua.bo_dau(_squashed(heard))
-        return bool(spoken) and spoken == nghe_sua.bo_dau(
-            _squashed([phien_am.doc_cum(' '.join(proposed))])
-        )
-    except Exception:
-        return False
+    with contextlib.suppress(Exception):
+        if proposed and _all_english(proposed):
+            heard_plain = nghe_sua.bo_dau(_squashed(heard))
+            if not heard_plain:
+                return False
+            return heard_plain == nghe_sua.bo_dau(_read_aloud(proposed))
+    return False
+
+
+def _read_aloud(words) -> str:
+    """The words as a Vietnamese speaker would read them (phien_am), squashed together."""
+    return _squashed([phien_am.doc_cum(' '.join(words))])
+
+
+def _spelling_key(words):
+    return nghe_sua.khoa_am(''.join(words))
 
 
 def _spoken_similarity(heard: list, proposed: list) -> float:
     """Sound similarity using only the Vietnamese reading of both sides (phien_am), for short
     words."""
-    try:
-        left = nghe_sua.khoa_am(_squashed([phien_am.doc_cum(' '.join(heard))]))
-        right = nghe_sua.khoa_am(_squashed([phien_am.doc_cum(' '.join(proposed))]))
-        return nghe_sua.do_giong(left, right)
-    except Exception:
-        return 0.0
+    with contextlib.suppress(Exception):
+        heard_key = nghe_sua.khoa_am(_read_aloud(heard))
+        proposed_key = nghe_sua.khoa_am(_read_aloud(proposed))
+        return nghe_sua.do_giong(heard_key, proposed_key)
+    return 0.0
 
 
 def _sound_similarity(heard: list, proposed: list) -> float:
@@ -253,16 +259,13 @@ def _sound_similarity(heard: list, proposed: list) -> float:
     vs "Webhook" scored 0.67 and once slipped through, changing the page to open), so only the
     reading counts. Otherwise the higher of the two wins.
     """
-    by_spelling = nghe_sua.do_giong(
-        nghe_sua.khoa_am(''.join(heard)), nghe_sua.khoa_am(''.join(proposed))
-    )
+    by_spelling = nghe_sua.do_giong(_spelling_key(heard), _spelling_key(proposed))
     try:
         by_reading = _spoken_similarity(heard, proposed)
-        if _all_english(proposed) and not _all_english(heard):
-            return by_reading
-        return max(by_spelling, by_reading)
+        reading_only = _all_english(proposed) and not _all_english(heard)
     except Exception:
         return by_spelling
+    return by_reading if reading_only else max(by_spelling, by_reading)
 
 
 def _merged_proper_name(heard_raw, proposed_raw) -> bool:
@@ -295,9 +298,8 @@ def _judge_replacement(heard_raw, proposed_raw):
         return None
     if touches_protected or any(char.isdigit() for word in heard + proposed for char in word):
         return None
-    left = nghe_sua.khoa_am(''.join(heard))
-    right = nghe_sua.khoa_am(''.join(proposed))
-    if min(len(left), len(right)) < nghe_sua.KHOA_MIN_MO:
+    shortest = min(len(_spelling_key(heard)), len(_spelling_key(proposed)))
+    if shortest < nghe_sua.KHOA_MIN_MO:
         close_reading = (
             english and _spoken_similarity(heard_raw, proposed_raw) >= SHORT_WORD_ENGLISH_SIMILARITY
         )
@@ -319,18 +321,41 @@ def safe_transcript_rewrite(original: str, proposed: str) -> str:
     from the original.
     """
     original = str(original or '')
+    accepted = _accepted_rewrite(original, str(proposed or '').strip())
+    return original if accepted is None else accepted
+
+
+def _accepted_rewrite(original: str, proposed: str):
+    """The rewritten transcript when every check passes, else None."""
     prefix, speech = nghe_sua.split_ui_context(original)
-    their_prefix, candidate = nghe_sua.split_ui_context(str(proposed or '').strip())
+    their_prefix, candidate = nghe_sua.split_ui_context(proposed)
     if their_prefix and their_prefix.strip() != prefix.strip():
-        return original
-    if not candidate or any(marker in candidate for marker in MARKERS):
-        return original
-    if nghe_sua.VERBATIM.findall(speech) != nghe_sua.VERBATIM.findall(candidate):
-        return original
+        return None
+    plausible = (
+        candidate
+        and not any(marker in candidate for marker in MARKERS)
+        and nghe_sua.VERBATIM.findall(speech) == nghe_sua.VERBATIM.findall(candidate)
+    )
+    if not plausible:
+        return None
     heard_words = _WORD_TOKEN.findall(speech)
     new_words = _WORD_TOKEN.findall(candidate)
-    if not heard_words or not new_words:
-        return original
+    costs = _rewrite_costs(heard_words, new_words) if heard_words and new_words else None
+    if costs is None:
+        return None
+    # Two caps. Vietnamese replacements are where meaning flips ("trả lời vâng" -> "trở thành
+    # Vân"), so they keep a third of the sentence, at least 2. English terms may take half, at
+    # least 4, counted in English words, since one name heard as many syllables is common.
+    vietnamese_cost, english_cost = costs
+    word_count = len(heard_words)
+    within_caps = vietnamese_cost <= max(2, word_count // 3) and (
+        vietnamese_cost + english_cost <= max(MIN_EDIT_ALLOWANCE, word_count // 2)
+    )
+    return prefix + candidate if within_caps else None
+
+
+def _rewrite_costs(heard_words, new_words):
+    """(vietnamese, english) cost of the word replacements, None when any span is refused."""
     matcher = difflib.SequenceMatcher(
         None,
         [word.casefold() for word in heard_words],
@@ -341,22 +366,15 @@ def safe_transcript_rewrite(original: str, proposed: str) -> str:
     for tag, h_from, h_to, n_from, n_to in matcher.get_opcodes():
         if tag == 'equal':
             continue
-        if tag != 'replace':  # words dropped or added, however long the rest still is
-            return original
-        verdict = _judge_replacement(heard_words[h_from:h_to], new_words[n_from:n_to])
+        # Words dropped or added refuse the rewrite, however long the rest still is.
+        verdict = None
+        if tag == 'replace':
+            verdict = _judge_replacement(heard_words[h_from:h_to], new_words[n_from:n_to])
         if verdict is None:
-            return original
+            return None
         vietnamese_cost += verdict[0]
         english_cost += verdict[1]
-    # Two caps. Vietnamese replacements are where meaning flips ("trả lời vâng" -> "trở thành
-    # Vân"), so they keep a third of the sentence, at least 2. English terms may take half, at
-    # least 4, counted in English words, since one name heard as many syllables is common.
-    total = len(heard_words)
-    if vietnamese_cost > max(2, total // 3):
-        return original
-    if vietnamese_cost + english_cost > max(MIN_EDIT_ALLOWANCE, total // 2):
-        return original
-    return prefix + candidate
+    return vietnamese_cost, english_cost
 
 
 # ---- Reading the command lines out of an answer ----
@@ -601,6 +619,11 @@ class ApiVoiceBrain(VoiceBrain):
                     yield event['content']
 
 
+def _turn_deadline() -> float:
+    """Wall-clock moment a turn gives up waiting for the brain."""
+    return time.time() + TURN_TIMEOUT_S
+
+
 def _agy_account_env():
     """Environment for a voice `agy` on the Antigravity account runs use now (the one whose
     models /voice/options lists). None for account 1: the spawn then uses
@@ -735,7 +758,7 @@ class AntigravityVoiceBrain(_ThreadBrain):
             self.proc.stdin.write((json.dumps(request, ensure_ascii=False) + '\n').encode('utf-8'))
             await self.proc.stdin.drain()
             streamed = False
-            deadline = time.time() + TURN_TIMEOUT_S
+            deadline = _turn_deadline()
             while True:
                 event = await self._next_event(deadline)
                 if event is None:
@@ -786,9 +809,9 @@ def codex_default_model() -> str:
     try:
         import config as cfgmod
 
-        models = cfgmod.read_settings().get('model', {})
-        listed = models.get('catalog', {}).get('openai-oauth') or []
-        return str(listed[0]) if listed else ''
+        catalog = cfgmod.read_settings().get('model', {}).get('catalog', {})
+        live = catalog.get('openai-oauth') or []
+        return str(live[0]) if live else ''
     except Exception:
         return ''
 
@@ -801,9 +824,8 @@ def _chatgpt_main_resting() -> bool:
         import model_routing
         import plan_ban
 
-        if model_routing.resting_until('openai-oauth', 'main'):
-            return True
-        return bool(plan_ban.paused('openai-oauth'))
+        resting = bool(model_routing.resting_until('openai-oauth', 'main'))
+        return resting or bool(plan_ban.paused('openai-oauth'))
     except Exception:  # noqa: BLE001
         return False
 
@@ -821,11 +843,9 @@ def _rest_chatgpt_main(ev: dict) -> None:
         if limit is None:
             return  # a context or rate limit, not the plan running out: nothing rests
         reset_at = float(getattr(limit, 'reset_epoch', 0) or 0)
-        if reset_at > time.time():
-            model_routing.mark_rest('openai-oauth', 'main', until=reset_at, persist=True)
-        else:
-            model_routing.mark_rest('openai-oauth', 'main', seconds=3600, persist=True)
-        _AUTO_CACHE['at'] = 0.0
+        how_long = {'until': reset_at} if reset_at > time.time() else {'seconds': 3600}
+        model_routing.mark_rest('openai-oauth', 'main', persist=True, **how_long)
+        _AUTO_CACHE['at'] = 0.0  # the automatic brain choice must look again
     except Exception as exc:  # noqa: BLE001 - resting an account must never break a voice turn
         print(f'[voice brain] rest chatgpt: {type(exc).__name__}: {exc}', file=sys.stderr)
 
@@ -1007,7 +1027,7 @@ class ClaudeVoiceBrain(_ThreadBrain):
             # The system prompt travels as an SDK option, so the first turn only adds history.
             content = self._outgoing(history, text, with_prompt=False)
             streamed = False
-            deadline = time.time() + TURN_TIMEOUT_S
+            deadline = _turn_deadline()
             try:
                 await self.client.query(content)
                 replies = self.client.receive_response().__aiter__()
@@ -1194,9 +1214,10 @@ def la_lenh_dung_viec(text: str) -> bool:
     rare stop sentence itself.
     """
     padded = ' ' + re.sub(r'\s+', ' ', str(text or '').lower().strip()) + ' '
-    if not padded.strip():
-        return False
-    if not any(f' {word} ' in padded or f' {word},' in padded for word in _STOP_WORDS):
+    says_stop = padded.strip() and any(
+        f' {word} ' in padded or f' {word},' in padded for word in _STOP_WORDS
+    )
+    if not says_stop:
         return False
     names_job = (
         any(phrase in padded for phrase in _BACKGROUND_PHRASES)
@@ -1225,13 +1246,13 @@ def viec_trung(session_id: str, request: str) -> Optional[str]:
         return None
     for job in pending_tasks(session_id):
         running = _normalise_request(job.get('request'))
-        if not running:
-            continue
-        if running == wanted:
-            return job.get('request')
-        if difflib.SequenceMatcher(None, running, wanted).ratio() >= DUPLICATE_SIMILARITY:
+        if running and (running == wanted or _similar(running, wanted)):
             return job.get('request')
     return None
+
+
+def _similar(running: str, wanted: str) -> bool:
+    return difflib.SequenceMatcher(None, running, wanted).ratio() >= DUPLICATE_SIMILARITY
 
 
 def day_viec_nen(session_id: str) -> bool:
@@ -1347,53 +1368,65 @@ def _chatgpt_signed_in(cfg) -> bool:
 def plan_brain_available(pid: str, cfg: dict) -> bool:
     """Can the voice brain on this plan run? Looks only at the machine and the saved sign-in
     state, never the network."""
-    try:
-        if pid == 'antigravity':
-            import antigravity_cli
-
-            return bool(antigravity_cli.find_antigravity_cli())
-        if pid == 'codex':
-            return _chatgpt_signed_in(cfg) and not _chatgpt_main_resting()
-        if pid == 'claude':
-            import claude_cli
-            import claude_sdk_engine
-
-            return bool(claude_sdk_engine.sdk_available() and claude_cli.find_claude_cli())
-        if pid == 'grok':
-            import grok_cli
-
-            return bool(grok_cli.find_grok_cli())
-    except Exception:
-        return False
+    with contextlib.suppress(Exception):
+        check = _PLAN_CHECKS.get(pid)
+        if check is not None:
+            return check(cfg)
     return False
+
+
+def _antigravity_ready(cfg) -> bool:
+    return bool(_antigravity_binary())
+
+
+def _codex_ready(cfg) -> bool:
+    return _chatgpt_signed_in(cfg) and not _chatgpt_main_resting()
+
+
+def _claude_ready(cfg) -> bool:
+    import claude_cli
+    import claude_sdk_engine
+
+    return bool(claude_sdk_engine.sdk_available() and claude_cli.find_claude_cli())
+
+
+def _grok_ready(cfg) -> bool:
+    import grok_cli
+
+    return bool(grok_cli.find_grok_cli())
+
+
+_PLAN_CHECKS = {
+    'antigravity': _antigravity_ready,
+    'codex': _codex_ready,
+    'claude': _claude_ready,
+    'grok': _grok_ready,
+}
 
 
 def brain_available(pid: str, cfg: dict) -> bool:
     """For the "quick-reply brain" choice: plan brains as plan_brain_available sees them, API
     brains by whether the Models page holds their key. No network."""
-    spec = BRAIN_PROVIDERS.get(pid)
-    if not pid or not spec:
+    spec = BRAIN_PROVIDERS.get(pid) or {}
+    if not (pid and spec):
         return False
-    if not spec['key_field']:
-        return plan_brain_available(pid, cfg)
-    return bool(((cfg or {}).get('model') or {}).get(spec['key_field']))
+    field = spec['key_field']
+    if field:
+        return bool(((cfg or {}).get('model') or {}).get(field))
+    return plan_brain_available(pid, cfg)
 
 
 def auto_brain(cfg: dict) -> str:
     """The first available brain of PLAN_BRAINS, or "". Cached for 60 seconds: it runs on every
     spoken sentence, and finding binaries means scanning PATH."""
     state = (_chatgpt_signed_in(cfg), _chatgpt_main_resting())
-    now = time.monotonic()
-    fresh = now - float(_AUTO_CACHE['at']) < _AUTO_TTL
-    if fresh and _AUTO_CACHE['key'] == state:
+    checked_at = time.monotonic()
+    recent = checked_at - float(_AUTO_CACHE['at']) < _AUTO_TTL
+    if recent and _AUTO_CACHE['key'] == state:
         return str(_AUTO_CACHE['value'])
-    chosen = ''
-    for candidate in PLAN_BRAINS:
-        if plan_brain_available(candidate, cfg):
-            chosen = candidate
-            break
-    _AUTO_CACHE.update(at=now, key=state, value=chosen)
-    return chosen
+    first = next((pid for pid in PLAN_BRAINS if plan_brain_available(pid, cfg)), '')
+    _AUTO_CACHE.update(at=checked_at, key=state, value=first)
+    return first
 
 
 def brain_model_for(voice: dict, provider: str) -> str:
@@ -1422,14 +1455,14 @@ def config_from_settings(cfg: dict) -> dict:
     if mode == 'fast' and not provider:
         provider = auto_brain(cfg)
     key_field = (BRAIN_PROVIDERS.get(provider) or {}).get('key_field') or ''
-    return {
-        'mode': mode,
-        'provider': provider,
-        'model': brain_model_for(voice, provider),
-        'api_key': str(keys.get(key_field, '')) if key_field else '',
+    return dict(
+        mode=mode,
+        provider=provider,
+        model=brain_model_for(voice, provider),
+        api_key=str(keys.get(key_field, '')) if key_field else '',
         # Noise filtering setting kept in the returned shape; it is always off now.
-        'loc_tap_am': False,
-    }
+        loc_tap_am=False,
+    )
 
 
 def _make(conf: dict) -> VoiceBrain:
@@ -1490,10 +1523,9 @@ async def get_brain(session_id: str, conf: dict) -> VoiceBrain:
 
 def _start_reaper():
     global _REAPER
-    if _REAPER is not None and not _REAPER.done():
-        return
-    with contextlib.suppress(RuntimeError):  # no running loop: nothing to schedule on
-        _REAPER = asyncio.get_running_loop().create_task(_reap())
+    if _REAPER is None or _REAPER.done():
+        with contextlib.suppress(RuntimeError):  # no running loop: nothing to schedule on
+            _REAPER = asyncio.get_running_loop().create_task(_reap())
 
 
 async def _shut(brain):
@@ -1503,21 +1535,24 @@ async def _shut(brain):
 
 async def _reap():
     """Every 30 seconds close brains idle for more than IDLE_S; stop once none are left."""
-    while True:
+    any_left = True
+    while any_left:
         await asyncio.sleep(30)
-        cutoff = time.time() - IDLE_S
+        idle_since = time.time() - IDLE_S
         for key, brain in list(_BRAINS.items()):
-            if brain.last_used < cutoff:
-                _BRAINS.pop(key, None)
-                await _shut(brain)
-        if not _BRAINS:
-            return
+            if brain.last_used < idle_since:
+                await _drop(key, brain)
+        any_left = bool(_BRAINS)
+
+
+async def _drop(key, brain):
+    _BRAINS.pop(key, None)
+    await _shut(brain)
 
 
 async def close_all():
     for key, brain in list(_BRAINS.items()):
-        _BRAINS.pop(key, None)
-        await _shut(brain)
+        await _drop(key, brain)
 
 
 def active_count() -> int:

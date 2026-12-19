@@ -1,118 +1,90 @@
-"""capability_index.py - Tầng truy xuất hybrid cho Capability Registry.
+"""Hybrid retrieval helpers for the Capability Registry.
 
-Trước module này, resolver chọn capability CHỈ bằng lexical (FTS5 cộng chấm điểm phủ từ
-khoá). Móc embedding có sẵn nhưng chỉ để QUAN SÁT: kết quả của nó được ghi vào report rồi
-bỏ đó, không tham gia xếp hạng.
+The resolver used to pick capabilities by lexical match alone (FTS5 plus keyword coverage). An
+embedding hook existed, but only for observation: its result went into the report and nothing
+else. That is fine for a few dozen capabilities, but the architecture promises that any number of
+MCPs can be plugged in, and that is exactly where lexical matching fails silently: a user asks to
+"chốt đơn cho khách" while the tool is called `create_invoice`, with no word in common.
 
-Với vài chục capability thì lexical đủ. Nhưng lời hứa của cả kiến trúc là "cắm thêm bao
-nhiêu MCP cũng được", và đó chính là lúc lexical bắt đầu trượt trong im lặng: người dùng hỏi
-"chốt đơn cho khách" trong khi tool tên là `create_invoice`, không chung một từ nào.
+Three pure functions, testable without building a registry:
 
-Ba thứ ở đây, đều là HÀM THUẦN nên kiểm được mà không cần dựng registry:
+1. `rrf_fuse` merges several rankings with Reciprocal Rank Fusion. Lexical scores and cosine
+   scores live on different scales, so adding them lets the wider scale dominate, and there is no
+   calibration data to normalise them properly. RRF only looks at ranks, so it is immune to that.
+2. `needs_widening` decides whether to search wider from WEAK signals rather than a fixed count:
+   no hard top_k, only "weak result, look further".
+3. `source_affinity` is the cheapest real graph signal: capabilities from the same SOURCE as a
+   strong hit get a small bonus. People rarely ask for something whose answer is spread over five
+   sources; a question about the POS makes the other POS tools worth a look.
 
-1. `rrf_fuse` - trộn nhiều bảng xếp hạng bằng Reciprocal Rank Fusion. Chọn RRF thay vì cộng
-   điểm có trọng số vì điểm lexical và điểm cosine KHÔNG cùng thang đo; cộng thẳng là để
-   thang đo nào rộng hơn lấn át, và không có cách nào chuẩn hoá đúng mà không cần dữ liệu
-   hiệu chỉnh mà ta chưa có. RRF chỉ nhìn THỨ HẠNG nên miễn nhiễm chuyện đó.
-
-2. `needs_widening` - quyết định có nới rộng tìm kiếm không, dựa trên tín hiệu YẾU chứ không
-   dựa trên số lượng cố định. Đây là phần trả lời trực tiếp phản biện "bị fix ở cài đặt mặc
-   định": không có top_k cứng, chỉ có "kết quả yếu thì tìm rộng hơn".
-
-3. `source_affinity` - tín hiệu đồ thị rẻ nhất mà vẫn thật: capability cùng NGUỒN với một
-   kết quả mạnh được cộng nhẹ. Người ta hiếm khi hỏi một việc mà lời giải nằm rải rác ở
-   năm nguồn khác nhau; hỏi về POS thì các tool POS khác cũng đáng nhìn.
-
-AN TOÀN: module này chỉ đổi THỨ TỰ và ĐỀ XUẤT THÊM ứng viên. Nó không bao giờ bỏ qua
-`_hard_filter` của resolver - ứng viên do widening thêm vào vẫn phải đi qua đúng bộ lọc
-quyền, vì lọc chạy SAU khi hợp nhất. Không có đường nào ở đây nới quyền.
-"""
+SAFETY: this module only changes ORDER and SUGGESTS extra candidates. It never bypasses the
+resolver's `_hard_filter`: candidates added by widening still pass the same permission filter,
+because filtering runs after the merge. Nothing here can widen permissions."""
 
 from __future__ import annotations
 
-# Hằng RRF chuẩn trong tài liệu gốc. Giá trị lớn làm phẳng ảnh hưởng của thứ hạng đầu,
-# giá trị nhỏ làm hạng 1 lấn át. 60 là mặc định đã được dùng rộng rãi.
+# The usual RRF constant from the original paper. Larger values flatten the effect of the top
+# ranks, smaller ones let rank 1 dominate.
 RRF_K = 60
+
+# The MOST the hybrid layer may move a final score; the key number of this module. Raw RRF scores
+# are tiny (around 1/61) next to lexical scores in 0..1, so adding them as they are would change
+# nothing: code that runs correctly and has no effect. They are scaled to 0..1 first and then
+# multiplied by this factor. 0.15 sits between two opposite limits: big enough to flip a close
+# pair (lexical gaps are usually under 0.10), small enough never to lift junk (0.05) above a strong
+# match (0.90). The resolver's `_cut` still uses absolute scores, so the influence must be capped.
+SEMANTIC_INFLUENCE = 0.15
 
 
 def rrf_fuse(rank_lists, k: int = RRF_K, weights=None) -> dict:
-    """Trộn nhiều danh sách ID đã xếp hạng thành {id: điểm hợp nhất}.
+    """Merge ranked id lists (each best first) into {id: fused score}."""
+    # `weights` gives one weight per list (1.0 when missing; a list weighing <= 0 is skipped). An
+    # id scores the sum of weight / (k + rank) over every list it appears in, so what lexical and
+    # semantic agree on rises to the top without the two needing a common scale.
+    constant = max(1, int(k or RRF_K))
+    given = list(weights or [])
+    scores: dict[str, float] = {}
+    for position, ids in enumerate(list(rank_lists or [])):
+        weight = float(given[position]) if position < len(given) else 1.0
+        counted = (ids or []) if weight > 0 else []
+        for rank, item in enumerate(counted, start=1):
+            key = str(item)
+            scores[key] = scores.get(key, 0.0) + weight / (constant + rank)
+    return scores
 
-    rank_lists: chuỗi các danh sách ID, mỗi danh sách đã sắp từ tốt nhất xuống.
-    weights: trọng số theo từng danh sách; thiếu thì coi như 1.0.
 
-    Điểm của một ID = tổng của w / (k + hạng). ID xuất hiện ở nhiều danh sách được cộng
-    dồn, nên thứ mà cả lexical lẫn semantic đều đồng ý sẽ nổi lên - đó chính là điều ta
-    muốn, và nó không cần hai bên cùng thang điểm.
-    """
-    out: dict[str, float] = {}
-    lists = list(rank_lists or [])
-    ws = list(weights or [])
-    kk = max(1, int(k or RRF_K))
-    for index, ids in enumerate(lists):
-        weight = float(ws[index]) if index < len(ws) else 1.0
-        if weight <= 0:
-            continue
-        for rank, cid in enumerate(ids or []):
-            key = str(cid)
-            out[key] = out.get(key, 0.0) + weight / (kk + rank + 1)
-    return out
+def _score(item) -> float:
+    return float(item.get('score') or 0.0)
 
 
 def needs_widening(ranked, min_top_score: float, min_gap: float) -> str:
-    """Có nên tìm rộng hơn không. Trả mã lý do, "" nghĩa là kết quả đã đủ chắc.
-
-    Ba tín hiệu YẾU, không cái nào là ngưỡng số lượng:
-      - không có ứng viên nào,
-      - ứng viên tốt nhất vẫn dưới mức đáng tin,
-      - hai ứng viên đầu sát nhau (mơ hồ, không biết chọn cái nào).
-    """
-    if not ranked:
+    """Why the search should go wider, or '' when the result is already solid."""
+    # Three weak signals, none of them a count: no candidate at all, a best candidate still below
+    # the trusted level, or a top two so close that the choice is ambiguous.
+    best = _score(ranked[0]) if ranked else None
+    if best is None:
         return 'no_candidate'
-    top = float(ranked[0].get('score') or 0.0)
-    if top < float(min_top_score or 0.0):
+    if best < float(min_top_score or 0.0):
         return 'weak_top_score'
-    if len(ranked) > 1:
-        second = float(ranked[1].get('score') or 0.0)
-        if (top - second) < float(min_gap or 0.0):
-            return 'ambiguous_top'
-    return ''
+    close_call = len(ranked) > 1 and (best - _score(ranked[1])) < float(min_gap or 0.0)
+    return 'ambiguous_top' if close_call else ''
+
+
+def _source_of(item) -> str:
+    return str(item.get('source_id') or item.get('source_type') or '')
 
 
 def source_affinity(ranked, boost: float = 0.03, top_n: int = 3) -> dict:
-    """{capability_id: điểm cộng} cho ứng viên cùng nguồn với các kết quả mạnh nhất.
-
-    Cộng NHẸ và có trần: đây là gợi ý ngữ cảnh, không phải bằng chứng. Để nó lớn thì một
-    nguồn đông tool sẽ tự đẩy mình lên đầu chỉ vì đông, đúng kiểu thiên lệch phổ biến mà
-    resolver deterministic cố tránh.
-    """
-    if not ranked:
-        return {}
-    strong_sources = set()
-    for item in ranked[: max(1, int(top_n or 3))]:
-        source = str(item.get('source_id') or item.get('source_type') or '')
-        if source:
-            strong_sources.add(source)
-    if not strong_sources:
-        return {}
-    out = {}
-    for item in ranked:
-        source = str(item.get('source_id') or item.get('source_type') or '')
-        if source and source in strong_sources:
-            out[str(item.get('capability_id'))] = float(boost)
-    return out
-
-
-# Ảnh hưởng TỐI ĐA của tầng hybrid lên điểm cuối. Đây là con số quan trọng nhất module này.
-#
-# Điểm RRF thô rất nhỏ (cỡ 1/61) so với điểm lexical chạy trong 0..1, nên cộng thẳng vào là
-# tầng hybrid gần như không đổi được gì - code chạy đúng mà không có tác dụng, kiểu tệ nhất.
-# Vì vậy phải CHUẨN HOÁ điểm RRF về 0..1 rồi nhân với hệ số này.
-#
-# Chọn 0.15 vì hai ràng buộc ngược chiều: đủ lớn để lật một cặp sát nhau (chênh lexical
-# thường dưới 0.10), nhưng đủ nhỏ để không bao giờ kéo một mục rác (0.05) lên trên một mục
-# khớp mạnh (0.90). `_cut` của resolver vẫn dùng điểm tuyệt đối, nên ảnh hưởng phải có trần.
-SEMANTIC_INFLUENCE = 0.15
+    """{capability_id: bonus} for candidates sharing a source with the strongest results."""
+    # The bonus is small and fixed: it is a context hint, not evidence. A big one would let a
+    # source with many tools push itself up just for being crowded, the popularity bias the
+    # deterministic resolver tries to avoid.
+    leaders = (ranked or [])[: max(1, int(top_n or 3))]
+    strong = {_source_of(item) for item in leaders} - {''}
+    bonus = float(boost)
+    return {
+        str(item.get('capability_id')): bonus for item in ranked or [] if _source_of(item) in strong
+    }
 
 
 def apply_fusion(
@@ -122,41 +94,24 @@ def apply_fusion(
     affinity_boost: float = 0.03,
     influence: float = SEMANTIC_INFLUENCE,
 ) -> list:
-    """Xếp lại `ranked` bằng lexical + semantic + affinity nguồn. Trả danh sách MỚI.
+    """Re-rank `ranked` by lexical score + semantic rank + source affinity, as a NEW list."""
+    # Every field of every item is kept and `fused_score` is added so a trace can still explain
+    # why the order changed. No item is added or dropped: adding candidates is widening's job, and
+    # every candidate has passed the hard filter before it gets here.
+    # Only signals OTHER than lexical are fused. The lexical score is already in `score`, so
+    # feeding the lexical rank into RRF as well would count it twice and dilute the semantic part
+    # until it could never flip a close pair (checked by hand and by test: at influence 0.15 that
+    # approach falls 0.006 short of lifting the last lexical item to the top).
+    semantic = [str(item) for item in semantic_ids] if semantic_ids else []
+    fused = rrf_fuse([semantic], weights=[float(semantic_weight)]) if semantic else {}
+    peak = max(fused.values(), default=0.0)
+    bonus_by_id = source_affinity(ranked, boost=affinity_boost)
 
-    Giữ nguyên mọi trường của từng mục và thêm `fused_score` để trace còn đọc được vì sao
-    thứ tự đổi. KHÔNG thêm, KHÔNG bớt mục nào: việc thêm ứng viên là của widening, và mọi
-    ứng viên đều đã đi qua hard filter trước khi tới đây.
-    """
-    if not ranked:
-        return []
-    # CHỈ trộn các tín hiệu NGOÀI lexical. Điểm lexical đã nằm sẵn trong `score`, nên đưa
-    # thứ hạng lexical vào RRF nữa là đếm nó HAI LẦN: phần semantic bị pha loãng tới mức
-    # không bao giờ lật được một cặp sát nhau, tức là cả tầng hybrid chạy cho có.
-    # (Đã tính tay và kiểm bằng test: với ảnh hưởng 0.15, cách cũ vẫn thiếu 0.006 để kéo
-    # được một mục lexical xếp chót lên đầu.)
-    lists, weights = [], []
-    if semantic_ids:
-        lists.append([str(x) for x in semantic_ids])
-        weights.append(float(semantic_weight))
-    fused = rrf_fuse(lists, weights=weights) if lists else {}
-    top_rrf = max(fused.values()) if fused else 0.0
-    affinity = source_affinity(ranked, boost=affinity_boost)
-
-    out = []
-    for item in ranked:
+    def scored(item) -> dict:
         cid = str(item.get('capability_id'))
-        row = dict(item)
-        hybrid = (fused.get(cid, 0.0) / top_rrf * float(influence)) if top_rrf > 0 else 0.0
-        row['fused_score'] = round(
-            float(item.get('score') or 0.0) + hybrid + affinity.get(cid, 0.0), 6
-        )
-        out.append(row)
-    out.sort(
-        key=lambda x: (
-            -x['fused_score'],
-            -float(x.get('score') or 0.0),
-            str(x.get('capability_id')),
-        )
-    )
-    return out
+        lift = fused.get(cid, 0.0) / peak * float(influence) if peak > 0 else 0.0
+        return {**item, 'fused_score': round(_score(item) + lift + bonus_by_id.get(cid, 0.0), 6)}
+
+    rows = [scored(item) for item in ranked or []]
+    rows.sort(key=lambda row: (-row['fused_score'], -_score(row), str(row.get('capability_id'))))
+    return rows

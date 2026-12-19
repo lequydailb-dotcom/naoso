@@ -272,7 +272,7 @@ check(
 )
 check(
     'auto-domain.js only moves from a bare IP over http, only to https, ?stay=1 opts out',
-    'location.protocol !== "http:"' in ad
+    "location.protocol === 'http:'" in ad
     and '^https:\\/\\/[a-z0-9.-]+$' in ad
     and 'stay=1' in ad
     and 'location.replace(' in ad,

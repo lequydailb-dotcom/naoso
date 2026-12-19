@@ -1,127 +1,149 @@
-// Back on a chat whose turn is still running: "khi naota đang chat, anh back ra khung chat khác và
-// truy cập lại thì nó hiện 1 bong bóng rỗng". Opening the chat again drew an empty answer bubble above the activity chip
-// while Naota had not written a word yet. Now a bubble is drawn only when the turn has text.
+// Returning to a chat while its turn is still in progress. Anh Vương reported: "khi naota đang
+// chat, anh back ra khung chat khác và truy cập lại thì nó hiện 1 bong bóng rỗng". Reopening the
+// chat painted an empty reply bubble over the activity chip before Naota had produced any text.
+// The fix: only paint a bubble once the turn actually has text.
 //
 //     node tests/js/test_quay_lai_phien_dang_chay.js
 //
-// Runs `repaintSession` from dashboard/app.js against a fake chat area.
+// `repaintSession` is lifted out of dashboard/app.js and run against a stub chat area.
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const app = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'app.js'), 'utf8');
-let fails = 0;
-function check(name, cond, extra) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (cond || !extra ? '' : '  ' + extra));
-  if (!cond) fails++;
+
+const appJs = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'app.js'), 'utf8');
+
+let failureCount = 0;
+function check(label, passed, detail) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + (passed || !detail ? '' : '  ' + detail));
+  if (!passed) failureCount++;
 }
 
-const m = /function repaintSession\(sessId, session, token, isUpdate\) \{[\s\S]*?\n\}\n/.exec(app);
-check('repaintSession is found', !!m);
+const redrawMatch = /function repaintSession\(sessId, session, token, isUpdate\) \{[\s\S]*?\n\}\n/.exec(
+  appJs,
+);
+check('found repaintSession in app.js', !!redrawMatch);
 
-function run(turnState) {
-  const area = []; // what the chat shows, in order
-  const el = (kind) => ({
-    kind,
-    dataset: {},
-    isConnected: true,
-    html: '',
-    querySelector() {
-      const self = this;
-      return {
-        set innerHTML(v) {
-          self.html = v;
-        },
-      };
+// A bubble stub: writes to its inner node land on `html` so the test can read them back.
+function fakeBubble() {
+  const bubble = { kind: 'bubble', dataset: {}, isConnected: true, html: '' };
+  bubble.querySelector = () => ({
+    set innerHTML(value) {
+      bubble.html = value;
     },
   });
-  const env = {
+  return bubble;
+}
+
+// Every global repaintSession reads. `shown` collects what ends up in the chat, in order.
+function buildGlobals(turnState, shown) {
+  const noop = () => {};
+  return {
     chatLog: [],
     activeSid: null,
     buildingBatch: false,
     oldestMsgEl: null,
     openedSnapshot: null,
-    clearActivity() {},
-    removeOlderPrompt() {},
     chatArea: { innerHTML: '' },
-    outsideAlpine(f) {
-      f();
-    },
-    drawStoredMsg() {
-      return null;
-    },
-    showOlderPrompt() {},
-    drawBrainLabel() {},
     graphSource: { value: 'brain' },
-    window: { t: (k) => k, NaotaResume: null, NaotaInbox: null, NaotaBackground: null },
+    window: { t: (key) => key, NaotaResume: null, NaotaInbox: null, NaotaBackground: null },
     turns: { s1: turnState },
-    makeStreamBubble() {
-      const b = el('bubble');
-      area.push(b);
-      return b;
+    turnTaker: { turnStart: noop, turnDone: noop },
+    Icons: { msg: (icon, text) => text },
+    markdownToHtml: (text) => '<p>' + text + '</p>',
+    outsideAlpine: (callback) => {
+      callback();
     },
-    markdownToHtml: (x) => '<p>' + x + '</p>',
-    showActivity(x) {
-      area.push({ kind: 'chip', text: String(x) });
+    drawStoredMsg: () => null,
+    makeStreamBubble: () => {
+      const bubble = fakeBubble();
+      shown.push(bubble);
+      return bubble;
     },
-    Icons: { msg: (i, x) => x },
-    applyActions() {},
-    turnTaker: { turnStart() {}, turnDone() {} },
-    saveSession() {},
-    stickToBottom() {},
-    pinBottom() {},
-    syncBusyUi() {},
-    announceSessions() {},
-    appendToChat(x) {
-      area.push(x);
+    showActivity: (label) => {
+      shown.push({ kind: 'chip', text: String(label) });
     },
-    paintUnacked() {}, // messages still waiting for the server's ack: none here (test_chat_ack_resend.py)
+    appendToChat: (node) => {
+      shown.push(node);
+    },
+    clearActivity: noop,
+    removeOlderPrompt: noop,
+    showOlderPrompt: noop,
+    drawBrainLabel: noop,
+    applyActions: noop,
+    saveSession: noop,
+    stickToBottom: noop,
+    pinBottom: noop,
+    syncBusyUi: noop,
+    announceSessions: noop,
+    // Messages still awaiting a server ack; there are none here (see test_chat_ack_resend.py).
+    paintUnacked: noop,
   };
-  const names = Object.keys(env);
-  const fn = new Function(...names, m[0] + '\nreturn repaintSession;');
-  fn(...names.map((k) => env[k]))('s1', { messages: [], brain: 'brain' }, 1, false);
-  return area;
 }
 
-const steps = { kind: 'steps' };
-let a = run({ running: true, text: '', bubble: { kind: 'old-bubble' }, buocEl: steps });
+// Redraw session s1 with the given in-flight turn and return what the chat area received.
+function redraw(turnState) {
+  const shown = [];
+  const globals = buildGlobals(turnState, shown);
+  const paramNames = Object.keys(globals);
+  const factory = new Function(...paramNames, redrawMatch[0] + '\nreturn repaintSession;');
+  const veLaiPhien = factory(...paramNames.map((name) => globals[name]));
+  veLaiPhien('s1', { messages: [], brain: 'brain' }, 1, false);
+  return shown;
+}
+
+const kinds = (shown) => JSON.stringify(shown.map((item) => item.kind));
+
+// Turn has steps but no words yet.
+const stepsNode = { kind: 'steps' };
+const silent = redraw({
+  running: true,
+  text: '',
+  bubble: { kind: 'old-bubble' },
+  buocEl: stepsNode,
+});
 check(
-  'no text yet: no answer bubble is drawn',
-  !a.some((x) => x.kind === 'bubble'),
-  JSON.stringify(a.map((x) => x.kind)),
+  'without text, no reply bubble appears',
+  !silent.some((item) => item.kind === 'bubble'),
+  kinds(silent),
 );
 check(
-  'no text yet: the steps so far, then the thinking chip',
-  a.length === 2 && a[0] === steps && a[1].kind === 'chip' && a[1].text === 'app.act_thinking',
-  JSON.stringify(a),
+  'without text, the steps come first and then the thinking chip',
+  silent.length === 2 &&
+    silent[0] === stepsNode &&
+    silent[1].kind === 'chip' &&
+    silent[1].text === 'app.act_thinking',
+  JSON.stringify(silent),
 );
 
-const t2 = { running: true, text: 'Doanh thu tuần này', bubble: null };
-a = run(t2);
+// Turn has already written something.
+const writingTurn = { running: true, text: 'Doanh thu tuần này', bubble: null };
+const writing = redraw(writingTurn);
 check(
-  'with text: one bubble holding it, then the writing chip',
-  a.length === 2 &&
-    a[0].kind === 'bubble' &&
-    /Doanh thu/.test(a[0].html) &&
-    a[1].text === 'app.act_writing',
-  JSON.stringify(a),
+  'with text, a single bubble shows it, followed by the writing chip',
+  writing.length === 2 &&
+    writing[0].kind === 'bubble' &&
+    /Doanh thu/.test(writing[0].html) &&
+    writing[1].text === 'app.act_writing',
+  JSON.stringify(writing),
 );
 check(
-  'with text: the bubble keeps its markdown for Copy',
-  t2.bubble && t2.bubble.dataset.md === 'Doanh thu tuần này',
-);
-
-const t3 = { running: true, text: '', bubble: { kind: 'old-bubble' } };
-run(t3);
-check(
-  'the bubble of the earlier view is dropped, so the first words get a fresh one',
-  t3.bubble === null,
-);
-check(
-  'the stream frame makes the bubble when words arrive',
-  /if \(!run\.bubble\) \{\s*run\.bubble = makeStreamBubble\(\);/.test(app),
+  'with text, the bubble stores its markdown for the Copy button',
+  writingTurn.bubble && writingTurn.bubble.dataset.md === 'Doanh thu tuần này',
 );
 
-const dash = String.fromCharCode(0x2014),
-  en = String.fromCharCode(0x2013);
-check('no em or en dash in the changed function', m && !m[0].includes(dash) && !m[0].includes(en));
-process.exit(fails ? 1 : 0);
+// A bubble left over from the previous view must be discarded; the stream makes a new one.
+const staleTurn = { running: true, text: '', bubble: { kind: 'old-bubble' } };
+redraw(staleTurn);
+check('the leftover bubble from the earlier view is cleared', staleTurn.bubble === null);
+check(
+  'the streaming handler creates the bubble once words arrive',
+  /if \(!run\.bubble\) \{\s*run\.bubble = makeStreamBubble\(\);/.test(appJs),
+);
+
+const emDash = String.fromCharCode(0x2014);
+const enDash = String.fromCharCode(0x2013);
+check(
+  'the changed function has no em or en dash',
+  redrawMatch && !redrawMatch[0].includes(emDash) && !redrawMatch[0].includes(enDash),
+);
+process.exit(failureCount ? 1 : 0);

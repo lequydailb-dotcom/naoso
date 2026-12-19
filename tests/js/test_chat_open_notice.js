@@ -439,7 +439,7 @@ function checkWiring() {
   const errorBox = readRepoFile('dashboard/loi-may-khach.js');
   check(
     'the error box takes errors caught on purpose',
-    /api\.report = function \(where, err\)/.test(errorBox) && /them\("caught"/.test(errorBox),
+    /api\.report = (?:function )?\(where, err\)/.test(errorBox) && /\(['"]caught['"]/.test(errorBox),
   );
 
   const vi = JSON.parse(readRepoFile('dashboard/i18n/vi.json'));

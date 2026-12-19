@@ -176,9 +176,9 @@ check(
 const loader = read('dashboard/nap-cham.js');
 check(
   'goi() calls at once on a loaded group',
-  /if \(daXong\(ten\)\) \{ try \{ return Promise\.resolve\(fn\(\)\)/.test(loader),
+  /if \(!daXong\(ten\)\) return cho\(ten\)\.then\(\(\) => fn\(\)\);\s+try \{\s+return Promise\.resolve\(fn\(\)\)/.test(loader),
 );
-check('the partners group is first in the background load', /UU_TIEN = \["congviec"/.test(loader));
+check('the partners group is first in the background load', /UU_TIEN = \['congviec'/.test(loader));
 
 // 6. Start-up code may only shrink. Raise this number only with a measured reason; code that one page uses belongs in
 //    a lazy group (the block <script id="naota-lazy"> in index.html).

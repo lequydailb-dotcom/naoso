@@ -1,22 +1,26 @@
-// Kho cai dat: tab "Repo khuyen dung".
+// Store: the "Recommended repos" tab.
 //
 //     node tests/js/test_kho_repo_goc.js
 //
-// Goi theo repo goc (truong `upstream` trong danh muc) hien o mot tab rieng, bat ke loai, kem dong
-// "Theo repo goc" tro ve repo GitHub cua tac gia. Kho khong co goi nao nhu vay thi tab khong hien.
-// Test goi THAT `theKho` va `veKho` (ve ca luoi) chu khong quet chuoi ma nguon.
+// Packs that follow an upstream repo (the `upstream` field in the catalogue) get a tab of their own,
+// whatever their kind, plus a "Follows the upstream repo" line linking to the author's GitHub repo.
+// When the store holds no such pack the tab is not shown. The test calls the real `theKho` and `veKho`
+// (drawing the whole grid) instead of grepping the source.
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const repoRoot = path.resolve(__dirname, '..', '..');
+
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-const doc = {
+// ---------- fake page ----------
+const fakeDocument = {
   activeElement: null,
+  body: { appendChild() {} },
   getElementById: () => null,
   querySelector: () => null,
   querySelectorAll: () => [],
@@ -26,35 +30,34 @@ const doc = {
     querySelectorAll: () => [],
     appendChild() {},
   }),
-  body: { appendChild() {} },
 };
 const host = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
 
-const goi = (o) =>
-  Object.assign(
-    {
-      id: 'naota.x',
-      kind: 'skill',
-      name: { vi: 'X' },
-      description: { vi: 'mo ta' },
-      tier: 'data',
-      verified: true,
-      nguon: 'kho',
-      author: { name: 'Naota' },
-      version: '1.0.0',
-      installed: false,
-      download: { url: 'https://x/y.zip', sha256: 'a' },
-      nhom: 'Sang tao',
-      upstream: {},
-    },
-    o,
-  );
-const REMOTION = goi({
+// ---------- store entries ----------
+function storePack(overrides) {
+  return {
+    id: 'naota.x',
+    kind: 'skill',
+    tier: 'data',
+    verified: true,
+    nguon: 'kho',
+    version: '1.0.0',
+    installed: false,
+    nhom: 'Sang tao',
+    upstream: {},
+    name: { vi: 'X' },
+    description: { vi: 'mo ta' },
+    author: { name: 'Naota' },
+    download: { url: 'https://x/y.zip', sha256: 'a' },
+    ...overrides,
+  };
+}
+const remotionPack = storePack({
   id: 'naota.remotion',
   name: { vi: 'Remotion' },
   upstream: { repo: 'remotion-dev/skills', ref: 'main', commit: '30d4553', synced: '2026-10-28' },
 });
-const LEMO = goi({
+const lemoPack = storePack({
   id: 'naota.lemo',
   kind: 'bundle',
   name: { vi: 'Lemo' },
@@ -65,86 +68,86 @@ const LEMO = goi({
     synced: '2026-10-27',
   },
 });
-const THUONG = goi({ id: 'naota.thuong', name: { vi: 'Thuong' } });
-const KET_NOI = goi({ id: 'naota.kn', kind: 'connector', name: { vi: 'Ket noi' } });
+const plainPack = storePack({ id: 'naota.thuong', name: { vi: 'Thuong' } });
+const connectorPack = storePack({ id: 'naota.kn', kind: 'connector', name: { vi: 'Ket noi' } });
 
-let danhMuc = {
-  ok: true,
-  fetched_at: Math.floor(Date.now() / 1000),
-  packs: [REMOTION, LEMO, THUONG, KET_NOI],
-};
-const win = {
-  ic: (t) => '<svg data-ic="' + t + '"></svg>',
-  Alpine: { store: () => ({ go() {} }) },
-};
-const _alpineCu = globalThis.Alpine;
-globalThis.Alpine = win.Alpine;
-new Function(
-  'window',
-  'document',
-  'fetch',
-  fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8'),
-)(win, doc, () => Promise.resolve({ json: () => Promise.resolve(danhMuc) }));
-const P = win.NaotaPacks || {};
+const catalogueOf = (packs) => ({ ok: true, fetched_at: Math.floor(Date.now() / 1000), packs });
+let catalogue = catalogueOf([remotionPack, lemoPack, plainPack, connectorPack]);
 
-// ---- 1. The card ----
-const the = P.theKho(REMOTION);
-check(
-  'the theo repo goc co link toi dung repo GitHub',
-  the.includes('href="https://github.com/remotion-dev/skills"') &&
-    the.includes('rel="noopener noreferrer"'),
+// ---------- load packs.js ----------
+const fakeAlpine = { store: () => ({ go() {} }) };
+const fakeWindow = { ic: (name) => '<svg data-ic="' + name + '"></svg>', Alpine: fakeAlpine };
+const previousAlpine = globalThis.Alpine;
+globalThis.Alpine = fakeAlpine;
+const packsJs = fs.readFileSync(path.join(repoRoot, 'dashboard', 'packs.js'), 'utf8');
+new Function('window', 'document', 'fetch', packsJs)(fakeWindow, fakeDocument, () =>
+  Promise.resolve({ json: () => Promise.resolve(catalogue) }),
 );
-check('the theo repo goc noi ngay lay ban moi nhat', the.includes('2026-10-28'));
-check('the theo repo goc co icon nhanh git', the.includes('data-ic="git-branch"'));
-check('goi thuong khong co dong theo repo goc', !P.theKho(THUONG).includes('kho-goc'));
+const packs = fakeWindow.NaotaPacks || {};
+
+// ---------- 1. the card ----------
+const remotionCard = packs.theKho(remotionPack);
 check(
-  'goi khong co truong upstream (kho cu) cung khong vo',
-  !P.theKho(Object.assign({}, THUONG, { upstream: undefined })).includes('kho-goc'),
+  'an upstream-tracking card links to the right GitHub repo',
+  remotionCard.includes('href="https://github.com/remotion-dev/skills"') &&
+    remotionCard.includes('rel="noopener noreferrer"'),
 );
-const doc_ = P.theKho(goi({ upstream: { repo: 'a/b"><script>', synced: '' } }));
-check('ten repo duoc escape truoc khi vao HTML', !doc_.includes('<script>'));
+check('the card says when the latest version was fetched', remotionCard.includes('2026-10-28'));
+check('the card carries a git branch icon', remotionCard.includes('data-ic="git-branch"'));
+check('a plain pack has no upstream line', !packs.theKho(plainPack).includes('kho-goc'));
+check(
+  'a pack with no upstream field at all (old store) does not break either',
+  !packs.theKho({ ...plainPack, upstream: undefined }).includes('kho-goc'),
+);
+const hostileCard = packs.theKho(storePack({ upstream: { repo: 'a/b"><script>', synced: '' } }));
+check('the repo name is escaped before it goes into HTML', !hostileCard.includes('<script>'));
+
+async function drawTab(kind) {
+  await packs.veKho({}, host, false, kind);
+  return host.innerHTML;
+}
 
 (async () => {
-  // ---- 2. The tab ----
-  await P.veKho({}, host, false, 'repo');
-  const h = host.innerHTML;
-  check('co tab Repo khuyen dung', h.includes('data-kho-loai="repo"'));
+  // ---------- 2. the tab ----------
+  const repoTab = await drawTab('repo');
+  check('there is a Recommended repos tab', repoTab.includes('data-kho-loai="repo"'));
   check(
-    'tab Repo khuyen dung dung DAU hang tab',
-    h.indexOf('data-kho-loai="repo"') < h.indexOf('data-kho-loai="agent"'),
+    'the Recommended repos tab comes FIRST in the tab row',
+    repoTab.indexOf('data-kho-loai="repo"') < repoTab.indexOf('data-kho-loai="agent"'),
   );
   check(
-    'tab repo liet ke moi goi theo repo goc, bat ke loai',
-    h.includes('naota.remotion') && h.includes('naota.lemo'),
+    'the repo tab lists every upstream-tracking pack, whatever its kind',
+    repoTab.includes('naota.remotion') && repoTab.includes('naota.lemo'),
   );
-  check('tab repo khong lan goi thuong', !h.includes('naota.thuong') && !h.includes('naota.kn'));
-  // The lead line under the tab went (the cards explain themselves).
-  check('tab repo khong con dong gioi thieu thua', !h.includes('kho-goc-gt'));
+  check(
+    'the repo tab does not mix in plain packs',
+    !repoTab.includes('naota.thuong') && !repoTab.includes('naota.kn'),
+  );
+  // The intro line under the tab was dropped (the cards speak for themselves).
+  check('the repo tab no longer has a redundant intro line', !repoTab.includes('kho-goc-gt'));
 
-  await P.veKho({}, host, false, 'skill');
-  const h2 = host.innerHTML;
+  const skillTab = await drawTab('skill');
   check(
-    'tab Ky nang van co goi theo repo goc cua no',
-    h2.includes('naota.remotion') && h2.includes('naota.thuong'),
+    'the Skills tab still shows its own upstream pack',
+    skillTab.includes('naota.remotion') && skillTab.includes('naota.thuong'),
   );
-  check('tab khac khong hien dong gioi thieu cua tab repo', !h2.includes('kho-goc-gt'));
+  check("other tabs do not show the repo tab's intro line", !skillTab.includes('kho-goc-gt'));
 
-  // ---- 3. No upstream packs: no tab ----
-  danhMuc = { ok: true, fetched_at: Math.floor(Date.now() / 1000), packs: [THUONG, KET_NOI] };
-  await P.veKho({}, host, false, 'repo');
-  const h3 = host.innerHTML;
+  // ---------- 3. no upstream packs: no tab ----------
+  catalogue = catalogueOf([plainPack, connectorPack]);
+  const withoutUpstream = await drawTab('repo');
   check(
-    'kho khong co goi theo repo goc thi khong co tab repo',
-    !h3.includes('data-kho-loai="repo"'),
+    'with no upstream-tracking pack there is no repo tab',
+    !withoutUpstream.includes('data-kho-loai="repo"'),
   );
   check(
-    'mo thang tab repo khi khong co goi nao thi roi ve tab Ky nang',
-    /class="kho-tab on" data-kho-loai="skill"/.test(h3),
+    'opening the repo tab directly with nothing in it falls back to Skills',
+    /class="kho-tab on" data-kho-loai="skill"/.test(withoutUpstream),
   );
 
-  globalThis.Alpine = _alpineCu;
-  if (fails.length) {
-    console.log(`FAIL - test_kho_repo_goc: ${fails.length} loi: ${fails.join('; ')}`);
+  globalThis.Alpine = previousAlpine;
+  if (failed.length) {
+    console.log(`FAIL - test_kho_repo_goc: ${failed.length} loi: ${failed.join('; ')}`);
     process.exit(1);
   }
   console.log('OK - test_kho_repo_goc: tat ca pass');

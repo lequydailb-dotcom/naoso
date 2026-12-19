@@ -124,7 +124,7 @@ check("loaded with the Connections page's lazy group", () => {
   assert.ok((lazy.packs || []).some((u) => u.startsWith('/static/gate-brain.js?v=')));
 });
 check('the card reads and saves through the Gate endpoints', () => {
-  assert.ok(SRC.includes('"/gate/brains"') && SRC.includes('"/gate/default-brain"'));
+  assert.ok(/["']\/gate\/brains["']/.test(SRC) && /["']\/gate\/default-brain["']/.test(SRC));
   assert.ok(SRC.includes('installed'), 'no card without the Naota Gate package');
 });
 check('phone: 16px select, 44px tall, full width at 390px', () => {

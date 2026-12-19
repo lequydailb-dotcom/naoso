@@ -248,8 +248,8 @@ class QualificationQueryTests(unittest.IsolatedAsyncioTestCase):
         native_worker = self.source / 'improvement_native_worker.py'
         native_worker.write_text(
             native_worker.read_text(encoding='utf-8').replace(
-                'except Exception as error:\n        if owner._adopted',
-                "except Exception as error:\n        with open(Path(owner._packet['qualification']['scope']['root']) / 'fixture-error.log','a') as diagnostic: diagnostic.write(type(error).__name__ + ':' + str(error) + '\\n'); diagnostic.flush()\n        if owner._adopted",
+                'except Exception as error:\n            await _report_failure(',
+                "except Exception as error:\n            with open(Path(owner._packet['qualification']['scope']['root']) / 'fixture-error.log','a') as diagnostic: diagnostic.write(type(error).__name__ + ':' + str(error) + '\\n'); diagnostic.flush()\n            await _report_failure(",
             ),
             encoding='utf-8',
         )

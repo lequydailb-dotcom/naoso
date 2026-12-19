@@ -1,186 +1,189 @@
-/* Linh vật lúc KHÔNG theo con trỏ phải liếc VÀO TRONG màn hình, theo mép nó đang nép.
+/* While the pet is not following the pointer, its idle glance must point INTO the screen.
 
        node tests/js/test_pet_huong_liec.js
 
-   Nép mép PHẢI thì liếc sang TRÁI, nép mép TRÁI thì liếc sang PHẢI. Trước đây hướng liếc
-   là một hằng số luôn dương (NGHI_X), nên con pet đứng ở mép phải lại nhìn trổ ra ngoài viền
-   màn hình, trông như đang quay lưng lại với trang đang đọc.
+   Docked on the RIGHT edge it looks LEFT; docked on the LEFT edge it looks RIGHT. The glance used
+   to be a constant that was always positive (NGHI_X), so a pet on the right edge stared off past
+   the border, as if it had turned its back on the page.
 
-   Vì sao phải CHẠY THẬT chứ không dò mã nguồn: hướng liếc chỉ hiện ra sau khi vòng vẽ
-   requestAnimationFrame nội suy dần về đích, và vòng đó có ba cái chốt giết nó trong im lặng
-   (prefers-reduced-motion, tab bị ẩn, con trỏ vừa động trong 1,6 giây). Dò chữ trong mã thì cả
-   ba ca hỏng đó vẫn xanh. Bộ DOM giả ở đây lấy nguyên cách làm của test_pet_mat_dang_nghi.js.
-
-   KHÔNG dùng ký tự em dash. */
+   Why this runs pet.js for real instead of grepping it: the direction only appears after the
+   requestAnimationFrame loop has eased toward its target, and that loop has three silent exits
+   (prefers-reduced-motion, hidden tab, pointer moved in the last 1.6 seconds). A source grep
+   stays green through all three. The fake DOM follows test_pet_mat_dang_nghi.js. */
 const path = require('path');
-const root = path.join(__dirname, '..', '..');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-function nutGia() {
-  const n = {
+const noop = () => {};
+const returnsNull = () => null;
+const returnsEmpty = () => [];
+
+// A do-nothing element with just the surface pet.js touches.
+function makeStubElement() {
+  const element = {
     innerHTML: '',
     hidden: false,
     dataset: {},
     childElementCount: 1,
-    style: { setProperty() {}, removeProperty() {} },
-    classList: { add() {}, remove() {}, contains: () => false, toggle() {} },
-    setAttribute() {},
-    getAttribute: () => null,
-    addEventListener() {},
-    appendChild() {},
-    getBoundingClientRect: () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 56, height: 56 }),
-    querySelectorAll: () => [],
-    focus() {},
+    style: { setProperty: noop, removeProperty: noop },
+    classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+    setAttribute: noop,
+    getAttribute: returnsNull,
+    addEventListener: noop,
+    appendChild: noop,
+    focus: noop,
+    querySelectorAll: returnsEmpty,
+    getBoundingClientRect: () => ({ width: 56, height: 56, top: 0, left: 0, right: 0, bottom: 0 }),
   };
-  n.querySelector = () => n;
-  return n;
+  element.querySelector = () => element;
+  return element;
 }
 
-const nut = {
-  '.pet-body': nutGia(),
-  '.pet-menu': nutGia(),
-  '.pet-rig': nutGia(),
-  '.pet-ring': nutGia(),
-  '.pet-face': nutGia(),
-  '.pet-eyes': nutGia(),
-  svg: nutGia(),
-};
-const goc = nutGia();
-goc.querySelector = (sel) => nut[sel] || null;
+const partSelectors = ['.pet-body', '.pet-menu', '.pet-rig', '.pet-ring', '.pet-face', '.pet-eyes'];
+const parts = Object.fromEntries(partSelectors.map((selector) => [selector, makeStubElement()]));
+parts.svg = makeStubElement();
+const petRoot = makeStubElement();
+petRoot.querySelector = (selector) => parts[selector] || null;
 
-let dongHo = 1000;
-let khungCho = null;
-const mqGiam = { matches: false, addEventListener() {}, addListener() {} };
+// Manual clock and a single pending animation frame that the test fires itself.
+const clock = { now: 1000, pendingFrame: null };
+const reducedMotion = { matches: false, addEventListener: noop, addListener: noop };
+function scheduleFrame(callback) {
+  clock.pendingFrame = callback;
+  return 1;
+}
+function dropFrame() {
+  clock.pendingFrame = null;
+}
 
-global.window = {
-  t: (k, d) => d || k,
-  ic: () => '',
-  innerWidth: 1280,
-  innerHeight: 900,
-  matchMedia: () => mqGiam,
-  addEventListener() {},
-  dispatchEvent() {},
-  requestAnimationFrame: (fn) => {
-    khungCho = fn;
-    return 1;
+Object.assign(globalThis, {
+  window: {
+    t: (key, fallback) => fallback || key,
+    ic: () => '',
+    innerWidth: 1280,
+    innerHeight: 900,
+    matchMedia: () => reducedMotion,
+    addEventListener: noop,
+    dispatchEvent: noop,
+    requestAnimationFrame: scheduleFrame,
+    cancelAnimationFrame: dropFrame,
   },
-  cancelAnimationFrame: () => {
-    khungCho = null;
+  document: {
+    readyState: 'complete',
+    hidden: false,
+    createElement: () => petRoot,
+    getElementById: returnsNull,
+    addEventListener: noop,
+    body: { appendChild: noop },
+    querySelectorAll: returnsEmpty,
   },
-};
-global.document = {
-  readyState: 'complete',
-  hidden: false,
-  createElement: () => goc,
-  getElementById: () => null,
-  addEventListener() {},
-  body: { appendChild() {} },
-  querySelectorAll: () => [],
-};
-global.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
-global.performance = { now: () => dongHo };
-global.requestAnimationFrame = window.requestAnimationFrame;
-global.cancelAnimationFrame = window.cancelAnimationFrame;
-global.fetch = () => new Promise(() => {}); // không bao giờ trả lời: giữ nguyên cfg đang có
-global.CustomEvent = function () {};
-global.FormData = function () {
-  this.append = function () {};
-};
+  localStorage: { getItem: returnsNull, setItem: noop, removeItem: noop },
+  performance: { now: () => clock.now },
+  requestAnimationFrame: scheduleFrame,
+  cancelAnimationFrame: dropFrame,
+  // Never answers, so the config the pet already holds stays in place.
+  fetch: () => new Promise(noop),
+  CustomEvent: function () {},
+  FormData: function () {
+    this.append = noop;
+  },
+});
 
-// Gieo Math.random CỐ ĐỊNH trước khi nạp pet.js. pet.js chọn đích liếc bằng
-// nghiX() + (Math.random() * 2 - 1) * 0,17, nên để ngẫu nhiên thì mỗi bước dưới đây kết thúc ở
-// một chỗ khác nhau, và phép đo "đổi mép thì lật ngay" ở bước 3 lúc thì kịp qua mốc, lúc thì
-// dừng cách mốc một hai phần mười: đo thật thì chập chờn 3 lượt đỏ trên 150 lượt chạy.
-// Chọn đúng 0,5 vì nó làm số hạng nhiễu bằng 0 tuyệt đối: đích liếc trùng khít dáng nghỉ, hai
-// mép thành ẢNH GƯƠNG của nhau, nhờ vậy quãng đường lật mép mới đo được chính xác. Biên nhiễu
-// đảo mắt không phải thứ phép kiểm này canh, bỏ nó đi không mất gì.
+// Pin Math.random before pet.js loads. The glance target is nghiX() + (Math.random() * 2 - 1) *
+// 0.17, so with real randomness each phase below ends somewhere else and the "flip right away"
+// measurement in step 3 sometimes crossed its mark and sometimes stopped just short: about 3 red
+// runs in 150. Exactly 0.5 zeroes the noise term, the target equals the resting pose and the two
+// edges become mirror images, which is what lets the flip distance be measured. The size of the
+// wandering noise is not what this file guards, so nothing is lost.
 Math.random = () => 0.5;
 
-require(path.join(root, 'dashboard', 'pet.js'));
-const P = window.NaotaPet;
-check('pet.js nạp được với DOM giả', !!P && typeof P.setCfg === 'function');
+require(path.join(__dirname, '..', '..', 'dashboard', 'pet.js'));
+const Pet = window.NaotaPet;
+check('pet.js nạp được với DOM giả', !!Pet && typeof Pet.setCfg === 'function');
 
-// Tầm đưa mắt theo TRỤC NGANG đang được vẽ ra, đơn vị px trong viewBox. Âm = nhìn sang trái.
-function nhinNgang() {
-  const tf = nut['.pet-eyes'].style.transform || '';
-  const m = /translate\(([-\d.]+)px/.exec(tf);
-  return m ? Number(m[1]) : null;
+// Current horizontal eye offset in viewBox px, read from the drawn transform. Negative = left.
+function eyeOffsetX() {
+  const transform = parts['.pet-eyes'].style.transform || '';
+  const found = /translate\(([-\d.]+)px/.exec(transform);
+  return found ? Number(found[1]) : null;
 }
 
-// Quay đồng hồ và gọi từng khung hình. Mỗi khung nhảy 200ms nhưng pet.js chặn dt ở 0,05s, nên
-// phải đủ nhiều khung cho phép nội suy về đích (hằng thời gian của nhịp nghỉ là 1/1,2 giây).
-async function quay(soBuoc) {
-  for (let i = 0; i < soBuoc; i++) {
-    dongHo += 200;
-    const fn = khungCho;
-    khungCho = null;
-    if (fn) fn(dongHo);
-    await new Promise((r) => setTimeout(r, 0));
+// Advance the clock 200ms per frame and fire that frame. pet.js caps dt at 0.05s, so the idle
+// ease (time constant 1/1.2 s) needs plenty of frames to settle.
+async function runFrames(frameCount) {
+  for (let frame = 0; frame < frameCount; frame++) {
+    clock.now += 200;
+    const callback = clock.pendingFrame;
+    clock.pendingFrame = null;
+    if (callback) callback(clock.now);
+    await new Promise((resolve) => setTimeout(resolve, 0));
   }
-  return nhinNgang();
+  return eyeOffsetX();
+}
+
+// Fraction of the way from `start` to `target` that `reached` has covered.
+function shareTravelled(start, reached, target) {
+  return reached === null ? 0 : (start - reached) / (start - target);
 }
 
 (async () => {
-  // ---- 1. Mép PHẢI (mặc định): liếc sang TRÁI ----
-  check('mặc định pet nép mép phải', P.get().side === 'right');
-  const phai = await quay(140);
+  // ---- 1. Right edge (the default) glances left ----
+  check('mặc định pet nép mép phải', Pet.get().side === 'right');
+  const onRight = await runFrames(140);
   check(
-    'nép mép phải thì nhìn sang TRÁI, vào trong màn hình (x=' + phai + ')',
-    phai !== null && phai < -1,
+    'nép mép phải thì nhìn sang TRÁI, vào trong màn hình (x=' + onRight + ')',
+    onRight !== null && onRight < -1,
   );
 
-  // ---- 2. Mép TRÁI: liếc sang PHẢI ----
-  P.setCfg({ side: 'left' });
-  const trai = await quay(140);
+  // ---- 2. Left edge glances right ----
+  Pet.setCfg({ side: 'left' });
+  const onLeft = await runFrames(140);
   check(
-    'nép mép trái thì nhìn sang PHẢI, vào trong màn hình (x=' + trai + ')',
-    trai !== null && trai > 1,
+    'nép mép trái thì nhìn sang PHẢI, vào trong màn hình (x=' + onLeft + ')',
+    onLeft !== null && onLeft > 1,
   );
 
-  // ---- 3. Đổi mép là đổi hướng NGAY, không chờ hết nhịp đảo mắt ----
-  // Nhịp đảo mắt lúc nghỉ dài 3,6 đến 6,8 giây. Nếu đổi mép mà không chọn lại đích liếc thì vừa
-  // thả tay con pet còn nhìn trổ ra ngoài suốt mấy giây, đúng cái cảm giác "nó bị kẹt".
-  // Đo bằng QUÃNG ĐƯỜNG đã đi từ chỗ con mắt đang đứng (trai) về dáng liếc của mép bên kia, chứ
-  // không bằng chốt trần "đã xuống dưới 0". Lý do: giá trị đọc được là kết quả nội suy GIỮA
-  // CHỪNG, và 3 giây đồng hồ mới chỉ nuốt được 0,75 giây tích phân (pet.js chặn dt ở 0,05s), nên
-  // mốc 0 nằm sát ngay chỗ con mắt vừa tới. Tính theo quãng thì con số nói rõ nó đã đi được bao
-  // nhiêu phần, và mốc "quá nửa quãng" vẫn đúng bằng chốt cũ chứ không nhẹ hơn.
-  const dichLat = -trai; // dáng liếc hai mép là ảnh gương của nhau, xem nghiX()
-  P.setCfg({ side: 'right' });
-  const motNhip = await quay(1); // đúng MỘT khung hình sau khi đổi mép
-  const nhipDau = motNhip === null ? 0 : (trai - motNhip) / (trai - dichLat);
+  // ---- 3. Switching edge turns the eyes at once ----
+  // An idle wander lasts 3.6 to 6.8 seconds. Without picking a new target on the switch, a pet
+  // just dropped on the other edge keeps staring outward for seconds and looks stuck.
+  // Progress is measured as the share of the distance from where the eyes are (onLeft) to the
+  // mirrored pose of the other edge, not as a bare "went below zero". The readings are mid-ease
+  // values and 3 clock seconds only integrate 0.75 s (dt capped at 0.05s), so zero sits right at
+  // the point the eyes reach. "More than half the distance" is just as strict as the old mark.
+  const mirroredTarget = -onLeft; // the two edges mirror each other, see nghiX()
+  Pet.setCfg({ side: 'right' });
+  const afterOneFrame = await runFrames(1);
+  const firstFrameShare = shareTravelled(onLeft, afterOneFrame, mirroredTarget);
   check(
     'đổi mép thì ngay khung hình đầu mắt đã xê dịch về mép kia (' +
-      (nhipDau * 100).toFixed(2) +
+      (firstFrameShare * 100).toFixed(2) +
       '% quãng)',
-    nhipDau > 0.02,
+    firstFrameShare > 0.02,
   );
-  const ngay = await quay(14); // tổng 3 giây, ngắn hơn một nhịp đảo mắt
-  const diDuoc = ngay === null ? 0 : (trai - ngay) / (trai - dichLat);
+  const afterThreeSeconds = await runFrames(14); // 3 s in total, shorter than one wander
+  const threeSecondShare = shareTravelled(onLeft, afterThreeSeconds, mirroredTarget);
   check(
     'trong 3 giây mắt đi được quá nửa quãng sang mép kia (x=' +
-      ngay +
+      afterThreeSeconds +
       ', ' +
-      (diDuoc * 100).toFixed(1) +
+      (threeSecondShare * 100).toFixed(1) +
       '% quãng)',
-    diDuoc > 0.5,
+    threeSecondShare > 0.5,
   );
 
-  // ---- 4. Tắt hiệu ứng thì mắt đứng nguyên ----
-  // prefers-reduced-motion là một trong ba cái chốt làm vòng vẽ thoát sớm, và cũng là ca mà dò
-  // mã nguồn không bao giờ bắt được, nên canh luôn ở đây.
-  mqGiam.matches = true;
-  const tatHieuUng = nhinNgang();
-  await quay(10);
-  check('tắt hiệu ứng (prefers-reduced-motion) thì mắt đứng yên', nhinNgang() === tatHieuUng);
+  // ---- 4. Reduced motion freezes the eyes ----
+  // One of the three early exits of the draw loop, and one a source grep can never catch.
+  reducedMotion.matches = true;
+  const frozenAt = eyeOffsetX();
+  await runFrames(10);
+  check('tắt hiệu ứng (prefers-reduced-motion) thì mắt đứng yên', eyeOffsetX() === frozenAt);
 
-  if (fails.length) {
-    console.log('\nFAIL:', fails.length, fails);
+  if (failed.length) {
+    console.log('\nFAIL:', failed.length, failed);
     process.exit(1);
   }
   console.log('\nOK - hướng liếc của linh vật');

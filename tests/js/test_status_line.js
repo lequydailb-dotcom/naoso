@@ -119,29 +119,31 @@ check(
 );
 check(
   'the pointer on a notice holds it',
-  /addEventListener\("mouseenter", pause\)/.test(sl) &&
-    /addEventListener\("mouseleave", resume\)/.test(sl),
+  /\['mouseenter', pause\]/.test(sl) &&
+    /\['mouseleave', resume\]/.test(sl) &&
+    /box\.addEventListener\(name, handler\)/.test(sl),
 );
 check(
   'the X hides it early, a press opens it',
-  /closest\("\[data-stl-x\]"\)\) \{ hide\(\); return; \}/.test(sl) &&
-    /inbox\.openItem\(p\.items\[0\]\.id\)/.test(sl),
+  /target\.closest\('\[data-stl-x\]'\)/.test(sl) &&
+    /\(onClose \? hide : openCurrent\)\(\)/.test(sl) &&
+    /inbox\?\.openItem\?\.\(shown\.items\[0\]\.id\)/.test(sl),
 );
 check(
   'a group opens the bell',
-  /if \(p\.kind === "group"\) \{ if \(inbox\.open\) inbox\.open\(\); return; \}/.test(sl),
+  /if \(inbox && shown\.kind === 'group'\) inbox\.open\?\.\(\);/.test(sl),
 );
 check(
   "the bell's count nods when a notice slides back",
-  /function bumpBell\(\)/.test(sl) && /classList\.add\("bump"\)/.test(sl),
+  /function bumpBell\(\)/.test(sl) && /classList\.add\('bump'\)/.test(sl),
 );
 check(
   'nothing slides down while the bell is open',
-  /window\.NaotaInbox\.isOpen\(\)\) return;/.test(sl),
+  /api\.isOpen && api\.isOpen\(\)/.test(sl) && /bellOpen\(\)\) return;/.test(sl),
 );
 check(
   'the countdown asks the server once a minute',
-  /fetch\("\/my-tasks\/next"/.test(sl) && /APPT_POLL_MS = 60000/.test(sl),
+  /fetch\('\/my-tasks\/next'/.test(sl) && /APPT_POLL_MS = 60000/.test(sl),
 );
 
 const noti = read('dashboard/notifications.js');

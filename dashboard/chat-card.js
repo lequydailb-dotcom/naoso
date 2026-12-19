@@ -1,170 +1,252 @@
-/* chat-card.js - interactive cards inside a Naota answer.
+/* chat-card.js - interactive cards drawn inside a Naota answer.
 
-   Idea borrowed from OpenMausBot's chat widgets. An answer may carry hidden blocks
+   Borrowed from OpenMausBot's chat widgets. An answer can carry hidden blocks
        <!-- NAOTA_CARD: {"type": "chart" | "stats" | "buttons", ...} -->
-   and the chat draws them in place:
+   which the chat draws where they stand:
      chart    {"title", "kind": "bar"|"line", "labels": [..], "series": [{"name", "data": [numbers]}]}
-     stats    {"title", "items": [{"label", "value", "delta"}]}        a row of number tiles
-     buttons  {"title", "buttons": [{"label", "reply"}]}               each sends `reply` (or its label) as your message
-   The blocks are drawn by markdownToHtml (chat-render.js), so live answers, history and pushed messages
-   look the same. Telegram and other text channels get a plain-text version (server/channel_context.py).
+     stats    {"title", "items": [{"label", "value", "delta"}]}        one row of number tiles
+     buttons  {"title", "buttons": [{"label", "reply"}]}               each sends `reply` (else its label) as your message
+   markdownToHtml (chat-render.js) draws the blocks, so live answers, history and pushed messages
+   look alike. Telegram and the other text channels get a plain-text form (server/channel_context.py).
 
-   Everything in a card is model output: escaped, numbers coerced, sizes capped, and strings that look like
-   secrets are masked before drawing. A button press only sends a chat message; it grants nothing.
+   Everything in a card is model output: it is escaped, numbers are coerced, sizes are capped and
+   anything that looks like a secret is masked before drawing. Pressing a button only sends a chat
+   message; it grants nothing.
 
-   `parse` and `html` are pure (tested under node). */
-(function () {
-  "use strict";
+   `parse` and `html` are pure functions (tested under node). */
+(() => {
+	'use strict';
 
-  var RE = /<!--\s*NAOTA_CARD:\s*([\s\S]*?)\s*-->/g;
-  var MAX_POINTS = 24, MAX_SERIES = 3, MAX_TILES = 6, MAX_BUTTONS = 4, MAX_TEXT = 80;
-  var SECRET = /\b(?:(?:sk|gsk|rk|xai)[_-][A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|\d{8,}:[-A-Za-z0-9_]{30,})/g;
+	const BLOCK = /<!--\s*NAOTA_CARD:\s*([\s\S]*?)\s*-->/g;
+	const LIMITS = { points: 24, series: 3, tiles: 6, buttons: 4, text: 80 };
+	const SECRET =
+		/\b(?:(?:sk|gsk|rk|xai)[_-][A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|\d{8,}:[-A-Za-z0-9_]{30,})/g;
+	const COLORS = ['var(--accent, #4f8cff)', 'var(--green, #34a853)', 'var(--warn-ink, #e0a030)'];
+	const ROW_STYLE = 'display:flex;gap:8px;flex-wrap:wrap';
 
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
-  function txt(s, max) {
-    var v = String(s == null ? "" : s).replace(SECRET, "••••").replace(/\s+/g, " ").trim();
-    var m = max || MAX_TEXT;
-    return v.length > m ? v.slice(0, m - 1) + "…" : v;
-  }
-  function num(v) {
-    var n = typeof v === "number" ? v : parseFloat(String(v == null ? "" : v).replace(/[^\d.\-]/g, ""));
-    return isFinite(n) ? n : 0;
-  }
+	const ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const esc = (value) =>
+		String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ENTITIES[ch]);
 
-  function parse(json) {
-    var o;
-    try { o = JSON.parse(json); } catch (e) { return null; }
-    if (!o || typeof o !== "object") return null;
-    var title = txt(o.title, 100);
-    if (o.type === "chart") {
-      var labels = (Array.isArray(o.labels) ? o.labels : []).slice(0, MAX_POINTS).map(function (l) { return txt(l, 24); });
-      var series = (Array.isArray(o.series) ? o.series : []).slice(0, MAX_SERIES).map(function (s) {
-        return { name: txt(s && s.name, 40), data: (Array.isArray(s && s.data) ? s.data : []).slice(0, labels.length).map(num) };
-      }).filter(function (s) { return s.data.length; });
-      if (!labels.length || !series.length) return null;
-      return { type: "chart", title: title, kind: o.kind === "line" ? "line" : "bar", labels: labels, series: series };
-    }
-    if (o.type === "stats") {
-      var items = (Array.isArray(o.items) ? o.items : []).map(function (i) {
-        return { label: txt(i && i.label, 40), value: txt(i && i.value, 24), delta: txt(i && i.delta, 24) };
-      }).filter(function (i) { return i.label && i.value; }).slice(0, MAX_TILES);
-      return items.length ? { type: "stats", title: title, items: items } : null;
-    }
-    if (o.type === "buttons") {
-      var buttons = (Array.isArray(o.buttons) ? o.buttons : []).map(function (b) {
-        return { label: txt(b && b.label, 40), reply: txt((b && b.reply) || (b && b.label), 400) };
-      }).filter(function (b) { return b.label; }).slice(0, MAX_BUTTONS);
-      return buttons.length ? { type: "buttons", title: title, buttons: buttons } : null;
-    }
-    return null;
-  }
+	// Plain one-line text: secrets masked, whitespace folded, cut with an ellipsis at `max`.
+	const clean = (value, max) => {
+		const flat = String(value == null ? '' : value)
+			.replace(SECRET, '••••')
+			.replace(/\s+/g, ' ')
+			.trim();
+		const cap = max || LIMITS.text;
+		return flat.length > cap ? flat.slice(0, cap - 1) + '…' : flat;
+	};
 
-  var COLORS = ["var(--accent, #4f8cff)", "var(--green, #34a853)", "var(--warn-ink, #e0a030)"];
+	const toNumber = (value) => {
+		const parsed =
+			typeof value === 'number'
+				? value
+				: parseFloat(String(value == null ? '' : value).replace(/[^\d.\-]/g, ''));
+		return isFinite(parsed) ? parsed : 0;
+	};
 
-  function chartSvg(c) {
-    var W = 320, H = 160, P = 24, n = c.labels.length;
-    var all = [];
-    c.series.forEach(function (s) { all = all.concat(s.data); });
-    var max = Math.max.apply(null, all.concat([0])), min = Math.min.apply(null, all.concat([0]));
-    var span = (max - min) || 1;
-    var y = function (v) { return H - P - ((v - min) / span) * (H - 2 * P); };
-    var step = (W - 2 * P) / n;
-    var body = "";
-    if (c.kind === "bar") {
-      var bw = Math.max(2, step / (c.series.length + 1));
-      c.series.forEach(function (s, si) {
-        s.data.forEach(function (v, i) {
-          var x = P + i * step + si * bw + bw / 2, top = y(Math.max(v, 0)), base = y(Math.min(v, 0));
-          body += '<rect x="' + x.toFixed(1) + '" y="' + top.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="'
-            + Math.max(1, base - top).toFixed(1) + '" fill="' + COLORS[si] + '"><title>' + esc(s.name + " " + c.labels[i] + ": " + v)
-            + "</title></rect>";
-        });
-      });
-    } else {
-      c.series.forEach(function (s, si) {
-        var pts = s.data.map(function (v, i) { return (P + i * step + step / 2).toFixed(1) + "," + y(v).toFixed(1); }).join(" ");
-        body += '<polyline fill="none" stroke="' + COLORS[si] + '" stroke-width="2" points="' + pts + '"/>';
-      });
-    }
-    var axis = '<line x1="' + P + '" y1="' + y(0).toFixed(1) + '" x2="' + (W - P) + '" y2="' + y(0).toFixed(1)
-      + '" stroke="var(--hairline, #ccc)"/>';
-    var every = Math.ceil(n / 6);
-    var lbl = c.labels.map(function (l, i) {
-      return i % every ? "" : '<text x="' + (P + i * step + step / 2).toFixed(1) + '" y="' + (H - 6) + '" font-size="10" text-anchor="middle" fill="currentColor">' + esc(l) + "</text>";
-    }).join("");
-    return '<svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="' + esc(c.title || "chart") + '" style="width:100%;max-width:520px;height:auto">'
-      + axis + body + lbl + "</svg>";
-  }
+	const listOf = (value) => (Array.isArray(value) ? value : []);
 
-  function html(card) {
-    if (!card) return "";
-    var head = card.title ? '<div class="nt-card-title" style="font-weight:600;margin-bottom:6px">' + esc(card.title) + "</div>" : "";
-    var inner = "";
-    if (card.type === "chart") {
-      var legend = card.series.length > 1 ? '<div style="font-size:12px;display:flex;gap:10px;flex-wrap:wrap">' + card.series.map(function (s, i) {
-        return '<span><span style="display:inline-block;width:10px;height:10px;background:' + COLORS[i] + ';margin-right:4px"></span>' + esc(s.name) + "</span>";
-      }).join("") + "</div>" : "";
-      inner = chartSvg(card) + legend;
-    } else if (card.type === "stats") {
-      inner = '<div style="display:flex;gap:8px;flex-wrap:wrap">' + card.items.map(function (i) {
-        var neg = /^\s*-/.test(i.delta);
-        return '<div style="flex:1 1 120px;padding:8px 10px;border:1px solid var(--hairline);border-radius:8px">'
-          + '<div style="font-size:12px;color:var(--text3)">' + esc(i.label) + "</div>"
-          + '<div style="font-size:18px;font-weight:600">' + esc(i.value) + "</div>"
-          + (i.delta ? '<div style="font-size:12px;color:' + (neg ? "var(--red, #d33)" : "var(--green, #2a8)") + '">' + esc(i.delta) + "</div>" : "")
-          + "</div>";
-      }).join("") + "</div>";
-    } else if (card.type === "buttons") {
-      inner = '<div style="display:flex;gap:8px;flex-wrap:wrap">' + card.buttons.map(function (b) {
-        return '<button type="button" class="s-btn-ghost nt-card-btn" data-reply="' + esc(b.reply) + '">' + esc(b.label) + "</button>";
-      }).join("") + "</div>";
-    }
-    return '<div class="nt-card" style="margin:8px 0;padding:10px 12px;border:1px solid var(--hairline);border-radius:10px">' + head + inner + "</div>";
-  }
+	const readChart = (spec, title) => {
+		const labels = listOf(spec.labels)
+			.slice(0, LIMITS.points)
+			.map((label) => clean(label, 24));
+		const series = listOf(spec.series)
+			.slice(0, LIMITS.series)
+			.map((entry) => ({
+				name: clean(entry && entry.name, 40),
+				data: listOf(entry && entry.data)
+					.slice(0, labels.length)
+					.map(toNumber),
+			}))
+			.filter((entry) => entry.data.length);
+		if (!labels.length || !series.length) return null;
+		return { type: 'chart', title, kind: spec.kind === 'line' ? 'line' : 'bar', labels, series };
+	};
 
-  /* Replaces every NAOTA_CARD block in `raw` with put(html) (chat-render.js placeholder), keeping the rest. */
-  function replaceIn(raw, put) {
-    return String(raw == null ? "" : raw).replace(RE, function (_m, json) {
-      var c = parse(json);
-      return c ? "\n" + put(html(c)) + "\n" : "";
-    });
-  }
+	const readStats = (spec, title) => {
+		const items = listOf(spec.items)
+			.map((tile) => ({
+				label: clean(tile && tile.label, 40),
+				value: clean(tile && tile.value, 24),
+				delta: clean(tile && tile.delta, 24),
+			}))
+			.filter((tile) => tile.label && tile.value)
+			.slice(0, LIMITS.tiles);
+		return items.length ? { type: 'stats', title, items } : null;
+	};
 
-  /* Where a button press goes. By default the main chat (window.NaotaSend). A page with its own chat registers its root:
-     onSend(root, fn) sends presses of buttons inside `root` to fn(text, button) instead (the Team chat answers in the
-     team). Returns a function that removes the registration. The newest registration that contains the button wins. */
-  var senders = [];
-  function onSend(root, fn) {
-    var reg = { root: root, fn: fn };
-    senders.push(reg);
-    return function () { var i = senders.indexOf(reg); if (i >= 0) senders.splice(i, 1); };
-  }
-  function senderFor(b) {
-    for (var i = senders.length - 1; i >= 0; i--) {
-      var r = senders[i].root;
-      if (r && r.contains && r.contains(b)) return senders[i].fn;
-    }
-    return null;
-  }
+	const readButtons = (spec, title) => {
+		const buttons = listOf(spec.buttons)
+			.map((button) => ({
+				label: clean(button && button.label, 40),
+				reply: clean((button && button.reply) || (button && button.label), 400),
+			}))
+			.filter((button) => button.label)
+			.slice(0, LIMITS.buttons);
+		return buttons.length ? { type: 'buttons', title, buttons } : null;
+	};
 
-  if (typeof document !== "undefined") {
-    document.addEventListener("click", function (e) {
-      var b = e.target.closest ? e.target.closest(".nt-card-btn") : null;
-      if (!b || b.disabled) return;
-      e.preventDefault();
-      var row = b.parentNode;
-      Array.prototype.forEach.call(row.querySelectorAll(".nt-card-btn"), function (x) { x.disabled = true; });
-      b.classList.add("nt-ask-picked");
-      var own = senderFor(b);
-      if (own) { own(b.getAttribute("data-reply"), b); return; }
-      if (typeof window.NaotaSend === "function") window.NaotaSend(b.getAttribute("data-reply"));
-    });
-  }
+	const READERS = { chart: readChart, stats: readStats, buttons: readButtons };
 
-  var API = { parse: parse, html: html, replaceIn: replaceIn, onSend: onSend, senderFor: senderFor };
-  if (typeof window !== "undefined") window.NaotaCard = API;
-  if (typeof module !== "undefined" && module.exports) module.exports = API;
+	const parse = (json) => {
+		let spec;
+		try {
+			spec = JSON.parse(json);
+		} catch (e) {
+			return null;
+		}
+		if (!spec || typeof spec !== 'object') return null;
+		const reader = Object.prototype.hasOwnProperty.call(READERS, spec.type)
+			? READERS[spec.type]
+			: null;
+		return reader ? reader(spec, clean(spec.title, 100)) : null;
+	};
+
+	const chartSvg = (card) => {
+		const width = 320;
+		const height = 160;
+		const pad = 24;
+		const count = card.labels.length;
+		const values = [].concat(...card.series.map((entry) => entry.data));
+		const top = Math.max(...values, 0);
+		const bottom = Math.min(...values, 0);
+		const range = top - bottom || 1;
+		const yOf = (value) => height - pad - ((value - bottom) / range) * (height - 2 * pad);
+		const step = (width - 2 * pad) / count;
+		const centre = (index) => (pad + index * step + step / 2).toFixed(1);
+		let marks = '';
+		if (card.kind === 'bar') {
+			const barWidth = Math.max(2, step / (card.series.length + 1));
+			card.series.forEach((entry, seriesIndex) => {
+				entry.data.forEach((value, index) => {
+					const left = pad + index * step + seriesIndex * barWidth + barWidth / 2;
+					const upper = yOf(Math.max(value, 0));
+					const lower = yOf(Math.min(value, 0));
+					const tip = esc(entry.name + ' ' + card.labels[index] + ': ' + value);
+					marks +=
+						`<rect x="${left.toFixed(1)}" y="${upper.toFixed(1)}" width="${barWidth.toFixed(1)}" ` +
+						`height="${Math.max(1, lower - upper).toFixed(1)}" fill="${COLORS[seriesIndex]}">` +
+						`<title>${tip}</title></rect>`;
+				});
+			});
+		} else {
+			card.series.forEach((entry, seriesIndex) => {
+				const points = entry.data
+					.map((value, index) => centre(index) + ',' + yOf(value).toFixed(1))
+					.join(' ');
+				marks += `<polyline fill="none" stroke="${COLORS[seriesIndex]}" stroke-width="2" points="${points}"/>`;
+			});
+		}
+		const zero = yOf(0).toFixed(1);
+		const axis = `<line x1="${pad}" y1="${zero}" x2="${width - pad}" y2="${zero}" stroke="var(--hairline, #ccc)"/>`;
+		const every = Math.ceil(count / 6);
+		const ticks = card.labels
+			.map((label, index) =>
+				index % every
+					? ''
+					: `<text x="${centre(index)}" y="${height - 6}" font-size="10" text-anchor="middle" ` +
+						`fill="currentColor">${esc(label)}</text>`,
+			)
+			.join('');
+		return (
+			`<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(card.title || 'chart')}" ` +
+			`style="width:100%;max-width:520px;height:auto">${axis}${marks}${ticks}</svg>`
+		);
+	};
+
+	const legendOf = (card) => {
+		if (card.series.length <= 1) return '';
+		const keys = card.series
+			.map(
+				(entry, index) =>
+					`<span><span style="display:inline-block;width:10px;height:10px;background:${COLORS[index]};` +
+					`margin-right:4px"></span>${esc(entry.name)}</span>`,
+			)
+			.join('');
+		return `<div style="font-size:12px;display:flex;gap:10px;flex-wrap:wrap">${keys}</div>`;
+	};
+
+	const tileOf = (tile) => {
+		const falling = /^\s*-/.test(tile.delta);
+		const deltaColor = falling ? 'var(--red, #d33)' : 'var(--green, #2a8)';
+		const delta = tile.delta
+			? `<div style="font-size:12px;color:${deltaColor}">${esc(tile.delta)}</div>`
+			: '';
+		return (
+			'<div style="flex:1 1 120px;padding:8px 10px;border:1px solid var(--hairline);border-radius:8px">' +
+			`<div style="font-size:12px;color:var(--text3)">${esc(tile.label)}</div>` +
+			`<div style="font-size:18px;font-weight:600">${esc(tile.value)}</div>${delta}</div>`
+		);
+	};
+
+	const buttonOf = (button) =>
+		`<button type="button" class="s-btn-ghost nt-card-btn" data-reply="${esc(button.reply)}">` +
+		`${esc(button.label)}</button>`;
+
+	const html = (card) => {
+		if (!card) return '';
+		const heading = card.title
+			? `<div class="nt-card-title" style="font-weight:600;margin-bottom:6px">${esc(card.title)}</div>`
+			: '';
+		let body = '';
+		if (card.type === 'chart') body = chartSvg(card) + legendOf(card);
+		else if (card.type === 'stats')
+			body = `<div style="${ROW_STYLE}">${card.items.map(tileOf).join('')}</div>`;
+		else if (card.type === 'buttons')
+			body = `<div style="${ROW_STYLE}">${card.buttons.map(buttonOf).join('')}</div>`;
+		return (
+			'<div class="nt-card" style="margin:8px 0;padding:10px 12px;border:1px solid var(--hairline);' +
+			`border-radius:10px">${heading}${body}</div>`
+		);
+	};
+
+	/* Swap every NAOTA_CARD block in `raw` for put(html) (the chat-render.js placeholder), keeping
+     the rest; a block that does not parse simply disappears. */
+	const replaceIn = (raw, put) =>
+		String(raw == null ? '' : raw).replace(BLOCK, (_whole, json) => {
+			const card = parse(json);
+			return card ? '\n' + put(html(card)) + '\n' : '';
+		});
+
+	/* Where a button press goes: the main chat (window.NaotaSend) unless a page with its own chat
+     registered a root. onSend(root, fn) routes presses of buttons inside `root` to fn(text, button)
+     (the Team chat answers inside the team) and returns a function that undoes the registration.
+     The newest registration containing the button wins. */
+	const senders = [];
+	const onSend = (root, fn) => {
+		const entry = { root, fn };
+		senders.push(entry);
+		return () => {
+			const at = senders.indexOf(entry);
+			if (at >= 0) senders.splice(at, 1);
+		};
+	};
+	const senderFor = (button) => {
+		for (let index = senders.length - 1; index >= 0; index -= 1) {
+			const root = senders[index].root;
+			if (root && root.contains && root.contains(button)) return senders[index].fn;
+		}
+		return null;
+	};
+
+	const onCardClick = (event) => {
+		const button = event.target.closest ? event.target.closest('.nt-card-btn') : null;
+		if (!button || button.disabled) return;
+		event.preventDefault();
+		// One answer per card: every button of the row is locked once one is pressed.
+		for (const sibling of Array.from(button.parentNode.querySelectorAll('.nt-card-btn')))
+			sibling.disabled = true;
+		button.classList.add('nt-ask-picked');
+		const reply = button.getAttribute('data-reply');
+		const own = senderFor(button);
+		if (own) own(reply, button);
+		else if (typeof window.NaotaSend === 'function') window.NaotaSend(reply);
+	};
+	if (typeof document !== 'undefined') document.addEventListener('click', onCardClick);
+
+	const API = { parse, html, replaceIn, onSend, senderFor };
+	if (typeof window !== 'undefined') window.NaotaCard = API;
+	if (typeof module !== 'undefined' && module.exports) module.exports = API;
 })();

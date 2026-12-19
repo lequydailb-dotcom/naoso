@@ -1,298 +1,319 @@
-/* A chat-history search result opens the chat at the message that matched.
-
-       node tests/js/test_chat_search_jump.js
-
-   Before, the click opened the chat at its newest message, so in a long chat the match sat pages up. What this pins:
-     - the history list hands the hit (its time and snippet) to chat-search-jump.js, loaded on demand;
-     - app.js stamps each stored message it draws with its time, and lets a jump stop the open's pin to the bottom
-       (a late animation frame otherwise pulled the view back down after the jump);
-     - the jump loads older pages until the hit is drawn, lands on the right message, marks the word through
-       quote-jump.js when it is there and flashes the message when it is not. */
+/*
+ * Clicking a chat-history search result opens that chat at the matching message.
+ *
+ *   node tests/js/test_chat_search_jump.js
+ *
+ * The click used to open the chat at its newest message, leaving the match pages above in a long
+ * chat. This file holds three things in place:
+ *   - the history list passes the hit (time and snippet) to chat-search-jump.js, loaded on demand;
+ *   - app.js stamps every stored message it draws with its time, and lets a jump cancel the
+ *     open's pin to the bottom (otherwise a late animation frame dragged the view back down);
+ *   - the jump pulls older pages until the hit is drawn, lands on the right message, marks the
+ *     word through quote-jump.js when it is present and flashes the message when it is not.
+ */
 const fs = require('fs');
 const path = require('path');
 const ROOT = path.join(__dirname, '..', '..');
-const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
-const fails = [];
-function check(name, cond, detail) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') +
-      name +
-      (cond || detail === undefined ? '' : '  -> ' + JSON.stringify(detail)),
-  );
-  if (!cond) fails.push(name);
+const readRepo = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+const failedNames = [];
+function check(name, passed, detail) {
+  const extra = passed || detail === undefined ? '' : `  -> ${JSON.stringify(detail)}`;
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${name}${extra}`);
+  if (!passed) failedNames.push(name);
 }
 
-// The body of `function <name>(` in `src`, braces matched.
-function fnSource(src, name) {
-  const at = src.indexOf('function ' + name + '(');
-  if (at < 0) return '';
-  let i = src.indexOf('{', at),
-    depth = 0;
-  for (; i < src.length; i++) {
-    if (src[i] === '{') depth++;
-    else if (src[i] === '}' && --depth === 0) return src.slice(at, i + 1);
+// Full text of `function <name>(...) {...}` inside `code`, found by counting braces.
+function functionText(code, name) {
+  const start = code.indexOf(`function ${name}(`);
+  if (start < 0) return '';
+  let depth = 0;
+  for (let pos = code.indexOf('{', start); pos < code.length; pos++) {
+    const ch = code[pos];
+    if (ch === '{') depth += 1;
+    if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return code.slice(start, pos + 1);
+    }
   }
   return '';
 }
 
-const APP = read('dashboard/app.js');
-const UI = read('dashboard/sessions-ui.js');
-const HTML = read('dashboard/index.html');
+const APP = readRepo('dashboard/app.js');
+const SESSIONS_UI = readRepo('dashboard/sessions-ui.js');
+const INDEX_HTML = readRepo('dashboard/index.html');
 
-// ---- 1. The history list hands the hit over ----
-const click = UI.slice(
-  UI.indexOf('function searchRowHtml(hit)'),
-  UI.indexOf('async function deleteChat('),
-);
-check(
-  'a search result opens the chat through chat-search-jump.js, with the hit and the query',
-  /NaotaNapCham/.test(click) &&
-    /lazy\.goi\('chatjump', \(\) =>\s*window\.NaotaChatJump \? window\.NaotaChatJump\.openAt\(chat\.id, hit, query\) : openChat\(chat\.id\),\s*\)/.test(
-      click,
-    ) &&
-    click.includes('() => openSearchHit(chat, hit, query)'),
-  click.slice(-900),
-);
-check(
-  '...and still opens the chat plainly when the hit has no time or the loader is missing',
-  /if \(!lazy \|\| !hit\.ts\) return openChat\(chat\.id\);/.test(click),
-);
-const lazy = JSON.parse(
-  (HTML.match(/<script id="naota-lazy" type="application\/json">([\s\S]*?)<\/script>/) || [])[1] ||
-    '{}',
-);
-check(
-  'chat-search-jump.js loads on demand (lazy group chatjump), not at start-up',
-  (lazy.chatjump || []).some((u) => /^\/static\/chat-search-jump\.js\?v=/.test(u)) &&
-    !/<script[^>]+chat-search-jump\.js/.test(HTML),
-  lazy.chatjump,
-);
-
-// ---- 2. app.js: the stored time on each drawn message, the pin a jump can stop ----
-const draw = fnSource(APP, 'drawStoredMsg');
-check(
-  'each stored user and assistant message drawn carries its time',
-  /appendUserMessage\([^\n]*\);\n\s*addTimestamp\(elm, msg\);/.test(draw) &&
-    /addAssistantMessage\([^\n]*\);\n\s*addTimestamp\(elm, msg\);/.test(draw),
-);
-{
-  const stampTs = new Function(fnSource(APP, 'addTimestamp') + '; return addTimestamp;')();
-  const el = { dataset: {} };
-  stampTs(el, { ts: 1765432100.123456 });
-  check(
-    "stampTs writes the server's epoch seconds as they are",
-    el.dataset.ts === '1765432100.123456',
-    el.dataset,
+function checkHistoryList() {
+  const searchBlock = SESSIONS_UI.slice(
+    SESSIONS_UI.indexOf('function searchRowHtml(hit)'),
+    SESSIONS_UI.indexOf('async function deleteChat('),
   );
-  const none = { dataset: {} };
-  stampTs(none, { ts: 0 });
-  stampTs(null, { ts: 5 });
-  check('...and nothing for a message without a time', !('ts' in none.dataset));
+  check(
+    'a search result opens the chat through chat-search-jump.js, with the hit and the query',
+    /NaotaNapCham/.test(searchBlock) &&
+      /lazy\.goi\('chatjump', \(\) =>\s*window\.NaotaChatJump \? window\.NaotaChatJump\.openAt\(chat\.id, hit, query\) : openChat\(chat\.id\),\s*\)/.test(
+        searchBlock,
+      ) &&
+      searchBlock.includes('() => openSearchHit(chat, hit, query)'),
+    searchBlock.slice(-900),
+  );
+  check(
+    '...and still opens the chat plainly when the hit has no time or the loader is missing',
+    /if \(!lazy \|\| !hit\.ts\) return openChat\(chat\.id\);/.test(searchBlock),
+  );
+  const lazyMatch = INDEX_HTML.match(
+    /<script id="naota-lazy" type="application\/json">([\s\S]*?)<\/script>/,
+  );
+  const lazyGroups = JSON.parse((lazyMatch || [])[1] || '{}');
+  const jumpGroup = lazyGroups.chatjump || [];
+  check(
+    'chat-search-jump.js loads on demand (lazy group chatjump), not at start-up',
+    jumpGroup.some((url) => /^\/static\/chat-search-jump\.js\?v=/.test(url)) &&
+      !/<script[^>]+chat-search-jump\.js/.test(INDEX_HTML),
+    lazyGroups.chatjump,
+  );
 }
-check(
-  'NaotaSessions exposes older() and hold() for the jump',
-  /older: fetchOlderPage,\s*hold: \(\) => \{\s*pinStopAt = openCounter;\s*scrollCtl\.setStuck\(false\);\s*\}/.test(
-    APP,
-  ),
-);
-check(
-  'a tapped quote loads older pages through the same function',
-  /loadOlder: fetchOlderPage,/.test(APP),
-);
 
-// ghimDay run with a fake animation frame queue.
-function pinRig(seq) {
-  const frames = [];
-  let scrolls = 0;
-  const env = { seq: seq };
-  const ghimDay = new Function(
-    'env',
-    'chatArea',
-    'stickToBottom',
-    'requestAnimationFrame',
-    'let openCounter = env.seq; ' +
-      (APP.match(/let pinStopAt = [^;]+;/) || ['let pinStopAt = 0;'])[0] +
-      ' env.stop = (t) => { pinStopAt = t; };\n' +
-      fnSource(APP, 'pinBottom') +
-      '\nreturn pinBottom;',
-  )(
-    env,
-    { addEventListener() {}, removeEventListener() {} },
+function checkStoredTimes() {
+  const drawStored = functionText(APP, 'drawStoredMsg');
+  check(
+    'each stored user and assistant message drawn carries its time',
+    /appendUserMessage\([^\n]*\);\n\s*addTimestamp\(elm, msg\);/.test(drawStored) &&
+      /addAssistantMessage\([^\n]*\);\n\s*addTimestamp\(elm, msg\);/.test(drawStored),
+  );
+
+  const stampTs = new Function(`${functionText(APP, 'addTimestamp')}; return addTimestamp;`)();
+  const stamped = { dataset: {} };
+  stampTs(stamped, { ts: 1765432100.123456 });
+  check(
+    "addTimestamp writes the server's epoch seconds as they are",
+    stamped.dataset.ts === '1765432100.123456',
+    stamped.dataset,
+  );
+  const untimed = { dataset: {} };
+  stampTs(untimed, { ts: 0 });
+  stampTs(null, { ts: 5 });
+  check('...and nothing for a message without a time', !('ts' in untimed.dataset));
+
+  check(
+    'NaotaSessions exposes older() and hold() for the jump',
+    /older: fetchOlderPage,\s*hold: \(\) => \{\s*pinStopAt = openCounter;\s*scrollCtl\.setStuck\(false\);\s*\}/.test(
+      APP,
+    ),
+  );
+  check(
+    'a tapped quote loads older pages through the same function',
+    /loadOlder: fetchOlderPage,/.test(APP),
+  );
+}
+
+// Run pinBottom from app.js against a queue of fake animation frames.
+function makePinHarness(openTicket) {
+  const queuedFrames = [];
+  let scrollCount = 0;
+  const shared = { seq: openTicket };
+  const pinStopDecl = (APP.match(/let pinStopAt = [^;]+;/) || ['let pinStopAt = 0;'])[0];
+  const body =
+    `let openCounter = env.seq; ${pinStopDecl} env.stop = (t) => { pinStopAt = t; };\n` +
+    `${functionText(APP, 'pinBottom')}\nreturn pinBottom;`;
+  const fakeChatArea = { addEventListener() {}, removeEventListener() {} };
+  const pinBottom = new Function('env', 'chatArea', 'stickToBottom', 'requestAnimationFrame', body)(
+    shared,
+    fakeChatArea,
     () => {
-      scrolls++;
+      scrollCount += 1;
     },
-    (f) => frames.push(f),
+    (frame) => queuedFrames.push(frame),
   );
   return {
-    env,
-    ghimDay,
-    frames,
-    scrolls: () => scrolls,
-    step() {
-      const f = frames.shift();
-      if (f) f();
+    shared,
+    pinBottom,
+    queuedFrames,
+    scrollCount: () => scrollCount,
+    runFrame() {
+      const frame = queuedFrames.shift();
+      if (frame) frame();
     },
   };
 }
-{
-  const r = pinRig(3);
-  r.ghimDay(3, 60000);
-  r.step();
-  check('an open still pins the view to the bottom', r.scrolls() === 1 && r.frames.length === 1);
-  r.env.stop(3);
-  r.step();
+
+function checkBottomPin() {
+  const pin = makePinHarness(3);
+  pin.pinBottom(3, 60000);
+  pin.runFrame();
+  check(
+    'an open still pins the view to the bottom',
+    pin.scrollCount() === 1 && pin.queuedFrames.length === 1,
+  );
+  pin.shared.stop(3);
+  pin.runFrame();
   check(
     "a jump to a search hit stops that open's pin: no later frame pulls the view down",
-    r.scrolls() === 1 && r.frames.length === 0,
+    pin.scrollCount() === 1 && pin.queuedFrames.length === 0,
   );
-  const f5 = pinRig(0);
-  f5.ghimDay(0, 60000);
-  f5.step();
+  const startupPin = makePinHarness(0);
+  startupPin.pinBottom(0, 60000);
+  startupPin.runFrame();
   check(
     'the pin of the chat restored at start-up (ticket 0) is not stopped by default',
-    f5.scrolls() === 1 && f5.frames.length === 1,
+    startupPin.scrollCount() === 1 && startupPin.queuedFrames.length === 1,
   );
 }
 
-// ---- 3. chat-search-jump.js ----
-const JUMP = require('../../dashboard/chat-search-jump.js');
-check(
-  'termOf: the first word the server marked',
-  JUMP.termOf('… nói về >>>bánh<<< mì và >>>bánh<<< bao', 'banh') === 'bánh',
-);
-check(
-  'termOf: the query when the snippet has no marks (LIKE search)',
-  JUMP.termOf('plain text', ' giá vàng ') === 'giá vàng',
-);
-check('pick: the message at that time', JUMP.pick([10, 20, 30], 20) === 1);
-check(
-  'pick: a hit between two drawn messages (a tool step) lands on the one before',
-  JUMP.pick([10, 20, 30], 25) === 1,
-);
-check(
-  'pick: a hit older than everything drawn lands on the first',
-  JUMP.pick([10, 20, 30], 5) === 0,
-);
-check(
-  'pick: a time rounded to the millisecond still matches',
-  JUMP.pick(['10', '20.1234', '30'], 20.12345) === 1,
-);
-check(
-  'pick: two messages saved in the same millisecond, the exact one wins',
-  JUMP.pick([10, 20.0001, 20.0003, 30], 20.0001) === 1 &&
-    JUMP.pick([10, 20.0001, 20.0003, 30], 20.0003) === 2,
-);
-check('pick: nothing drawn', JUMP.pick([], 5) === -1);
+const Jump = require('../../dashboard/chat-search-jump.js');
 
-// A chat of 120 messages at t = 1000 + i, 30 drawn when it opens, 30 more per older page.
-function rig(opts) {
-  opts = opts || {};
-  const all = [];
-  for (let i = 0; i < 120; i++) {
-    const cls = new Set();
-    all.push({
-      i,
-      dataset: { ts: String(1000 + i) },
-      scrolled: 0,
-      classList: {
-        add: (c) => cls.add(c),
-        remove: (c) => cls.delete(c),
-        contains: (c) => cls.has(c),
-      },
-      get offsetWidth() {
-        return 1;
-      },
-      querySelector: () => null,
-      scrollIntoView() {
-        this.scrolled++;
-      },
-    });
+function checkPureHelpers() {
+  check(
+    'termOf: the first word the server marked',
+    Jump.termOf('… nói về >>>bánh<<< mì và >>>bánh<<< bao', 'banh') === 'bánh',
+  );
+  check(
+    'termOf: the query when the snippet has no marks (LIKE search)',
+    Jump.termOf('plain text', ' giá vàng ') === 'giá vàng',
+  );
+  const pickCases = [
+    ['pick: the message at that time', [10, 20, 30], 20, 1],
+    [
+      'pick: a hit between two drawn messages (a tool step) lands on the one before',
+      [10, 20, 30],
+      25,
+      1,
+    ],
+    ['pick: a hit older than everything drawn lands on the first', [10, 20, 30], 5, 0],
+    ['pick: a time rounded to the millisecond still matches', ['10', '20.1234', '30'], 20.12345, 1],
+  ];
+  for (const [label, times, target, expected] of pickCases) {
+    check(label, Jump.pick(times, target) === expected);
   }
-  let from = 120,
-    cur = null;
+  const sameMillisecond = [10, 20.0001, 20.0003, 30];
+  check(
+    'pick: two messages saved in the same millisecond, the exact one wins',
+    Jump.pick(sameMillisecond, 20.0001) === 1 && Jump.pick(sameMillisecond, 20.0003) === 2,
+  );
+  check('pick: nothing drawn', Jump.pick([], 5) === -1);
+}
+
+// A fake drawn message: tracks its classes and how often it was scrolled into view.
+function makeMessage(index) {
+  const classes = new Set();
+  return {
+    i: index,
+    dataset: { ts: String(1000 + index) },
+    scrolled: 0,
+    classList: {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      contains: (name) => classes.has(name),
+    },
+    get offsetWidth() {
+      return 1;
+    },
+    querySelector: () => null,
+    scrollIntoView() {
+      this.scrolled += 1;
+    },
+  };
+}
+
+// A chat of 120 messages stamped 1000 + i. Opening draws the last 30; each older page adds 30.
+// options.switchAway: another chat becomes current during the first older page.
+// options.quoteJump: the NaotaQuoteJump stand-in, if any.
+function installChat(options = {}) {
+  const messages = Array.from({ length: 120 }, (_, index) => makeMessage(index));
+  let firstDrawn = 120;
+  let currentId = null;
   const log = { opened: [], holds: 0, older: 0 };
-  const area = { querySelectorAll: (sel) => (sel === '.msg[data-ts]' ? all.slice(from) : []) };
-  global.document = { getElementById: (id) => (id === 'chatArea' ? area : null) };
+  const chatArea = {
+    querySelectorAll: (selector) =>
+      selector === '.msg[data-ts]' ? messages.slice(firstDrawn) : [],
+  };
+  global.document = { getElementById: (id) => (id === 'chatArea' ? chatArea : null) };
   global.window = {
     NaotaSessions: {
       open: async (id) => {
         log.opened.push(id);
-        cur = id;
-        from = 90;
+        currentId = id;
+        firstDrawn = 90;
       },
-      current: () => cur,
+      current: () => currentId,
       hold: () => {
-        log.holds++;
+        log.holds += 1;
       },
       older: async () => {
-        log.older++;
-        if (opts.switchAway && log.older === 1) cur = 'other';
-        if (from === 0) return false;
-        from = Math.max(0, from - 30);
+        log.older += 1;
+        if (options.switchAway && log.older === 1) currentId = 'other';
+        if (firstDrawn === 0) return false;
+        firstDrawn = Math.max(0, firstDrawn - 30);
         return true;
       },
     },
-    NaotaQuoteJump: opts.quoteJump,
+    NaotaQuoteJump: options.quoteJump,
   };
-  return { all, log };
+  return { messages, log };
 }
-(async () => {
-  let r = rig();
-  let ok = await JUMP.openAt('s1', { ts: 1005, snippet: 'x' }, 'x');
+
+const isFlashed = (message) => message.classList.contains('quote-flash');
+const untouched = (messages) => messages.every((message) => !message.scrolled);
+
+async function checkJumpWithoutQuote() {
+  let chat = installChat();
+  const landed = await Jump.openAt('s1', { ts: 1005, snippet: 'x' }, 'x');
   check(
     'openAt opens the chat, then stops its pin to the bottom',
-    ok && r.log.opened[0] === 's1' && r.log.holds >= 1,
-    r.log,
+    landed && chat.log.opened[0] === 's1' && chat.log.holds >= 1,
+    chat.log,
   );
   check(
     '...loads older pages until the hit is drawn (3 pages back), no more',
-    r.log.older === 3,
-    r.log,
+    chat.log.older === 3,
+    chat.log,
   );
   check(
     '...and lands on the message that matched (no quote-jump here: scrolled and flashed)',
-    r.all[5].scrolled === 1 && r.all[5].classList.contains('quote-flash'),
+    chat.messages[5].scrolled === 1 && isFlashed(chat.messages[5]),
   );
 
-  r = rig();
-  await JUMP.openAt('s1', { ts: 1100.5 }, 'q');
+  chat = installChat();
+  await Jump.openAt('s1', { ts: 1100.5 }, 'q');
   check(
     'a hit already on screen loads nothing and lands on the message before a tool step',
-    r.log.older === 0 && r.all[100].scrolled === 1,
-    r.log,
+    chat.log.older === 0 && chat.messages[100].scrolled === 1,
+    chat.log,
   );
 
-  r = rig({ switchAway: true });
-  ok = await JUMP.openAt('s1', { ts: 1002 }, 'q');
+  chat = installChat({ switchAway: true });
+  const result = await Jump.openAt('s1', { ts: 1002 }, 'q');
   check(
     'another chat opened while pages load: nothing is scrolled',
-    !ok && r.all.every((m) => !m.scrolled),
+    !result && untouched(chat.messages),
   );
 
-  r = rig();
-  await JUMP.openAt('s1', {}, 'q');
+  chat = installChat();
+  await Jump.openAt('s1', {}, 'q');
   check(
     'a hit without a time just opens the chat',
-    r.log.opened[0] === 's1' && r.log.older === 0 && r.all.every((m) => !m.scrolled),
+    chat.log.opened[0] === 's1' && chat.log.older === 0 && untouched(chat.messages),
   );
+}
 
-  // With quote-jump: the word is marked in the matched message (searched first), no flash.
+// With quote-jump present the word is marked inside the matched message (tried first), no flash.
+async function checkJumpWithQuote() {
   const seen = {};
   const quoteJump = {
-    fold: (s) => String(s).toLowerCase(),
-    visible: (s) => s,
-    locate: (cands, needle) => {
-      seen.cands = cands.map((c) => c.i);
+    fold: (text) => String(text).toLowerCase(),
+    visible: (text) => text,
+    locate: (candidates, needle) => {
+      seen.cands = candidates.map((candidate) => candidate.i);
       seen.needle = needle;
-      return { el: cands[0] };
+      return { el: candidates[0] };
     },
-    go: async (o) => {
-      seen.go = o;
+    go: async (request) => {
+      seen.go = request;
       return true;
     },
   };
-  r = rig({ quoteJump });
-  await JUMP.openAt('s1', { ts: 1100, snippet: '… có >>>Bánh<<< mì' }, 'banh');
+  let chat = installChat({ quoteJump });
+  await Jump.openAt('s1', { ts: 1100, snippet: '… có >>>Bánh<<< mì' }, 'banh');
   check(
     "the matched word is handed to quote-jump.js, the hit's message searched first",
     seen.needle === 'bánh' &&
@@ -302,30 +323,40 @@ function rig(opts) {
       seen.go.quote === 'Bánh',
     seen,
   );
-  check(
-    '...which marks it instead of a flash',
-    !r.all[100].scrolled && !r.all[100].classList.contains('quote-flash'),
-  );
+  const hit = chat.messages[100];
+  check('...which marks it instead of a flash', !hit.scrolled && !isFlashed(hit));
 
-  const missing = Object.assign({}, quoteJump, {
+  const wordMissing = {
+    ...quoteJump,
     locate: () => null,
     go: async () => {
       seen.goMissing = true;
       return false;
     },
-  });
-  r = rig({ quoteJump: missing });
-  await JUMP.openAt('s1', { ts: 1100, snippet: '>>>bánhmì<<<' }, 'banh');
+  };
+  chat = installChat({ quoteJump: wordMissing });
+  await Jump.openAt('s1', { ts: 1100, snippet: '>>>bánhmì<<<' }, 'banh');
+  const flashedHit = chat.messages[100];
   check(
     'word not in the message: no quote-jump "not found" note, the message is flashed',
-    !seen.goMissing && r.all[100].scrolled === 1 && r.all[100].classList.contains('quote-flash'),
+    !seen.goMissing && flashedHit.scrolled === 1 && isFlashed(flashedHit),
   );
+}
 
-  console.log(
-    fails.length ? '\nFAILED (' + fails.length + '): ' + fails.join(' | ') : '\nALL PASS',
-  );
-  process.exit(fails.length ? 1 : 0);
-})().catch((e) => {
-  console.log('FAIL threw: ' + (e && e.stack));
+checkHistoryList();
+checkStoredTimes();
+checkBottomPin();
+checkPureHelpers();
+
+(async () => {
+  await checkJumpWithoutQuote();
+  await checkJumpWithQuote();
+  const summary = failedNames.length
+    ? `\nFAILED (${failedNames.length}): ${failedNames.join(' | ')}`
+    : '\nALL PASS';
+  console.log(summary);
+  process.exit(failedNames.length ? 1 : 0);
+})().catch((err) => {
+  console.log('FAIL threw: ' + (err && err.stack));
   process.exit(1);
 });

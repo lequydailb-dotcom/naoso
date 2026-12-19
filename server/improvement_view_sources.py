@@ -1,23 +1,26 @@
-"""Concrete current host capture for isolated technical skill views.
+"""The host's concrete, current capture of the sources behind isolated technical skill views.
 
-This preserves C's unknown verdict and A's unreviewed status. No caller-provided
-object or observational permission is a quality, native or activation proof.
+C keeps its unknown verdict and A keeps its unreviewed status. No object handed in by a caller,
+and no observational permission, counts as proof of quality, of native execution or of
+activation.
 """
 
-from __future__ import annotations
-
+import contextlib
+import dataclasses
+import importlib
 import json
-from contextlib import closing
-from dataclasses import dataclass
 
+import improvement_experiments as experiments
+import improvement_result_domain as result_domain
 import improvement_store as IM
-from improvement_experiments import _identifier, _generation
-from improvement_experiment_protocol import comparison_hash
-from improvement_trial_records import _brain
-from improvement_view_protocol import view_manifest
-from improvement_view_schema import assert_installed
-from improvement_result_domain import NATIVE_GATES, require_product_report
+import improvement_trial_records as trial_records
+import improvement_view_protocol as view_protocol
+import improvement_view_schema as view_schema
 
+# Imported by name on purpose: tests swap this module attribute to pin older comparisons.
+from improvement_experiment_protocol import comparison_hash
+
+# The native checks every version 1 report must carry; version 2 adds result_domain.NATIVE_GATES.
 _NATIVE_CHECKS = frozenset(
     {
         'materialization',
@@ -32,270 +35,301 @@ _NATIVE_CHECKS = frozenset(
         'actual_input_use',
     }
 )
+# Checks that may stay unknown, but only for exactly this reason: the host cannot observe them.
 _OBSERVATIONAL = {
     'actual_reasoning': 'native_reasoning_unobserved',
     'actual_input_use': 'semantic_input_use_unobserved',
 }
+_ROW_VERDICTS = ('pass', 'fail', 'unknown')
+_CANDIDATE_TARGET_KEYS = ('target_id', 'base_revision_id', 'base_hash', 'base_generation')
+_STATE_TARGET_KEYS = ('canonical_ref', 'identity', 'protected_hash', 'ownership')
+_CONTEXT_KEYS = (
+    'engine_config_hash',
+    'baseline_context_hash',
+    'contract_hash',
+    'case_set_hash',
+    'grant_hash',
+    'scope_hash',
+    'policy_version',
+)
+
+
+def _deny(allowed, code):
+    """PermissionError(code) unless `allowed`."""
+    if not allowed:
+        raise PermissionError(code)
+
+
+def _same(unchanged, code):
+    """ConflictError(code) unless `unchanged`: something moved between the reads."""
+    if not unchanged:
+        raise IM.ConflictError(code)
+
+
+def _expected_checks(evidence):
+    version = evidence.get('native_result_version', 1)
+    _deny(type(version) is int and version in (1, 2), 'view_native_inventory_incomplete')
+    return _NATIVE_CHECKS | result_domain.NATIVE_GATES if version == 2 else _NATIVE_CHECKS
+
+
+def _semantic_gate(evidence):
+    """The semantic review must pass, or be unknown/owner_required with an owner pass on top."""
+    review = evidence['assessment']
+    owner = evidence['owner_assessment']
+
+    def owner_said(verdict):
+        return owner is not None and owner['verdict'] == verdict
+
+    rejected = (
+        review['verdict'] == 'fail'
+        or any(finding['verdict'] == 'fail' for finding in review['findings'])
+        or owner_said('fail')
+    )
+    _deny(not rejected, 'view_semantic_rejected')
+    if review['verdict'] == 'pass':
+        return
+    owner_cleared = review['verdict'] in ('unknown', 'owner_required') and owner_said('pass')
+    _deny(owner_cleared, 'view_semantic_owner_required')
+
+
+def _well_formed_check(row) -> bool:
+    return (
+        type(row) is dict
+        and type(row.get('id')) is str
+        and row.get('verdict') in _ROW_VERDICTS
+        and type(row.get('reason')) is str
+    )
 
 
 def _probe_observations(evidence):
-    """Internal gate over actual current C evidence; never rewrite its verdict."""
-    require_product_report(evidence)
-    version = evidence.get('native_result_version', 1)
-    if type(version) is not int or version not in (1, 2):
-        raise PermissionError('view_native_inventory_incomplete')
-    expected_checks = _NATIVE_CHECKS | (NATIVE_GATES if version == 2 else set())
-    assessment, owner = evidence['assessment'], evidence['owner_assessment']
-    if (
-        assessment['verdict'] == 'fail'
-        or any(f['verdict'] == 'fail' for f in assessment['findings'])
-        or owner is not None
-        and owner['verdict'] == 'fail'
-    ):
-        raise PermissionError('view_semantic_rejected')
-    if assessment['verdict'] != 'pass' and not (
-        assessment['verdict'] in ('unknown', 'owner_required')
-        and owner is not None
-        and owner['verdict'] == 'pass'
-    ):
-        raise PermissionError('view_semantic_owner_required')
-    if evidence['dependencies']['verdict'] != 'pass':
-        raise PermissionError('view_dependencies_unresolved')
-    if evidence.get('native_verdict') not in ('pass', 'unknown'):
-        raise PermissionError('view_native_evidence_rejected')
-    checks = evidence['native_checks']
-    if (
-        type(checks) is not list
-        or len(checks) != len(expected_checks)
-        or any(
-            type(row) is not dict
-            or type(row.get('id')) is not str
-            or row.get('verdict') not in ('pass', 'fail', 'unknown')
-            or type(row.get('reason')) is not str
-            for row in checks
-        )
-        or {row['id'] for row in checks} != expected_checks
-    ):
-        raise PermissionError('view_native_inventory_incomplete')
-    unknowns = []
-    for row in checks:
-        if row['verdict'] == 'pass':
-            continue
-        if row['verdict'] == 'unknown' and _OBSERVATIONAL.get(row['id']) == row.get('reason'):
-            unknowns.append(row['id'])
-            continue
-        raise PermissionError('view_native_evidence_rejected')
-    return tuple(sorted(unknowns))
+    """The internal gate over current C evidence; its verdict is never rewritten here.
+
+    Returns the sorted ids of the checks that stayed unknown only because they cannot be observed."""
+    result_domain.require_product_report(evidence)
+    expected = _expected_checks(evidence)
+    _semantic_gate(evidence)
+    _deny(evidence['dependencies']['verdict'] == 'pass', 'view_dependencies_unresolved')
+    native = evidence.get('native_verdict')
+    _deny(native in ('pass', 'unknown'), 'view_native_evidence_rejected')
+    rows = evidence['native_checks']
+    complete = (
+        type(rows) is list
+        and len(rows) == len(expected)
+        and all(_well_formed_check(row) for row in rows)
+        and {row['id'] for row in rows} == expected
+    )
+    _deny(complete, 'view_native_inventory_incomplete')
+    unobserved = []
+    for row in rows:
+        verdict = row['verdict']
+        excused = verdict == 'unknown' and _OBSERVATIONAL.get(row['id']) == row.get('reason')
+        _deny(verdict == 'pass' or excused, 'view_native_evidence_rejected')
+        if excused:
+            unobserved.append(row['id'])
+    return tuple(sorted(unobserved))
 
 
 def _owner_event(connection, brain, evidence):
-    owner = evidence['owner_assessment']
-    if owner is None:
-        return None
-    expected = {key: value for key, value in owner.items() if key != 'reason'}
-    rows = connection.execute(
+    """The key of the arbitration event that recorded this owner assessment, or None without one."""
+    assessment = evidence['owner_assessment']
+    if assessment is None:
+        return assessment
+    wanted = dict(assessment)
+    wanted.pop('reason', None)
+    events = connection.execute(
         'SELECT event_key,result_json FROM improvement_events WHERE brain_id=? '
         "AND operation='semantic_owner_arbitration' ORDER BY id DESC",
         (brain,),
     )
-    for row in rows:
-        if json.loads(row['result_json']) == expected:
-            return row['event_key']
-    raise IM.ConflictError('view_semantic_owner_event_changed')
+    match = next((event for event in events if json.loads(event['result_json']) == wanted), None)
+    _same(match is not None, 'view_semantic_owner_event_changed')
+    return match['event_key']
 
 
-@dataclass(frozen=True)
-class _SourceCapture:
-    experiment: dict
-    comparison: dict
-    arm: dict
-    candidate: dict
-    state: dict
-    prepared: tuple
-    observed: dict
-    proposal: dict
-    evidence: dict
-    owner_event_key: str | None
-    observational_unknowns: tuple[str, ...]
+def _pick(source, keys):
+    return {key: source[key] for key in keys}
+
+
+@dataclasses.dataclass(frozen=True)
+class _CapturedSources:
+    experiment: dict  # the experiment row, re-read unchanged at the end
+    comparison: dict  # the comparison row the views belong to
+    arm: dict  # the experiment arm, equal to its frozen copy
+    candidate: dict  # the candidate revision under test
+    state: dict  # authoring state, including the target
+    prepared: tuple  # (context value, host snapshot) from the plan state
+    observed: dict  # what the host observed of the target sources
+    proposal: dict  # proposal bytes, before and after
+    evidence: dict  # current semantic evidence for the candidate
+    owner_event_key: str | None  # the owner arbitration event, if any
+    observational_unknowns: tuple[str, ...]  # checks that stayed unknown as unobservable
+
+    def _semantic_refs(self):
+        refs = _pick(self.evidence, ('receipt_id', 'binding_hash', 'assessment_hash'))
+        refs['dependency_hash'] = self.evidence['binding']['dependency_hash']
+        refs['owner_event_key'] = self.owner_event_key
+        return refs
+
+    def _asset(self, variant):
+        cand = self.candidate
+        target = self.state['target']
+        baseline = variant == 'baseline'
+        return {
+            'id': cand['base_revision_id'] if baseline else cand['id'],
+            'canonical_ref': target['canonical_ref'],
+            'before_hash': cand['base_hash'],
+            'content_hash': cand['base_hash'] if baseline else cand['content_hash'],
+            'identity': target['identity'],
+            'authority_hash': self.observed['source_authority_hash'],
+            'origin': variant,
+        }
+
+    def _manifest_body(self, variant, semantic):
+        context = self.prepared[0]
+        cand = self.candidate
+        body = {
+            'version': 1,
+            'evidence_class': 'technical',
+            'brain_id': cand['brain_id'],
+            'experiment_id': self.experiment['id'],
+            'context_id': context['context_id'],
+            'context_generation': context['context_generation'],
+            'comparison_id': self.comparison['id'],
+            'comparison_hash': comparison_hash(self.comparison),
+            'definition_hash': self.experiment['definition_hash'],
+            'arm_ordinal': self.comparison['ordinal'],
+            'arm_hash': self.comparison['arm_hash'],
+            'candidate_id': cand['id'],
+            'variant': variant,
+            'target': _pick(cand, _CANDIDATE_TARGET_KEYS)
+            | _pick(self.state['target'], _STATE_TARGET_KEYS),
+        }
+        body.update(_pick(context, _CONTEXT_KEYS))
+        body['source_authority_hash'] = self.observed['source_authority_hash']
+        body['semantic'] = semantic
+        body['assets'] = [self._asset(variant)]
+        return body
 
     def manifests(self):
-        value, target, candidate = self.prepared[0], self.state['target'], self.candidate
-        semantic = {
-            'receipt_id': self.evidence['receipt_id'],
-            'binding_hash': self.evidence['binding_hash'],
-            'assessment_hash': self.evidence['assessment_hash'],
-            'dependency_hash': self.evidence['binding']['dependency_hash'],
-            'owner_event_key': self.owner_event_key,
+        """{variant: view manifest} for the baseline and the candidate."""
+        semantic = self._semantic_refs()
+        return {
+            variant: view_protocol.view_manifest(self._manifest_body(variant, semantic))
+            for variant in ('baseline', 'candidate')
         }
-        result = {}
-        for variant in ('baseline', 'candidate'):
-            result[variant] = view_manifest(
-                {
-                    'version': 1,
-                    'evidence_class': 'technical',
-                    'brain_id': candidate['brain_id'],
-                    'experiment_id': self.experiment['id'],
-                    'context_id': value['context_id'],
-                    'context_generation': value['context_generation'],
-                    'comparison_id': self.comparison['id'],
-                    'comparison_hash': comparison_hash(self.comparison),
-                    'definition_hash': self.experiment['definition_hash'],
-                    'arm_ordinal': self.comparison['ordinal'],
-                    'arm_hash': self.comparison['arm_hash'],
-                    'candidate_id': candidate['id'],
-                    'variant': variant,
-                    'target': {
-                        **{
-                            key: candidate[key]
-                            for key in (
-                                'target_id',
-                                'base_revision_id',
-                                'base_hash',
-                                'base_generation',
-                            )
-                        },
-                        **{
-                            key: target[key]
-                            for key in ('canonical_ref', 'identity', 'protected_hash', 'ownership')
-                        },
-                    },
-                    **{
-                        key: value[key]
-                        for key in (
-                            'engine_config_hash',
-                            'baseline_context_hash',
-                            'contract_hash',
-                            'case_set_hash',
-                            'grant_hash',
-                            'scope_hash',
-                            'policy_version',
-                        )
-                    },
-                    'source_authority_hash': self.observed['source_authority_hash'],
-                    'semantic': semantic,
-                    'assets': [
-                        {
-                            'id': candidate['base_revision_id']
-                            if variant == 'baseline'
-                            else candidate['id'],
-                            'canonical_ref': target['canonical_ref'],
-                            'before_hash': candidate['base_hash'],
-                            'content_hash': candidate['base_hash']
-                            if variant == 'baseline'
-                            else candidate['content_hash'],
-                            'identity': target['identity'],
-                            'authority_hash': self.observed['source_authority_hash'],
-                            'origin': variant,
-                        }
-                    ],
-                }
-            )
-        return result
+
+
+def _fetch(connection, sql, params, refusal):
+    found = connection.execute(sql, params).fetchone()
+    if found is None:
+        raise PermissionError(refusal)
+    return found
 
 
 def capture_sources(plans, semantic, principal, comparison_id, generation, *, connection=None):
-    """Private concrete service boundary; use the existing writer when supplied."""
+    """The private concrete service boundary; reuses the caller's writer connection when given."""
     if connection is None:
-        with closing(plans.store._conn()) as reader:
+        with contextlib.closing(plans.store._conn()) as reader:
             return capture_sources(
                 plans, semantic, principal, comparison_id, generation, connection=reader
             )
-    brain = _brain(principal)
-    _identifier(comparison_id)
-    _generation(generation)
-    if IM._schema_version(plans.store) < 7:
-        raise PermissionError('comparison_views_unavailable')
-    assert_installed(connection)
-    comparison = connection.execute(
-        'SELECT * FROM improvement_comparisons WHERE id=? AND brain_id=?', (comparison_id, brain)
-    ).fetchone()
-    if comparison is None:
-        raise PermissionError('comparison_unavailable')
-    comparison = dict(comparison)
-    arm = connection.execute(
-        'SELECT * FROM improvement_experiment_arms WHERE experiment_id=? AND brain_id=? AND ordinal=?',
-        (comparison['experiment_id'], brain, comparison['ordinal']),
-    ).fetchone()
-    if arm is None:
-        raise PermissionError('experiment_arm_unavailable')
-    from improvement_experiment_qualification import require_tuning_families
-
-    experiment = plans.records._row(connection, brain, comparison['experiment_id'])
-    require_tuning_families(
-        connection, brain, json.loads(experiment['definition_json'])['case_set_id']
+    brain = trial_records._brain(principal)
+    experiments._identifier(comparison_id)
+    experiments._generation(generation)
+    _deny(IM._schema_version(plans.store) >= 7, 'comparison_views_unavailable')
+    view_schema.assert_installed(connection)
+    comparison = dict(
+        _fetch(
+            connection,
+            'SELECT * FROM improvement_comparisons WHERE id=? AND brain_id=?',
+            (comparison_id, brain),
+            'comparison_unavailable',
+        )
     )
+    experiment_id = comparison['experiment_id']
+    arm = _fetch(
+        connection,
+        'SELECT * FROM improvement_experiment_arms WHERE experiment_id=? AND brain_id=? AND ordinal=?',
+        (experiment_id, brain, comparison['ordinal']),
+        'experiment_arm_unavailable',
+    )
+    qualification = importlib.import_module('improvement_experiment_qualification')
+    experiment = plans.records._row(connection, brain, experiment_id)
+    case_set_id = json.loads(experiment['definition_json'])['case_set_id']
+    qualification.require_tuning_families(connection, brain, case_set_id)
     candidate = plans.authoring.records._row(connection, brain, arm['candidate_id'])
-    # Grant/policy/source scope must be checked before any encrypted context read.
+    # Grant, policy and source scope are checked before any encrypted context is read.
     state = plans.authoring._state(
         connection,
         principal,
-        comparison['experiment_id'],
+        experiment_id,
         candidate['target_id'],
         candidate['base_revision_id'],
         candidate['base_hash'],
     )
-    row, prepared = plans._state(
+    current, prepared = plans._state(
         connection,
         principal,
-        comparison['experiment_id'],
+        experiment_id,
         generation,
         unsealed=comparison['kind'] == 'tuning',
         source_split='tuning',
     )
-    if (
-        comparison['definition_hash'] != row['definition_hash']
-        or comparison['arm_hash'] != arm['envelope_hash']
-        or candidate['experiment_id'] != row['id']
-        or candidate['context_id'] != row['context_id']
-        or candidate['target_id'] != row['target_id']
-    ):
-        raise IM.ConflictError('comparison_view_scope_changed')
-    frozen_arm = plans._frozen_arm(connection, principal, row, prepared, comparison['ordinal'])
-    if dict(frozen_arm) != dict(arm):
-        raise IM.ConflictError('comparison_view_arm_changed')
+    in_scope = (
+        comparison['definition_hash'] == current['definition_hash']
+        and comparison['arm_hash'] == arm['envelope_hash']
+        and candidate['experiment_id'] == current['id']
+        and candidate['context_id'] == current['context_id']
+        and candidate['target_id'] == current['target_id']
+    )
+    _same(in_scope, 'comparison_view_scope_changed')
+    frozen = plans._frozen_arm(connection, principal, current, prepared, comparison['ordinal'])
+    _same(dict(frozen) == dict(arm), 'comparison_view_arm_changed')
     observed, before = plans.authoring.observe(principal, state['target'])
     proposal = plans.authoring.read_proposal(
         connection, principal, candidate, state, observed, before
     )
     evidence = semantic.current_evidence(principal, candidate['id'], expected_generation=generation)
     unknowns = _probe_observations(evidence)
-    if (
-        evidence['binding']['source_authority_hash'] != observed['source_authority_hash']
-        or evidence['binding']['definition_hash'] != row['definition_hash']
-    ):
-        raise IM.ConflictError('comparison_view_semantic_changed')
+    binding = evidence['binding']
+    same_sources = (
+        binding['source_authority_hash'] == observed['source_authority_hash']
+        and binding['definition_hash'] == current['definition_hash']
+    )
+    _same(same_sources, 'comparison_view_semantic_changed')
     owner_event = _owner_event(connection, brain, evidence)
     plans.authoring._guard(connection, principal, state, observed)
     plans.host._snapshot_observe(principal, prepared[1])
-    if dict(plans.records._row(connection, brain, row['id'])) != dict(row):
-        raise IM.ConflictError('comparison_view_generation_changed')
-    return _SourceCapture(
-        dict(row),
-        comparison,
-        dict(arm),
-        dict(candidate),
-        state,
-        prepared,
-        observed,
-        proposal,
-        evidence,
-        owner_event,
-        unknowns,
+    latest = plans.records._row(connection, brain, current['id'])
+    _same(dict(latest) == dict(current), 'comparison_view_generation_changed')
+    return _CapturedSources(
+        experiment=dict(current),
+        comparison=comparison,
+        arm=dict(arm),
+        candidate=dict(candidate),
+        state=state,
+        prepared=prepared,
+        observed=observed,
+        proposal=proposal,
+        evidence=evidence,
+        owner_event_key=owner_event,
+        observational_unknowns=unknowns,
     )
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class ResolvedView:
-    """Host result with immutable bytes; decoding metadata returns a fresh copy."""
+    """What the host hands back, with immutable bytes; reading the manifest decodes a fresh copy."""
 
-    view_id: str
-    comparison_id: str
-    binding_hash: str
-    manifest_hash: str
-    manifest_bytes: bytes
-    content: bytes
-    observational_unknowns: tuple[str, ...]
+    view_id: str  # the effective view row
+    comparison_id: str  # the comparison it was frozen for
+    binding_hash: str  # hash of the comparison binding
+    manifest_hash: str  # hash of `manifest_bytes`
+    manifest_bytes: bytes  # the canonical manifest, as stored
+    content: bytes  # the skill bytes this variant runs with
+    observational_unknowns: tuple[str, ...]  # copied from the capture
 
     @property
     def manifest(self):
+        """A freshly decoded dict, so a caller can never alter the stored bytes."""
         return json.loads(self.manifest_bytes)

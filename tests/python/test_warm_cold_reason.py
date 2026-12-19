@@ -427,8 +427,8 @@ check(
     'claude_warm: a turn without a thread may use a process opened ahead',
     # _claim_slot: only a failed warm start skips the pool; the take itself is not gated on a session id.
     re.search(r"def _claim_slot\(.*?if not allow_warm:\s*return None, \{'cold': 'warm_start_failed'\}"
-              r"(?:(?!\ndef ).)*?warm_pool\.POOL\.take\(key, 'claude', digest, miss\)", warm_source, re.S) is not None
-    and not re.search(r"if [^\n]*session_id[^\n]*:\s*\n\s*pooled = warm_pool\.POOL\.take\(key, 'claude'", warm_source),
+              r"(?:(?!\ndef ).)*?warm_pool\.POOL\.take\(key, 'claude', digest, notes\)", warm_source, re.S) is not None
+    and not re.search(r"if [^\n]*session_id[^\n]*:\s*\n\s*\w+ = warm_pool\.POOL\.take\(key, 'claude'", warm_source),
 )
 check(
     'claude_warm: the warm event carries the reason',

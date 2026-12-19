@@ -1,149 +1,150 @@
-/* Trang Trò chuyện, mở file .md: TRÌNH SỬA TRÀN SANG PHẢI ĐÈ LÊN CỘT HỘI THOẠI.
+/* Trang Trò chuyện, khi mở một file .md: trình sửa không được lấn sang che cột hội thoại.
 
        node tests/js/test_trinh_sua_de_len_cot_hoi_thoai.js
 
-   Lỗi thật: chữ trong cột hội thoại bên phải bị cắt mất
-   mép trái (đọc thành "n giản đến mức bạn"). Không phải cột hội
-   thoại vẽ sai chỗ - nó đứng đúng ô grid của nó; chính TRÌNH SỬA phình rộng hơn cột trái
-   rồi nằm đè lên. Đo bằng Chromium: khung trái 350px mà trình sửa vẫn 434px, đè 70px.
+   Đã gặp: chữ ở cột hội thoại bên phải bị mất mép trái (hiện thành "n giản đến mức bạn").
+   Cột hội thoại vẫn nằm đúng ô grid; thứ sai là trình sửa bị phình rộng hơn cột trái và nằm đè
+   lên. Đo trên Chromium: cột trái 350px nhưng trình sửa rộng 434px, lấn sang 70px.
 
-   Dây chuyền gây lỗi có ba mắt, thiếu một mắt là bệnh quay lại:
+   Lỗi cần đủ ba điều kiện cùng lúc, bỏ chặn một điều là lỗi quay lại:
 
-     1. `.chatpage-edit` để `display:flex` mặc định, tức flex-direction ROW. Trình sửa thành
-        item của một hàng ngang.
-     2. Item hàng ngang có `min-width:auto` = min-content, nên nó TỪ CHỐI co xuống dưới
-        min-content. Ô grid `minmax(0,1fr)` co lại được, item thì không -> phần thừa tràn
-        sang phải, và trình sửa có nền đục nên nó che luôn chữ bên dưới.
-     3. Con số min-content đó ~434px là do `.ne-bar` (hàng 8 nút Sửa/Nguồn/Lưu/xoá/Tải/...)
-        không xuống dòng được. Luật cho nó xuống dòng vốn nằm trong @media(max-width:700px),
-        mà media query đo BỀ RỘNG CỬA SỔ - ở đây trình sửa nằm trong một CỘT hẹp giữa một
-        cửa sổ RỘNG nên luật đó không bao giờ chạy.
+     1. `.chatpage-edit` là flex mặc định, tức xếp theo HÀNG ngang, trình sửa thành một item
+        trong hàng đó.
+     2. Item của hàng ngang có `min-width:auto` (bằng min-content) nên không chịu co nhỏ hơn
+        thế. Ô grid `minmax(0,1fr)` co được nhưng item thì không, phần thừa tràn sang phải, và
+        vì trình sửa có nền đục nên che mất chữ phía dưới.
+     3. Min-content ~434px đến từ `.ne-bar` (hàng 8 nút Sửa/Nguồn/Lưu/xoá/Tải/...) không xuống
+        dòng. Luật cho xuống dòng chỉ có trong @media(max-width:700px), mà media query đo cửa
+        sổ chứ không đo cột: cột hẹp trong một cửa sổ rộng thì luật đó không bao giờ áp dụng.
 
-   Cách chữa: xếp dọc + min-width:0 ở cả hai tầng (mắt 1-2), và cho `.ne-bar` wrap ngay ở
-   luật gốc chứ không chỉ trong media query (mắt 3). */
+   Cách sửa: xếp dọc và min-width:0 ở cả hai tầng (điều 1 và 2), cho `.ne-bar` xuống dòng ngay
+   trong luật gốc thay vì chỉ trong media query (điều 3). */
 const fs = require('fs');
 const path = require('path');
 
-const root = path.join(__dirname, '..', '..');
-const cjs = fs.readFileSync(path.join(root, 'dashboard', 'console.js'), 'utf8');
-const css = fs.readFileSync(path.join(root, 'dashboard', 'style.css'), 'utf8');
-const html = fs.readFileSync(path.join(root, 'dashboard', 'index.html'), 'utf8');
+const repoRoot = path.join(__dirname, '..', '..');
+const readDashboard = (name) => fs.readFileSync(path.join(repoRoot, 'dashboard', name), 'utf8');
+const consoleSource = readDashboard('console.js');
+const styleSheet = readDashboard('style.css');
+const indexHtml = readDashboard('index.html');
 
-let fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const failures = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failures.push(label);
 }
+const firstMatch = (text, pattern) => (text.match(pattern) || [''])[0];
 
-// Bóc đúng khối CSS của trang Trò chuyện để không bắt nhầm luật của trang Tệp tin.
-const a = cjs.indexOf('function _injectChatCss()');
-const b = cjs.indexOf('function _neoCuon', a);
-const CSS = cjs.slice(a, b);
-check('tìm thấy _injectChatCss', a !== -1 && b > a);
+// Chỉ lấy khối CSS do trang Trò chuyện chèn vào, để không đọc nhầm luật của trang Tệp tin.
+const chatCssStart = consoleSource.indexOf('function _injectChatCss()');
+const chatCssEnd = consoleSource.indexOf('function _neoCuon', chatCssStart);
+const chatCss = consoleSource.slice(chatCssStart, chatCssEnd);
+check('console.js có _injectChatCss', chatCssStart !== -1 && chatCssEnd > chatCssStart);
 
-// ---- Mắt 1: khung mượn trình sửa phải xếp DỌC ----
-const khung = (CSS.match(/\.chatpage-edit\{[^}]*\}/) || [''])[0];
-check('tìm thấy luật .chatpage-edit', !!khung);
+// Điều 1: khung chứa trình sửa phải xếp theo cột dọc.
+const frameRule = firstMatch(chatCss, /\.chatpage-edit\{[^}]*\}/);
+check('có luật .chatpage-edit', !!frameRule);
 check(
-  'khung mượn trình sửa xếp DỌC (flex-direction:column)',
-  /flex-direction:\s*column/.test(khung),
-  khung,
+  'khung trình sửa xếp dọc (flex-direction:column)',
+  /flex-direction:\s*column/.test(frameRule),
+  frameRule,
 );
 check(
-  'CANARY: khung mượn không được bỏ trống flex-direction (mặc định row là sinh ra lỗi)',
-  khung.indexOf('flex-direction') !== -1,
+  'CANARY: khung trình sửa phải ghi rõ flex-direction (để mặc định row là gây lỗi)',
+  frameRule.indexOf('flex-direction') !== -1,
 );
-check('khung mượn co được (min-width:0)', /min-width:\s*0/.test(khung), khung);
+check('khung trình sửa co nhỏ được (min-width:0)', /min-width:\s*0/.test(frameRule), frameRule);
 
-// ---- Mắt 2: chính trình sửa phải co được xuống dưới min-content ----
-const ed = (CSS.match(/\.chatpage-edit > \.note-editor:not\(\.ne-full\)\{[^}]*\}/) || [''])[0];
-check('tìm thấy luật trình sửa trong khung chat', !!ed);
+// Điều 2: bản thân trình sửa cũng phải co nhỏ hơn min-content.
+const editorRule = firstMatch(chatCss, /\.chatpage-edit > \.note-editor:not\(\.ne-full\)\{[^}]*\}/);
+check('có luật cho trình sửa trong khung chat', !!editorRule);
 check(
-  'CANARY: trình sửa có min-width:0 - thiếu nó là item flex giữ nguyên min-content rồi đè lên cột hội thoại',
-  /min-width:\s*0/.test(ed),
-  ed,
+  'CANARY: trình sửa có min-width:0, thiếu thì item giữ bề rộng min-content và lấn sang cột hội thoại',
+  /min-width:\s*0/.test(editorRule),
+  editorRule,
 );
 check(
-  'trình sửa vẫn là khối thường trong khung (position:static), không phải lớp nổi',
-  /position:\s*static/.test(ed),
+  'trình sửa là khối bình thường trong khung (position:static), không phải lớp nổi',
+  /position:\s*static/.test(editorRule),
 );
 check(
-  'nhưng lúc PHÓNG TO thì không dính luật này (:not(.ne-full) còn nguyên)',
-  CSS.indexOf('.chatpage-edit > .note-editor:not(.ne-full)') !== -1,
-);
-
-// ---- Mắt 3: hàng nút của trình sửa phải tự xuống dòng khi thanh hẹp ----
-const iBar = css.indexOf('.ne-bar {');
-const bar = (css.slice(iBar).match(/^\.ne-bar \{[^}]*\}/m) || [''])[0];
-check('tìm thấy luật gốc .ne-bar', iBar !== -1 && !!bar);
-check(
-  'hàng nút tự xuống dòng được (flex-wrap:wrap) ngay ở luật GỐC',
-  /flex-wrap:\s*wrap/.test(bar),
-  bar,
+  'khi phóng to toàn màn hình thì luật này không áp dụng (vẫn còn :not(.ne-full))',
+  chatCss.indexOf('.chatpage-edit > .note-editor:not(.ne-full)') !== -1,
 );
 
-// Đây là mắt xích hay bị chữa nhầm nhất: nhét wrap vào một media query trông có vẻ đủ,
-// nhưng media query đo cửa sổ chứ không đo cái cột chứa trình sửa. Đo bằng cách đếm ngoặc
-// còn treo trước luật: 0 = luật nằm ở TẦNG GỐC, >0 = đang bị bọc trong @media nào đó.
-const bocTrong = (s, i) => {
-  let n = 0;
-  for (let k = 0; k < i; k++) {
-    const c = s[k];
-    if (c === '{') n++;
-    else if (c === '}') n--;
+// Điều 3: hàng nút phải tự xuống dòng khi thanh hẹp.
+const barIndex = styleSheet.indexOf('.ne-bar {');
+const barRule = firstMatch(styleSheet.slice(barIndex), /^\.ne-bar \{[^}]*\}/m);
+check('style.css có luật gốc .ne-bar', barIndex !== -1 && !!barRule);
+check(
+  'hàng nút xuống dòng được (flex-wrap:wrap) ngay trong luật gốc',
+  /flex-wrap:\s*wrap/.test(barRule),
+  barRule,
+);
+
+// Chỗ dễ sửa sai nhất: đặt wrap trong một media query nhìn tưởng đã đủ, nhưng media query đo cửa
+// sổ chứ không đo cột chứa trình sửa. Đếm số ngoặc nhọn còn mở trước vị trí luật: 0 là luật ở tầng
+// gốc, lớn hơn 0 là đang nằm trong một khối @media nào đó.
+function openBracesBefore(text, position) {
+  let depth = 0;
+  for (let i = 0; i < position; i++) {
+    if (text[i] === '{') depth++;
+    else if (text[i] === '}') depth--;
   }
-  return n;
-};
+  return depth;
+}
 check(
-  'CANARY: luật wrap nằm ở TẦNG GỐC, không bị bọc trong @media - media query đo CỬA SỔ, không đo cột',
-  iBar !== -1 && bocTrong(css, iBar) === 0,
-  'boc trong ' + bocTrong(css, iBar) + ' ngoac',
+  'CANARY: luật wrap ở tầng gốc, không nằm trong @media (media query đo cửa sổ, không đo cột)',
+  barIndex !== -1 && openBracesBefore(styleSheet, barIndex) === 0,
+  'boc trong ' + openBracesBefore(styleSheet, barIndex) + ' ngoac',
 );
-// Và luật màn hẹp cũ thì NGƯỢC LẠI: nó phải còn nằm trong media query như trước.
-const iHep = css.indexOf('.ne-title { order: -1; flex: 1 0 100%; }');
+// Ngược lại, luật màn hình hẹp cũ vẫn phải nằm trong media query như trước.
+const narrowTitleIndex = styleSheet.indexOf('.ne-title { order: -1; flex: 1 0 100%; }');
 check(
-  'vẫn giữ luật màn hẹp cũ (tên file xuống dòng riêng trên điện thoại)',
-  iHep !== -1 && bocTrong(css, iHep) === 1,
-  iHep,
+  'luật màn hẹp cũ vẫn còn (tên file xuống dòng riêng trên điện thoại)',
+  narrowTitleIndex !== -1 && openBracesBefore(styleSheet, narrowTitleIndex) === 1,
+  narrowTitleIndex,
 );
-// Tên file phải cắt bằng ba chấm thay vì đẩy rộng thanh ra.
+// Tên file dài phải bị cắt bằng dấu ba chấm, không được đẩy thanh rộng ra.
 check(
   'tên file cắt bằng ba chấm và co được về 0',
-  /\.ne-title \{[^}]*text-overflow:\s*ellipsis/.test(css) &&
-    /\.ne-title \{[^}]*min-width:\s*0/.test(css),
+  /\.ne-title \{[^}]*text-overflow:\s*ellipsis/.test(styleSheet) &&
+    /\.ne-title \{[^}]*min-width:\s*0/.test(styleSheet),
 );
 
-// ---- Bố cục đã chốt phải còn nguyên (fix này không được làm hỏng) ----
-check(
-  'cột hội thoại vẫn đứng ô grid bên phải',
-  CSS.indexOf(
+// Bố cục grid đã chốt phải còn nguyên sau khi sửa.
+const gridRules = [
+  [
+    'cột hội thoại vẫn ở ô grid bên phải',
     '.chatpage-main.edit-on > .chatpage-slot > .transcript{ grid-row:2; grid-column:2',
-  ) !== -1,
-);
-check(
-  'trình sửa vẫn ở cột trái với min-width:0 tầng grid',
-  CSS.indexOf(
+  ],
+  [
+    'trình sửa vẫn ở cột trái, có min-width:0 ở tầng grid',
     '.chatpage-main.edit-on > .chatpage-edit{ grid-row:2; grid-column:1; min-width:0; }',
-  ) !== -1,
-);
-check(
-  'ô nhập vẫn trải dài toàn bề rộng dưới cùng',
-  CSS.indexOf(
+  ],
+  [
+    'ô nhập vẫn trải hết bề ngang ở dưới cùng',
     '.chatpage-main.edit-on > .chatpage-slot > .hud-voice{ grid-row:6; grid-column:1 / -1; }',
-  ) !== -1,
-);
+  ],
+];
+for (const [label, rule] of gridRules) check(label, chatCss.indexOf(rule) !== -1);
 
-// ---- cache-bust ----
-const v = (f) =>
-  Number((html.match(new RegExp(f.replace('.', '\\.') + '\\?v=(\\d+)')) || [])[1] || 0);
-check('console.js đã bump ?v= (>= 118)', v('console.js') >= 118, v('console.js'));
-check('style.css đã bump ?v= (>= 70)', v('style.css') >= 70, v('style.css'));
+// Số ?v= trong index.html phải tăng để trình duyệt không dùng bản cũ trong bộ nhớ đệm.
+function cacheVersion(fileName) {
+  const pattern = new RegExp(fileName.replace('.', '\\.') + '\\?v=(\\d+)');
+  return Number((indexHtml.match(pattern) || [])[1] || 0);
+}
+check(
+  'console.js đã tăng ?v= (>= 118)',
+  cacheVersion('console.js') >= 118,
+  cacheVersion('console.js'),
+);
+check('style.css đã tăng ?v= (>= 70)', cacheVersion('style.css') >= 70, cacheVersion('style.css'));
 
 console.log();
-if (fails.length) {
-  console.log('THAT BAI ' + fails.length + ': ' + fails.join(', '));
+if (failures.length) {
+  console.log('THAT BAI ' + failures.length + ': ' + failures.join(', '));
   process.exit(1);
 }
 console.log('OK - test_trinh_sua_de_len_cot_hoi_thoai: tat ca pass');

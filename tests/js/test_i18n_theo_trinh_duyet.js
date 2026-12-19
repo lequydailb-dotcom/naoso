@@ -1,222 +1,259 @@
-/* Giao diện theo ngôn ngữ trình duyệt khi chưa ai chọn.
+/* Khi chưa ai chọn ngôn ngữ, giao diện đi theo ngôn ngữ của trình duyệt.
 
     python tests/run.py i18n_theo_trinh_duyet
 
-   Naota lấy tiếng Anh làm mặt tiền: người lạ mở dashboard lần đầu phải thấy ngôn
-   ngữ của trình duyệt họ (có từ điển thì dùng, không thì tiếng Anh), chứ không phải tiếng Việt.
+   Bộ mặt của Naota là tiếng Anh: người lạ mở dashboard lần đầu phải thấy ngôn ngữ trình duyệt của
+   họ (có từ điển thì dùng, không có thì tiếng Anh), không phải tiếng Việt.
 
-   Ba chỗ dễ hỏng mà test này canh:
-     1. Người dùng Việt CŨ có trình duyệt để tiếng Anh bị đổi ngôn ngữ trong im lặng. Chặn ở
-        console.js: máy chưa chọn thì `ui_lang` đã lưu trên server thắng phần đoán.
-     2. Lượt init() đoán trình duyệt (bất đồng bộ, chậm) về SAU lượt init("vi") rồi ghi đè nó.
-     3. Thứ tiếng thứ ba dịch dở rơi thẳng về tiếng Việt, thứ người đọc không hiểu.
+   Ba chỗ dễ hỏng mà file này canh:
+     1. Người dùng Việt cũ có trình duyệt để tiếng Anh bị đổi ngôn ngữ mà không hay. console.js chặn
+        việc này: máy chưa chọn thì `ui_lang` đã lưu trên server thắng phần đoán.
+     2. Lượt init() đoán theo trình duyệt (bất đồng bộ, chậm) về sau lượt init("vi") rồi ghi đè lên.
+     3. Thứ tiếng thứ ba dịch chưa xong rơi thẳng về tiếng Việt, thứ người đọc không hiểu.
 
-   NẠP THẬT i18n/index.js với window, navigator, fetch giả, đọc từ điển thật trên đĩa. */
+   Nạp thật i18n/index.js với window, navigator, fetch giả, từ điển đọc thật trên đĩa. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const INDEX = path.join(ROOT, 'dashboard/i18n/index.js');
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const repoRoot = path.resolve(__dirname, '..', '..');
+const readRepo = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+const i18nIndexPath = path.join(repoRoot, 'dashboard/i18n/index.js');
+
+const failures = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failures.push(label);
 }
 
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/vi.json'), 'utf8'));
-const EN = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/en.json'), 'utf8'));
+const viStrings = JSON.parse(readRepo('dashboard/i18n/vi.json'));
+const enStrings = JSON.parse(readRepo('dashboard/i18n/en.json'));
+const hasPlaceholder = (text) => /[{}]/.test(text);
 
-// Một khoá có ở cả hai bản và hai bản khác nhau, để biết chữ đến từ từ điển nào.
-const KHOA = Object.keys(VI).find((k) => k in EN && VI[k] !== EN[k] && !/[{}]/.test(VI[k]));
+// Một khoá có ở cả hai từ điển mà hai bản khác nhau: nhìn chữ là biết nó đến từ từ điển nào.
+const markerKey = Object.keys(viStrings).find(
+  (key) => key in enStrings && viStrings[key] !== enStrings[key] && !hasPlaceholder(viStrings[key]),
+);
 
-/* Dựng môi trường mới rồi nạp lại index.js. `tuDien` quyết định file nào "có trên server". */
-function nap({ trinhDuyet = [], luu = '', tuDien = { vi: VI, en: EN }, treVi = 0 } = {}) {
-  const kho = { v: luu };
+/* Dựng môi trường giả mới rồi nạp lại index.js.
+   browserLangs: danh sách ngôn ngữ của trình duyệt; saved: giá trị đã lưu trong localStorage;
+   dictionaries: những file từ điển "có trên server"; viDelayMs: cho vi.json về chậm. */
+function loadI18n({
+  browserLangs = [],
+  saved = '',
+  dictionaries = { vi: viStrings, en: enStrings },
+  viDelayMs = 0,
+} = {}) {
+  const storage = { v: saved };
   global.localStorage = {
-    getItem: () => kho.v,
-    setItem: (k, v) => {
-      kho.v = v;
+    getItem: () => storage.v,
+    setItem: (_key, value) => {
+      storage.v = value;
     },
   };
   global.document = { documentElement: { setAttribute() {} }, querySelectorAll: () => [] };
   global.window = { addEventListener() {}, dispatchEvent() {} };
   global.CustomEvent = function () {};
-  // Node 21+ có sẵn `navigator` dạng getter chỉ đọc (language luôn "en-US"): gán thẳng thì
-  // im lặng không ăn, nên phải định nghĩa lại.
+  // Node 21+ có sẵn `navigator` là getter chỉ đọc (language luôn "en-US"); gán thẳng thì không ăn
+  // mà cũng không báo, nên phải định nghĩa lại.
   Object.defineProperty(global, 'navigator', {
-    value: { languages: trinhDuyet, language: trinhDuyet[0] || '' },
+    value: { languages: browserLangs, language: browserLangs[0] || '' },
     configurable: true,
     writable: true,
   });
   global.fetch = (url) => {
-    const m = /\/static\/i18n\/(\w+)\.json/.exec(String(url));
-    const d = m && tuDien[m[1]];
-    const tra = { ok: !!d, json: () => Promise.resolve(d || {}) };
-    // Cho một file về chậm để tái hiện hai lượt init chồng nhau.
-    if (m && m[1] === 'vi' && treVi) return new Promise((r) => setTimeout(() => r(tra), treVi));
-    return Promise.resolve(tra);
+    const found = /\/static\/i18n\/(\w+)\.json/.exec(String(url));
+    const lang = found && found[1];
+    const dictionary = found && dictionaries[lang];
+    const response = { ok: !!dictionary, json: () => Promise.resolve(dictionary || {}) };
+    // vi.json về chậm để dựng lại cảnh hai lượt init chồng nhau.
+    if (lang === 'vi' && viDelayMs) {
+      return new Promise((resolve) => setTimeout(() => resolve(response), viDelayMs));
+    }
+    return Promise.resolve(response);
   };
-  delete require.cache[require.resolve(INDEX)];
-  require(INDEX);
-  return { I: global.window.NaotaI18n, kho };
+  delete require.cache[require.resolve(i18nIndexPath)];
+  require(i18nIndexPath);
+  return { i18n: global.window.NaotaI18n, storage };
 }
-const cho = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+const wait = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
 
-(async () => {
-  check('tìm được một khoá khác nhau giữa vi và en để làm mốc', !!KHOA);
+// Nạp, đợi lượt init tự chạy xong, trả về đối tượng i18n và chỗ lưu.
+async function loadAndSettle(options) {
+  const loaded = loadI18n(options);
+  await wait();
+  return loaded;
+}
 
-  // ---- 1. Chưa chọn: theo trình duyệt ----
-  let { I, kho } = nap({ trinhDuyet: ['vi-VN', 'en-US'] });
-  await cho();
-  check('trình duyệt vi-VN -> giao diện tiếng Việt', I.lang() === 'vi', I.lang());
-  check('đoán từ trình duyệt thì daChon() = false', I.daChon() === false);
-  check('đoán thì KHÔNG ghi localStorage (chưa phải lựa chọn)', kho.v === '');
+async function main() {
+  check('có một khoá khác nhau giữa vi và en để làm mốc', !!markerKey);
 
-  ({ I } = nap({ trinhDuyet: ['en-GB'] }));
-  await cho();
-  check('trình duyệt en-GB -> tiếng Anh', I.lang() === 'en', I.lang());
-  check('tiếng Anh thì chữ ra đúng bản tiếng Anh', I.t(KHOA) === EN[KHOA], I.t(KHOA));
+  // ----- 1. Chưa chọn: đi theo trình duyệt -----
+  let { i18n, storage } = await loadAndSettle({ browserLangs: ['vi-VN', 'en-US'] });
+  check('trình duyệt vi-VN thì giao diện tiếng Việt', i18n.lang() === 'vi', i18n.lang());
+  check('đoán theo trình duyệt thì daChon() là false', i18n.daChon() === false);
+  check('đoán thì không ghi vào localStorage, vì chưa ai chọn', storage.v === '');
 
-  ({ I } = nap({ trinhDuyet: ['fr-FR', 'de'] }));
-  await cho();
+  ({ i18n } = await loadAndSettle({ browserLangs: ['en-GB'] }));
+  check('trình duyệt en-GB thì tiếng Anh', i18n.lang() === 'en', i18n.lang());
   check(
-    'trình duyệt không có từ điển nào -> tiếng Anh, không phải tiếng Việt',
-    I.lang() === 'en',
-    I.lang(),
+    'tiếng Anh thì chữ lấy từ bản tiếng Anh',
+    i18n.t(markerKey) === enStrings[markerKey],
+    i18n.t(markerKey),
   );
 
-  ({ I } = nap({ trinhDuyet: ['ja', 'vi'] }));
-  await cho();
-  check('bỏ qua thứ tiếng chưa có, lấy cái kế tiếp có từ điển', I.lang() === 'vi', I.lang());
+  const browserCases = [
+    [
+      ['fr-FR', 'de'],
+      'en',
+      'trình duyệt không khớp từ điển nào thì tiếng Anh, không phải tiếng Việt',
+    ],
+    [['ja', 'vi'], 'vi', 'bỏ qua thứ tiếng chưa có, lấy thứ tiếng kế tiếp có từ điển'],
+    [[], 'en', 'không biết gì về trình duyệt thì tiếng Anh'],
+  ];
+  for (const [browserLangs, expected, label] of browserCases) {
+    ({ i18n } = await loadAndSettle({ browserLangs }));
+    check(label, i18n.lang() === expected, i18n.lang());
+  }
 
-  ({ I } = nap({ trinhDuyet: [] }));
-  await cho();
-  check('không biết gì về trình duyệt -> tiếng Anh', I.lang() === 'en', I.lang());
-
-  // ---- 2. Đã chọn thì giữ, bất kể trình duyệt ----
-  ({ I } = nap({ trinhDuyet: ['en-US'], luu: 'vi' }));
-  await cho();
+  // ----- 2. Đã chọn thì giữ, trình duyệt nói gì cũng vậy -----
+  ({ i18n } = await loadAndSettle({ browserLangs: ['en-US'], saved: 'vi' }));
   check(
-    'đã lưu vi trên máy -> vẫn tiếng Việt dù trình duyệt tiếng Anh',
-    I.lang() === 'vi',
-    I.lang(),
+    'máy đã lưu vi thì vẫn tiếng Việt dù trình duyệt tiếng Anh',
+    i18n.lang() === 'vi',
+    i18n.lang(),
   );
-  check('đã lưu thì daChon() = true', I.daChon() === true);
+  check('đã lưu thì daChon() là true', i18n.daChon() === true);
 
-  // German was removed: a device that saved "de" shows English, tagged English, not "de".
-  let k2;
-  ({ I, kho: k2 } = nap({ trinhDuyet: ['de-DE'], luu: 'de' }));
-  await cho();
-  check('saved language with no dictionary any more -> English', I.lang() === 'en', I.lang());
-  check('the saved choice is left alone (a failed download must not wipe it)', k2.v === 'de', k2.v);
-  check('its text is English', I.t(KHOA) === EN[KHOA], I.t(KHOA));
-
-  // Chọn đúng ngôn ngữ đang đoán: vẫn phải ghi lại thành lựa chọn.
-  ({ I, kho } = nap({ trinhDuyet: ['en-US'] }));
-  await cho();
-  await I.setLang('en');
-  check('chọn đúng ngôn ngữ đang đoán -> ghi localStorage', kho.v === 'en', kho.v);
-  check('... và daChon() thành true', I.daChon() === true);
-
-  // ---- 3. Suy biến: thứ tiếng thứ ba -> en -> vi -> khoá ----
-  const xx = { [KHOA]: 'XX!' };
-  const chiVi = Object.keys(VI).find((k) => !(k in EN)); // thường là không có
-  ({ I } = nap({ trinhDuyet: ['xx'], tuDien: { vi: VI, en: EN, xx } }));
-  await cho();
-  check('trình duyệt xx có từ điển xx.json -> chọn xx', I.lang() === 'xx', I.lang());
-  check('khoá có trong xx dùng bản xx', I.t(KHOA) === 'XX!', I.t(KHOA));
-  const khac = Object.keys(EN).find((k) => k !== KHOA && VI[k] !== EN[k] && !/[{}]/.test(EN[k]));
+  // Tiếng Đức đã bị gỡ: máy nào lưu "de" sẽ thấy tiếng Anh, gắn nhãn tiếng Anh chứ không phải "de".
+  const germanDevice = await loadAndSettle({ browserLangs: ['de-DE'], saved: 'de' });
+  i18n = germanDevice.i18n;
+  check('ngôn ngữ đã lưu mà không còn từ điển thì ra tiếng Anh', i18n.lang() === 'en', i18n.lang());
   check(
-    'khoá xx chưa dịch rơi về TIẾNG ANH, không phải tiếng Việt',
-    I.t(khac) === EN[khac],
-    I.t(khac),
+    'lựa chọn đã lưu vẫn để nguyên (tải hỏng không được xoá nó)',
+    germanDevice.storage.v === 'de',
+    germanDevice.storage.v,
   );
-  if (chiVi) check('khoá chỉ có ở vi vẫn ra chữ, không ra mã khoá', I.t(chiVi) === VI[chiVi]);
-  check('khoá không tồn tại ở đâu thì trả chính khoá', I.t('khong.ton.tai') === 'khong.ton.tai');
+  check('chữ hiện là tiếng Anh', i18n.t(markerKey) === enStrings[markerKey], i18n.t(markerKey));
 
-  // ---- 4. Hai lượt init chồng nhau: lượt mới nhất thắng ----
-  ({ I } = nap({ trinhDuyet: ['en-US'], treVi: 40 }));
-  await I.init('vi'); // lượt init() tự chạy lúc nạp file (đoán en) còn đang bay
-  await cho(80);
-  check("init('vi') gọi sau không bị lượt đoán trình duyệt ghi đè", I.lang() === 'vi', I.lang());
-  check('... và chữ là tiếng Việt', I.t(KHOA) === VI[KHOA], I.t(KHOA));
+  // Chọn đúng ngôn ngữ đang được đoán: vẫn phải lưu lại thành một lựa chọn.
+  ({ i18n, storage } = await loadAndSettle({ browserLangs: ['en-US'] }));
+  await i18n.setLang('en');
+  check('chọn đúng ngôn ngữ đang đoán thì vẫn ghi localStorage', storage.v === 'en', storage.v);
+  check('và daChon() chuyển thành true', i18n.daChon() === true);
+
+  // ----- 3. Thứ tự rơi: thứ tiếng thứ ba, rồi en, rồi vi, cuối cùng là chính khoá -----
+  const thirdLanguage = { [markerKey]: 'XX!' };
+  const viOnlyKey = Object.keys(viStrings).find((key) => !(key in enStrings)); // thường không có
+  ({ i18n } = await loadAndSettle({
+    browserLangs: ['xx'],
+    dictionaries: { vi: viStrings, en: enStrings, xx: thirdLanguage },
+  }));
+  check('trình duyệt xx và có xx.json thì chọn xx', i18n.lang() === 'xx', i18n.lang());
+  check('khoá có trong xx thì dùng bản xx', i18n.t(markerKey) === 'XX!', i18n.t(markerKey));
+  const untranslatedKey = Object.keys(enStrings).find(
+    (key) =>
+      key !== markerKey && viStrings[key] !== enStrings[key] && !hasPlaceholder(enStrings[key]),
+  );
+  check(
+    'khoá xx chưa dịch rơi về tiếng Anh, không về tiếng Việt',
+    i18n.t(untranslatedKey) === enStrings[untranslatedKey],
+    i18n.t(untranslatedKey),
+  );
+  if (viOnlyKey) {
+    check(
+      'khoá chỉ có ở vi vẫn ra chữ, không ra mã khoá',
+      i18n.t(viOnlyKey) === viStrings[viOnlyKey],
+    );
+  }
+  check('khoá không có ở đâu thì trả lại chính khoá', i18n.t('khong.ton.tai') === 'khong.ton.tai');
+
+  // ----- 4. Hai lượt init chồng nhau: lượt gọi sau cùng thắng -----
+  ({ i18n } = loadI18n({ browserLangs: ['en-US'], viDelayMs: 40 }));
+  // Lượt init() tự chạy lúc nạp file (đoán en) vẫn đang dở.
+  await i18n.init('vi');
+  await wait(80);
+  check("init('vi') gọi sau không bị lượt đoán trình duyệt đè", i18n.lang() === 'vi', i18n.lang());
+  check('và chữ là tiếng Việt', i18n.t(markerKey) === viStrings[markerKey], i18n.t(markerKey));
 
   delete global.window;
 
-  // ---- 5. Hai mảnh còn lại của cơ chế nằm ngoài index.js ----
-  const con = fs.readFileSync(path.join(ROOT, 'dashboard/console.js'), 'utf8');
+  // ----- 5. Hai phần còn lại của cơ chế nằm ngoài index.js -----
+  const consoleSrc = readRepo('dashboard/console.js');
   check(
-    'console.js: máy chưa chọn thì áp ui_lang của server (giữ người dùng cũ)',
-    /!i18n\.daChon\(\)/.test(con) &&
-      /settings\.locale && settings\.locale\.ui_lang/.test(con) &&
-      /await i18n\.setLang\(serverLang\)/.test(con),
+    'console.js: máy chưa chọn thì dùng ui_lang của server (giữ người dùng cũ)',
+    /!i18n\.daChon\(\)/.test(consoleSrc) &&
+      /settings\.locale && settings\.locale\.ui_lang/.test(consoleSrc) &&
+      /await i18n\.setLang\(serverLang\)/.test(consoleSrc),
   );
   check(
-    'console.js: giá trị server TỰ GHI theo trình duyệt không áp lên thiết bị khác',
-    /ui_lang_nguon\) !== ['"]tu_dong['"]/.test(con) && /if \(srvChon && /.test(con),
+    'console.js: giá trị server tự ghi theo trình duyệt không áp sang thiết bị khác',
+    /ui_lang_nguon\) !== ['"]tu_dong['"]/.test(consoleSrc) && /if \(srvChon && /.test(consoleSrc),
   );
   check(
     'console.js: server chưa có ui_lang thì ghi ngôn ngữ vừa đoán lên (qua uiLangForServer)',
     /saveSetting\(['"]locale['"], \{\s*ui_lang: uiLangForServer\(i18n\.lang\(\), settings\),\s*tu_dong: true,?\s*\}\)/.test(
-      con,
+      consoleSrc,
     ),
   );
 
-  // ---- 6. Từ điển chỉ có ở dashboard (cộng đồng đóng góp, tiếng Đức) ----
-  // Server chỉ biết vi/en, mã lạ bị nắn thành tiếng Việt. Nên mọi chỗ ghi ui_lang lên server phải đi qua
-  // uiLangForServer (lưu tiếng Anh cho từ điển chỉ-dashboard), và hai ô chọn phải liệt kê được nó.
-  const lay = (ten) => {
-    const i = con.indexOf('function ' + ten + '(');
-    const j = con.indexOf('\n\t}\n', i);
-    return con.slice(i, j + 3);
+  // ----- 6. Từ điển chỉ có ở dashboard (cộng đồng góp, như tiếng Đức) -----
+  // Server chỉ biết vi và en, mã lạ bị ép thành tiếng Việt. Vì thế chỗ nào ghi ui_lang lên server
+  // cũng phải qua uiLangForServer (lưu tiếng Anh cho từ điển chỉ có ở dashboard), và hai ô chọn
+  // phải liệt kê được nó.
+  const extractFunction = (name) => {
+    const start = consoleSrc.indexOf('function ' + name + '(');
+    const end = consoleSrc.indexOf('\n\t}\n', start);
+    return consoleSrc.slice(start, end + 3);
   };
   const helpers = new Function(
-    lay('uiLangChoices') +
-      '\n' +
-      lay('uiLangForServer') +
+    [extractFunction('uiLangChoices'), extractFunction('uiLangForServer')].join('\n') +
       '\nreturn { uiLangChoices, uiLangForServer };',
   )();
-  const S = {
+  const settings = {
     lang_list: [{ ma: 'vi' }, { ma: 'en' }],
     ui_lang_list: [{ ma: 'vi' }, { ma: 'en' }, { ma: 'de', chi_giao_dien: true }],
   };
   check(
-    'uiLangForServer: từ điển chỉ-dashboard lưu lên server là tiếng Anh, không thành tiếng Việt',
-    helpers.uiLangForServer('de', S) === 'en',
-    helpers.uiLangForServer('de', S),
+    'uiLangForServer: từ điển chỉ có ở dashboard lưu lên server là tiếng Anh, không thành tiếng Việt',
+    helpers.uiLangForServer('de', settings) === 'en',
+    helpers.uiLangForServer('de', settings),
   );
   check(
     'uiLangForServer: ngôn ngữ server biết thì giữ nguyên',
-    helpers.uiLangForServer('vi', S) === 'vi' && helpers.uiLangForServer('en', S) === 'en',
+    helpers.uiLangForServer('vi', settings) === 'vi' &&
+      helpers.uiLangForServer('en', settings) === 'en',
   );
   check(
-    'uiLangChoices: ô chọn có cả tiếng Đức; server cũ chưa trả ui_lang_list thì dùng lang_list',
-    helpers.uiLangChoices(S).some((l) => l.ma === 'de') &&
-      helpers.uiLangChoices({ lang_list: S.lang_list }).length === 2,
+    'uiLangChoices: ô chọn có tiếng Đức; server cũ chưa trả ui_lang_list thì dùng lang_list',
+    helpers.uiLangChoices(settings).some((choice) => choice.ma === 'de') &&
+      helpers.uiLangChoices({ lang_list: settings.lang_list }).length === 2,
   );
+  // Từ 1.46.1 ô ngôn ngữ ở thanh bên trở lại cạnh Cài đặt, nên có ba chỗ ghi: thanh bên, Cài
+  // đặt, tự đoán.
+  const serverWrites = consoleSrc.match(/ui_lang: uiLangForServer\(/g) || [];
   check(
-    'console.js: không còn chỗ nào ghi thẳng ui_lang chưa qua uiLangForServer',
-    !/ui_lang: (sel|selUi|picker|uiPicker)\.value/.test(con) &&
-      !/ui_lang: (I|IC)\.lang\(\)/.test(con) &&
-      // 1.46.1: the sidebar language box is back next to Settings, so three writes (sidebar, Settings, auto-detect).
-      (con.match(/ui_lang: uiLangForServer\(/g) || []).length === 3,
+    'console.js: không còn chỗ nào ghi thẳng ui_lang mà chưa qua uiLangForServer',
+    !/ui_lang: (sel|selUi|picker|uiPicker)\.value/.test(consoleSrc) &&
+      !/ui_lang: (I|IC)\.lang\(\)/.test(consoleSrc) &&
+      serverWrites.length === 3,
   );
   check(
     'console.js: ô chọn ngôn ngữ giao diện (trang Cài đặt) lấy danh sách từ uiLangChoices',
-    (con.match(/uiLangChoices\(settings\)/g) || []).length >= 2,
+    (consoleSrc.match(/uiLangChoices\(settings\)/g) || []).length >= 2,
   );
-  const cfg = fs.readFileSync(path.join(ROOT, 'server/config.py'), 'utf8');
-  check('config.py: ui_lang mặc định rỗng cho bản cài mới', /'ui_lang': '',/.test(cfg));
+  const configSrc = readRepo('server/config.py');
+  check('config.py: bản cài mới có ui_lang mặc định rỗng', /'ui_lang': '',/.test(configSrc));
 
   console.log('');
-  if (fails.length) {
-    console.log('THẤT BẠI ' + fails.length + ' mục');
+  if (failures.length) {
+    console.log('THẤT BẠI ' + failures.length + ' mục');
     process.exit(1);
   }
   console.log('OK - test_i18n_theo_trinh_duyet: tất cả pass');
-})().catch((e) => {
-  console.log('FAIL ' + ((e && e.stack) || e));
+}
+
+main().catch((err) => {
+  console.log('FAIL ' + ((err && err.stack) || err));
   process.exit(1);
 });

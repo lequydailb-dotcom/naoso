@@ -1,4 +1,9 @@
-"""Host evaluation and call settlement stay atomic; no model is ever run."""
+"""Finishing a trial on the host: evaluation, result row and call settlement commit together.
+
+No model runs here. The trial store fixture fakes a finished product trace, and these
+tests poke at the moment between staging and publishing to make sure a half-written
+result can never appear.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -18,8 +23,11 @@ if importlib.util.find_spec('improvement_trial_results'):
 else:
     RESULTS = None
 
+COUNT_RESULTS = 'SELECT COUNT(*) FROM improvement_trial_results'
+
 
 class TrialResultTests(unittest.TestCase):
+    # setUp, f, results, usage, staged and finish are reused by other test files.
     def setUp(self):
         self.assertIsNotNone(RESULTS, 'Host trial finalization is not implemented')
         self.f = fixtures.TrialStoreTests()
@@ -31,229 +39,242 @@ class TrialResultTests(unittest.TestCase):
             'coverage': {'status': 'partial'},
             'requests': None,
         }
-        self.usage_patch = patch(
-            'improvement_usage.trial_usage', side_effect=self.consumption_snapshot
-        )
-        self.usage_patch.start()
-        self.addCleanup(self.usage_patch.stop)
+        usage_stub = patch('improvement_usage.trial_usage', side_effect=self._usage_for)
+        usage_stub.start()
+        self.addCleanup(usage_stub.stop)
 
-    def consumption_snapshot(self, experiment, trial):
-        return {**copy.deepcopy(self.usage), 'experiment_id': experiment, 'trial_id': trial}
+    def _usage_for(self, experiment, trial):
+        snapshot = copy.deepcopy(self.usage)
+        snapshot.update(experiment_id=experiment, trial_id=trial)
+        return snapshot
+
+    # ---- fixture helpers -------------------------------------------------
+
+    def _pinned_contract_id(self):
+        pinned_hash = self.f.request['pins']['contract_hash']
+        with self.f.rs._conn() as connection:
+            row = connection.execute(
+                'SELECT id FROM improvement_contracts WHERE manifest_hash=?', (pinned_hash,)
+            ).fetchone()
+        return row[0]
+
+    def _pin_host_evaluator(self):
+        """Swap the request's contract for one whose evaluator the host supports."""
+        owner = self.f.owner
+        contract = self.f.cases.get_contract(owner, self._pinned_contract_id())['contract']
+        contract['evaluator'] = dict(EVAL.EVALUATOR_PIN)
+        stored = self.f.cases.put_contract(owner, contract, event_key='host-evaluator-contract')
+        self.f.request['pins']['contract_hash'] = stored['manifest_hash']
 
     def staged(self, *, supported=False):
+        """Return (trial, lease token, raw output) for a trial waiting to be evaluated."""
         if supported:
-            agreement = self.f.cases.get_contract(self.f.owner, self.contract_id())['contract']
-            agreement['evaluator'] = dict(EVAL.EVALUATOR_PIN)
-            anchored = self.f.cases.put_contract(
-                self.f.owner, agreement, event_key='host-evaluator-contract'
-            )
-            self.f.request['pins']['contract_hash'] = anchored['manifest_hash']
-        trial, token, plain, _ = self.f.product_trace()
-        trial = self.f.trials.stage_evaluation(
+            self._pin_host_evaluator()
+        trial, lease, raw, _ = self.f.product_trace()
+        staged_trial = self.f.trials.stage_evaluation(
             self.f.owner,
             trial['trial_id'],
             expected_generation=trial['generation'],
-            lease_token=token,
+            lease_token=lease,
         )
-        return trial, token, plain
+        return staged_trial, lease, raw
 
-    def contract_id(self):
-        with self.f.rs._conn() as conn:
-            return conn.execute(
-                'SELECT id FROM improvement_contracts WHERE manifest_hash=?',
-                (self.f.request['pins']['contract_hash'],),
-            ).fetchone()[0]
-
-    def guard(self):
-        req = self.f.request
+    def _live_guard(self):
+        pins = self.f.request['pins']
         return {
-            'scope_hash': req['pins']['scope_hash'],
-            'grant_hash': req['pins']['grant_hash'],
-            'engine_config_hash': req['pins']['engine_config_hash'],
-            'baseline_context_hash': req['baseline_context_hash'],
-            'target_generations': req['target_generations'],
+            'scope_hash': pins['scope_hash'],
+            'grant_hash': pins['grant_hash'],
+            'engine_config_hash': pins['engine_config_hash'],
+            'baseline_context_hash': self.f.request['baseline_context_hash'],
+            'target_generations': self.f.request['target_generations'],
         }
 
-    def finish(self, trial, token, **changes):
+    def finish(self, trial, lease, **changes):
+        guard = changes.pop('live_guard', self._live_guard)
         return self.results.finish(
             self.f.owner,
             trial['trial_id'],
             expected_generation=trial['generation'],
-            lease_token=token,
+            lease_token=lease,
             capability_hash='d' * 64,
-            live_guard=changes.pop('live_guard', self.guard),
+            live_guard=guard,
             checker_registry={},
             **changes,
         )
 
-    def test_terminal_execution_retains_failed_receipt_and_unknown_evidence_in_encrypted_result(
-        self,
-    ):
-        trial, token, plain = self.staged()
-        active = self.finish(trial, token)
-        self.assertEqual(active['status'], 'completed')
-        summary = self.results.read(self.f.owner, trial['trial_id'], 1)
-        self.assertEqual(
-            summary['verdict'], 'fail'
-        )  # This synthetic storage receipt is incomplete on purpose.
-        self.assertEqual(summary['evaluation']['reason'], 'unsupported_evaluator')
-        self.assertEqual(summary['artifact_hash'], fixtures.fixtures.digest(plain.decode()))
-        self.assertEqual(summary['usage']['coverage']['status'], 'partial')
-        self.assertEqual(self.f.ledger.get(trial['attempts'][0]['call_id'])['status'], 'ok')
-        self.assertTrue(any(row['verdict'] == 'unknown' for row in summary['mandatory']))
-        self.assertEqual(
-            next(row for row in summary['mandatory'] if row['id'] == 'actual_reasoning')['verdict'],
-            'unknown',
+    def _report(self, trial, **extra):
+        return self.results.read(self.f.owner, trial['trial_id'], 1, **extra)
+
+    def _call_status(self, trial):
+        return self._call(trial)['status']
+
+    def _call(self, trial):
+        return self.f.ledger.get(trial['attempts'][0]['call_id'])
+
+    def _count(self, sql):
+        with self.f.rs._conn() as connection:
+            return connection.execute(sql).fetchone()[0]
+
+    def _answer_file(self, trial):
+        attempt_dir = self.f.trials.workspace.root / trial['trial_id'] / 'attempt-1'
+        return attempt_dir / 'outputs' / 'answer.json'
+
+    def _during_evaluation(self, side_effect):
+        """Patch the evaluator so `side_effect(run_real)` runs in place of each call.
+
+        run_real() calls the real evaluator with the arguments of that call.
+        """
+        real_evaluate = EVAL.evaluate_trial
+
+        def wrapped(*args, **kwargs):
+            return side_effect(lambda: real_evaluate(*args, **kwargs))
+
+        return patch.object(EVAL, 'evaluate_trial', side_effect=wrapped)
+
+    def _owner_decision(self, trial, verdict, report, generation, event_key):
+        return self.f.trials.record_owner_decision(
+            self.f.owner,
+            trial['trial_id'],
+            1,
+            'content',
+            verdict,
+            output_hash=report['artifact_hash'],
+            contract_hash=report['contract_hash'],
+            expected_generation=generation,
+            event_key=event_key,
         )
-        with self.f.rs._conn() as conn:
+
+    # ---- tests -----------------------------------------------------------
+
+    def test_unsupported_evaluator_still_completes_with_a_sealed_failing_report(self):
+        trial, lease, raw = self.staged()
+        finished = self.finish(trial, lease)
+        self.assertEqual(finished['status'], 'completed')
+        report = self._report(trial)
+        # The fixture's storage receipt is incomplete on purpose, so the verdict fails.
+        self.assertEqual(report['verdict'], 'fail')
+        self.assertEqual(report['evaluation']['reason'], 'unsupported_evaluator')
+        self.assertEqual(report['artifact_hash'], fixtures.fixtures.digest(raw.decode()))
+        self.assertEqual(report['usage']['coverage']['status'], 'partial')
+        self.assertEqual(self._call_status(trial), 'ok')
+        mandatory = report['mandatory']
+        self.assertTrue(any(row['verdict'] == 'unknown' for row in mandatory))
+        reasoning = next(row for row in mandatory if row['id'] == 'actual_reasoning')
+        self.assertEqual(reasoning['verdict'], 'unknown')
+        with self.f.rs._conn() as connection:
             with self.assertRaises(sqlite3.IntegrityError):
-                conn.execute('DELETE FROM improvement_trial_results')
-            stored = conn.execute('SELECT result_json FROM improvement_trial_attempts').fetchone()[
-                0
-            ]
-            self.assertNotIn('unsupported_evaluator', stored)
+                connection.execute('DELETE FROM improvement_trial_results')
+            sealed = connection.execute(
+                'SELECT result_json FROM improvement_trial_attempts'
+            ).fetchone()[0]
+            self.assertNotIn('unsupported_evaluator', sealed)
         with self.assertRaises(PermissionError):
             self.results.read(self.f.other, trial['trial_id'], 1)
 
-    def test_guard_is_mandatory_and_rechecked_after_host_evaluation(self):
-        trial, token, _ = self.staged()
+    def test_live_guard_is_required_and_checked_again_after_evaluating(self):
+        trial, lease, _ = self.staged()
         with self.assertRaises((ValueError, PermissionError)):
-            self.finish(trial, token, live_guard=None)
-        invocations = []
+            self.finish(trial, lease, live_guard=None)
+        guard_calls = []
 
-        def withdrawn():
-            invocations.append(1)
-            return (
-                self.guard() if len(invocations) == 1 else {**self.guard(), 'grant_hash': 'f' * 64}
-            )
+        def guard_with_revoked_grant_later():
+            guard_calls.append(1)
+            if len(guard_calls) == 1:
+                return self._live_guard()
+            return {**self._live_guard(), 'grant_hash': 'f' * 64}
 
         with self.assertRaises(IM.ConflictError):
-            self.finish(trial, token, live_guard=withdrawn)
-        self.assertEqual(len(invocations), 2)
-        self.assertEqual(self.f.ledger.get(trial['attempts'][0]['call_id'])['status'], 'running')
+            self.finish(trial, lease, live_guard=guard_with_revoked_grant_later)
+        self.assertEqual(len(guard_calls), 2)
+        self.assertEqual(self._call_status(trial), 'running')
 
-    def test_result_and_call_settlement_roll_back_together(self):
-        trial, token, _ = self.staged()
-        with self.f.rs._conn() as conn:
-            conn.execute(
+    def test_failed_result_write_also_rolls_back_the_call_settlement(self):
+        trial, lease, _ = self.staged()
+        with self.f.rs._conn() as connection:
+            connection.execute(
                 'CREATE TRIGGER injected_result_failure BEFORE UPDATE ON improvement_trial_attempts '
                 "WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'injected'); END"
             )
         with self.assertRaises(sqlite3.IntegrityError):
-            self.finish(trial, token)
-        self.assertEqual(self.f.ledger.get(trial['attempts'][0]['call_id'])['status'], 'running')
-        with self.f.rs._conn() as conn:
-            self.assertEqual(
-                conn.execute('SELECT COUNT(*) FROM improvement_trial_results').fetchone()[0],
-                0,
-            )
-            conn.execute('DROP TRIGGER injected_result_failure')
-        self.assertEqual(self.finish(trial, token)['status'], 'completed')
+            self.finish(trial, lease)
+        self.assertEqual(self._call_status(trial), 'running')
+        self.assertEqual(self._count(COUNT_RESULTS), 0)
+        with self.f.rs._conn() as connection:
+            connection.execute('DROP TRIGGER injected_result_failure')
+        self.assertEqual(self.finish(trial, lease)['status'], 'completed')
 
-    def test_changed_output_or_stale_lease_cannot_publish_a_result(self):
-        trial, token, _ = self.staged()
+    def test_wrong_lease_or_edited_output_blocks_publishing(self):
+        trial, lease, _ = self.staged()
         with self.assertRaises(IM.ConflictError):
             self.finish(trial, 'forged-token')
-        emitted = (
-            self.f.trials.workspace.root
-            / trial['trial_id']
-            / 'attempt-1'
-            / 'outputs'
-            / 'answer.json'
-        )
-        emitted.write_bytes(b'owner changed this output')
+        self._answer_file(trial).write_bytes(b'owner changed this output')
         with self.assertRaises(IM.ConflictError):
-            self.finish(trial, token)
-        self.assertEqual(self.f.ledger.get(trial['attempts'][0]['call_id'])['status'], 'running')
+            self.finish(trial, lease)
+        self.assertEqual(self._call_status(trial), 'running')
 
-    def test_supported_evaluator_does_not_accept_owner_decisions_from_private_answers(self):
-        trial, token, _ = self.staged(supported=True)
-        self.finish(trial, token)
-        summary = self.results.read(self.f.owner, trial['trial_id'], 1)
-        self.assertEqual(summary['evaluation']['mandatory_verdict'], 'pass')
-        self.assertEqual(summary['evaluation']['business_verdict'], 'unknown')
-        self.assertEqual(summary['verdict'], 'fail')
-        self.assertNotIn('private-answer', json.dumps(summary))
+    def test_host_evaluator_ignores_decisions_hidden_in_private_answers(self):
+        trial, lease, _ = self.staged(supported=True)
+        self.finish(trial, lease)
+        report = self._report(trial)
+        evaluation = report['evaluation']
+        self.assertEqual(evaluation['mandatory_verdict'], 'pass')
+        self.assertEqual(evaluation['business_verdict'], 'unknown')
+        self.assertEqual(report['verdict'], 'fail')
+        self.assertNotIn('private-answer', json.dumps(report))
 
-    def test_output_changed_during_evaluation_cannot_be_committed(self):
-        trial, token, _ = self.staged(supported=True)
-        emitted = (
-            self.f.trials.workspace.root
-            / trial['trial_id']
-            / 'attempt-1'
-            / 'outputs'
-            / 'answer.json'
-        )
-        initial = EVAL.evaluate_trial
+    def test_output_edited_while_checker_runs_is_rejected(self):
+        trial, lease, _ = self.staged(supported=True)
+        answer = self._answer_file(trial)
 
-        def validator_modified_emitted(*pos_args, **kw_args):
-            outcome = initial(*pos_args, **kw_args)
-            emitted.write_bytes(b'changed while the checker ran')
-            return outcome
+        def edit_after_checking(run_real):
+            verdict = run_real()
+            answer.write_bytes(b'changed while the checker ran')
+            return verdict
 
-        with (
-            patch.object(EVAL, 'evaluate_trial', side_effect=validator_modified_emitted),
-            self.assertRaises(IM.ConflictError),
-        ):
-            self.finish(trial, token)
-        with self.f.rs._conn() as conn:
-            self.assertEqual(
-                conn.execute('SELECT COUNT(*) FROM improvement_trial_results').fetchone()[0],
-                0,
-            )
+        with self._during_evaluation(edit_after_checking), self.assertRaises(IM.ConflictError):
+            self.finish(trial, lease)
+        self.assertEqual(self._count(COUNT_RESULTS), 0)
 
-    def test_cancellation_during_evaluation_preserves_cancelled_counted_call(self):
-        trial, token, _ = self.staged()
-        initial = EVAL.evaluate_trial
+    def test_cancel_while_checking_keeps_the_call_counted_as_interrupted(self):
+        trial, lease, _ = self.staged()
 
-        def cancel_while_evaluating(*pos_args, **kw_args):
+        def cancel_first(run_real):
             self.f.trials.cancel(
                 self.f.owner,
                 trial['trial_id'],
                 expected_generation=trial['generation'],
                 event_key='cancel-during-host-check',
             )
-            return initial(*pos_args, **kw_args)
+            return run_real()
 
-        with (
-            patch.object(EVAL, 'evaluate_trial', side_effect=cancel_while_evaluating),
-            self.assertRaises(IM.ConflictError),
-        ):
-            self.finish(trial, token)
+        with self._during_evaluation(cancel_first), self.assertRaises(IM.ConflictError):
+            self.finish(trial, lease)
         self.assertEqual(self.f.trials.get(self.f.owner, trial['trial_id'])['status'], 'cancelled')
-        self.assertEqual(
-            self.f.ledger.get(trial['attempts'][0]['call_id'])['status'], 'interrupted'
-        )
+        self.assertEqual(self._call_status(trial), 'interrupted')
 
-    def test_policy_revocation_during_checker_prevents_publishing(self):
-        trial, token, _ = self.staged()
-        initial = EVAL.evaluate_trial
+    def test_policy_switched_off_while_checking_stops_the_publish(self):
+        trial, lease, _ = self.staged()
 
-        def withdraw_while_evaluating(*pos_args, **kw_args):
+        def switch_policy_off(run_real):
             self.f.assets.set_policy(
                 self.f.owner, 'off', expected_version=0, event_key='revoke-during-host-check'
             )
-            return initial(*pos_args, **kw_args)
+            return run_real()
 
-        with (
-            patch.object(EVAL, 'evaluate_trial', side_effect=withdraw_while_evaluating),
-            self.assertRaises(PermissionError),
-        ):
-            self.finish(trial, token)
+        with self._during_evaluation(switch_policy_off), self.assertRaises(PermissionError):
+            self.finish(trial, lease)
         self.assertEqual(self.f.trials.get(self.f.owner, trial['trial_id'])['status'], 'evaluating')
 
-    def test_evaluating_trace_is_frozen_before_unlocked_checker_runs(self):
-        trial, token, _ = self.staged()
-        initial = EVAL.evaluate_trial
+    def test_trace_cannot_grow_once_evaluation_has_started(self):
+        trial, lease, _ = self.staged()
 
-        def append_during_validator(*pos_args, **kw_args):
-            with self.f.rs._conn() as conn:
-                series = conn.execute(
-                    'SELECT MAX(sequence)+1 FROM improvement_trial_observations'
-                ).fetchone()[0]
-            parcel = {
+        def try_to_append(run_real):
+            next_sequence = self._count(
+                'SELECT MAX(sequence)+1 FROM improvement_trial_observations'
+            )
+            late_packet = {
                 'version': 1,
-                'sequence': series,
+                'sequence': next_sequence,
                 'type': 'worker_error',
                 'reason': 'injected_after_complete',
                 'error_type': 'RuntimeError',
@@ -262,82 +283,55 @@ class TrialResultTests(unittest.TestCase):
                 self.f.trials.append_observation(
                     self.f.owner,
                     trial['trial_id'],
-                    parcel,
+                    late_packet,
                     expected_generation=trial['generation'],
-                    lease_token=token,
+                    lease_token=lease,
                 )
-            return initial(*pos_args, **kw_args)
+            return run_real()
 
-        with patch.object(EVAL, 'evaluate_trial', side_effect=append_during_validator):
-            self.assertEqual(self.finish(trial, token)['status'], 'completed')
+        with self._during_evaluation(try_to_append):
+            self.assertEqual(self.finish(trial, lease)['status'], 'completed')
 
-    def test_owner_recheck_appends_history_without_new_query_or_changing_execution_facts(self):
-        trial, token, _ = self.staged(supported=True)
-        finished = self.finish(trial, token)
-        initial = self.results.read(self.f.owner, trial['trial_id'], 1)
-        with self.f.rs._conn() as conn:
-            leading_id = conn.execute('SELECT id FROM improvement_trial_results').fetchone()[0]
-        ruling = self.f.trials.record_owner_decision(
-            self.f.owner,
-            trial['trial_id'],
-            1,
-            'content',
-            'pass',
-            output_hash=initial['artifact_hash'],
-            contract_hash=initial['contract_hash'],
-            expected_generation=finished['generation'],
-            event_key='confirm-exact-trial-output',
+    def test_recheck_after_owner_decision_adds_history_but_runs_nothing_new(self):
+        trial, lease, _ = self.staged(supported=True)
+        finished = self.finish(trial, lease)
+        first_report = self._report(trial)
+        first_result_id = self._count('SELECT id FROM improvement_trial_results')
+        decision = self._owner_decision(
+            trial, 'pass', first_report, finished['generation'], 'confirm-exact-trial-output'
         )
-        invocation_prior = self.f.ledger.get(trial['attempts'][0]['call_id'])
-        settings = {
-            'expected_generation': ruling['generation'],
+        call_snapshot = self._call(trial)
+        recheck = {
+            'expected_generation': decision['generation'],
             'event_key': 'recheck-owner-accepted-output',
             'checker_registry': {},
         }
-        updated = self.results.reevaluate(self.f.owner, trial['trial_id'], 1, **settings)
+        rechecked = self.results.reevaluate(self.f.owner, trial['trial_id'], 1, **recheck)
         self.assertEqual(
-            updated, self.results.reevaluate(self.f.owner, trial['trial_id'], 1, **settings)
+            rechecked, self.results.reevaluate(self.f.owner, trial['trial_id'], 1, **recheck)
         )
-        newest = self.results.read(self.f.owner, trial['trial_id'], 1)
-        self.assertEqual(newest['evaluation']['business_verdict'], 'pass')
-        self.assertEqual(newest['mandatory'], initial['mandatory'])
-        self.assertEqual(newest['execution_status'], initial['execution_status'])
-        self.assertEqual(newest['previous_result_id'], leading_id)
-        self.assertEqual(
-            self.results.read(self.f.owner, trial['trial_id'], 1, result_id=leading_id), initial
-        )
-        self.assertEqual(self.f.ledger.get(trial['attempts'][0]['call_id']), invocation_prior)
-        with self.f.rs._conn() as conn:
-            self.assertEqual(
-                conn.execute('SELECT COUNT(*) FROM improvement_trial_results').fetchone()[0],
-                2,
+        latest = self._report(trial)
+        self.assertEqual(latest['evaluation']['business_verdict'], 'pass')
+        self.assertEqual(latest['mandatory'], first_report['mandatory'])
+        self.assertEqual(latest['execution_status'], first_report['execution_status'])
+        self.assertEqual(latest['previous_result_id'], first_result_id)
+        self.assertEqual(self._report(trial, result_id=first_result_id), first_report)
+        self.assertEqual(self._call(trial), call_snapshot)
+        self.assertEqual(self._count(COUNT_RESULTS), 2)
+        self.assertEqual(self._count('SELECT COUNT(*) FROM agent_calls'), 1)
+
+    def test_owner_decision_landing_mid_recheck_blocks_the_new_result(self):
+        trial, lease, _ = self.staged(supported=True)
+        finished = self.finish(trial, lease)
+        first_report = self._report(trial)
+
+        def decide_meanwhile(run_real):
+            self._owner_decision(
+                trial, 'fail', first_report, finished['generation'], 'decision-during-recheck'
             )
-            self.assertEqual(conn.execute('SELECT COUNT(*) FROM agent_calls').fetchone()[0], 1)
+            return run_real()
 
-    def test_new_owner_decision_during_recheck_invalidates_publication(self):
-        trial, token, _ = self.staged(supported=True)
-        finished = self.finish(trial, token)
-        initial = self.results.read(self.f.owner, trial['trial_id'], 1)
-        assess = EVAL.evaluate_trial
-
-        def new_ruling(*pos_args, **kw_args):
-            self.f.trials.record_owner_decision(
-                self.f.owner,
-                trial['trial_id'],
-                1,
-                'content',
-                'fail',
-                output_hash=initial['artifact_hash'],
-                contract_hash=initial['contract_hash'],
-                expected_generation=finished['generation'],
-                event_key='decision-during-recheck',
-            )
-            return assess(*pos_args, **kw_args)
-
-        with (
-            patch.object(EVAL, 'evaluate_trial', side_effect=new_ruling),
-            self.assertRaises(IM.ConflictError),
-        ):
+        with self._during_evaluation(decide_meanwhile), self.assertRaises(IM.ConflictError):
             self.results.reevaluate(
                 self.f.owner,
                 trial['trial_id'],
@@ -346,11 +340,7 @@ class TrialResultTests(unittest.TestCase):
                 event_key='recheck-stale-owner-history',
                 checker_registry={},
             )
-        with self.f.rs._conn() as conn:
-            self.assertEqual(
-                conn.execute('SELECT COUNT(*) FROM improvement_trial_results').fetchone()[0],
-                1,
-            )
+        self.assertEqual(self._count(COUNT_RESULTS), 1)
 
 
 if __name__ == '__main__':

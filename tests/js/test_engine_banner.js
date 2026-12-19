@@ -1,159 +1,170 @@
-/* Test dai bao "chua ket noi Model AI" tren thanh trang thai.
+/* Dải báo "chưa kết nối Model AI" trên thanh trạng thái.
+
        node tests/js/test_engine_banner.js
 
-   Vi sao co file nay: ban cu ghep ten engine + cau bao loi cua server + huong dan sua,
-   ra mot chuoi dai hon ca thanh trang thai nen bi cat cut giua chung - va phan bi cat lai
-   dung la phan noi PHAI LAM GI. No con chi sai cho ("mo terminal go /login") vi gio ket noi
-   o trang Models. Nguoi dung cung khong can biet "bo nao claude" la gi.
+   Bản cũ nối tên engine, câu lỗi máy chủ trả về và lời hướng dẫn thành một chuỗi dài hơn cả
+   thanh trạng thái, nên bị cắt ngang, mà phần bị cắt lại đúng là phần bảo người dùng phải làm
+   gì. Lời hướng dẫn còn sai chỗ (mở terminal gõ /login) trong khi nay kết nối nằm ở trang
+   Models, và người dùng cũng chẳng cần biết "bộ não claude" là gì.
 
-   Kiem tren SOURCE that cua console.js, khong doc thuoc long: doi loi ma quen rao thi CI do. */
+   Test đọc mã thật của console.js chứ không dựa vào trí nhớ: ai sửa chữ mà quên rào thì CI đỏ. */
 const fs = require('fs');
 const path = require('path');
 
-const SRC = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'console.js'), 'utf8');
-const CSS = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'console.css'), 'utf8');
-// Chu trong dai bao da doi vao tu dien i18n: console.js goi window.t("cs.eng_*"),
-// cau tieng Viet nam o dashboard/i18n/vi.json. Nen moi khang dinh ve loi chu phai kiem DU HAI
-// VE - giao dien goi DUNG khoa, va khoa do mang DUNG cau - chu kiem mot ve la test ho.
-const VI = JSON.parse(
-  fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'i18n', 'vi.json'), 'utf8'),
-);
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const readText = (...parts) => fs.readFileSync(path.join(dashboardDir, ...parts), 'utf8');
 
-let fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const consoleJs = readText('console.js');
+const consoleCss = readText('console.css');
+// Chữ của dải báo nay nằm trong từ điển: console.js gọi window.t("cs.eng_*"), câu tiếng Việt ở
+// i18n/vi.json. Vì vậy mỗi điều về câu chữ phải kiểm cả hai phía: giao diện gọi đúng khoá, và
+// khoá đó chứa đúng câu. Kiểm một phía thì test có lỗ.
+const viDict = JSON.parse(readText('i18n', 'vi.json'));
+
+const failures = [];
+function check(label, passed, detail) {
+  const extra = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + extra);
+  if (!passed) failures.push(label);
 }
 
-// Lay dung than ham refreshEngineBanner de khong bat nham chuoi o cho khac.
-const start = SRC.indexOf('async function refreshEngineBanner()');
-const end = SRC.indexOf('\n\tfunction boot()', start);
-check('tim thay refreshEngineBanner', start !== -1 && end > start);
-const FN = SRC.slice(start, end);
-// the name the functions give the banner element (looked up by its id)
-const EL =
-  (FN.match(/const (\w+) = document\.getElementById\(['"]engineBanner['"]\)/) || [])[1] || '?';
+const has = (haystack, needle) => haystack.indexOf(needle) !== -1;
+// Khoá được gọi trong hàm (nháy đơn hay nháy kép đều được) và câu của khoá có chứa đoạn chữ mong đợi.
+const quotedIn = (body, key) =>
+  new RegExp('[\'"]' + key.replace(/\./g, '\\.') + '[\'"]').test(body);
+const keyCarries = (body, key, phrase) => quotedIn(body, key) && has(viDict[key] || '', phrase);
 
-// ---- 1. Khong duoc nhac ten engine hay bat mo terminal ----
-check("khong noi 'Bo nao' trong dai bao", FN.indexOf('"Bộ não') === -1);
-check('khong bat mo terminal go /login', FN.indexOf('/login') === -1);
-check(
-  'khong ghep cau bao loi cua server vao dai bao',
-  !/\w+\.message/.test(FN) || FN.indexOf(EL + '.title') !== -1,
-);
+// Cắt đúng thân refreshEngineBanner để không bắt nhầm chuỗi ở chỗ khác trong file.
+const bannerStart = consoleJs.indexOf('async function refreshEngineBanner()');
+const bannerEnd = consoleJs.indexOf('\n\tfunction boot()', bannerStart);
+check('có hàm refreshEngineBanner', bannerStart !== -1 && bannerEnd > bannerStart);
+const bannerFn = consoleJs.slice(bannerStart, bannerEnd);
+// Tên biến mà hàm đặt cho phần tử dải báo (tra theo id).
+const bannerVar =
+  (bannerFn.match(/const (\w+) = document\.getElementById\(['"]engineBanner['"]\)/) || [])[1] || '?';
 
-// ---- 2. Phai noi dung viec can lam ----
-check(
-  'noi ro la chua ket noi Model AI',
-  /['"]cs\.eng_nomodel['"]/.test(FN) &&
-    (VI['cs.eng_nomodel'] || '').indexOf('Chưa kết nối Model AI') !== -1,
-);
-check(
-  'moi nguoi dung bam',
-  /['"]cs\.eng_nomodel['"]/.test(FN) &&
-    (VI['cs.eng_nomodel'] || '').indexOf('bấm để kết nối') !== -1,
-);
-
-// ---- 3. Do dai: phai VUA thanh trang thai ----
-// Dai bao dung inline tren thanh trang thai canh cac nut khac. Qua ~60 ky tu la chac chan
-// bi cat cut o man hinh thuong, va cat cut thi mat dung phan huong dan.
-// Chu khong con nam trong console.js nua: doc ten khoa o day roi lay cau that trong vi.json,
-// vi do moi la chuoi thuc su hien ra tren thanh trang thai.
-const m = FN.match(
-  new RegExp(EL + '\\.innerHTML\\s*=\\s*WARN_ICON[^;]*?window\\.t\\([\'"]([\\w.]+)[\'"]\\)'),
-);
-check('doc duoc noi dung dai bao', !!m && !!VI[m[1]]);
-if (m) {
-  const text = String(VI[m[1]] || '').trim();
-  check(`dai bao du ngan (${text.length} ky tu, tran 60)`, text.length <= 60);
-  check('dai bao khong con noi chuoi dai', !/\+ ['"] ['"] \+ \(ENGINE_FIX_UI/.test(FN));
-}
-
-// ---- 4. Chi tiet ky thuat chuyen vao tooltip, khong bo di ----
-// Van can khi di hoi, chi la khong dang chiem cho tren thanh trang thai.
-check('van giu chi tiet ky thuat trong tooltip', FN.indexOf(EL + '.title') !== -1);
-check(
-  'tooltip co nhac trang Models',
-  /['"]cs\.eng_gotomodels['"]/.test(FN) &&
-    (VI['cs.eng_gotomodels'] || '').indexOf('trang Models') !== -1,
-);
-
-// ---- 5. Bam duoc va dan toi dung cho ----
-// Bao "chua ket noi" ma khong dua duoc nguoi ta toi cho ket noi thi chi la than phien.
-check('dai bao co gan su kien bam', /_eb\.addEventListener\(['"]click['"]/.test(SRC));
-check('bam thi sang trang Models', /navigateTo\(['"]models['"]\)/.test(SRC));
-check(
-  'CSS cho thay bam duoc (con tro tay)',
-  /\.engine-banner\s*\{[^}]*cursor:\s*pointer/s.test(CSS),
-);
-
-// ---- 6. Bang chung day la loi THAT tung xay ra ----
-check('khong con bang tra ENGINE_FIX_UI cu', SRC.indexOf('ENGINE_FIX_UI') === -1);
-
-// ---- 7. The banner never keeps a raw dictionary key ----
-// On a cold load the health answer often lands before the dictionary. The banner was then drawn with the raw key
-// `cs.eng_nomodel` and stayed that way until the next 90 second poll. Run the real functions: draw before the
-// dictionary, let the dictionary arrive, and the same banner must now carry the sentence, without a second request.
-(async function () {
-  const from = SRC.indexOf('\tlet _engineDead = [];');
+function checkNoJargon() {
+  check('dải báo không nhắc chữ "Bộ não"', !has(bannerFn, '"Bộ não'));
+  check('không còn bảo mở terminal gõ /login', !has(bannerFn, '/login'));
   check(
-    'the kept health answer and the draw function sit right before boot()',
-    from !== -1 && from < end,
+    'câu lỗi của máy chủ không bị nối vào dải báo',
+    !/\w+\.message/.test(bannerFn) || has(bannerFn, bannerVar + '.title'),
   );
-  const listeners = {};
-  let fetches = 0;
-  let dict = null; // null = the dictionary has not arrived yet
+}
+
+function checkTellsWhatToDo() {
+  check(
+    'nói rõ là chưa kết nối Model AI',
+    keyCarries(bannerFn, 'cs.eng_nomodel', 'Chưa kết nối Model AI'),
+  );
+  check(
+    'mời người dùng bấm vào',
+    keyCarries(bannerFn, 'cs.eng_nomodel', 'bấm để kết nối'),
+  );
+}
+
+// Dải báo nằm cùng hàng với các nút khác trên thanh trạng thái. Dài quá khoảng 60 ký tự là màn
+// hình thường cắt mất, mà cắt thì mất luôn lời hướng dẫn. Câu thật không còn trong console.js,
+// nên lấy tên khoá ở đây rồi tra câu trong vi.json, đó mới là chữ hiện lên.
+function checkFitsStatusBar() {
+  const keyMatch = bannerFn.match(
+    new RegExp(bannerVar + '\\.innerHTML\\s*=\\s*WARN_ICON[^;]*?window\\.t\\([\'"]([\\w.]+)[\'"]\\)'),
+  );
+  check('lấy được câu của dải báo', !!keyMatch && !!viDict[keyMatch[1]]);
+  if (!keyMatch) return;
+  const shown = String(viDict[keyMatch[1]] || '').trim();
+  check(`dải báo đủ ngắn (${shown.length} ký tự, tối đa 60)`, shown.length <= 60);
+  check('không còn nối chuỗi hướng dẫn dài', !/\+ ['"] ['"] \+ \(ENGINE_FIX_UI/.test(bannerFn));
+}
+
+// Chi tiết kỹ thuật vẫn cần khi đi hỏi, chỉ dời vào tooltip cho khỏi chiếm chỗ.
+function checkTooltip() {
+  check('chi tiết kỹ thuật còn trong tooltip', has(bannerFn, bannerVar + '.title'));
+  check(
+    'tooltip chỉ sang trang Models',
+    keyCarries(bannerFn, 'cs.eng_gotomodels', 'trang Models'),
+  );
+}
+
+// Báo "chưa kết nối" mà không đưa người ta tới chỗ kết nối thì chỉ là kêu ca.
+function checkClickable() {
+  check('dải báo có bắt sự kiện bấm', /_eb\.addEventListener\(['"]click['"]/.test(consoleJs));
+  check('bấm vào thì chuyển sang trang Models', /navigateTo\(['"]models['"]\)/.test(consoleJs));
+  check(
+    'CSS đổi con trỏ thành bàn tay',
+    /\.engine-banner\s*\{[^}]*cursor:\s*pointer/s.test(consoleCss),
+  );
+  check('bảng tra ENGINE_FIX_UI cũ đã bỏ', !has(consoleJs, 'ENGINE_FIX_UI'));
+}
+
+// Lúc tải trang lần đầu, câu trả lời sức khoẻ engine hay về trước từ điển. Dải báo khi đó được
+// vẽ bằng khoá thô `cs.eng_nomodel` và giữ nguyên tới lượt hỏi 90 giây sau. Chạy hàm thật: vẽ
+// khi chưa có từ điển, cho từ điển tới, rồi dải báo phải mang câu thật mà không hỏi lại máy chủ.
+function buildPage(drawFrom) {
+  const handlers = {};
+  const state = { dict: null, requests: 0 };
   const banner = { hidden: true, innerHTML: '', title: '' };
-  const win = {
-    t: (k) => (dict && dict[k]) || k,
-    addEventListener: (ev, fn) => {
-      (listeners[ev] = listeners[ev] || []).push(fn);
+  const fakeWindow = {
+    t: (key) => (state.dict && state.dict[key]) || key,
+    addEventListener: (name, handler) => {
+      (handlers[name] = handlers[name] || []).push(handler);
     },
   };
-  const doc = { getElementById: (id) => (id === 'engineBanner' ? banner : null) };
-  const fetchFake = async () => {
-    fetches++;
-    return {
-      ok: true,
-      json: async () => ({ engines: { claude: { ok: false, message: 'not signed in' } } }),
-    };
+  const fakeDocument = { getElementById: (id) => (id === 'engineBanner' ? banner : null) };
+  const fakeFetch = async () => {
+    state.requests++;
+    const health = { engines: { claude: { ok: false, message: 'not signed in' } } };
+    return { ok: true, json: async () => health };
   };
-  const make = new Function(
+  const factory = new Function(
     'window',
     'document',
     'fetch',
     'WARN_ICON',
     'esc',
-    SRC.slice(from !== -1 ? from : start, end) +
-      '\nreturn { refreshEngineBanner: refreshEngineBanner };',
+    consoleJs.slice(drawFrom, bannerEnd) + '\nreturn { refreshEngineBanner: refreshEngineBanner };',
   );
-  const api = make(win, doc, fetchFake, '<i></i>', (x) => String(x));
-  await api.refreshEngineBanner();
-  check(
-    'before the dictionary the banner is up (that part was never the fault)',
-    banner.hidden === false && fetches === 1,
-  );
-  dict = VI;
-  (listeners['naota:i18n'] || []).forEach((fn) => fn());
-  check(
-    'the dictionary event redraws the banner with the real sentence',
-    banner.innerHTML.indexOf('Chưa kết nối Model AI') !== -1 &&
-      banner.innerHTML.indexOf('cs.eng_nomodel') === -1,
-    banner.innerHTML,
-  );
-  check(
-    'the tooltip is redrawn too',
-    banner.title.indexOf('cs.eng_') === -1 && banner.title.length > 0,
-    banner.title,
-  );
-  check('the redraw asks the server nothing', fetches === 1);
+  const exported = factory(fakeWindow, fakeDocument, fakeFetch, '<i></i>', (x) => String(x));
+  const emit = (name) => (handlers[name] || []).forEach((handler) => handler());
+  return { exported, banner, state, emit };
+}
 
+async function checkRedrawAfterDictionary() {
+  const keptStart = consoleJs.indexOf('\tlet _engineDead = [];');
+  check(
+    'phần giữ kết quả sức khoẻ và hàm vẽ nằm ngay trước boot()',
+    keptStart !== -1 && keptStart < bannerEnd,
+  );
+  const page = buildPage(keptStart !== -1 ? keptStart : bannerStart);
+  await page.exported.refreshEngineBanner();
+  check(
+    'chưa có từ điển thì dải báo vẫn hiện (phần này chưa từng lỗi)',
+    page.banner.hidden === false && page.state.requests === 1,
+  );
+  page.state.dict = viDict;
+  page.emit('naota:i18n');
+  const html = page.banner.innerHTML;
+  check(
+    'từ điển tới thì dải báo vẽ lại bằng câu thật',
+    has(html, 'Chưa kết nối Model AI') && !has(html, 'cs.eng_nomodel'),
+    html,
+  );
+  const tip = page.banner.title;
+  check('tooltip cũng được vẽ lại', !has(tip, 'cs.eng_') && tip.length > 0, tip);
+  check('vẽ lại không gọi máy chủ thêm lần nào', page.state.requests === 1);
+}
+
+checkNoJargon();
+checkTellsWhatToDo();
+checkFitsStatusBar();
+checkTooltip();
+checkClickable();
+
+checkRedrawAfterDictionary().then(() => {
   console.log();
-  if (fails.length) {
-    console.log('THAT BAI ' + fails.length + ': ' + fails.join(', '));
+  if (failures.length) {
+    console.log('THAT BAI ' + failures.length + ': ' + failures.join(', '));
     process.exit(1);
   }
   console.log('OK - test_engine_banner: tat ca pass');
-})();
+});

@@ -87,19 +87,18 @@ _SIGN_IN_WINDOW = 15 * 60
 _USERCODE_TRIES = 3
 
 # Only one admin signs in at a time, so the pending flows can live in memory.
-_pending = {}  # device code flow for account 1
-_browser_pending = {}  # browser flow: verifier and state between start and paste
-_pending_acc: dict = {}  # device code flow per extra account key
+_device_session = {}  # account 1's device code sign-in in progress
+_browser_pending = {}  # browser sign-in: verifier and state kept between start and paste
+_extra_device_sessions: dict = {}  # extra account key -> its device code sign-in
 
-# Serialises refreshes of account 1. Two threads spending the same refresh
-# token means the second is told "already used"; the waiter instead re-reads
-# what the first one saved.
-_MAIN_REFRESH_LOCK = threading.Lock()
+# Only one thread may spend account 1's refresh token at a time: OpenAI answers
+# the second spender "already used". Whoever waited re-reads the saved result.
+_account_one_refresh = threading.Lock()
 
-# Same idea for extra accounts. Their tokens live in the account's own Codex
-# login folder, never in model settings, and the bot Responses API reads them
-# directly (it does not pick a CODEX_HOME or refresh on its own).
-_EXTRA_CREDS_LOCK = threading.Lock()
+# The same guard for extra accounts, whose tokens sit in their own Codex login
+# folder (never in model settings). The bot Responses API reads that file as is,
+# without choosing a CODEX_HOME or refreshing by itself.
+_extra_account_refresh = threading.Lock()
 
 
 # ---- small helpers ----
@@ -108,7 +107,7 @@ _EXTRA_CREDS_LOCK = threading.Lock()
 _TEXT_FIELDS = ('access_token', 'refresh_token', 'id_token', 'account_id', 'plan')
 
 
-def _empty():
+def _empty() -> dict:
     """A signed-out token block, with every field present."""
     blank = dict.fromkeys(_TEXT_FIELDS, '')
     blank['expires_at'] = 0
@@ -137,11 +136,12 @@ def _utc_stamp():
     return time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime())
 
 
-def _decode_jwt_claims(token):
+def _decode_jwt_claims(jwt: str) -> dict:
+    """The payload of a JWT, unverified; {} for anything that is not one."""
     try:
-        body = token.split('.')[1]
-        padded = body + '=' * (-len(body) % 4)
-        return json.loads(base64.urlsafe_b64decode(padded.encode('utf-8')))
+        segment = jwt.split('.')[1]
+        segment += '=' * (-len(segment) % 4)
+        return json.loads(base64.urlsafe_b64decode(segment.encode('utf-8')))
     except Exception:
         return {}
 
@@ -194,20 +194,21 @@ def _refresh_grant(refresh_token):
 # ---- the Codex CLI auth file ----
 
 
-def _codex_auth_path():
-    """Where Codex CLI keeps its session; honours CODEX_HOME like Codex does."""
-    custom = os.getenv('CODEX_HOME')
-    base = Path(custom) if custom else Path.home() / '.codex'
-    return base / 'auth.json'
+def _codex_auth_path() -> Path:
+    """The auth.json Codex CLI uses, under CODEX_HOME when set (as Codex resolves it)."""
+    home = os.getenv('CODEX_HOME')
+    return (Path(home) if home else Path.home() / '.codex') / 'auth.json'
 
 
-def doc_codex_auth():
-    """The token block Codex CLI holds on disk, or {} if missing, unreadable or malformed."""
+def doc_codex_auth() -> dict:
+    """Codex CLI's token block from disk; {} when the file is absent, unreadable or odd."""
     try:
-        document = json.loads(_codex_auth_path().read_text(encoding='utf-8'))
+        on_disk = json.loads(_codex_auth_path().read_text(encoding='utf-8'))
     except Exception:
         return {}
-    tokens = document.get('tokens') if isinstance(document, dict) else None
+    if not isinstance(on_disk, dict):
+        return {}
+    tokens = on_disk.get('tokens')
     return tokens if isinstance(tokens, dict) else {}
 
 
@@ -253,7 +254,7 @@ def _is_naota_pair(disk, ours):
     return False
 
 
-def _disk_is_newer(dtok, o):
+def _disk_pair_is_newer(disk, ours):
     """Whether the pair in ~/.codex/auth.json was issued after the one Naota holds.
 
     A different refresh token on disk once meant "Codex rotated, take it". It
@@ -264,30 +265,32 @@ def _disk_is_newer(dtok, o):
     already used"). The access tokens settle it: the one expiring later was
     issued later. If the disk token cannot be read, the disk wins as before.
     """
-    disk_exp = _decode_jwt_claims((dtok or {}).get('access_token') or '').get('exp')
-    if not disk_exp:
+    disk_expiry = _decode_jwt_claims((disk or {}).get('access_token') or '').get('exp')
+    if not disk_expiry:
         return True
-    ours = o or {}
-    our_exp = _decode_jwt_claims(ours.get('access_token') or '').get('exp')
+    held = ours or {}
+    held_expiry = _decode_jwt_claims(held.get('access_token') or '').get('exp')
     try:
-        if our_exp:
-            return float(disk_exp) >= float(our_exp)
-        return float(disk_exp) - 60 >= float(ours.get('expires_at') or 0)
+        disk_deadline = float(disk_expiry)
+        if held_expiry:
+            return disk_deadline >= float(held_expiry)
+        # No readable exp on our side: compare with the stored deadline (exp minus 60 s).
+        return disk_deadline - 60 >= float(held.get('expires_at') or 0)
     except (TypeError, ValueError):
         return True
 
 
-def _write_codex_file(o, access_token, account_id):
-    """Put Naota's pair into ~/.codex/auth.json atomically (temp file, then rename),
-    so a Codex process reading it never sees a half-written file."""
-    target = _codex_auth_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = _auth_file_payload(
-        o.get('id_token', ''), access_token, o.get('refresh_token', ''), account_id
+def _bridge_to_codex_file(block, access_token, account_id):
+    """Write Naota's pair to ~/.codex/auth.json through a temp file and a rename, so a
+    Codex process never reads it half written."""
+    destination = _codex_auth_path()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    document = _auth_file_payload(
+        block.get('id_token', ''), access_token, block.get('refresh_token', ''), account_id
     )
-    staging = target.with_name(target.name + '.naota-tmp')
-    staging.write_text(json.dumps(payload), encoding='utf-8')
-    os.replace(staging, target)
+    temporary = destination.with_name(destination.name + '.naota-tmp')
+    temporary.write_text(json.dumps(document), encoding='utf-8')
+    os.replace(temporary, destination)
 
 
 def _merged_block(previous, access, refresh, id_token, account, expires_at):
@@ -307,52 +310,50 @@ def _merged_block(previous, access, refresh, id_token, account, expires_at):
     }
 
 
-def _nhan_token_tu_codex(dtok):
-    """Codex CLI rotated its refresh token: adopt its newer pair into settings.json.
+def _nhan_token_tu_codex(disk):
+    """Take Codex CLI's newer pair (it rotated the refresh token) into settings.json;
+    otherwise the settings copy stays dead and every later turn fails the same way."""
+    fields = {name: _stripped(disk, name) for name in ('access_token', 'refresh_token')}
+    fields.update(id_token=_stripped(disk, 'id_token'), account=_stripped(disk, 'account_id'))
+    deadline = _expiry_from_jwt(fields['access_token'])
 
-    Without this the copy in settings stays dead forever and every later turn
-    repeats the same failure.
-    """
-    access = _stripped(dtok, 'access_token')
-    return _rewrite_block(
-        lambda previous: _merged_block(
-            previous,
-            access,
-            _stripped(dtok, 'refresh_token'),
-            _stripped(dtok, 'id_token'),
-            _stripped(dtok, 'account_id'),
-            _expiry_from_jwt(access),
-        )
-    )
-
-
-def _save_tokens(tok):
-    """Store a token reply in settings.json, keeping the old refresh token when
-    a refresh did not hand out a new one."""
-
-    def build(previous):
-        lifetime = int(tok.get('expires_in') or 3600)
+    def adopt(previous):
         return _merged_block(
             previous,
-            tok.get('access_token', ''),
-            tok.get('refresh_token', ''),
-            tok.get('id_token', ''),
-            '',
-            time.time() + lifetime - 60,
+            fields['access_token'],
+            fields['refresh_token'],
+            fields['id_token'],
+            fields['account'],
+            deadline,
         )
+
+    return _rewrite_block(adopt)
+
+
+def _save_tokens(reply):
+    """Save an /oauth/token reply into settings.json. A refresh that hands out no new
+    refresh token keeps the previous one."""
+
+    def build(previous):
+        seconds = int(reply.get('expires_in') or 3600)
+        get = reply.get
+        new_pair = (get('access_token', ''), get('refresh_token', ''), get('id_token', ''))
+        return _merged_block(previous, *new_pair, '', time.time() + seconds - 60)
 
     _rewrite_block(build)
 
 
-def _exchange(code, code_verifier, redirect_uri=REDIRECT_URI):
-    grant = dict(
-        grant_type='authorization_code',
-        code=code,
-        redirect_uri=redirect_uri,
-        client_id=CLIENT_ID,
-        code_verifier=code_verifier,
+def _exchange(code, verifier, redirect_uri=REDIRECT_URI):
+    """Trade an authorization code (plus its PKCE verifier) for tokens."""
+    return _post_token_form(
+        {
+            'grant_type': 'authorization_code',
+            'code': code,
+            'redirect_uri': redirect_uri,
+            'client_id': CLIENT_ID,
+            'code_verifier': verifier,
+        }
     )
-    return _post_token_form(grant)
 
 
 # ---- user-facing failures shared by the flows ----
@@ -448,27 +449,28 @@ def _request_user_code():
     )
 
 
-def start_device():
-    """Step 1: get a user code and where to type it, for the frontend to show."""
-    body = _request_user_code().json()
-    device_id = body.get('device_auth_id') or body.get('deviceAuthId')
-    user_code = body.get('user_code') or body.get('usercode') or body.get('userCode')
-    interval = int(body.get('interval') or 5)
-    _pending.clear()
-    _pending.update(
-        {
-            'device_auth_id': device_id,
-            'user_code': user_code,
-            'interval': interval,
-            'ts': time.time(),
-        }
-    )
-    return {
-        'user_code': user_code,
-        'verification_uri': VERIFY_URL,
-        'interval': interval,
-        'expires_in': 900,
+def _first_of(body, *names):
+    """The first truthy value among several spellings of one field."""
+    for name in names:
+        if body.get(name):
+            return body[name]
+    return body.get(names[-1])
+
+
+def start_device() -> dict:
+    """Step 1: fetch a user code and the page where it is typed, for the frontend."""
+    answer = _request_user_code().json()
+    code = _first_of(answer, 'user_code', 'usercode', 'userCode')
+    every = int(answer.get('interval') or 5)
+    session = {
+        'device_auth_id': _first_of(answer, 'device_auth_id', 'deviceAuthId'),
+        'user_code': code,
+        'interval': every,
+        'ts': time.time(),
     }
+    _device_session.clear()
+    _device_session.update(session)
+    return {'user_code': code, 'verification_uri': VERIFY_URL, 'interval': every, 'expires_in': 900}
 
 
 def _check_device(session):
@@ -496,21 +498,26 @@ def _check_device(session):
     return None, body
 
 
-def poll():
-    """Steps 2 and 3, one poll: pending, connected or error."""
-    if not _pending:
+def _expired(session) -> bool:
+    return time.time() - session['ts'] > _SIGN_IN_WINDOW
+
+
+def poll() -> dict:
+    """Steps 2 and 3 for account 1, one poll at a time: pending, connected or error."""
+    session = _device_session
+    if not session:
         return _not_started()
-    if time.time() - _pending['ts'] > _SIGN_IN_WINDOW:
-        _pending.clear()
+    if _expired(session):
+        session.clear()
         return _code_expired()
-    outcome, body = _check_device(_pending)
+    outcome, granted = _check_device(session)
     if outcome is not None:
         return outcome
     try:
-        _save_tokens(_exchange(body['authorization_code'], body['code_verifier']))
+        _save_tokens(_exchange(granted['authorization_code'], granted['code_verifier']))
     except Exception as exc:
         return _exchange_failed(exc)
-    _pending.clear()
+    session.clear()
     return _connected_main()
 
 
@@ -520,56 +527,59 @@ def poll():
 # and account 1's slot in settings is left alone.
 
 
-def start_device_for(key: str) -> dict:
-    """Get a device code for an extra account without disturbing a pending
-    sign-in of account 1."""
-    saved = dict(_pending)
+def start_device_for(account_key: str) -> dict:
+    """A device code for an extra account; account 1's own pending sign-in, if any, is
+    put back untouched afterwards."""
+    account_one = dict(_device_session)
     try:
         shown = start_device()
-        _pending_acc[key] = dict(_pending)
+        _extra_device_sessions[account_key] = dict(_device_session)
     finally:
-        _pending.clear()
-        _pending.update(saved)
+        _device_session.clear()
+        _device_session.update(account_one)
     return shown
 
 
-def poll_for(key: str, folder) -> dict:
-    """One poll for an extra account; on success write `<folder>/auth.json` for Codex."""
-    session = _pending_acc.get(key)
+def _write_extra_login(folder, reply):
+    """Store a token reply as `<folder>/auth.json` for Codex; returns the id_token claims."""
+    id_token = reply.get('id_token', '')
+    identity = _decode_jwt_claims(id_token)
+    auth = identity.get(_AUTH_CLAIM) or {}
+    login_file = Path(folder) / 'auth.json'
+    login_file.parent.mkdir(parents=True, exist_ok=True)
+    document = _auth_file_payload(
+        id_token,
+        reply.get('access_token', ''),
+        reply.get('refresh_token', ''),
+        auth.get('chatgpt_account_id', ''),
+    )
+    login_file.write_text(json.dumps(document), encoding='utf-8')
+    try:
+        os.chmod(login_file, 0o600)
+    except OSError:
+        pass  # Windows and some mounts do not do POSIX modes
+    return identity
+
+
+def poll_for(account_key: str, folder) -> dict:
+    """One poll for an extra account; once signed in, Codex finds `<folder>/auth.json`."""
+    session = _extra_device_sessions.get(account_key)
     if not session:
         return _not_started()
-    if time.time() - session['ts'] > _SIGN_IN_WINDOW:
-        _pending_acc.pop(key, None)
+    if _expired(session):
+        _extra_device_sessions.pop(account_key, None)
         return _code_expired()
-    outcome, body = _check_device(session)
+    outcome, granted = _check_device(session)
     if outcome is not None:
         return outcome
     try:
-        tok = _exchange(body['authorization_code'], body['code_verifier'])
-        id_token = tok.get('id_token', '')
-        claims = _decode_jwt_claims(id_token)
-        claim = claims.get(_AUTH_CLAIM) or {}
-        target = Path(folder) / 'auth.json'
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = _auth_file_payload(
-            id_token,
-            tok.get('access_token', ''),
-            tok.get('refresh_token', ''),
-            claim.get('chatgpt_account_id', ''),
-        )
-        target.write_text(json.dumps(payload), encoding='utf-8')
-        try:
-            os.chmod(target, 0o600)
-        except OSError:
-            pass
+        reply = _exchange(granted['authorization_code'], granted['code_verifier'])
+        identity = _write_extra_login(folder, reply)
     except Exception as exc:
         return _exchange_failed(exc)
-    _pending_acc.pop(key, None)
-    return {
-        'status': 'connected',
-        'plan': claim.get('chatgpt_plan_type', ''),
-        'email': (claims.get('email') or ''),
-    }
+    _extra_device_sessions.pop(account_key, None)
+    plan = (identity.get(_AUTH_CLAIM) or {}).get('chatgpt_plan_type', '')
+    return {'status': 'connected', 'plan': plan, 'email': identity.get('email') or ''}
 
 
 # ---- flow B: browser, authorization code with PKCE ----
@@ -579,48 +589,51 @@ def _b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii')
 
 
-def _gen_pkce():
-    """A fresh (code_verifier, code_challenge) pair per RFC 7636 (S256)."""
-    verifier = _b64url(secrets.token_bytes(64))
-    return verifier, _b64url(hashlib.sha256(verifier.encode('ascii')).digest())
+def _gen_pkce() -> tuple[str, str]:
+    """New PKCE material, RFC 7636 S256: (code_verifier, code_challenge)."""
+    secret = _b64url(secrets.token_bytes(64))
+    digest = hashlib.sha256(secret.encode('ascii')).digest()
+    return secret, _b64url(digest)
 
 
-def start_browser():
-    """Build the /oauth/authorize URL exactly as Codex CLI does and remember the
-    verifier and state. Returns {authorize_url, redirect_uri} for the frontend."""
-    verifier, challenge = _gen_pkce()
-    state = secrets.token_urlsafe(24)
+def start_browser() -> dict:
+    """The /oauth/authorize URL, built the way Codex CLI builds it, with the verifier and
+    state kept for the paste step. Returns {authorize_url, redirect_uri}."""
+    code_verifier, code_challenge = _gen_pkce()
+    expected_state = secrets.token_urlsafe(24)
     query = [
         ('response_type', 'code'),
         ('client_id', CLIENT_ID),
         ('redirect_uri', BROWSER_REDIRECT_URI),
         ('scope', BROWSER_SCOPE),
-        ('code_challenge', challenge),
+        ('code_challenge', code_challenge),
         ('code_challenge_method', 'S256'),
         ('id_token_add_organizations', 'true'),
         ('codex_cli_simplified_flow', 'true'),
-        ('state', state),
+        ('state', expected_state),
         ('originator', 'codex_cli_rs'),
     ]
+    remembered = {'verifier': code_verifier, 'state': expected_state, 'ts': time.time()}
     _browser_pending.clear()
-    _browser_pending.update({'verifier': verifier, 'state': state, 'ts': time.time()})
+    _browser_pending.update(remembered)
     return {
         'authorize_url': f'{OAUTH_AUTHORIZE_URL}?{urlencode(query)}',
         'redirect_uri': BROWSER_REDIRECT_URI,
     }
 
 
-def finish_browser(callback):
-    """Take the redirect URL the user pasted (or a bare code), check the state
-    and trade the code for tokens. Returns connected or error."""
-    if not _browser_pending:
+def finish_browser(callback) -> dict:
+    """Read the pasted redirect URL (or a bare code), verify the state, trade the code for
+    tokens. Returns connected or error."""
+    session = _browser_pending
+    if not session:
         return _fail(
             localefmt.chu(
                 'Chưa bắt đầu đăng nhập bằng trình duyệt.', 'Browser sign-in has not started.'
             )
         )
-    if time.time() - _browser_pending['ts'] > _SIGN_IN_WINDOW:
-        _browser_pending.clear()
+    if _expired(session):
+        session.clear()
         return _fail(
             localefmt.chu(
                 'Phiên hết hạn (15 phút), thử lại.', 'The session expired (15 minutes), try again.'
@@ -637,22 +650,22 @@ def finish_browser(callback):
         def first(name):
             return (query.get(name) or [None])[0]
 
-        code, returned_state, denied = first('code'), first('state'), first('error')
+        auth_code, returned_state, denied = first('code'), first('state'), first('error')
         if denied:
             return _fail(
                 localefmt.chu(f'OpenAI trả lỗi: {denied}', f'OpenAI returned an error: {denied}')
             )
     else:
-        code = pasted  # the user pasted the code on its own
+        auth_code = pasted  # the user pasted the code on its own
 
-    if not code:
+    if not auth_code:
         return _fail(
             localefmt.chu(
                 "Không tìm thấy 'code' trong đường dẫn dán vào.",
                 "No 'code' found in the pasted link.",
             )
         )
-    if returned_state and returned_state != _browser_pending.get('state'):
+    if returned_state and returned_state != session.get('state'):
         return _fail(
             localefmt.chu(
                 'State không khớp - đăng nhập lại cho chắc.',
@@ -660,18 +673,17 @@ def finish_browser(callback):
             )
         )
     try:
-        tok = _exchange(code, _browser_pending['verifier'], redirect_uri=BROWSER_REDIRECT_URI)
-        _save_tokens(tok)
+        _save_tokens(_exchange(auth_code, session['verifier'], redirect_uri=BROWSER_REDIRECT_URI))
     except Exception as exc:
         return _exchange_failed(exc)
-    _browser_pending.clear()
+    session.clear()
     return _connected_main()
 
 
 # ---- valid credentials ----
 
 
-def valid_creds():
+def valid_creds() -> dict | None:
     """A working {access_token, account_id} for account 1, refreshing when expired.
     None when not connected.
 
@@ -680,71 +692,73 @@ def valid_creds():
     ~/.codex/auth.json; without it one failed refresh would break a healthy
     Codex CLI session on the machine.
     """
-    block = _stored()
-    if not block.get('access_token') and not block.get('refresh_token'):
+    current = _stored()
+    if not (current.get('access_token') or current.get('refresh_token')):
         return None
-    ready = _creds_if_fresh(block)
-    if ready:
-        return ready
-    with _MAIN_REFRESH_LOCK:
+    return _creds_if_fresh(current) or _refresh_account_one()
+
+
+def _codex_rotated(disk, block) -> bool:
+    """Codex CLI holds a different, newer pair for this same account."""
+    on_disk = _stripped(disk, 'refresh_token')
+    if not on_disk or on_disk == _stripped(block, 'refresh_token'):
+        return False
+    return _same_account(disk, block) and _disk_pair_is_newer(disk, block)
+
+
+def _refresh_account_one():
+    """The slow half of valid_creds, run under the lock."""
+    with _account_one_refresh:
+        # Another thread may have refreshed while this one waited.
         block = _stored()
-        ready = _creds_if_fresh(block)
-        if ready:
-            return ready
-        # Expired. First see whether Codex CLI already rotated for us: a newer
-        # pair on disk means OpenAI revoked ours when it did, so refreshing
-        # with ours is bound to fail and would push us into the stale path for
-        # nothing. An older pair on disk is the one Naota itself just spent
-        # (_disk_is_newer), and adopting it would kill the session.
+        fresh = _creds_if_fresh(block)
+        if fresh:
+            return fresh
+        # A newer pair on disk means Codex rotated and OpenAI revoked ours, so
+        # refreshing ours would only fail into the stale branch. An older disk
+        # pair is the one Naota just spent; adopting it would end the session.
         disk = doc_codex_auth()
-        disk_refresh = _stripped(disk, 'refresh_token')
-        rotated_by_codex = (
-            disk_refresh
-            and disk_refresh != _stripped(block, 'refresh_token')
-            and _same_account(disk, block)
-            and _disk_is_newer(disk, block)
-        )
-        if rotated_by_codex:
+        if _codex_rotated(disk, block):
             block = _nhan_token_tu_codex(disk)
-            ready = _creds_if_fresh(block)
-            if ready:
-                return ready
-        refresh_token = block.get('refresh_token')
-        if refresh_token:
+            fresh = _creds_if_fresh(block)
+            if fresh:
+                return fresh
+        spendable = block.get('refresh_token')
+        if spendable:
             try:
-                _save_tokens(_refresh_grant(refresh_token))
-                block = cfgmod.read_settings()['model']['openai_oauth']
-                _mirror_to_codex(block, disk)
+                _save_tokens(_refresh_grant(spendable))
+                renewed = cfgmod.read_settings()['model']['openai_oauth']
+                _mirror_refresh_to_codex(renewed, disk)
                 return {
-                    'access_token': block['access_token'],
-                    'account_id': block.get('account_id', ''),
+                    'access_token': renewed['access_token'],
+                    'account_id': renewed.get('account_id', ''),
                 }
             except Exception:
-                pass
-        if block.get('access_token'):
-            return {
-                'access_token': block['access_token'],
-                'account_id': block.get('account_id', ''),
-                'stale': True,
-            }
-        return None
+                pass  # the stale pair below is still better than nothing
+        if not block.get('access_token'):
+            return None
+        stale = {'access_token': block['access_token'], 'account_id': block.get('account_id', '')}
+        stale['stale'] = True
+        return stale
 
 
-def _mirror_to_codex(o, dtok):
+def _mirror_refresh_to_codex(block, disk):
     """After Naota refreshes, the disk still holds the refresh token it just
     spent. Write the new pair there right away so a Codex turn never refreshes
     with the spent one. Only over Naota's own bridged pair for the same
     account: an empty disk is left to write_codex_auth, and another account's
     `codex login` is never touched."""
-    if not (dtok or {}).get('refresh_token') or not _same_account(dtok, o):
+    if not (disk or {}).get('refresh_token'):
+        return
+    if not _same_account(disk, block):
         return
     try:
-        _write_codex_file(o, o.get('access_token', ''), o.get('account_id', ''))
-    except Exception:  # noqa: BLE001 - write_codex_auth retries on the next Codex turn
+        _bridge_to_codex_file(block, block.get('access_token', ''), block.get('account_id', ''))
+    except Exception:  # noqa: BLE001 - write_codex_auth tries again on the next Codex turn
         pass
 
 
-def valid_creds_for(account_key: str):
+def valid_creds_for(account_key: str) -> dict | None:
     """Working ChatGPT OAuth credentials for one account of the Models list.
 
     Extra sign-ins live in STATE_DIR/accounts/<id>/codex/auth.json, so the
@@ -754,74 +768,34 @@ def valid_creds_for(account_key: str):
     """
     import plan_accounts
 
-    if not account_key or account_key == plan_accounts.MAIN:
+    if account_key == plan_accounts.MAIN or not account_key:
         return valid_creds()
-    folder = plan_accounts.home('openai-oauth', account_key, create=False)
-    if not folder:
+    login_folder = plan_accounts.home('openai-oauth', account_key, create=False)
+    if not login_folder:
         return None
-    auth_path = Path(folder) / 'auth.json'
-    if auth_path.is_symlink():  # never follow an auth file out of its own login folder
+    auth_path = Path(login_folder) / 'auth.json'
+    if auth_path.is_symlink():  # an auth file must never lead out of its own login folder
         return None
 
-    def load():
-        try:
-            document = json.loads(auth_path.read_text(encoding='utf-8'))
-            tokens = document.get('tokens')
-            if isinstance(document, dict) and isinstance(tokens, dict):
-                return document, tokens
-        except (OSError, ValueError, AttributeError):
-            pass
-        return {}, {}
-
-    def usable(tokens):
-        access = str(tokens.get('access_token') or '')
-        if not access:
-            return None
-        exp = _decode_jwt_claims(access).get('exp')
-        if exp:
-            try:
-                expiring = float(exp) <= time.time() + 75
-            except (TypeError, ValueError):
-                return None
-            if expiring:
-                return None
-        return {'access_token': access, 'account_id': str(tokens.get('account_id') or '')}
-
-    def save_atomically(document):
-        staging = auth_path.with_name('auth.json.tmp-' + secrets.token_hex(8))
-        try:
-            handle = os.open(str(staging), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(handle, 'w', encoding='utf-8') as out:
-                json.dump(document, out, ensure_ascii=False)
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(staging, auth_path)
-        finally:
-            try:
-                staging.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    with _EXTRA_CREDS_LOCK:
-        _, tokens = load()
-        ready = usable(tokens)
-        if ready:
-            return ready
+    with _extra_account_refresh:
+        _, tokens = _read_login(auth_path)
+        if still := _still_valid(tokens):
+            return still
         spent = str(tokens.get('refresh_token') or '')
         if not spent:
             return None
         try:
             granted = _refresh_grant(spent)
             access = str(granted.get('access_token') or '')
-            if not access:
+            if access == '':
                 return None
 
             # Codex CLI may have refreshed this login meanwhile. Its newer
             # session must not be replaced by one derived from a refresh
             # token it has already rotated away.
-            document, latest = load()
+            document, latest = _read_login(auth_path)
             if str(latest.get('refresh_token') or '') != spent:
-                return usable(latest)
+                return _still_valid(latest)
             previous_account = str(tokens.get('account_id') or '')
             claim = _auth_claim(str(granted.get('id_token') or ''))
             account = str(claim.get('chatgpt_account_id') or previous_account)
@@ -838,14 +812,59 @@ def valid_creds_for(account_key: str):
             )
             document['tokens'] = latest
             document['last_refresh'] = _utc_stamp()
-            save_atomically(document)
+            _save_login_atomically(auth_path, document)
             return {'access_token': access, 'account_id': account}
         except Exception:
             # Swallow everything: tokens must never reach a log, and account 1 stays untouched.
             return None
 
 
-def write_codex_auth():
+def _read_login(auth_path):
+    """(document, tokens) of an extra account's auth.json, or ({}, {}) when unusable."""
+    try:
+        document = json.loads(auth_path.read_text(encoding='utf-8'))
+        tokens = document.get('tokens')
+    except (OSError, ValueError, AttributeError):
+        return {}, {}
+    if isinstance(document, dict) and isinstance(tokens, dict):
+        return document, tokens
+    return {}, {}
+
+
+def _still_valid(tokens):
+    """Credentials from an extra login whose access token lives 75 s more, else None."""
+    access_token = str(tokens.get('access_token') or '')
+    if access_token == '':
+        return None
+    expiry = _decode_jwt_claims(access_token).get('exp')
+    if expiry:
+        try:
+            ending = float(expiry) <= time.time() + 75
+        except (TypeError, ValueError):
+            return None
+        if ending:
+            return None
+    return {'access_token': access_token, 'account_id': str(tokens.get('account_id') or '')}
+
+
+def _save_login_atomically(auth_path, document):
+    """Replace auth.json through an owner-only temp file that is fsynced first."""
+    temporary = auth_path.with_name('auth.json.tmp-' + secrets.token_hex(8))
+    try:
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            json.dump(document, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, auth_path)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def write_codex_auth() -> bool:
     """Keep the ChatGPT tokens in settings.json and ~/.codex/auth.json in step.
     Called on every chat turn.
 
@@ -867,16 +886,16 @@ def write_codex_auth():
     if disk_refresh:
         if not _same_account(disk, block):
             return False
-        if disk_refresh != _stripped(block, 'refresh_token') and _disk_is_newer(disk, block):
+        if disk_refresh != _stripped(block, 'refresh_token') and _disk_pair_is_newer(disk, block):
             _nhan_token_tu_codex(disk)
             return True
         # An older disk pair is one Naota already spent; it gets overwritten below.
-    creds = valid_creds()
-    if not creds or not creds.get('access_token') or creds.get('stale'):
+    usable = valid_creds() or {}
+    if not usable.get('access_token') or usable.get('stale'):
         return False
     block = _stored()
     try:
-        _write_codex_file(block, creds['access_token'], creds.get('account_id', ''))
+        _bridge_to_codex_file(block, usable['access_token'], usable.get('account_id', ''))
     except Exception:
         return False
     return True
@@ -899,13 +918,14 @@ def _model_id(entry):
     return None
 
 
-def _list_models_backend(creds):
+def _list_models_backend(credentials):
     """Fallback for older Codex CLI builds that lack app-server ``model/list``."""
-    if not creds or not creds.get('access_token'):
+    token = (credentials or {}).get('access_token')
+    if not token:
         return None
-    headers = {'Authorization': f'Bearer {creds["access_token"]}'}
-    if creds.get('account_id'):
-        headers['chatgpt-account-id'] = creds['account_id']
+    headers = {'Authorization': f'Bearer {token}'}
+    if credentials.get('account_id'):
+        headers['chatgpt-account-id'] = credentials['account_id']
     headers.update({'originator': 'codex_cli_rs', 'User-Agent': UA, 'Accept': 'application/json'})
     try:
         reply = httpx.get(_CODEX_MODELS_URL, headers=headers, timeout=20)
@@ -932,7 +952,7 @@ def _list_models_backend(creds):
     return found or None
 
 
-def list_models(account_key=None):
+def list_models(account_key: str | None = None) -> list | None:
     """Live model ids straight from Codex; Naota pins no model versions.
 
     The main source is ``codex app-server`` ``model/list``, the same catalogue
@@ -985,7 +1005,7 @@ def list_models(account_key=None):
 # ---- disconnect and status ----
 
 
-def disconnect():
+def disconnect() -> None:
     def forget(previous):
         # Delete the pair bridged into Codex as well, or "Disconnect" would only
         # clear settings while `codex exec` kept using the account the user
@@ -994,17 +1014,18 @@ def disconnect():
         disk = doc_codex_auth()
         if disk and _is_naota_pair(disk, previous):
             try:
-                _codex_auth_path().unlink()
+                bridged = _codex_auth_path()
+                bridged.unlink()
             except Exception:
                 pass
         return _empty()
 
     _rewrite_block(forget)
-    _pending.clear()
-    _browser_pending.clear()
+    for session in (_device_session, _browser_pending):
+        session.clear()
 
 
-def status():
+def status() -> dict:
     block = _stored()
     return {
         'connected': bool(block.get('access_token') or block.get('refresh_token')),

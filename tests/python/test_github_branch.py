@@ -1,14 +1,13 @@
-"""GitHub inside chat, the base branch a chat works from ("Change branch" on
-the repo chip).
+"""GitHub in chat: which base branch a chat builds on ("Change branch" on the repo chip).
 
-    python tests/run.py github_branch      (no network: local fake GitHub and bare repos; needs git and bash)
+Run with: python tests/run.py github_branch
+(offline: a local fake GitHub and bare repos; git and bash must be installed)
 
-Covered: the branch list puts the default branch first; a chat with nothing
-on its branch can move onto another base and its worktree then starts from
-that branch; the PR opened afterwards targets it; unsaved edits or unmerged
-work refuse the switch (no work is ever dropped); names that git could
-misread are refused; going back to the default branch clears the saved pick;
-deleting the chat forgets it.
+Checked: the branch list starts with the default branch; a chat with nothing on its own branch
+can move to another base, and its worktree then starts there; the PR opened later aims at that
+base; unsaved edits or unmerged work block the switch (work is never thrown away); names git
+could misread are refused; returning to the default branch drops the saved choice; deleting the
+chat forgets it.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -24,152 +23,156 @@ try:
 except Exception:
     pass
 
-from _fake_github import FakeGitHub, GOOD_TOKEN, git  # noqa: E402
+from _fake_github import FakeGitHub, GOOD_TOKEN, git  # noqa: E402,F401
 
 fake = FakeGitHub()
 os.environ['NAOTA_GITHUB_API'] = fake.url
 
-import github_repos as r  # noqa: E402
+import github_repos as repos  # noqa: E402
 import github_store  # noqa: E402
-import github_work as w  # noqa: E402
+import github_work as work  # noqa: E402
 
-_failures = []
-
-
-def expect(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _failures.append(name)
+failed_checks = []
 
 
-def refused(fn, *a):
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_checks.append(label)
+
+
+REPO = 'acme/app'
+
+
+def refusal(action, *args):
+    """False when `action` went through, otherwise the refusal text (or True if it was blank)."""
     try:
-        fn(*a)
-    except r.RepoError as error:
+        action(*args)
+    except repos.RepoError as error:
         return str(error) or True
     return False
 
 
-posted, turns = [], []
+def is_refused(session_id, branch):
+    return bool(refusal(repos.set_base, session_id, brain_dir, REPO, branch))
 
 
-async def notify(sid, text, ok):
-    posted.append((sid, text, ok))
+def first_repo(session_id):
+    return repos.session_repos(session_id, brain_dir)[0]
 
 
-async def start_turn(sid, text):
-    turns.append((sid, text))
+messages = []
+started_turns = []
+
+
+async def record_message(session_id, text, passed):
+    messages.append((session_id, text, passed))
+
+
+async def record_turn(session_id, text):
+    started_turns.append((session_id, text))
     return True
 
 
-w.configure(
-    notify=notify,
-    start_turn=start_turn,
-    session_info=lambda sid: {'title': 'Việc', 'task': 'Sửa trên dev', 'engine': 'x'},
-)
-BRAIN = tempfile.mkdtemp(prefix='brain-')
-r.connect(GOOD_TOKEN)
-fake.add_repo('acme/app', files={'README.md': 'x\n', 'src/a.py': 'a = 1\n'})
-fake.add_branch('acme/app', 'dev', 'DEV.md')
-fake.add_branch('acme/app', 'release/1.0', 'REL.md')
+def session_details(session_id):
+    return {'title': 'Việc', 'task': 'Sửa trên dev', 'engine': 'x'}
 
-# == the list ==
-fake.add_branch('acme/app', 'naota/old-work', 'OLD.md')
-b = r.branches('acme/app')
-expect(
-    'the default branch comes first, the rest by name',
-    b['items'] == ['main', 'dev', 'release/1.0'] and b['default'] == 'main',
-)
-expect(
-    "Naota's own working branches are not offered as a base",
-    not any(x.startswith('naota/') for x in b['items']),
-)
 
-# == switch a fresh chat onto dev ==
-r.attach('c1', BRAIN, BRAIN, ['acme/app'])
-r.set_checks(BRAIN, 'acme/app', [])
-repo = r.session_repos('c1', BRAIN)[0]
-expect('a new chat works from the default branch', repo['base_branch'] == 'main')
-value = r.set_base('c1', BRAIN, 'acme/app', 'dev')
-repo = r.session_repos('c1', BRAIN)[0]
-wt = Path(repo['worktree'])
-expect(
-    "the chat's base is now dev",
-    repo['base_branch'] == 'dev' and value['repos'][0]['base_branch'] == 'dev',
-)
-expect('the worktree starts from dev (its file is there)', (wt / 'DEV.md').exists())
-expect('the chat keeps its own branch name', repo['branch'] == r.session_branch('c1'))
-expect(
-    'the prompt tells the engine which base it works from',
-    'tách từ dev' in r.prompt_block('c1', BRAIN),
-)
-expect(
-    'a branch with a slash works too',
-    r.set_base('c1', BRAIN, 'acme/app', 'release/1.0')['repos'][0]['base_branch'] == 'release/1.0'
-    and (wt / 'REL.md').exists()
-    and not (wt / 'DEV.md').exists(),
-)
-r.set_base('c1', BRAIN, 'acme/app', 'dev')
+work.configure(notify=record_message, start_turn=record_turn, session_info=session_details)
+brain_dir = tempfile.mkdtemp(prefix='brain-')
+repos.connect(GOOD_TOKEN)
+fake.add_repo(REPO, files={'README.md': 'x\n', 'src/a.py': 'a = 1\n'})
+fake.add_branch(REPO, 'dev', 'DEV.md')
+fake.add_branch(REPO, 'release/1.0', 'REL.md')
 
-# == refusals ==
-expect(
-    'a branch GitHub does not have is refused',
-    bool(refused(r.set_base, 'c1', BRAIN, 'acme/app', 'nope')),
+# The branch list.
+fake.add_branch(REPO, 'naota/old-work', 'OLD.md')
+listing = repos.branches(REPO)
+check(
+    'the default branch is first, the others follow by name',
+    listing['items'] == ['main', 'dev', 'release/1.0'] and listing['default'] == 'main',
 )
-for faulty in ['-x', 'a..b', 'x.lock', 'a b', '/x', 'x/']:
-    expect(
-        f'a name git could misread is refused: {faulty!r}',
-        bool(refused(r.set_base, 'c1', BRAIN, 'acme/app', faulty)),
-    )
-expect(
-    'a repo not attached to the chat is refused',
-    bool(refused(r.set_base, 'c9', BRAIN, 'acme/app', 'dev')),
-)
-(wt / 'src' / 'a.py').write_text('a = 2\n', encoding='utf-8')
-message = refused(r.set_base, 'c1', BRAIN, 'acme/app', 'main')
-expect(
-    'unsaved edits refuse the switch and keep the edit',
-    bool(message)
-    and (wt / 'src' / 'a.py').read_text() == 'a = 2\n'
-    and r.session_repos('c1', BRAIN)[0]['base_branch'] == 'dev',
+check(
+    "Naota's own work branches are never offered as a base",
+    not any(name.startswith('naota/') for name in listing['items']),
 )
 
-# == the PR targets the chosen base ==
-asyncio.run(w.after_turn('c1', BRAIN, 'sửa a.py'))
-prs = fake.pulls['acme/app']
-expect('the PR opened afterwards targets dev', len(prs) == 1 and prs[0]['base']['ref'] == 'dev')
-expect(
-    'the job row remembers dev as its base',
-    github_store.store().get('c1', 'acme/app')['base_branch'] == 'dev',
+# Moving a fresh chat to dev.
+repos.attach('c1', brain_dir, brain_dir, [REPO])
+repos.set_checks(brain_dir, REPO, [])
+check('a new chat starts from the default branch', first_repo('c1')['base_branch'] == 'main')
+view = repos.set_base('c1', brain_dir, REPO, 'dev')
+chat_repo = first_repo('c1')
+worktree = Path(chat_repo['worktree'])
+check(
+    'the chat now builds on dev',
+    chat_repo['base_branch'] == 'dev' and view['repos'][0]['base_branch'] == 'dev',
 )
-message = refused(r.set_base, 'c1', BRAIN, 'acme/app', 'main')
-expect(
-    'work not merged yet (an open PR) refuses the switch', bool(message) and 'dev' in str(message)
+check("the worktree starts from dev (dev's file is present)", (worktree / 'DEV.md').exists())
+check('the chat keeps its own branch name', chat_repo['branch'] == repos.session_branch('c1'))
+check(
+    'the prompt tells the engine which base it is on',
+    'tách từ dev' in repos.prompt_block('c1', brain_dir),
+)
+release_view = repos.set_base('c1', brain_dir, REPO, 'release/1.0')
+check(
+    'a branch name with a slash works as well',
+    release_view['repos'][0]['base_branch'] == 'release/1.0'
+    and (worktree / 'REL.md').exists()
+    and not (worktree / 'DEV.md').exists(),
+)
+repos.set_base('c1', brain_dir, REPO, 'dev')
+
+# Refusals.
+check('a branch missing on GitHub is refused', is_refused('c1', 'nope'))
+for risky_name in ['-x', 'a..b', 'x.lock', 'a b', '/x', 'x/']:
+    check(f'a name git might misread is refused: {risky_name!r}', is_refused('c1', risky_name))
+check('a repo not attached to that chat is refused', is_refused('c9', 'dev'))
+source_file = worktree / 'src' / 'a.py'
+source_file.write_text('a = 2\n', encoding='utf-8')
+reason = refusal(repos.set_base, 'c1', brain_dir, REPO, 'main')
+check(
+    'unsaved edits block the switch and the edit is kept',
+    bool(reason)
+    and source_file.read_text() == 'a = 2\n'
+    and first_repo('c1')['base_branch'] == 'dev',
 )
 
-# == back to default clears the pick; deleting the chat forgets it ==
-r.attach('c2', BRAIN, BRAIN, ['acme/app'])
-r.set_base('c2', BRAIN, 'acme/app', 'dev')
-expect('the pick is saved for the chat', r.session_base('c2', 'acme/app') == 'dev')
-r.set_base('c2', BRAIN, 'acme/app', 'main')
-expect(
-    'going back to the default branch clears the saved pick',
-    r.session_base('c2', 'acme/app') == ''
-    and r.session_repos('c2', BRAIN)[0]['base_branch'] == 'main',
+# The PR aims at the chosen base.
+asyncio.run(work.after_turn('c1', brain_dir, 'sửa a.py'))
+pulls = fake.pulls[REPO]
+check('the PR opened afterwards targets dev', len(pulls) == 1 and pulls[0]['base']['ref'] == 'dev')
+check(
+    'the job row records dev as its base',
+    github_store.store().get('c1', REPO)['base_branch'] == 'dev',
 )
-r.set_base('c2', BRAIN, 'acme/app', 'dev')
-r.forget_session('c2')
-expect('deleting the chat forgets its pick', r.session_base('c2', 'acme/app') == '')
-expect("another chat's pick is untouched", r.session_base('c1', 'acme/app') == 'dev')
+reason = refusal(repos.set_base, 'c1', brain_dir, REPO, 'main')
+check('unmerged work (an open PR) blocks the switch', bool(reason) and 'dev' in str(reason))
 
-# == a chat that picks a base before its worktree exists gets it from that base ==
-r._set_session_base('c3', 'acme/app', 'dev')
-r.attach('c3', BRAIN, BRAIN, ['acme/app'])
-wt3 = Path(r.session_repos('c3', BRAIN)[0]['worktree'])
-expect('a worktree created after the pick starts from that branch', (wt3 / 'DEV.md').exists())
+# Returning to the default drops the choice, deleting the chat forgets it.
+repos.attach('c2', brain_dir, brain_dir, [REPO])
+repos.set_base('c2', brain_dir, REPO, 'dev')
+check('the choice is saved for the chat', repos.session_base('c2', REPO) == 'dev')
+repos.set_base('c2', brain_dir, REPO, 'main')
+check(
+    'returning to the default branch drops the saved choice',
+    repos.session_base('c2', REPO) == '' and first_repo('c2')['base_branch'] == 'main',
+)
+repos.set_base('c2', brain_dir, REPO, 'dev')
+repos.forget_session('c2')
+check('deleting the chat forgets its choice', repos.session_base('c2', REPO) == '')
+check("another chat's choice is left alone", repos.session_base('c1', REPO) == 'dev')
+
+# A chat that picks its base before the worktree exists gets a worktree from that base.
+repos._set_session_base('c3', REPO, 'dev')
+repos.attach('c3', brain_dir, brain_dir, [REPO])
+late_worktree = Path(first_repo('c3')['worktree'])
+check(
+    'a worktree made after the choice starts from that branch', (late_worktree / 'DEV.md').exists()
+)
 
 print()
-if _failures:
-    print(f'FAIL {len(_failures)} test: ' + ', '.join(_failures))
+if failed_checks:
+    print(f'FAIL {len(failed_checks)} test: ' + ', '.join(failed_checks))
     sys.exit(1)
 print('TẤT CẢ PASS')

@@ -1,304 +1,275 @@
-"""Tải Chromium xong thì MỌI chỗ trong Naota phải thấy nó.
+"""Once Chromium is downloaded, EVERY part of Naota must see it.
 
-    python tests/run.py do_trinh_duyet
+Run with: python tests/run.py do_trinh_duyet
 
-Lỗi thật: hai trang cãi nhau trên CÙNG một máy:
+The real bug: two pages disagreed on the SAME machine:
 
-    trang Công cụ  ->  "Trình duyệt (Chromium)  ● Sẵn sàng  · 260 MB"
-    trang Models   ->  "Chưa có trình duyệt nào Naota lái được. Mở trang Công cụ rồi bấm tải"
+    Tools page   ->  "Trình duyệt (Chromium)  ● Sẵn sàng  · 260 MB"
+    Models page  ->  "Chưa có trình duyệt nào Naota lái được. Mở trang Công cụ rồi bấm tải"
 
-Hệ quả không nhìn thấy ngay: nút "Đăng nhập ChatGPT" chỉ vẽ khi engine Web
-báo dùng được, nên người dùng tải đủ 400 MB rồi vẫn không có chỗ nào bấm để
-kết nối.
+The hidden consequence: the "Đăng nhập ChatGPT" button was only drawn when the Web engine said it
+was usable, so a user who downloaded the full 400 MB still had nowhere to click to connect.
 
-Nguyên nhân: MỘT lệnh `playwright install chromium` để lại HAI thư mục, và
-hai file chạy mang TÊN KHÁC NHAU (đã soi bản Playwright thật trong container
-này):
+The cause: ONE `playwright install chromium` leaves TWO folders, and the two executables have
+DIFFERENT NAMES (checked against the real Playwright build in this container):
 
     chromium-1194/chrome-linux/chrome
     chromium_headless_shell-1194/chrome-linux/headless_shell
 
-Bản cũ lấy thư mục đầu tiên `iterdir()` đưa ra - thứ tự trên đĩa, không sắp
-xếp - rồi chỉ tìm mỗi tên `chrome`. Rơi vào thư mục headless_shell là không
-thấy gì. Trang Công cụ thì chỉ hỏi "có thư mục không" nên vẫn báo xong.
-Không bên nào sai theo logic của chính nó, và đó đúng là lý do phải gộp về
-một nguồn thay vì vá từng bên.
+The old code took the first folder `iterdir()` returned (disk order, unsorted) and only looked
+for the name `chrome`. Landing on the headless_shell folder found nothing. The Tools page only
+asked "is there a folder", so it still reported done. Neither side was wrong by its own logic,
+which is exactly why they had to share one source instead of being patched one by one.
 
-Bất biến phải giữ, viết dưới dạng một câu: **trang Công cụ báo "Sẵn sàng"
-khi và chỉ khi có một file trình duyệt chạy được thật.**
+The invariant, in one sentence:
+**the Tools page says "Sẵn sàng" if and only if a browser executable really exists.**
 
-(Trước đây file này còn so trang Công cụ với engine ChatGPT Web. Engine đó
-gỡ, nên chỉ còn một bên; phần dò trình duyệt vẫn phục vụ connector
-Playwright MCP.)
+(This file used to compare the Tools page with the ChatGPT Web engine. That engine was removed, so
+only one side remains; browser detection still serves the Playwright MCP connector.)
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-dotd-')
 
-import optional_tools as ot  # noqa: E402
+import optional_tools  # noqa: E402
 
-_failures = []
-
-
-def expect(name, cond, them=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ((f'  [{them}]') if them and not cond else ''))
-    if not cond:
-        _failures.append(name)
+failures = []
 
 
-def _exact(*cac_ban):
-    """Dựng lại BROWSERS_DIR với đúng các thư mục build được kê, trả về đường
-    dẫn mong đợi."""
-    import shutil
-
-    shutil.rmtree(ot.BROWSERS_DIR, ignore_errors=True)
-    for label, binary in cac_ban:
-        p = ot.BROWSERS_DIR / label / binary
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text('x', encoding='utf-8')
+def check(label, passed, detail=''):
+    note = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failures.append(label)
 
 
-DAY_DU = ('chromium-1194', 'chrome-linux/chrome')
-RUT_GON = ('chromium_headless_shell-1194', 'chrome-linux/headless_shell')
+def lay_out(*builds):
+    """Rebuild BROWSERS_DIR holding exactly the listed (folder, file) builds."""
+    shutil.rmtree(optional_tools.BROWSERS_DIR, ignore_errors=True)
+    for folder, relative_file in builds:
+        target = optional_tools.BROWSERS_DIR / folder / relative_file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('x', encoding='utf-8')
 
 
-# ============================================================
-# 1) Cảnh thật: một lệnh cài, hai thư mục
-# ============================================================
+def chrome_path():
+    return optional_tools.duong_dan_chrome()
 
-_exact(DAY_DU, RUT_GON)
-_mong = str(ot.BROWSERS_DIR / 'chromium-1194' / 'chrome-linux' / 'chrome')
 
-expect('tìm ra file chạy được', ot.duong_dan_chrome() == _mong, ot.duong_dan_chrome())
-expect(
-    'ưu tiên bản ĐẦY ĐỦ, không phải bản headless rút gọn',
-    'headless_shell' not in ot.duong_dan_chrome(),
+def tools_page_ready():
+    return optional_tools.trang_thai('browser')['trang_thai'] == 'san_sang'
+
+
+FULL_BUILD = ('chromium-1194', 'chrome-linux/chrome')
+HEADLESS_BUILD = ('chromium_headless_shell-1194', 'chrome-linux/headless_shell')
+
+# Part 1: the real scene, one install command and two folders.
+lay_out(FULL_BUILD, HEADLESS_BUILD)
+expected = str(optional_tools.BROWSERS_DIR / 'chromium-1194' / 'chrome-linux' / 'chrome')
+check('an executable is found', chrome_path() == expected, chrome_path())
+check(
+    'the FULL build is preferred over the slim headless one', 'headless_shell' not in chrome_path()
 )
-expect('trang Công cụ báo Sẵn sàng', ot.trang_thai('browser')['trang_thai'] == 'san_sang')
+check('the Tools page says Sẵn sàng', tools_page_ready())
 
 
-# CANARY: dựng lại ĐÚNG thuật toán cũ và chứng minh nó ra rỗng trên chính
-# cảnh này. Không có mục này thì phép thử trên chỉ nói "hiện tại chạy được",
-# không nói nó từng hỏng ở đâu.
-def _ban_cu():
-    thu_muc = ''
-    for d in ot.BROWSERS_DIR.iterdir():  # KHÔNG sắp xếp, y như bản cũ
-        if d.is_dir() and d.name.startswith('chromium'):
-            thu_muc = str(d)
+# CANARY: rebuild EXACTLY the old algorithm and prove it comes back empty on this very scene.
+# Without this the checks above only say "it works now", not where it used to break.
+def old_lookup():
+    first_folder = ''
+    for entry in optional_tools.BROWSERS_DIR.iterdir():  # NOT sorted, just like the old code
+        if entry.is_dir() and entry.name.startswith('chromium'):
+            first_folder = str(entry)
             break
-    if not thu_muc:
+    if not first_folder:
         return ''
-    for label in (
+    for relative in (
         'chrome-linux/chrome',
         'chrome-win/chrome.exe',
         'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
     ):
-        if (Path(thu_muc) / label).is_file():
-            return str(Path(thu_muc) / label)
+        candidate = Path(first_folder) / relative
+        if candidate.is_file():
+            return str(candidate)
     return ''
 
 
-# Thứ tự iterdir phụ thuộc đĩa nên bản cũ hỏng KHÔNG CHẮC CHẮN. Ép nó vào
-# đúng nhánh xấu bằng cách bỏ hẳn bản đầy đủ đi: lúc đó bản cũ SAI CHẮC
-# CHẮN, còn bản mới vẫn phải chạy.
-_exact(RUT_GON)
-expect('CANARY: bản cũ mù trước thư mục headless_shell', _ban_cu() == '')
-expect(
-    'chỉ có bản rút gọn -> bản mới VẪN tìm ra file chạy',
-    ot.duong_dan_chrome().endswith('headless_shell'),
-    ot.duong_dan_chrome(),
+# iterdir order depends on the disk, so the old code failed only SOMETIMES. Force it onto the bad
+# branch by dropping the full build: then the old code is CERTAINLY wrong and the new one must work.
+lay_out(HEADLESS_BUILD)
+check('CANARY: the old code is blind to the headless_shell folder', old_lookup() == '')
+check(
+    'only the slim build -> the new code STILL finds an executable',
+    chrome_path().endswith('headless_shell'),
+    chrome_path(),
 )
-expect(
-    'chỉ có bản rút gọn -> trang Công cụ vẫn Sẵn sàng',
-    ot.trang_thai('browser')['trang_thai'] == 'san_sang',
-)
+check('only the slim build -> the Tools page still says Sẵn sàng', tools_page_ready())
 
-
-# ============================================================ 1b) BỐ CỤC
-# LẠ: quét tìm file chạy thay vì đoán đường dẫn
-# ============================================================
+# Part 1b: UNKNOWN LAYOUTS. Scan for the executable instead of guessing paths.
 #
-# chữa phần chọn SAI thư mục, nhưng phần dò file chạy vẫn là một danh sách
-# đường dẫn gõ cứng. Người dùng cập nhật xong vẫn thấy y nguyên câu "chưa có
-# trình duyệt", vì máy họ để file chạy ở một bố cục không nằm trong danh
-# sách. Playwright đã đổi bố cục vài lần và còn tách thư mục theo kiến trúc
-# máy - `chrome-linux64`, `chrome-linux-arm64` đều có thật, đọc thẳng trong
-# playwright-core mới thấy. Gõ cứng đường dẫn của thứ người khác sinh ra là
-# cược rằng họ không bao giờ đổi nữa.
-
-for _ten_bo_cuc, _duong in (
-    ('máy ARM64', 'chrome-linux-arm64/headless_shell'),
-    ('tên thư mục có hậu tố 64', 'chrome-linux64/chrome'),
-    ('bố cục chưa từng thấy', 'build/v3/nested/deep/chrome'),
+# The wrong-folder pick was fixed, but finding the executable was still a hard-coded path list.
+# Users updated and still saw "no browser", because their machine kept the executable in a layout
+# not on the list. Playwright has changed layouts several times and also splits folders by CPU:
+# `chrome-linux64` and `chrome-linux-arm64` both exist, as reading playwright-core shows. Hard-coding
+# paths of something others generate bets that they never change it again.
+for layout_name, relative_file in (
+    ('an ARM64 machine', 'chrome-linux-arm64/headless_shell'),
+    ('a folder name with a 64 suffix', 'chrome-linux64/chrome'),
+    ('a layout never seen before', 'build/v3/nested/deep/chrome'),
 ):
-    _exact(('chromium_headless_shell-1243', _duong))
-    expect(
-        f'{_ten_bo_cuc}: vẫn tìm ra file chạy',
-        ot.duong_dan_chrome().endswith(_duong.rsplit('/', 1)[-1]),
-        ot.duong_dan_chrome(),
+    lay_out(('chromium_headless_shell-1243', relative_file))
+    check(
+        f'{layout_name}: the executable is still found',
+        chrome_path().endswith(relative_file.rsplit('/', 1)[-1]),
+        chrome_path(),
     )
-    expect(
-        f'{_ten_bo_cuc}: trang Công cụ báo Sẵn sàng',
-        ot.trang_thai('browser')['trang_thai'] == 'san_sang',
+    check(f'{layout_name}: the Tools page says Sẵn sàng', tools_page_ready())
+
+# The scan must NOT grab anything at hand: a folder full of files with no executable among them
+# must be reported as having none, not as the first file seen.
+lay_out(('chromium-1243', 'chrome-linux/libEGL.so'), ('chromium-1243', 'chrome-linux/icudtl.dat'))
+if not optional_tools._chrome_he_thong():
+    check(
+        'a folder full of files but NO executable -> reported as none',
+        chrome_path() == '',
+        chrome_path(),
     )
 
-# Quét KHÔNG được vơ bừa: một thư mục đầy file mà không có file chạy nào thì
-# phải nói là không có, chứ không phải trả về file đầu tiên nhìn thấy.
-_exact(('chromium-1243', 'chrome-linux/libEGL.so'), ('chromium-1243', 'chrome-linux/icudtl.dat'))
-if not ot._chrome_he_thong():
-    expect(
-        'thư mục đầy file nhưng KHÔNG có file chạy -> nói không có',
-        ot.duong_dan_chrome() == '',
-        ot.duong_dan_chrome(),
-    )
-
-# Có cả hai thì vẫn ưu tiên bản đầy đủ, kể cả khi bản đầy đủ nằm ở bố cục lạ
-# hơn.
-_exact(
+# With both present the full build still wins, even in the stranger layout.
+lay_out(
     ('chromium_headless_shell-1243', 'chrome-linux/headless_shell'),
     ('chromium-1243', 'chrome-linux-arm64/chrome'),
 )
-expect(
-    'có cả hai ở bố cục lạ -> vẫn lấy bản đầy đủ',
-    ot.duong_dan_chrome().endswith('chrome'),
-    ot.duong_dan_chrome(),
+check(
+    'both present in odd layouts -> the full build is still chosen',
+    chrome_path().endswith('chrome'),
+    chrome_path(),
 )
 
-# Lỗi đã gặp (Playwright 1.64): bản headless của Chrome for Testing đổi cả
-# thư mục lẫn TÊN file chạy thành `chrome-headless-shell`. Cài đủ, chạy
-# được, mà trang Công cụ báo "thiếu file chạy, bản tải về hỏng dở" vì tên
-# mới không có trong danh sách. Dựng đúng bố cục đó, kèm hai file đánh dấu
-# Playwright để lại.
-_exact(
+# A bug already met (Playwright 1.64): Chrome for Testing's headless build renamed both its folder
+# and its EXECUTABLE to `chrome-headless-shell`. Fully installed and working, yet the Tools page said
+# "thiếu file chạy, bản tải về hỏng dở" because the new name was not on the list. Rebuild exactly
+# that layout, with the two marker files Playwright leaves behind.
+lay_out(
     ('chromium_headless_shell-1248', 'chrome-headless-shell-linux64/chrome-headless-shell'),
     ('chromium_headless_shell-1248', 'INSTALLATION_COMPLETE'),
     ('chromium_headless_shell-1248', 'DEPENDENCIES_VALIDATED'),
 )
-expect(
-    'Playwright 1.64 (chrome-headless-shell): tìm ra file chạy',
-    ot.duong_dan_chrome()
+check(
+    'Playwright 1.64 (chrome-headless-shell): the executable is found',
+    chrome_path()
     .replace(os.sep, '/')
     .endswith('chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell'),
-    ot.duong_dan_chrome(),
+    chrome_path(),
 )
-expect(
-    'Playwright 1.64 (chrome-headless-shell): trang Công cụ báo Sẵn sàng, không báo hỏng dở',
-    ot.trang_thai('browser')['trang_thai'] == 'san_sang',
-    ot.trang_thai('browser'),
+check(
+    'Playwright 1.64 (chrome-headless-shell): the Tools page says Sẵn sàng, not half-downloaded',
+    tools_page_ready(),
+    optional_tools.trang_thai('browser'),
 )
-_exact(
+lay_out(
     ('chromium_headless_shell-1250', 'chrome-headless-shell-linux-riscv64/chrome-headless-shell')
 )
-expect(
-    'tên mới ở thư mục kiến trúc chưa biết: vòng quét vẫn tìm ra',
-    ot.duong_dan_chrome().endswith('chrome-headless-shell'),
-    ot.duong_dan_chrome(),
+check(
+    'the new name in an unknown CPU folder: the scan still finds it',
+    chrome_path().endswith('chrome-headless-shell'),
+    chrome_path(),
 )
-_exact(
+lay_out(
     ('chromium_headless_shell-1248', 'chrome-headless-shell-linux64/chrome-headless-shell'),
     ('chromium-1248', 'chrome-linux64/chrome'),
 )
-expect(
-    'có bản đầy đủ cạnh bản chrome-headless-shell -> vẫn lấy bản đầy đủ',
-    ot.duong_dan_chrome().endswith('chrome'),
-    ot.duong_dan_chrome(),
+check(
+    'a full build next to a chrome-headless-shell build -> the full one is chosen',
+    chrome_path().endswith('chrome'),
+    chrome_path(),
 )
 
-
-# ============================================================ 1c) Câu báo
-# lỗi phải nói ĐÃ TÌM Ở ĐÂU, THẤY GÌ
-# ============================================================
+# Part 1c: the error message must say WHERE it looked and WHAT it found.
 #
-# "Chưa có trình duyệt nào Naota lái được" là câu cụt: người đọc nó đã bấm
-# tải và đã thấy báo xong. Nó nói họ sai mà không nói sai ở đâu, nên mỗi
-# vòng hỏi lại tốn một lần cập nhật.
-
-_exact()
-_cd = ot.chan_doan_trinh_duyet()
-expect(
-    'chưa tải gì -> chẩn đoán nói rõ thư mục rỗng hoặc chưa có',
-    str(ot.BROWSERS_DIR) in _cd and ('rỗng' in _cd or 'chưa có' in _cd),
-    _cd,
+# "Chưa có trình duyệt nào Naota lái được" is a dead end: whoever reads it already pressed download
+# and already saw it finish. It tells them they are wrong without saying where, so every round of
+# questions costs one more update.
+lay_out()
+diagnosis = optional_tools.chan_doan_trinh_duyet()
+check(
+    'nothing downloaded -> the diagnosis says the folder is empty or missing',
+    str(optional_tools.BROWSERS_DIR) in diagnosis
+    and ('rỗng' in diagnosis or 'chưa có' in diagnosis),
+    diagnosis,
 )
 
-_exact(('chromium_headless_shell-1243', 'chrome-linux/khong-phai-file-chay'))
-_cd = ot.chan_doan_trinh_duyet()
-expect(
-    'có thư mục nhưng không có file chạy -> chẩn đoán GỌI TÊN thư mục đó',
-    'chromium_headless_shell-1243' in _cd,
-    _cd,
+lay_out(('chromium_headless_shell-1243', 'chrome-linux/khong-phai-file-chay'))
+diagnosis = optional_tools.chan_doan_trinh_duyet()
+check(
+    'a folder but no executable -> the diagnosis NAMES that folder',
+    'chromium_headless_shell-1243' in diagnosis,
+    diagnosis,
 )
 
-# ============================================================
-# 2) Bất biến: "Sẵn sàng" nghĩa là có file chạy được
-# ============================================================
-#
-# Chữ "Sẵn sàng" phải đi theo FILE CHẠY ĐƯỢC, không theo việc có một thư
-# mục.
-
-for _label, _cac_ban in (
-    ('đủ hai thư mục', (DAY_DU, RUT_GON)),
-    ('chỉ bản đầy đủ', (DAY_DU,)),
-    ('chỉ bản rút gọn', (RUT_GON,)),
-    ('thư mục rỗng (tải hỏng dở)', (('chromium-1194', 'README'),)),
-    ('chưa tải gì', ()),
+# Part 2: the invariant. "Sẵn sàng" means an executable exists, not merely a folder.
+for scene, builds in (
+    ('both folders', (FULL_BUILD, HEADLESS_BUILD)),
+    ('only the full build', (FULL_BUILD,)),
+    ('only the slim build', (HEADLESS_BUILD,)),
+    ('an empty folder (half-downloaded)', (('chromium-1194', 'README'),)),
+    ('nothing downloaded', ()),
 ):
-    _exact(*_cac_ban)
-    _cong_cu = ot.trang_thai('browser')['trang_thai'] == 'san_sang'
-    # Máy chạy test có sẵn Chrome hệ thống thì cả hai vế cùng đúng; bất biến
-    # vẫn giữ.
-    expect(
-        f'{_label}: Sẵn sàng khi và chỉ khi có file chạy',
-        _cong_cu == bool(ot.duong_dan_chrome()),
-        f'cong_cu={_cong_cu} duong={ot.duong_dan_chrome()!r}',
+    lay_out(*builds)
+    ready = tools_page_ready()
+    # On a test machine with a system Chrome both sides are true together; the invariant still holds.
+    check(
+        f'{scene}: Sẵn sàng if and only if an executable exists',
+        ready == bool(chrome_path()),
+        f'cong_cu={ready} duong={chrome_path()!r}',
     )
 
-# Tải hỏng dở: không được báo xong, nhưng phải GỠ ĐƯỢC. Báo "chưa cài" rồi
-# khoá luôn nút Gỡ là người dùng mắc kẹt với một thư mục rác mà giao diện
-# coi như không tồn tại.
-_exact(('chromium-1194', 'README'))
-_tt = ot.trang_thai('browser')
-if not ot._chrome_he_thong():
-    expect('tải hỏng dở -> KHÔNG báo Sẵn sàng', _tt['trang_thai'] == 'chua_cai', _tt['ly_do'])
-    expect('tải hỏng dở -> nói rõ phải gỡ rồi tải lại', 'tải lại' in _tt['ly_do'])
+# Half-downloaded: never reported as done, but it must be REMOVABLE. Saying "not installed" and then
+# locking the Remove button leaves the user stuck with a junk folder the interface pretends is not there.
+lay_out(('chromium-1194', 'README'))
+browser_state = optional_tools.trang_thai('browser')
+if not optional_tools._chrome_he_thong():
+    check(
+        'half-downloaded -> NOT reported as Sẵn sàng',
+        browser_state['trang_thai'] == 'chua_cai',
+        browser_state['ly_do'],
+    )
+    check(
+        'half-downloaded -> says to remove it and download again',
+        'tải lại' in browser_state['ly_do'],
+    )
 else:
     print("bỏ qua 2 phép: máy này có sẵn Chrome hệ thống nên nhánh 'hỏng dở' không tới được")
-expect('tải hỏng dở -> VẪN gỡ được', _tt['go_duoc'])
+check('half-downloaded -> STILL removable', browser_state['go_duoc'])
 
+# Part 3: detection must be STABLE, not tied to disk order.
+lay_out(FULL_BUILD, HEADLESS_BUILD, ('chromium-1200', 'chrome-linux/chrome'))
+check('several builds -> the NEWEST is chosen', '1200' in chrome_path(), chrome_path())
 
-# ============================================================
-# 3) Kết quả dò phải CỐ ĐỊNH, không theo thứ tự đĩa
-# ============================================================
+repeated = {chrome_path() for _ in range(20)}
+check('20 calls give the SAME result', len(repeated) == 1, repeated)
 
-_exact(DAY_DU, RUT_GON, ('chromium-1200', 'chrome-linux/chrome'))
-expect('nhiều bản -> chọn bản MỚI NHẤT', '1200' in ot.duong_dan_chrome(), ot.duong_dan_chrome())
-
-_lan = {ot.duong_dan_chrome() for _ in range(20)}
-expect('gọi 20 lần ra CÙNG một kết quả', len(_lan) == 1, _lan)
-
-_src = (SERVER / 'optional_tools.py').read_text(encoding='utf-8')
-expect('có sắp xếp tường minh chứ không tin vào iterdir', 'sorted(' in _src)
-expect('có ghi lại vì sao (hai thư mục, hai tên binary)', 'headless_shell' in _src)
-
-
-# ============================================================
-# 5) Không đụng tới thứ có sẵn của máy
-# ============================================================
-
-expect('gỡ chỉ xoá thư mục Naota tải', 'target = BROWSERS_DIR' in _src)
-expect(
-    'vẫn dò Chrome/Edge có sẵn trên máy trước khi bắt tải',
-    '_chrome_he_thong()' in _src[_src.index('def duong_dan_chrome') :],
+module_source = (SERVER / 'optional_tools.py').read_text(encoding='utf-8')
+check('there is explicit sorting rather than trusting iterdir', 'sorted(' in module_source)
+check(
+    'the reason is written down (two folders, two binary names)', 'headless_shell' in module_source
 )
 
+# Part 5: the machine's own software is left alone.
+check('removal only deletes the folder Naota downloaded', 'target = BROWSERS_DIR' in module_source)
+check(
+    "the machine's own Chrome/Edge is looked for before asking for a download",
+    '_chrome_he_thong()' in module_source[module_source.index('def duong_dan_chrome') :],
+)
 
 print()
-if _failures:
-    print(f'THẤT BẠI {len(_failures)}: {_failures}')
+if failures:
+    print(f'THẤT BẠI {len(failures)}: {failures}')
     sys.exit(1)
 print('OK - test_do_trinh_duyet: tất cả pass')

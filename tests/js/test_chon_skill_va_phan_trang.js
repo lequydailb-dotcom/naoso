@@ -1,231 +1,234 @@
-/* Khung chọn skill trong màn sửa Agent + phân trang các khung nhật ký.
+/* The skill picker on the Agent edit screen, plus paging for the log panels.
 
        node tests/js/test_chon_skill_va_phan_trang.js
 
-   Hai việc nhỏ đi chung một file vì cùng một bài học: đừng đẻ bản thứ hai của thứ đã có.
+   Two small features share one file because they share one lesson: never grow a second copy
+   of something that already exists.
 
-   Phần chọn skill có một bẫy chỉ lộ ra khi dùng thật và MẤT DỮ LIỆU IM LẶNG: khung có bộ lọc
-   mà lúc lưu lại đi đọc trạng thái từ DOM thì mọi skill đang bị lọc khỏi màn hình sẽ mất
-   tick. Người sửa agent gõ tìm "email", tick một cái, bấm Lưu - và 54 skill đã gán trước đó
-   biến mất. Không có thông báo nào. Nên trạng thái phải nằm trong Set, DOM chỉ là hình chiếu.
+   The skill picker hides a trap that only real use reveals, and it loses data silently. The
+   picker has a filter; if saving reads the ticks back from the DOM, every skill filtered out of
+   view loses its tick. Someone searches "email", ticks one skill, presses Save, and the 54 skills
+   assigned earlier are gone with no message at all. So the selection lives in a Set and the
+   DOM only mirrors it.
 
-   Phần phân trang thì canh chuyện chép khối: trước đây chỉ trang Việc định kỳ có phân trang,
-   viết thẳng trong hàm render của nó. Chép ra thành bản thứ hai và thứ ba là ba bản trôi
-   lệch nhau ngay lần sửa đầu tiên. */
+   The paging half guards against copied blocks. Paging used to exist only on the Recurring
+   jobs page, written straight into its render function. Copying it out twice more would give
+   three versions that drift apart at the very first edit. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const STUDIO = D('studio.js');
-const CONSOLE = D('console.js');
-const CSS = D('style.css');
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const readDashboard = (name) => fs.readFileSync(path.join(dashboardDir, name), 'utf8');
+const studioJs = readDashboard('studio.js');
+const consoleJs = readDashboard('console.js');
+const styleCss = readDashboard('style.css');
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
+const has = (source, needle) => source.indexOf(needle) !== -1;
 
-// ============================================================
-// A. Khung chọn skill
-// ============================================================
+// ---------------------------------------------------------------------------------------------
+// A. Skill picker
+// ---------------------------------------------------------------------------------------------
 check(
-  'có hàm vẽ khung chọn skill riêng',
-  /function drawSkillPicker\(box, skills, chosen\)/.test(STUDIO),
+  'the picker has its own render function',
+  /function drawSkillPicker\(box, skills, chosen\)/.test(studioJs),
 );
-check('form Agent có ô tìm skill', STUDIO.indexOf('id="spSearch"') !== -1);
-check('có ô đếm đã chọn bao nhiêu', STUDIO.indexOf('id="spCount"') !== -1);
-check('có nút bỏ chọn hết', STUDIO.indexOf('id="spClear"') !== -1);
+const PICKER_CONTROLS = [
+  ['the Agent form has a skill search box', 'id="spSearch"'],
+  ['a counter shows how many are picked', 'id="spCount"'],
+  ['a button clears every pick', 'id="spClear"'],
+];
+for (const [label, marker] of PICKER_CONTROLS) check(label, has(studioJs, marker));
 
-// Nhóm phải lấy từ field `group` sẵn có, đúng cái trang Skills đang dùng - không đẻ cách
-// phân loại thứ hai để rồi hai chỗ hiểu khác nhau về cùng một skill.
+// Groups come from the existing `group` field, the one the Skills page uses, so there is no
+// second way of classifying the same skill that could disagree with the first.
 check(
-  'gom nhóm theo field group sẵn có của skill',
-  /const groupName = \(skill\) => skill\.group \|\| 'Chung';/.test(STUDIO) &&
-    /const group = groupName\(skill\);/.test(STUDIO),
+  'skills are grouped by their existing group field',
+  /const groupName = \(skill\) => skill\.group \|\| 'Chung';/.test(studioJs) &&
+    /const group = groupName\(skill\);/.test(studioJs),
 );
 check(
-  "tìm không dấu (gõ 'viet email' ra 'Viết email')",
-  /function foldAccents\(text\)/.test(STUDIO),
+  "search ignores accents ('viet email' finds 'Viết email')",
+  /function foldAccents\(text\)/.test(studioJs),
 );
 check(
-  'tìm theo cả tên, slug, nhóm và mô tả',
+  'search covers name, slug, group and description',
   /foldAccents\(\s*`\$\{skill\.name\} \$\{skill\.slug\} \$\{skill\.group \|\| ''\} \$\{skill\.description \|\| ''\}`,?\s*\)/.test(
-    STUDIO,
+    studioJs,
   ),
 );
 
-// ---- Bẫy mất tick ----
+// The lost-tick trap.
 check(
-  'CANARY: trạng thái chọn giữ trong Set, không đọc từ DOM',
-  /const chosen = new Set\(agent \? agent\.skills \|\| \[\] : \[\]\);/.test(STUDIO),
+  'CANARY: the selection is held in a Set, not read from the DOM',
+  /const chosen = new Set\(agent \? agent\.skills \|\| \[\] : \[\]\);/.test(studioJs),
 );
 check(
-  'CANARY: lúc lưu đọc từ Set (không phải querySelectorAll input:checked)',
-  /skills: \[\.\.\.chosen\]\.join\(','\),/.test(STUDIO),
+  'CANARY: saving reads the Set (not querySelectorAll input:checked)',
+  /skills: \[\.\.\.chosen\]\.join\(','\),/.test(studioJs),
 );
 check(
-  'CANARY: không còn đường đọc tick từ DOM lúc lưu',
-  STUDIO.indexOf('#skillPick input:checked') === -1,
+  'CANARY: no path left that reads ticks from the DOM on save',
+  !has(studioJs, '#skillPick input:checked'),
 );
 
-// ---- Hành vi sổ nhóm ----
+// How groups open and close.
 check(
-  'đang tìm thì nhóm khớp tự sổ ra',
-  /const open = searching \|\| openGroups\.has\(group\);/.test(STUDIO) &&
-    /groupBlock\(group, groups\.get\(group\), !!words\)/.test(STUDIO),
+  'while searching, matching groups open on their own',
+  /const open = searching \|\| openGroups\.has\(group\);/.test(studioJs) &&
+    /groupBlock\(group, groups\.get\(group\), !!words\)/.test(studioJs),
 );
 check(
-  'nhóm có skill đã tick thì mở sẵn khi vào form',
+  'groups holding a ticked skill start open when the form loads',
   /new Set\(skills\.filter\(\(skill\) => chosen\.has\(skill\.slug\)\)\.map\(groupName\)\)/.test(
-    STUDIO,
+    studioJs,
   ),
 );
-check('CSS cho khung nhóm skill', /\.sp-g-head \{/.test(CSS) && /\.sp-groups \{/.test(CSS));
 check(
-  'danh sách skill có giới hạn chiều cao (55+ skill không đẩy nút Lưu xuống dưới màn hình)',
-  /\.sp-groups \{[^}]*max-height:/.test(CSS),
+  'there is CSS for the skill groups',
+  /\.sp-g-head \{/.test(styleCss) && /\.sp-groups \{/.test(styleCss),
+);
+check(
+  'the skill list has a height cap (55+ skills do not push Save off the screen)',
+  /\.sp-groups \{[^}]*max-height:/.test(styleCss),
 );
 
-// ============================================================
-// B. Phân trang
-// ============================================================
+// ---------------------------------------------------------------------------------------------
+// B. Paging
+// ---------------------------------------------------------------------------------------------
 check(
-  'có helper phân trang dùng chung',
-  /function pager\(box, \w+, perPage, renderPage, \w+(, opts)?\)/.test(CONSOLE),
+  'one shared paging helper exists',
+  /function pager\(box, \w+, perPage, renderPage, \w+(, opts)?\)/.test(consoleJs),
 );
-check('CSS thanh lật trang gom về một chỗ', /\.nt-pager \{/.test(CSS));
+check('the pager bar CSS lives in one place', /\.nt-pager \{/.test(styleCss));
 
-// Ba chỗ dùng, và KHÔNG chỗ nào tự vẽ lại nút Trước/Sau.
+// Every user goes through the helper; none draws its own Prev/Next buttons.
 // Count real code only (comments stripped): the definition, the calls in console.js, and the other
 // pages that reach it as window.NaotaPager.
-const khongChuThich = (s) => s.replace(/^\s*\/\/.*$/gm, '');
-const dung =
-  (khongChuThich(CONSOLE).match(/\bpager\(/g) || []).length +
+const stripLineComments = (source) => source.replace(/^\s*\/\/.*$/gm, '');
+const pagerCalls =
+  (stripLineComments(consoleJs).match(/\bpager\(/g) || []).length +
   fs
-    .readdirSync(path.join(ROOT, 'dashboard'))
-    .filter((f) => f.endsWith('.js') && f !== 'console.js')
+    .readdirSync(dashboardDir)
+    .filter((name) => name.endsWith('.js') && name !== 'console.js')
     .reduce(
-      (n, f) =>
-        n +
-        (
-          khongChuThich(fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8')).match(
-            /NaotaPager\(/g,
-          ) || []
-        ).length,
+      (count, name) =>
+        count + (stripLineComments(readDashboard(name)).match(/NaotaPager\(/g) || []).length,
       0,
     );
-check('dùng ở ít nhất 4 chỗ (loop, nhật ký học, commit học, bảng lượt gần nhất)', dung >= 4, dung);
 check(
-  'CANARY: khối phân trang cũ của trang Việc định kỳ đã gỡ, không còn bản thứ hai',
-  CONSOLE.indexOf('lpLogPrev') === -1 && CONSOLE.indexOf('lp-pager') === -1,
+  'used in at least 4 places (loops, learning log, learning commits, recent runs table)',
+  pagerCalls >= 4,
+);
+check(
+  'CANARY: the old paging block of the Recurring jobs page is gone, no second copy',
+  !has(consoleJs, 'lpLogPrev') && !has(consoleJs, 'lp-pager'),
 );
 
-// Phân trang mà nguồn vẫn cắt ở 10 mục thì chẳng có gì để lật.
+// Paging is pointless if the source still stops at 10 entries.
 check(
-  'CANARY: nhật ký học tải sâu hơn hẳn (không còn limit=10)',
-  /\/learn\/log\?brain=\$\{encodeURIComponent\(fbrain\(\)\)\}&limit=200/.test(CONSOLE),
+  'CANARY: the learning log loads far deeper (no more limit=10)',
+  /\/learn\/log\?brain=\$\{encodeURIComponent\(fbrain\(\)\)\}&limit=200/.test(consoleJs),
 );
 check(
-  'CANARY: commit học tải sâu hơn (không còn limit=12)',
-  /\/learn\/review\?brain=\$\{encodeURIComponent\(fbrain\(\)\)\}&limit=60/.test(CONSOLE),
+  'CANARY: learning commits load deeper (no more limit=12)',
+  /\/learn\/review\?brain=\$\{encodeURIComponent\(fbrain\(\)\)\}&limit=60/.test(consoleJs),
 );
-// Bảng "Lượt gần nhất" biến mất cùng trang Tiết kiệm: nó liệt kê task_id,
-// execution_path và độ lệch ước lượng - ngôn ngữ của người vận hành máy, không phải của
-// người đang trả tiền token. Giữ lại phép thử chống cắt cứng cho các bảng còn lại.
+// The "recent runs" table went away with the Savings page: it listed task_id, execution_path
+// and estimate drift, which is operator talk, not what someone paying for tokens needs. The
+// guard against hard row cuts stays for the remaining tables.
 check(
-  'CANARY: không bảng nào cắt cứng 60 dòng rồi bỏ phần còn lại',
-  CONSOLE.indexOf('tasks.slice(0, 60)') === -1,
+  'CANARY: no table hard-cuts at 60 rows and drops the rest',
+  !has(consoleJs, 'tasks.slice(0, 60)'),
 );
 check(
-  'CANARY: trang Tiết kiệm đã gộp vào Mức dùng, không còn bảng chẩn đoán',
-  CONSOLE.indexOf('id="rtTasks"') === -1 && CONSOLE.indexOf('renderRuntime') === -1,
+  'CANARY: the Savings page merged into Usage, no diagnostic table left',
+  !has(consoleJs, 'id="rtTasks"') && !has(consoleJs, 'renderRuntime'),
 );
 
-// ---- Chạy thật helper để chắc nó lật đúng ----
-// Chữ trong thanh lật trang đã vào từ điển i18n: helper gọi window.t("cs.pager_*")
-// thay vì chuỗi tiếng Việt nhúng cứng. Nên chạy thật cần một window.t, và nó tra ĐÚNG
-// dashboard/i18n/vi.json (kèm thay chỗ {ten}) chứ không trả lại tên khoá - nhờ vậy phép thử
-// bên dưới vẫn kiểm được đủ hai vế: helper gọi đúng khoá, và khoá mang đúng câu tiếng Việt.
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
+// --- run the real helper to be sure it pages correctly ---------------------------------------
+// The pager text now comes from the i18n dictionary through window.t("cs.pager_*"). The stub
+// below looks keys up in the real vi.json (filling {name} slots) instead of echoing the key, so
+// the checks still prove both halves: the helper asks for the right key and the key holds the
+// right Vietnamese sentence.
+const viStrings = JSON.parse(readDashboard(path.join('i18n', 'vi.json')));
 global.window = {
-  t: (key, bien) =>
-    String(VI[key] == null ? key : VI[key]).replace(/\{(\w+)\}/g, (m, ten) =>
-      bien && bien[ten] != null ? String(bien[ten]) : m,
-    ),
-};
-
-const src = CONSOLE.slice(CONSOLE.indexOf('function pager(box, '));
-const body = src.slice(0, src.indexOf('\n\t}\n') + 4);
-const pager = new Function('return ' + body.trim())();
-const box = {
-  innerHTML: '',
-  _btn: {},
-  querySelector(sel) {
-    return this._btn[sel] || null;
+  t(key, values) {
+    const template = String(viStrings[key] == null ? key : viStrings[key]);
+    return template.replace(/\{(\w+)\}/g, (slot, name) =>
+      values && values[name] != null ? String(values[name]) : slot,
+    );
   },
 };
-// Nút chỉ có thật khi HTML vừa vẽ ra chứa data-pg tương ứng.
-const lam = (items, per) => {
-  box._btn = {};
-  const nhan = {};
-  box.querySelector = (sel) =>
-    box.innerHTML.indexOf(sel.replace(/[[\]]/g, '').replace('data-pg=', 'data-pg=')) !== -1
-      ? (nhan[sel] = nhan[sel] || {})
+
+const pagerStart = consoleJs.slice(consoleJs.indexOf('function pager(box, '));
+const pagerText = pagerStart.slice(0, pagerStart.indexOf('\n\t}\n') + 4);
+const pager = new Function('return ' + pagerText.trim())();
+
+// A button only "exists" when the HTML just drawn contains its data-pg attribute. The same
+// object is handed back for the same selector so the helper's onclick stays reachable.
+const box = { innerHTML: '' };
+function watchButtons() {
+  const buttons = {};
+  box.querySelector = (selector) =>
+    has(box.innerHTML, selector.replace(/[[\]]/g, ''))
+      ? (buttons[selector] = buttons[selector] || {})
       : null;
-  pager(box, items, per, (page) => page.map((x) => `<i>${x}</i>`).join(''), '<em>trống</em>');
-  return nhan;
+  return buttons;
+}
+const asItalics = (pageItems) => pageItems.map((item) => `<i>${item}</i>`).join('');
+const startsWith = (prefix) => box.innerHTML.indexOf(prefix) === 0;
+function drawList(items, perPage) {
+  const buttons = watchButtons();
+  pager(box, items, perPage, asItalics, '<em>trống</em>');
+  return buttons;
+}
+
+drawList([], 3);
+check('an empty list shows the empty text and no buttons', box.innerHTML === '<em>trống</em>');
+drawList([1, 2], 3);
+check('a single page draws no pager bar', !has(box.innerHTML, 'nt-pager'));
+const buttons = drawList([1, 2, 3, 4, 5], 2);
+const NEXT = '[data-pg="next"]';
+const PREV = '[data-pg="prev"]';
+check(
+  'with several pages the first shows only its own items',
+  startsWith('<i>1</i><i>2</i>') && !has(box.innerHTML, '<i>3</i>'),
+);
+check('the bar shows the total item count', /Trang 1\/3 · 5 mục/.test(box.innerHTML));
+check('on the first page Prev is disabled', /data-pg="prev" disabled/.test(box.innerHTML));
+buttons[NEXT].onclick();
+check('Next moves to the following page', startsWith('<i>3</i><i>4</i>'));
+buttons[NEXT].onclick();
+check('the last page holds only the remainder', startsWith('<i>5</i>'));
+check('on the last page Next is disabled', /data-pg="next" disabled/.test(box.innerHTML));
+buttons[PREV].onclick();
+check('Prev goes back one page', startsWith('<i>3</i><i>4</i>'));
+
+// --- remembered page: the Skills page redraws after a toggle without jumping back to page 1 --
+let reportedPage = -1;
+const rememberPage = (page) => {
+  reportedPage = page;
 };
-lam([], 3);
-check('danh sách rỗng thì hiện câu trống, không vẽ nút', box.innerHTML === '<em>trống</em>');
-lam([1, 2], 3);
-check('một trang thì không vẽ thanh lật', box.innerHTML.indexOf('nt-pager') === -1);
-const nhan = lam([1, 2, 3, 4, 5], 2);
+const memoryButtons = watchButtons();
+pager(box, [1, 2, 3, 4, 5], 2, asItalics, '', { page: 1, onPage: rememberPage });
+check('it opens straight on the requested page', startsWith('<i>3</i><i>4</i>'));
+check('it reports the page being viewed', reportedPage === 1);
+memoryButtons[NEXT].onclick();
+check('turning the page reports the new one', reportedPage === 2 && startsWith('<i>5</i>'));
+pager(box, [1, 2, 3], 2, asItalics, '', { page: 9, onPage: rememberPage });
 check(
-  'nhiều trang thì trang đầu chỉ hiện đúng số mục của nó',
-  box.innerHTML.indexOf('<i>1</i><i>2</i>') === 0 && box.innerHTML.indexOf('<i>3</i>') === -1,
-);
-check('có thanh lật kèm tổng số mục', /Trang 1\/3 · 5 mục/.test(box.innerHTML));
-check('trang đầu thì nút Trước bị khoá', /data-pg="prev" disabled/.test(box.innerHTML));
-nhan['[data-pg="next"]'].onclick();
-check('bấm Sau thì sang trang kế', box.innerHTML.indexOf('<i>3</i><i>4</i>') === 0);
-nhan['[data-pg="next"]'].onclick();
-check('trang cuối chỉ còn phần dư', box.innerHTML.indexOf('<i>5</i>') === 0);
-check('trang cuối thì nút Sau bị khoá', /data-pg="next" disabled/.test(box.innerHTML));
-nhan['[data-pg="prev"]'].onclick();
-check('bấm Trước thì lùi lại', box.innerHTML.indexOf('<i>3</i><i>4</i>') === 0);
-
-// ---- Nhớ trang: trang Kỹ năng vẽ lại sau khi bật/tắt mà không được quay về trang 1 ----
-let nho = -1;
-const nhan2 = {};
-box.querySelector = (sel) =>
-  box.innerHTML.indexOf(sel.replace(/[[\]]/g, '')) !== -1 ? (nhan2[sel] = nhan2[sel] || {}) : null;
-const ve = (page) => page.map((x) => `<i>${x}</i>`).join('');
-pager(box, [1, 2, 3, 4, 5], 2, ve, '', {
-  page: 1,
-  onPage: (p) => {
-    nho = p;
-  },
-});
-check('mở thẳng trang được chỉ định', box.innerHTML.indexOf('<i>3</i><i>4</i>') === 0);
-check('báo lại trang đang xem', nho === 1);
-nhan2['[data-pg="next"]'].onclick();
-check('lật trang thì báo trang mới', nho === 2 && box.innerHTML.indexOf('<i>5</i>') === 0);
-pager(box, [1, 2, 3], 2, ve, '', {
-  page: 9,
-  onPage: (p) => {
-    nho = p;
-  },
-});
-check(
-  'trang nhớ lớn hơn số trang hiện có (danh sách vừa ngắn đi) thì về trang cuối',
-  box.innerHTML.indexOf('<i>3</i>') === 0 && nho === 1,
+  'a remembered page past the end (the list just got shorter) falls back to the last page',
+  startsWith('<i>3</i>') && reportedPage === 1,
 );
 
-if (fails.length) {
+if (failed.length) {
   console.log(
-    '\nFAIL - test_chon_skill_va_phan_trang: ' + fails.length + ' lỗi: ' + fails.join(', '),
+    '\nFAIL - test_chon_skill_va_phan_trang: ' + failed.length + ' lỗi: ' + failed.join(', '),
   );
   process.exit(1);
 }

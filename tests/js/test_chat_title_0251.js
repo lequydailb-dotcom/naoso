@@ -1,129 +1,141 @@
-/* The open conversation's name sits next to the collapse button.
+/* The title of the open conversation is shown beside the collapse ("Shrink") button.
 
        node tests/js/test_chat_title_0251.js
 
-   Request: show the conversation's title beside "Shrink" on the Chat page. This runs
-   the real renderTitle from sessions-ui.js against a stub DOM, so it checks behaviour, not just
-   that some string exists. */
+   The real drawChatTitle body is lifted out of sessions-ui.js and run against a stub DOM, so
+   this tests what the function does rather than only that some text is present. */
 const fs = require('fs');
 const path = require('path');
 
-const D = (f) => fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', f), 'utf8');
-const SRC = D('sessions-ui.js');
-const CONSOLE = D('console.js');
-const CODING = D('coding.js');
-const VI = JSON.parse(D('i18n/vi.json'));
-const EN = JSON.parse(D('i18n/en.json'));
+const readDashboard = (name) =>
+  fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', name), 'utf8');
+const sessionsSource = readDashboard('sessions-ui.js');
+const consoleSource = readDashboard('console.js');
+const codingSource = readDashboard('coding.js');
+const viStrings = JSON.parse(readDashboard('i18n/vi.json'));
+const enStrings = JSON.parse(readDashboard('i18n/en.json'));
 
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-const m = SRC.match(/function drawChatTitle\(\) \{\n([\s\S]*?)\n\t\}\n/);
-check('drawChatTitle exists in sessions-ui.js', !!m);
-if (!m) {
+const titleMatch = sessionsSource.match(/function drawChatTitle\(\) \{\n([\s\S]*?)\n\t\}\n/);
+check('sessions-ui.js defines drawChatTitle', !!titleMatch);
+if (!titleMatch) {
   console.log('\nFAIL - test_chat_title_0251');
   process.exit(1);
 }
+const renderTitle = new Function(
+  'document',
+  'openChatId',
+  'chatMeta',
+  'phrase',
+  'escapeHtml',
+  'ic',
+  'promptRename',
+  titleMatch[1],
+);
 
-// ---- Stub DOM: one host whose innerHTML we read back, with a querySelector that finds the button ----
-function makeHost() {
-  const host = { innerHTML: '', _btn: null };
-  host.querySelector = (sel) => {
-    if (sel !== '.cp-conv' || !/class="cp-conv/.test(host.innerHTML)) return null;
-    if (!host._btn || host._btn._html !== host.innerHTML)
-      host._btn = { dataset: {}, onclick: null, _html: host.innerHTML };
-    return host._btn;
+// The slot element. querySelector('.cp-conv') hands back one button object per distinct
+// innerHTML, so a rebuild of the markup shows up as a new object.
+function createSlot() {
+  const slot = { innerHTML: '', _btn: null };
+  slot.querySelector = (selector) => {
+    if (selector !== '.cp-conv' || !/class="cp-conv/.test(slot.innerHTML)) return null;
+    const stale = !slot._btn || slot._btn._html !== slot.innerHTML;
+    if (stale) slot._btn = { dataset: {}, onclick: null, _html: slot.innerHTML };
+    return slot._btn;
   };
-  return host;
+  return slot;
 }
 
-function run(state) {
-  const host = state.host || makeHost();
-  const doc = { querySelectorAll: () => [host] };
-  const renamed = [];
-  const fn = new Function(
-    'document',
-    'openChatId',
-    'chatMeta',
-    'phrase',
-    'escapeHtml',
-    'ic',
-    'promptRename',
-    m[1],
-  );
-  fn(
-    doc,
-    () => state.sid,
-    state.cache,
-    (k, v) => (k === 'top.new_chat' ? 'New conversation' : k + (v ? ':' + v.ten : '')),
-    (s) => String(s).replace(/</g, '&lt;'),
+function translate(key, vars) {
+  if (key === 'top.new_chat') return 'New conversation';
+  return key + (vars ? ':' + vars.ten : '');
+}
+
+// Runs drawChatTitle once. `sessionId` is what openChatId() returns, `cached` is the project
+// cache entry (chatMeta). Returns the slot and every session handed to promptRename.
+function drawTitle({ slot = createSlot(), sessionId, cached }) {
+  const renameCalls = [];
+  renderTitle(
+    { querySelectorAll: () => [slot] },
+    () => sessionId,
+    cached,
+    translate,
+    (text) => String(text).replace(/</g, '&lt;'),
     () => '<svg/>',
-    (s) => renamed.push(s),
+    (session) => renameCalls.push(session),
   );
-  return { host, renamed };
+  return { slot, renameCalls };
 }
 
-// A saved conversation shows its title, offers rename, and the click renames that session.
-let r = run({ sid: 's1', cache: { sid: 's1', pid: '', title: 'Doanh thu tháng 9' } });
-check('saved conversation shows its title', r.host.innerHTML.includes('Doanh thu tháng 9'));
-check('saved conversation shows the pencil', r.host.innerHTML.includes('<svg/>'));
-check('saved conversation is not dimmed', !r.host.innerHTML.includes('is-new'));
-r.host._btn.onclick();
+const cacheFor = (sid, title) => ({ sid, pid: '', title });
+
+// A saved conversation: title shown, pencil shown, not dimmed, click renames that session.
+let drawn = drawTitle({ sessionId: 's1', cached: cacheFor('s1', 'Doanh thu tháng 9') });
+check('saved conversation: title visible', drawn.slot.innerHTML.includes('Doanh thu tháng 9'));
+check('saved conversation: pencil icon visible', drawn.slot.innerHTML.includes('<svg/>'));
+check('saved conversation: not dimmed', !drawn.slot.innerHTML.includes('is-new'));
+drawn.slot._btn.onclick();
 check(
-  'clicking the title renames that session',
-  r.renamed.length === 1 && r.renamed[0].id === 's1',
+  'clicking the title renames this session',
+  drawn.renameCalls.length === 1 && drawn.renameCalls[0].id === 's1',
 );
 
-// The title is escaped (it is user text).
-r = run({ sid: 's2', cache: { sid: 's2', pid: '', title: '<b>x' } });
-check('title is HTML-escaped', !r.host.innerHTML.includes('<b>x'));
+// Titles come from users, so markup in them must be escaped.
+drawn = drawTitle({ sessionId: 's2', cached: cacheFor('s2', '<b>x') });
+check('title markup is escaped', !drawn.slot.innerHTML.includes('<b>x'));
 
-// No session yet, or a session the server has not saved: "New conversation", dimmed, no rename.
-r = run({ sid: null, cache: { sid: '', pid: '', title: '' } });
+// No session, or the cache belongs to a different session: show the dimmed placeholder only.
+drawn = drawTitle({ sessionId: null, cached: cacheFor('', '') });
 check(
-  'empty chat says New conversation',
-  r.host.innerHTML.includes('New conversation') && r.host.innerHTML.includes('is-new'),
+  'empty chat: dimmed "New conversation"',
+  drawn.slot.innerHTML.includes('New conversation') && drawn.slot.innerHTML.includes('is-new'),
 );
-check('empty chat has no pencil', !r.host.innerHTML.includes('<svg/>'));
-r = run({ sid: 's3', cache: { sid: 's1', pid: '', title: 'Old' } });
+check('empty chat: no pencil icon', !drawn.slot.innerHTML.includes('<svg/>'));
+drawn = drawTitle({ sessionId: 's3', cached: cacheFor('s1', 'Old') });
+check('cache of another session: its title is never shown', !drawn.slot.innerHTML.includes('Old'));
+
+// Drawing an unchanged title must reuse the button, or the fade-in animation flickers.
+const sharedSlot = createSlot();
+drawTitle({ slot: sharedSlot, sessionId: 's1', cached: cacheFor('s1', 'A') });
+sharedSlot.innerHTML = sharedSlot.innerHTML + '';
+const buttonBefore = sharedSlot._btn;
+drawTitle({ slot: sharedSlot, sessionId: 's1', cached: cacheFor('s1', 'A') });
+check('unchanged title keeps the same button', sharedSlot._btn === buttonBefore);
+
+// Markup, wiring, styling and translations around the slot.
 check(
-  'a stale cache for another session never shows the old title',
-  !r.host.innerHTML.includes('Old'),
+  'Chat page: title slot follows the collapse button',
+  /id="cpMinBtn"[\s\S]{0,700}cp-conv-host/.test(consoleSource),
+);
+check('Code page: title slot present', codingSource.includes('class="cp-conv-host"'));
+check(
+  'drawChatChips also calls drawChatTitle',
+  /async function drawChatChips\(\) \{[\s\S]{0,300}drawChatTitle\(\)/.test(sessionsSource),
+);
+check(
+  'renaming drops the cached title',
+  /async function saveChatTitle[\s\S]{0,300}forgetChatMeta\(\);/.test(sessionsSource) &&
+    /async function promptRename[\s\S]{0,300}await saveChatTitle\(chat, title\);/.test(
+      sessionsSource,
+    ),
+);
+check('title font is 16px or larger', /\.cp-conv\{[^}]*font:500 16px/.test(consoleSource));
+check(
+  'overlong titles get an ellipsis',
+  /\.cp-conv-t\{[^}]*text-overflow:ellipsis/.test(consoleSource),
+);
+check(
+  'rename tooltip exists in vi and en',
+  !!viStrings['cs.cp_title_rename'] && !!enStrings['cs.cp_title_rename'],
 );
 
-// Redrawing the same title keeps the same node (no flash from the fade-in animation).
-const host = makeHost();
-run({ host, sid: 's1', cache: { sid: 's1', pid: '', title: 'A' } });
-const first = host.innerHTML;
-host.innerHTML = first + '';
-const before = host._btn;
-run({ host, sid: 's1', cache: { sid: 's1', pid: '', title: 'A' } });
-check('same title does not rebuild the button', host._btn === before);
-
-// Both pages carry the slot, and the chip draw also draws the title.
-check(
-  'Chat page has the title slot after the collapse button',
-  /id="cpMinBtn"[\s\S]{0,700}cp-conv-host/.test(CONSOLE),
-);
-check('Code page has the title slot', CODING.includes('class="cp-conv-host"'));
-check(
-  'drawChatChips draws the title',
-  /async function drawChatChips\(\) \{[\s\S]{0,300}drawChatTitle\(\)/.test(SRC),
-);
-check(
-  'renaming clears the cached title',
-  /async function saveChatTitle[\s\S]{0,300}forgetChatMeta\(\);/.test(SRC) &&
-    /async function promptRename[\s\S]{0,300}await saveChatTitle\(chat, title\);/.test(SRC),
-);
-check('title text is at least 16px', /\.cp-conv\{[^}]*font:500 16px/.test(CONSOLE));
-check('long titles end in an ellipsis', /\.cp-conv-t\{[^}]*text-overflow:ellipsis/.test(CONSOLE));
-check('rename tooltip in vi and en', !!VI['cs.cp_title_rename'] && !!EN['cs.cp_title_rename']);
-
-if (fails.length) {
-  console.log('\nFAIL - test_chat_title_0251: ' + fails.length);
+if (failed.length) {
+  console.log('\nFAIL - test_chat_title_0251: ' + failed.length);
   process.exit(1);
 }
 console.log('\nOK - test_chat_title_0251');

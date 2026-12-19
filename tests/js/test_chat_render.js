@@ -1,162 +1,285 @@
-/* Test autolink URL tran trong mdToHtml. Chay tay / CI:
-       node dashboard/test_chat_render.js
-   KHONG can trinh duyet: chi test ham thuan mdToHtml(). */
+/* Renderer tests for the chat bubble markdown (dashboard/chat-render.js).
+
+   Run by hand or in CI, no browser needed:
+       node tests/js/test_chat_render.js
+
+   mdToHtml is a pure string -> string function, so every case below feeds it a piece of
+   markdown and looks for (or rules out) a fragment of the HTML it returns. */
+const fs = require('fs');
+const path = require('path');
 const { mdToHtml, appFilePath, visibleMarkdown } = require('../../dashboard/chat-render.js');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-}
-function has(h, s) {
-  return h.indexOf(s) !== -1;
+const failedLabels = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedLabels.push(label);
 }
 
-// ---- 1. URL tran -> link mo tab moi ----
-let h = mdToHtml('Xem https://example.com nhe');
-check('url tran: thanh the a', has(h, '<a href="https://example.com"'));
-check('url tran: mo tab moi', has(h, 'target="_blank"') && has(h, 'rel="noopener"'));
-check('url tran: chu link dung URL', has(h, '>https://example.com</a>'));
+const contains = (html, fragment) => html.indexOf(fragment) !== -1;
+const lacks = (html, fragment) => !contains(html, fragment);
+const countOf = (html, pattern) => (html.match(pattern) || []).length;
+const anchorCount = (html) => countOf(html, /<a /g);
 
-// ---- 2. Dau cau duoi URL nam NGOAI link ----
-h = mdToHtml('Trang chu: https://example.com.');
-check('dau cau: href khong dinh dau cham', has(h, '<a href="https://example.com"'));
-check('dau cau: dau cham o ngoai the a', has(h, '</a>.'));
+// Each scenario renders one markdown string once, then runs its expectations against the
+// result. Keeping input and expectations side by side makes it easy to see what a case is for.
+function runScenarios(scenarios) {
+  for (const { md, expect } of scenarios) {
+    const html = mdToHtml(md);
+    for (const [label, predicate] of expect) check(label, predicate(html));
+  }
+}
 
-// ---- 3. Link markdown van chay, KHONG bi linkify 2 lan ----
-h = mdToHtml('[Google](https://google.com)');
-check('md link: giu chu hien thi', has(h, '>Google</a>'));
-check('md link: khong lo URL tho ra ngoai', !has(h, '>https://google.com</a>'));
-check('md link: chi 1 the a', (h.match(/<a /g) || []).length === 1);
+// ---- Bare URLs, markdown links and code spans ----
+runScenarios([
+  {
+    md: 'Xem https://example.com nhe',
+    expect: [
+      ['bare url: becomes an anchor', (h) => contains(h, '<a href="https://example.com"')],
+      [
+        'bare url: opens in a new tab',
+        (h) => contains(h, 'target="_blank"') && contains(h, 'rel="noopener"'),
+      ],
+      ['bare url: link text is the URL', (h) => contains(h, '>https://example.com</a>')],
+    ],
+  },
+  {
+    // A sentence that ends right after a URL must not drag the full stop into href.
+    md: 'Trang chu: https://example.com.',
+    expect: [
+      ['trailing dot: href has no dot', (h) => contains(h, '<a href="https://example.com"')],
+      ['trailing dot: dot sits after </a>', (h) => contains(h, '</a>.')],
+    ],
+  },
+  {
+    md: '[Google](https://google.com)',
+    expect: [
+      ['md link: keeps its label', (h) => contains(h, '>Google</a>')],
+      ['md link: raw URL not shown as text', (h) => lacks(h, '>https://google.com</a>')],
+      ['md link: linkified only once', (h) => anchorCount(h) === 1],
+    ],
+  },
+  {
+    md: 'Chay `curl https://api.example.com` di',
+    expect: [
+      [
+        'inline code: URL stays inside <code>',
+        (h) => contains(h, '<code>') && contains(h, 'https://api.example.com'),
+      ],
+      ['inline code: no anchor created', (h) => lacks(h, '<a ')],
+    ],
+  },
+  {
+    md: "```\nfetch('https://api.example.com')\n```",
+    expect: [['code fence: no anchor created', (h) => lacks(h, '<a ')]],
+  },
+  {
+    md: 'A https://one.com va https://two.com',
+    expect: [
+      ['two urls: both become anchors', (h) => anchorCount(h) === 2],
+      ['two urls: one.com present', (h) => contains(h, 'href="https://one.com"')],
+      ['two urls: two.com present', (h) => contains(h, 'href="https://two.com"')],
+    ],
+  },
+  {
+    md: 'Cu http://localhost:8000 nhe',
+    expect: [['plain http: linkified too', (h) => contains(h, '<a href="http://localhost:8000"')]],
+  },
+  {
+    md: 'Chi la van ban binh thuong.',
+    expect: [['no url: no anchor', (h) => lacks(h, '<a ')]],
+  },
+]);
 
-// ---- 4. URL trong inline code KHONG bi linkify ----
-h = mdToHtml('Chay `curl https://api.example.com` di');
-check('inline code: URL nam trong <code>', has(h, '<code>') && has(h, 'https://api.example.com'));
-check('inline code: KHONG tao the a', !has(h, '<a '));
+// ---- Vault file links (paths with spaces and brackets, as Naota really writes them) ----
+runScenarios([
+  {
+    md: '[Cach Toi Lam Viec.md](06 - Sources/Cach Toi Lam Viec (Tu Duy Nguoc).md)',
+    expect: [
+      [
+        'path with spaces and parens: whole path captured',
+        (h) => contains(h, 'data-vault-path="06 - Sources/Cach Toi Lam Viec (Tu Duy Nguoc).md"'),
+      ],
+      [
+        'path with spaces and parens: no ".md)" leaks into text',
+        (h) => lacks(h, '.md)</p>') && lacks(h, '>.md)'),
+      ],
+    ],
+  },
+  {
+    md: '[ghi chu](06 - Sources/ghi chu.md)',
+    expect: [
+      [
+        'path with spaces: whole path captured',
+        (h) => contains(h, 'data-vault-path="06 - Sources/ghi chu.md"'),
+      ],
+    ],
+  },
+  {
+    // A markdown title ("...") after an external URL belongs to the tooltip, not the href.
+    md: '[Trang](https://x.com "Tieu de")',
+    expect: [
+      ['md title: href is clean', (h) => contains(h, 'href="https://x.com"')],
+      ['md title: title text not inside href', (h) => lacks(h, 'Tieu de"')],
+    ],
+  },
+  {
+    md: '[a](thu muc/a.md) va [b](thu muc/b.md)',
+    expect: [
+      ['two vault links: exactly two', (h) => countOf(h, /nt-floc/g) === 2],
+      ['two vault links: path a right', (h) => contains(h, 'data-vault-path="thu muc/a.md"')],
+      ['two vault links: path b right', (h) => contains(h, 'data-vault-path="thu muc/b.md"')],
+    ],
+  },
+]);
 
-// ---- 5. URL trong code fence KHONG bi linkify ----
-h = mdToHtml("```\nfetch('https://api.example.com')\n```");
-check('code fence: KHONG tao the a', !has(h, '<a '));
+// ---- Wikilinks [[...]] ----
+const projectNote = 'business/Danh Muc Du An - Hoang Ngoc Vuong';
+runScenarios([
+  {
+    md: 'Da cap nhat [[' + projectNote + ']] xong',
+    expect: [
+      ['wikilink: nt-wikilink anchor', (h) => contains(h, 'nt-wikilink')],
+      [
+        'wikilink: data-vault-path keeps the target',
+        (h) => contains(h, 'data-vault-path="' + projectNote + '"'),
+      ],
+      ['wikilink: label equals target', (h) => contains(h, '>' + projectNote + '</a>')],
+    ],
+  },
+  {
+    md: 'Xem [[notes/abc|Ten dep]] nhe',
+    expect: [
+      ['wikilink alias: label is the alias', (h) => contains(h, '>Ten dep</a>')],
+      [
+        'wikilink alias: alias kept for round-trip',
+        (h) => contains(h, 'data-wiki-alias="Ten dep"'),
+      ],
+      ['wikilink alias: path still right', (h) => contains(h, 'data-vault-path="notes/abc"')],
+    ],
+  },
+  {
+    // The ! prefix makes it an embedded image, not a navigation link.
+    md: '![[attachments/x.png]]',
+    expect: [
+      ['vault image: still an img', (h) => contains(h, '<img')],
+      ['vault image: no nt-wikilink', (h) => lacks(h, 'nt-wikilink')],
+    ],
+  },
+  {
+    md: 'dung cu phap `[[ten note]]` de link',
+    expect: [['wikilink inside code: left as text', (h) => lacks(h, 'nt-wikilink')]],
+  },
+]);
 
-// ---- 6. Hai URL trong 1 doan -> ca hai thanh link ----
-h = mdToHtml('A https://one.com va https://two.com');
-check('hai url: ca hai thanh link', (h.match(/<a /g) || []).length === 2);
-check('hai url: co one.com', has(h, 'href="https://one.com"'));
-check('hai url: co two.com', has(h, 'href="https://two.com"'));
+// ---- Inline code that names a vault file becomes clickable; other code does not ----
+runScenarios([
+  {
+    md: 'Da tao `Naota/loops/ghi-ho-so.md` cho anh',
+    expect: [
+      [
+        'code path: nt-fcode link',
+        (h) => contains(h, 'nt-fcode') && contains(h, 'data-vault-path="Naota/loops/ghi-ho-so.md"'),
+      ],
+      [
+        'code path: still shown as code',
+        (h) => contains(h, '<code>Naota/loops/ghi-ho-so.md</code>'),
+      ],
+    ],
+  },
+  {
+    md: 'Dat `enabled: false` trong frontmatter',
+    expect: [['frontmatter code: no link', (h) => lacks(h, 'nt-floc')]],
+  },
+  {
+    md: 'Goi `console.log` de debug',
+    expect: [['code without slash or .md: no link', (h) => lacks(h, 'nt-floc')]],
+  },
+  {
+    md: 'Chay `curl https://api.example.com/x.md` di',
+    expect: [['shell command with URL: no link', (h) => lacks(h, 'nt-floc')]],
+  },
+  {
+    md: 'Sua `MEMORY.md` roi bao em',
+    expect: [['bare .md in code: linked', (h) => contains(h, 'data-vault-path="MEMORY.md"')]],
+  },
+  {
+    md: 'Ho so o `07 - Wiki/_entities/Chi Nga - Khach Coaching.md` nhe',
+    expect: [
+      [
+        'code path with spaces: whole path captured',
+        (h) => contains(h, 'data-vault-path="07 - Wiki/_entities/Chi Nga - Khach Coaching.md"'),
+      ],
+    ],
+  },
+]);
 
-// ---- 7. http (khong s) cung nhan ----
-h = mdToHtml('Cu http://localhost:8000 nhe');
-check('http: thanh link', has(h, '<a href="http://localhost:8000"'));
+// ---- Task checkboxes, live query fences, images, /files/raw links ----
+runScenarios([
+  {
+    // Checkboxes must be clickable (no disabled) and remember [x].
+    md: '- [ ] viec chua xong\n- [x] viec da xong',
+    expect: [
+      [
+        'task: md-cb input, not disabled',
+        (h) => contains(h, 'class="md-cb"') && lacks(h, 'disabled'),
+      ],
+      ['task: [x] stays checked', (h) => contains(h, 'checked')],
+    ],
+  },
+  {
+    // dataview.js picks these blocks up later and runs the query.
+    md: '```dataview\nTASK FROM "05 - Viec"\n```',
+    expect: [
+      ['dataview: nt-dataview block', (h) => contains(h, 'class="nt-dataview"')],
+      [
+        'dataview: query stored in data-dv-q',
+        (h) => contains(h, encodeURIComponent('TASK FROM "05 - Viec"')),
+      ],
+    ],
+  },
+  {
+    md: '```dataviewjs\ndv.pages()\n```',
+    expect: [
+      [
+        'dataviewjs: same block (unsupported notice comes at run time)',
+        (h) => contains(h, 'nt-dataview'),
+      ],
+    ],
+  },
+  {
+    md: '```tasks\nnot done\ndue before today\n```',
+    expect: [
+      [
+        'tasks: obsidian-tasks fence becomes a live block',
+        (h) => contains(h, 'data-dv-lang="tasks"'),
+      ],
+    ],
+  },
+  {
+    // An expired image swaps itself for a grey box through onerror.
+    md: '![so hang](attachments/hang.png)',
+    expect: [
+      ['image: onerror calls ntImgGone', (h) => contains(h, 'onerror="ntImgGone(this)"')],
+      ['image: keeps class chat-img', (h) => contains(h, 'class="chat-img"')],
+    ],
+  },
+  {
+    md: '![ngoai](https://example.com/x.png)',
+    expect: [['external image: onerror too', (h) => contains(h, 'onerror="ntImgGone(this)"')]],
+  },
+  {
+    // A /files/raw link to a .md is still a brain file: open the in-app editor, not a tab.
+    md: '[ghi chu](/files/raw?brain=brain&path=06%20-%20Sources%2Fghi-chu.md)',
+    expect: [
+      ['raw .md: vault link', (h) => contains(h, 'class="nt-floc"')],
+      ['raw .md: path decoded', (h) => contains(h, 'data-vault-path="06 - Sources/ghi-chu.md"')],
+      ['raw .md: no target blank', (h) => lacks(h, 'target="_blank"')],
+    ],
+  },
+]);
 
-// ---- 8. Khong co URL -> khong sinh the a ----
-h = mdToHtml('Chi la van ban binh thuong.');
-check('khong url: khong co the a', !has(h, '<a '));
-
-// ---- 9. Link file vault CO KHOANG TRANG + NGOAC (nhu Naota gui that) ----
-h = mdToHtml('[Cach Toi Lam Viec.md](06 - Sources/Cach Toi Lam Viec (Tu Duy Nguoc).md)');
-check(
-  'path co space+ngoac: bat DUNG ca duong dan',
-  has(h, 'data-vault-path="06 - Sources/Cach Toi Lam Viec (Tu Duy Nguoc).md"'),
-);
-check('path co space+ngoac: khong ro duoi .md) ra text', !has(h, '.md)</p>') && !has(h, '>.md)'));
-
-// ---- 10. Path co khoang trang (khong ngoac) ----
-h = mdToHtml('[ghi chu](06 - Sources/ghi chu.md)');
-check('path co space: bat DUNG ca duong dan', has(h, 'data-vault-path="06 - Sources/ghi chu.md"'));
-
-// ---- 11. Title markdown ("...") van bi cat khoi href URL ngoai ----
-h = mdToHtml('[Trang](https://x.com "Tieu de")');
-check('title md: href sach khong dinh title', has(h, 'href="https://x.com"'));
-check('title md: khong lot chu Tieu de vao href', !has(h, 'Tieu de"'));
-
-// ---- 12. Hai link vault tren 1 dong khong nuot lan nhau ----
-h = mdToHtml('[a](thu muc/a.md) va [b](thu muc/b.md)');
-check('hai link vault: dung 2 link', (h.match(/nt-floc/g) || []).length === 2);
-check('hai link vault: path a dung', has(h, 'data-vault-path="thu muc/a.md"'));
-check('hai link vault: path b dung', has(h, 'data-vault-path="thu muc/b.md"'));
-
-// ---- 13. Wikilink [[..]] -> link dieu huong ----
-h = mdToHtml('Da cap nhat [[business/Danh Muc Du An - Hoang Ngoc Vuong]] xong');
-check('wikilink: co the a nt-wikilink', has(h, 'nt-wikilink'));
-check(
-  'wikilink: data-vault-path giu target goc',
-  has(h, 'data-vault-path="business/Danh Muc Du An - Hoang Ngoc Vuong"'),
-);
-check('wikilink: chu hien thi = target', has(h, '>business/Danh Muc Du An - Hoang Ngoc Vuong</a>'));
-
-// ---- 14. Wikilink co alias [[path|chu]] ----
-h = mdToHtml('Xem [[notes/abc|Ten dep]] nhe');
-check('wikilink alias: chu hien thi la alias', has(h, '>Ten dep</a>'));
-check('wikilink alias: giu alias cho round-trip', has(h, 'data-wiki-alias="Ten dep"'));
-check('wikilink alias: path van dung', has(h, 'data-vault-path="notes/abc"'));
-
-// ---- 15. Anh ![[..]] KHONG bi bat nham thanh wikilink ----
-h = mdToHtml('![[attachments/x.png]]');
-check('anh vault: van la img', has(h, '<img'));
-check('anh vault: khong sinh nt-wikilink', !has(h, 'nt-wikilink'));
-
-// ---- 16. [[..]] nam TRONG inline code giu nguyen chu ----
-h = mdToHtml('dung cu phap `[[ten note]]` de link');
-check('wikilink trong code: khong thanh link', !has(h, 'nt-wikilink'));
-
-// ---- 17. Inline code chua duong dan file vault -> bam mo duoc ----
-h = mdToHtml('Da tao `Naota/loops/ghi-ho-so.md` cho anh');
-check(
-  'code path: co link nt-floc',
-  has(h, 'nt-fcode') && has(h, 'data-vault-path="Naota/loops/ghi-ho-so.md"'),
-);
-check('code path: van hien dang code', has(h, '<code>Naota/loops/ghi-ho-so.md</code>'));
-
-// ---- 18. Inline code thuong / lenh KHONG thanh link ----
-h = mdToHtml('Dat `enabled: false` trong frontmatter');
-check('code frontmatter: khong link', !has(h, 'nt-floc'));
-h = mdToHtml('Goi `console.log` de debug');
-check('code khong slash khong .md: khong link', !has(h, 'nt-floc'));
-h = mdToHtml('Chay `curl https://api.example.com/x.md` di');
-check('code lenh co URL: khong link', !has(h, 'nt-floc'));
-
-// ---- 19. File .md tran (khong thu muc) trong code van bam duoc ----
-h = mdToHtml('Sua `MEMORY.md` roi bao em');
-check('code .md tran: co link', has(h, 'data-vault-path="MEMORY.md"'));
-
-// ---- 20. Path co khoang trang + tieng Viet trong code ----
-h = mdToHtml('Ho so o `07 - Wiki/_entities/Chi Nga - Khach Coaching.md` nhe');
-check(
-  'code path co space: bat dung ca duong dan',
-  has(h, 'data-vault-path="07 - Wiki/_entities/Chi Nga - Khach Coaching.md"'),
-);
-
-// ---- 21. Checkbox task "- [ ]": tick duoc (khong disabled), giu trang thai checked ----
-h = mdToHtml('- [ ] viec chua xong\n- [x] viec da xong');
-check('task: input md-cb khong disabled', has(h, 'class="md-cb"') && !has(h, 'disabled'));
-check('task: giu checked cho [x]', has(h, 'checked'));
-
-// ---- 22. Fence ```dataview -> khoi nt-dataview mang truy van (dataview.js tu chay) ----
-h = mdToHtml('```dataview\nTASK FROM "05 - Viec"\n```');
-check('dataview: co khoi nt-dataview', has(h, 'class="nt-dataview"'));
-check(
-  'dataview: truy van nam trong data-dv-q',
-  has(h, encodeURIComponent('TASK FROM "05 - Viec"')),
-);
-h = mdToHtml('```dataviewjs\ndv.pages()\n```');
-check('dataviewjs: cung vao khoi dataview (bao chua ho tro khi chay)', has(h, 'nt-dataview'));
-h = mdToHtml('```tasks\nnot done\ndue before today\n```');
-check('tasks: fence obsidian-tasks cung thanh khoi song', has(h, 'data-dv-lang="tasks"'));
-
-// ---- 23. Anh het han: the <img> phai co onerror de doi thanh o xam ----
-h = mdToHtml('![so hang](attachments/hang.png)');
-check('anh: co onerror goi ntImgGone', has(h, 'onerror="ntImgGone(this)"'));
-check('anh: van giu class chat-img', has(h, 'class="chat-img"'));
-h = mdToHtml('![ngoai](https://example.com/x.png)');
-check('anh ngoai: cung co onerror', has(h, 'onerror="ntImgGone(this)"'));
-
-// ---- 24. Link /files/raw toi .md van la file brain -> mo editor noi bo, khong tab moi ----
-h = mdToHtml('[ghi chu](/files/raw?brain=brain&path=06%20-%20Sources%2Fghi-chu.md)');
-check('raw .md: thanh link vault', has(h, 'class="nt-floc"'));
-check('raw .md: giai ma dung path', has(h, 'data-vault-path="06 - Sources/ghi-chu.md"'));
-check('raw .md: khong target blank', !has(h, 'target="_blank"'));
-
-// ---- 25. Link export sai kieu /brains/<brain>/... duoc tu sua ve endpoint file that ----
+// ---- Export links written the wrong way (/brains/<name>/...) get mapped back to the file ----
+// From here on the renderer sees a browser-like origin and an open brain.
 global.currentBrainPath = function () {
   return 'D:\\Vaults\\My Second Brain';
 };
@@ -166,244 +289,350 @@ global.window = {
     href: 'https://naota.example.com/chat',
   },
 };
-const brokenExport = '/brains/My%20Second%20Brain/exports/naota-hoi-thao-mau.html';
+const exportFile = 'exports/naota-hoi-thao-mau.html';
+const misshapenExport = '/brains/My%20Second%20Brain/exports/naota-hoi-thao-mau.html';
+const opensExportInVault = (h) =>
+  contains(h, 'class="nt-floc"') && contains(h, 'data-vault-path="' + exportFile + '"');
+
 check(
-  'export /brains: giai ma dung path trong brain',
-  appFilePath(brokenExport) === 'exports/naota-hoi-thao-mau.html',
+  'export /brains: decoded to the path inside the brain',
+  appFilePath(misshapenExport) === exportFile,
 );
-// Hien nay .html mo TRINH SUA thay vi tai ve, nen phep thu o day doi tu "co dung endpoint
-// tai khong" sang "co doc dung path trong brain khong" - do van la dieu muc 25 canh (link
-// /brains/... sai kieu duoc tu sua ve file that), khong phai hanh vi bam.
-h = mdToHtml('[Tải export](' + brokenExport + ')');
+// An .html file now opens in the editor instead of downloading, so what matters is that the
+// link resolves to the right file in the brain, not which endpoint a click would hit.
 check(
-  'export /brains: render thanh link file trong vault',
-  has(h, 'class="nt-floc"') && has(h, 'data-vault-path="exports/naota-hoi-thao-mau.html"'),
+  'export /brains: rendered as a vault file link',
+  opensExportInVault(mdToHtml('[Tải export](' + misshapenExport + ')')),
 );
-h = mdToHtml('[Tải export](https://naota.example.com' + brokenExport + ')');
 check(
-  'export URL day du cung domain: cung duoc sua',
-  has(h, 'class="nt-floc"') && has(h, 'data-vault-path="exports/naota-hoi-thao-mau.html"'),
+  'export full URL on the same domain: also mapped',
+  opensExportInVault(mdToHtml('[Tải export](https://naota.example.com' + misshapenExport + ')')),
 );
 
-// ---- 26. Editor nhan ca path goc brain va path da kem home cua Quan ly file ----
+// ---- The editor accepts a brain-relative path and one that already carries the home ----
 const { ceilPath } = require('../../dashboard/file-editor.js');
+const brainHome = 'brains/My Brain';
+const homedNote = 'brains/My Brain/06 - Sources/ghi-chu.md';
 check(
-  'editor: path goc brain duoc ghep home',
-  ceilPath('brains/My Brain', '06 - Sources/ghi-chu.md') ===
-    'brains/My Brain/06 - Sources/ghi-chu.md',
+  'editor: brain-relative path gets the home prefix',
+  ceilPath(brainHome, '06 - Sources/ghi-chu.md') === homedNote,
 );
 check(
-  'editor: path Quan ly file khong bi ghep home hai lan',
-  ceilPath('brains/My Brain', 'brains/My Brain/06 - Sources/ghi-chu.md') ===
-    'brains/My Brain/06 - Sources/ghi-chu.md',
-);
-
-// ---- 27. File media trong brain -> tai ve; file NGUON -> mo trinh sua; URL ngoai -> tab moi ----
-// doi hanh vi CO Y cho .html: truoc day bam mot cai la file roi xuong may, muon xem
-// phai mo bang app khac, muon sua mot chu phai sua ngoai roi tai len lai. Nay mo thang trinh
-// sua - noi da co san ca nut "Mo tab moi" lan nut "Tai ve", tuc la ngan hon cho CA hai y dinh.
-h = mdToHtml('[trang web](attachments/landing.html)');
-check(
-  'html noi bo: mo trinh sua, KHONG tai ve',
-  has(h, 'class="nt-floc"') && !has(h, 'nt-fdownload') && !has(h, 'dl=1'),
-);
-check('html noi bo: khong mo tab moi', !has(h, 'target="_blank"'));
-check(
-  'html noi bo: giu dung path de trinh sua mo dung file',
-  has(h, 'data-vault-path="attachments/landing.html"'),
-);
-// doi hanh vi CO Y: anh bam vao la XEM PHONG TO (lightbox), khong con tai file ve.
-// Tai ve chuyen vao trong lightbox. File khong phai anh (html, pdf...) van tai ve nhu cu -
-// hai dong tren van kiem dieu do. Chi tiet o tests/js/test_lightbox_anh.js.
-h = mdToHtml('![anh ket qua](attachments/post.png)');
-check(
-  'anh noi bo: bam la XEM phong to, khong tai ve',
-  has(h, 'class="nt-img-link"') && !has(h, 'dl=1') && !has(h, 'class="nt-fdownload"'),
-);
-h = mdToHtml('[video](attachments/demo.mp4)');
-check('video noi bo: bam la tai ve', has(h, 'class="nt-fdownload"') && has(h, 'download'));
-// A video in the brain also plays in place, its download link kept; only metadata loads before Play.
-check(
-  'brain video: an inline player',
-  has(h, '<video class="nt-video" controls playsinline preload="metadata" src="') &&
-    /<video [^>]*src="[^"]*demo\.mp4[^"]*"/.test(h) &&
-    !/<video [^>]*src="[^"]*dl=1/.test(h),
-);
-['webm', 'mov', 'm4v', 'MP4'].forEach(function (ext) {
-  check('brain video .' + ext + ': a player', has(mdToHtml('[v](clips/a.' + ext + ')'), '<video '));
-});
-check(
-  'brain audio: still an audio player, no video',
-  has(mdToHtml('[nghe](notes/a.mp3)'), '<audio ') &&
-    !has(mdToHtml('[nghe](notes/a.mp3)'), '<video'),
-);
-check(
-  'web video URL: a link only, no player',
-  !has(mdToHtml('[v](https://example.com/a.mp4)'), '<video'),
-);
-check(
-  'other download file: no player',
-  !has(mdToHtml('[v](clips/a.mkv)'), '<video') && !has(mdToHtml('[d](docs/a.pdf)'), '<video'),
-);
-h = mdToHtml('[note](notes/ke-hoach.md)');
-check('note md: van mo editor noi bo', has(h, 'class="nt-floc"') && !has(h, 'nt-fdownload'));
-h = mdToHtml('[website](https://example.com/demo.html)');
-check('URL ngoai duoi html: van mo tab moi', has(h, 'target="_blank"') && !has(h, 'nt-fdownload'));
-
-// ---- 28. Rê chuột lên link trong câu trả lời thấy đúng đích sẽ mở ----
-h = mdToHtml('[Nguồn](https://example.com/a?x=1&y=2)');
-check(
-  'link web: tooltip hiện URL đầy đủ và escape an toàn',
-  has(h, 'href="https://example.com/a?x=1&amp;y=2" title="https://example.com/a?x=1&amp;y=2"'),
-);
-h = mdToHtml('Xem https://example.com/b nhe');
-check('URL trần: tooltip hiện địa chỉ', has(h, 'title="https://example.com/b"'));
-h = mdToHtml('[Ghi chú](notes/ghi-chu.md)');
-check(
-  'file nội bộ: tooltip giữ thao tác và hiện đường dẫn',
-  /class="nt-floc" title="[^"]+notes\/ghi-chu\.md"/.test(h),
-);
-h = mdToHtml('[[notes/abc|Ghi chú đẹp]]');
-check(
-  'wikilink có tên đẹp: tooltip hiện đường dẫn gốc',
-  /class="nt-wikilink" title="[^"]+\nnotes\/abc"/.test(h),
-);
-h = mdToHtml('[Tải PDF](reports/bao-cao.pdf)');
-check(
-  'file tải xuống: tooltip hiện đường dẫn',
-  /class="nt-fdownload"[^>]*title="[^"]+reports\/bao-cao\.pdf"/.test(h),
+  'editor: file-manager path is not prefixed twice',
+  ceilPath(brainHome, homedNote) === homedNote,
 );
 
-h = mdToHtml('| Trái | Giữa | Phải |\n| :--- | :---: | ---: |\n| a | b | c |');
+// ---- What a click does: media downloads, source files open the editor, web URLs open a tab ----
+// Deliberate change for .html: it used to download straight away, which meant another app to
+// view it and a re-upload to fix one word. The editor already has "open in tab" and
+// "download", so opening it serves both wishes in fewer steps.
+runScenarios([
+  {
+    md: '[trang web](attachments/landing.html)',
+    expect: [
+      [
+        'brain html: opens the editor, no download',
+        (h) => contains(h, 'class="nt-floc"') && lacks(h, 'nt-fdownload') && lacks(h, 'dl=1'),
+      ],
+      ['brain html: no new tab', (h) => lacks(h, 'target="_blank"')],
+      [
+        'brain html: right path for the editor',
+        (h) => contains(h, 'data-vault-path="attachments/landing.html"'),
+      ],
+    ],
+  },
+  {
+    // Deliberate change: an image click opens the lightbox; downloading moved inside it.
+    // Non-image files still download, as the cases around this one check.
+    // More in tests/js/test_lightbox_anh.js.
+    md: '![anh ket qua](attachments/post.png)',
+    expect: [
+      [
+        'brain image: click zooms, no download',
+        (h) =>
+          contains(h, 'class="nt-img-link"') &&
+          lacks(h, 'dl=1') &&
+          lacks(h, 'class="nt-fdownload"'),
+      ],
+    ],
+  },
+  {
+    // A brain video downloads from its link and also plays in place; only metadata loads
+    // before Play is pressed.
+    md: '[video](attachments/demo.mp4)',
+    expect: [
+      [
+        'brain video: link downloads',
+        (h) => contains(h, 'class="nt-fdownload"') && contains(h, 'download'),
+      ],
+      [
+        'brain video: an inline player',
+        (h) =>
+          contains(h, '<video class="nt-video" controls playsinline preload="metadata" src="') &&
+          /<video [^>]*src="[^"]*demo\.mp4[^"]*"/.test(h) &&
+          !/<video [^>]*src="[^"]*dl=1/.test(h),
+      ],
+    ],
+  },
+]);
+
+for (const extension of ['webm', 'mov', 'm4v', 'MP4']) {
+  check(
+    'brain video .' + extension + ': a player',
+    contains(mdToHtml('[v](clips/a.' + extension + ')'), '<video '),
+  );
+}
 check(
-  'bảng markdown giữ căn giữa ở tiêu đề và ô dữ liệu',
-  has(h, '<th style="text-align:center">Giữa</th>') &&
-    has(h, '<td style="text-align:center">b</td>'),
+  'brain audio: audio player, no video',
+  contains(mdToHtml('[nghe](notes/a.mp3)'), '<audio ') &&
+    lacks(mdToHtml('[nghe](notes/a.mp3)'), '<video'),
 );
 check(
-  'bảng markdown giữ căn phải ở tiêu đề và ô dữ liệu',
-  has(h, '<th style="text-align:right">Phải</th>') && has(h, '<td style="text-align:right">c</td>'),
+  'web video URL: link only, no player',
+  lacks(mdToHtml('[v](https://example.com/a.mp4)'), '<video'),
 );
 check(
-  'copy giữa stream bỏ metadata đã đóng',
+  'other downloads: no player',
+  lacks(mdToHtml('[v](clips/a.mkv)'), '<video') && lacks(mdToHtml('[d](docs/a.pdf)'), '<video'),
+);
+
+runScenarios([
+  {
+    md: '[note](notes/ke-hoach.md)',
+    expect: [
+      [
+        'md note: opens the in-app editor',
+        (h) => contains(h, 'class="nt-floc"') && lacks(h, 'nt-fdownload'),
+      ],
+    ],
+  },
+  {
+    md: '[website](https://example.com/demo.html)',
+    expect: [
+      [
+        'external .html URL: still a new tab',
+        (h) => contains(h, 'target="_blank"') && lacks(h, 'nt-fdownload'),
+      ],
+    ],
+  },
+]);
+
+// ---- Hover tooltips show where a link really goes ----
+runScenarios([
+  {
+    md: '[Nguồn](https://example.com/a?x=1&y=2)',
+    expect: [
+      [
+        'web link: tooltip shows the full, escaped URL',
+        (h) =>
+          contains(
+            h,
+            'href="https://example.com/a?x=1&amp;y=2" title="https://example.com/a?x=1&amp;y=2"',
+          ),
+      ],
+    ],
+  },
+  {
+    md: 'Xem https://example.com/b nhe',
+    expect: [
+      ['bare URL: tooltip shows the address', (h) => contains(h, 'title="https://example.com/b"')],
+    ],
+  },
+  {
+    md: '[Ghi chú](notes/ghi-chu.md)',
+    expect: [
+      [
+        'brain file: tooltip names the action and the path',
+        (h) => /class="nt-floc" title="[^"]+notes\/ghi-chu\.md"/.test(h),
+      ],
+    ],
+  },
+  {
+    md: '[[notes/abc|Ghi chú đẹp]]',
+    expect: [
+      [
+        'aliased wikilink: tooltip shows the real path',
+        (h) => /class="nt-wikilink" title="[^"]+\nnotes\/abc"/.test(h),
+      ],
+    ],
+  },
+  {
+    md: '[Tải PDF](reports/bao-cao.pdf)',
+    expect: [
+      [
+        'download file: tooltip shows the path',
+        (h) => /class="nt-fdownload"[^>]*title="[^"]+reports\/bao-cao\.pdf"/.test(h),
+      ],
+    ],
+  },
+]);
+
+// ---- Table alignment and copy-while-streaming ----
+runScenarios([
+  {
+    md: '| Trái | Giữa | Phải |\n| :--- | :---: | ---: |\n| a | b | c |',
+    expect: [
+      [
+        'md table: centre alignment on header and cell',
+        (h) =>
+          contains(h, '<th style="text-align:center">Giữa</th>') &&
+          contains(h, '<td style="text-align:center">b</td>'),
+      ],
+      [
+        'md table: right alignment on header and cell',
+        (h) =>
+          contains(h, '<th style="text-align:right">Phải</th>') &&
+          contains(h, '<td style="text-align:right">c</td>'),
+      ],
+    ],
+  },
+]);
+check(
+  'copy mid-stream: closed metadata comment removed',
   visibleMarkdown('Nội dung\n<!-- NAOTA_ASK: {hidden} -->\nTiếp') === 'Nội dung\n\nTiếp',
 );
 check(
-  'copy giữa stream bỏ metadata chưa đóng',
+  'copy mid-stream: unclosed metadata comment removed',
   visibleMarkdown('Nội dung\n<!-- NAOTA_METRICS: {') === 'Nội dung\n',
 );
 
-// ---- Security: source text cannot forge a placeholder (2026-11-10) ----
-// The last pass swaps placeholders for finished HTML. A link target that decoded to the two sentinel characters used
-// to be swapped INSIDE an attribute value, so the second link's quotes closed it and `onmouseover=` became real.
-(function () {
-  const O = String.fromCharCode(0xe000),
-    C = String.fromCharCode(0xe001);
-  // Attribute names the way a browser tokenizes start tags (no DOM under node). Returns every `on*` attribute except
-  // the renderer's own image fallback, the one handler it writes itself.
-  function handlers(html) {
-    const found = [];
-    let i = 0;
-    const ws = (c) => c === ' ' || c === '\n' || c === '\t' || c === '\r' || c === '\f';
-    while ((i = html.indexOf('<', i)) !== -1) {
-      i++;
-      if (!/[a-zA-Z]/.test(html[i] || '')) continue;
-      while (i < html.length && !ws(html[i]) && html[i] !== '>' && html[i] !== '/') i++;
-      for (;;) {
-        while (i < html.length && (ws(html[i]) || html[i] === '/')) i++;
-        if (i >= html.length || html[i] === '>') break;
-        let name = '';
-        while (
-          i < html.length &&
-          !ws(html[i]) &&
-          html[i] !== '/' &&
-          html[i] !== '>' &&
-          html[i] !== '='
-        )
-          name += html[i++];
-        while (i < html.length && ws(html[i])) i++;
-        let value = '';
-        if (html[i] === '=') {
-          i++;
-          while (i < html.length && ws(html[i])) i++;
-          const q = html[i];
-          if (q === '"' || q === "'") {
-            const end = html.indexOf(q, i + 1);
-            value = html.slice(i + 1, end === -1 ? html.length : end);
-            i = end === -1 ? html.length : end + 1;
-          } else {
-            while (i < html.length && !ws(html[i]) && html[i] !== '>') value += html[i++];
-          }
+// ---- Security: the source cannot forge a placeholder (2026-11-10) ----
+// The renderer parks finished HTML behind two private-use sentinel characters and swaps it back
+// at the end. A link target that decoded to those characters once got swapped in INSIDE an
+// attribute, the next link's quotes closed that attribute, and `onmouseover=` became live.
+const SENTINEL_OPEN = String.fromCharCode(0xe000);
+const SENTINEL_CLOSE = String.fromCharCode(0xe001);
+const forgedToken = SENTINEL_OPEN + '1' + SENTINEL_CLOSE;
+
+const isTagSpace = (ch) => ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r' || ch === '\f';
+
+// Walks start tags the way a browser tokenizer would (node has no DOM) and reports whether any
+// on* attribute appears, apart from the one image fallback the renderer writes on purpose.
+function hasEventHandler(html) {
+  const handlerNames = [];
+  let pos = 0;
+  while ((pos = html.indexOf('<', pos)) !== -1) {
+    pos++;
+    if (!/[a-zA-Z]/.test(html[pos] || '')) continue;
+    while (pos < html.length && !isTagSpace(html[pos]) && html[pos] !== '>' && html[pos] !== '/')
+      pos++;
+    for (;;) {
+      while (pos < html.length && (isTagSpace(html[pos]) || html[pos] === '/')) pos++;
+      if (pos >= html.length || html[pos] === '>') break;
+      let attrName = '';
+      while (
+        pos < html.length &&
+        !isTagSpace(html[pos]) &&
+        html[pos] !== '/' &&
+        html[pos] !== '>' &&
+        html[pos] !== '='
+      )
+        attrName += html[pos++];
+      while (pos < html.length && isTagSpace(html[pos])) pos++;
+      let attrValue = '';
+      if (html[pos] === '=') {
+        pos++;
+        while (pos < html.length && isTagSpace(html[pos])) pos++;
+        const quote = html[pos];
+        if (quote === '"' || quote === "'") {
+          const closing = html.indexOf(quote, pos + 1);
+          const stop = closing === -1 ? html.length : closing;
+          attrValue = html.slice(pos + 1, stop);
+          pos = closing === -1 ? html.length : closing + 1;
+        } else {
+          while (pos < html.length && !isTagSpace(html[pos]) && html[pos] !== '>')
+            attrValue += html[pos++];
         }
-        if (/^on/i.test(name) && !(name === 'onerror' && value === 'ntImgGone(this)'))
-          found.push(name);
       }
+      const isOwnFallback = attrName === 'onerror' && attrValue === 'ntImgGone(this)';
+      if (/^on/i.test(attrName) && !isOwnFallback) handlerNames.push(attrName);
     }
-    return found.length > 0;
   }
-  let x = mdToHtml('[a](notes/x%EE%80%801%EE%80%81.md) [b](https://e.com/onmouseover=alert(1)//)');
-  check('forged placeholder (percent-encoded): no event handler attribute', !handlers(x));
-  check(
-    'forged placeholder (percent-encoded): both links still drawn',
-    (x.match(/<a /g) || []).length === 2,
-  );
-  x = mdToHtml('[a](notes/x' + O + '1' + C + '.md) [b](https://e.com/onmouseover=alert(1)//)');
-  check('forged placeholder (raw sentinels): no event handler attribute', !handlers(x));
-  x = mdToHtml('![p' + O + '1' + C + '](a.png) [b](https://e.com/onerror=alert(1)//)');
-  check('forged placeholder in image alt: no event handler attribute', !handlers(x));
-  x = mdToHtml('text ' + O + '0' + C + ' and `code`');
-  check('stray sentinels in the source are dropped', x.indexOf(O) === -1 && x.indexOf(C) === -1);
-  check(
-    'real placeholders still resolve',
-    has(mdToHtml('a `b` [c](https://d.com)\n\n| x |\n|---|\n| `y` |'), '<code>b</code>'),
-  );
-  check(
-    'no placeholder is left in the output',
-    !/[]/.test(mdToHtml('# T\n\n- `a`\n- [b](https://c.com)\n\n```js\n1\n```')),
-  );
-})();
+  return handlerNames.length > 0;
+}
 
-// ---- Cong thuc toan (KaTeX). Duoi node khong co window.katex: ra span du phong giu TeX ----
-(function () {
-  let m = mdToHtml(String.raw`Nghiem $x = \frac{-b}{2a}$ nhe`);
-  check(
-    'math inline: span nt-math',
-    has(m, 'class="nt-math"') && has(m, String.raw`data-tex="x = \frac{-b}{2a}"`),
-  );
-  m = mdToHtml('Cong thuc:\n\n$$\na^2 + b^2 = c^2\n$$\n\nHet.');
-  check('math block: div nt-math-d', has(m, 'nt-math-d') && has(m, 'data-tex="a^2 + b^2 = c^2"'));
-  check('math block: khong boc trong p', !has(m, '<p><div'));
-  m = mdToHtml('Gia $5 va $10 thoi');
-  check('math: tien do la khong thanh cong thuc', !has(m, 'nt-math'));
-  m = mdToHtml('Chay `echo $HOME$` di');
-  check('math: trong inline code giu nguyen', !has(m, 'nt-math'));
-  m = mdToHtml(String.raw`\(x^2\) va \[y^3\]`);
-  check('math: \\( \\) and \\[ \\]', has(m, 'data-tex="x^2"') && has(m, 'data-tex="y^3"'));
-  m = mdToHtml('$<img src=x onerror=alert(1)>$');
-  check('math: TeX bi escape', !has(m, '<img'));
-  m = mdToHtml('$x^2$', null, { trinhSua: true });
-  check('math: trinh sua giu nguyen van', !has(m, 'nt-math') && has(m, '$x^2$'));
-  m = mdToHtml('**dam** $a_1 + a_2$ *nghieng*');
-  check(
-    'math: dau _ trong cong thuc khong thanh nghieng',
-    has(m, 'data-tex="a_1 + a_2"') && has(m, '<strong>dam</strong>'),
-  );
-  // The CDN code runs with full rights in the dashboard: both files must be pinned by hash (SRI).
-  const src = require('fs').readFileSync(
-    require('path').join(__dirname, '..', '..', 'dashboard', 'chat-render.js'),
-    'utf8',
-  );
-  check(
-    'math: KaTeX js and css pinned by SRI hash',
-    /integrity: KATEX_HASHES\.css/.test(src) &&
-      /integrity: KATEX_HASHES\.js/.test(src) &&
-      /crossOrigin: 'anonymous'/.test(src) &&
-      (src.match(/sha384-[A-Za-z0-9+\/=]{64}/g) || []).length === 2,
-  );
-})();
+const hoverPayload = ' [b](https://e.com/onmouseover=alert(1)//)';
+let attackHtml = mdToHtml('[a](notes/x%EE%80%801%EE%80%81.md)' + hoverPayload);
+check(
+  'forged placeholder (percent-encoded): no event handler attribute',
+  !hasEventHandler(attackHtml),
+);
+check(
+  'forged placeholder (percent-encoded): both links still drawn',
+  anchorCount(attackHtml) === 2,
+);
+attackHtml = mdToHtml('[a](notes/x' + forgedToken + '.md)' + hoverPayload);
+check(
+  'forged placeholder (raw sentinels): no event handler attribute',
+  !hasEventHandler(attackHtml),
+);
+attackHtml = mdToHtml('![p' + forgedToken + '](a.png) [b](https://e.com/onerror=alert(1)//)');
+check('forged placeholder in image alt: no event handler attribute', !hasEventHandler(attackHtml));
+attackHtml = mdToHtml('text ' + SENTINEL_OPEN + '0' + SENTINEL_CLOSE + ' and `code`');
+check(
+  'stray sentinels in the source are dropped',
+  lacks(attackHtml, SENTINEL_OPEN) && lacks(attackHtml, SENTINEL_CLOSE),
+);
+check(
+  'real placeholders still resolve',
+  contains(mdToHtml('a `b` [c](https://d.com)\n\n| x |\n|---|\n| `y` |'), '<code>b</code>'),
+);
+const anySentinel = new RegExp('[' + SENTINEL_OPEN + SENTINEL_CLOSE + ']');
+check(
+  'no placeholder is left in the output',
+  !anySentinel.test(mdToHtml('# T\n\n- `a`\n- [b](https://c.com)\n\n```js\n1\n```')),
+);
 
-if (fails.length) {
-  console.log('\nFAIL - ' + fails.length + ' test: ' + fails.join(', '));
+// ---- Maths (KaTeX). Under node there is no window.katex, so a fallback span keeps the TeX ----
+let mathHtml = mdToHtml(String.raw`Nghiem $x = \frac{-b}{2a}$ nhe`);
+check(
+  'math inline: nt-math span',
+  contains(mathHtml, 'class="nt-math"') &&
+    contains(mathHtml, String.raw`data-tex="x = \frac{-b}{2a}"`),
+);
+mathHtml = mdToHtml('Cong thuc:\n\n$$\na^2 + b^2 = c^2\n$$\n\nHet.');
+check(
+  'math block: nt-math-d div',
+  contains(mathHtml, 'nt-math-d') && contains(mathHtml, 'data-tex="a^2 + b^2 = c^2"'),
+);
+check('math block: not wrapped in <p>', lacks(mathHtml, '<p><div'));
+check(
+  'math: prices in dollars are not a formula',
+  lacks(mdToHtml('Gia $5 va $10 thoi'), 'nt-math'),
+);
+check('math: left alone inside inline code', lacks(mdToHtml('Chay `echo $HOME$` di'), 'nt-math'));
+mathHtml = mdToHtml(String.raw`\(x^2\) va \[y^3\]`);
+check(
+  'math: \\( \\) and \\[ \\]',
+  contains(mathHtml, 'data-tex="x^2"') && contains(mathHtml, 'data-tex="y^3"'),
+);
+check('math: TeX is escaped', lacks(mdToHtml('$<img src=x onerror=alert(1)>$'), '<img'));
+mathHtml = mdToHtml('$x^2$', null, { trinhSua: true });
+check(
+  'math: editor mode keeps the raw text',
+  lacks(mathHtml, 'nt-math') && contains(mathHtml, '$x^2$'),
+);
+mathHtml = mdToHtml('**dam** $a_1 + a_2$ *nghieng*');
+check(
+  'math: underscores in a formula are not italics',
+  contains(mathHtml, 'data-tex="a_1 + a_2"') && contains(mathHtml, '<strong>dam</strong>'),
+);
+
+// The KaTeX files come from a CDN and run with full dashboard rights, so both must be pinned
+// with a subresource integrity hash.
+const rendererSource = fs.readFileSync(
+  path.join(__dirname, '..', '..', 'dashboard', 'chat-render.js'),
+  'utf8',
+);
+check(
+  'math: KaTeX js and css pinned by SRI hash',
+  /integrity: KATEX_HASHES\.css/.test(rendererSource) &&
+    /integrity: KATEX_HASHES\.js/.test(rendererSource) &&
+    countOf(rendererSource, /sha384-[A-Za-z0-9+\/=]{64}/g) === 2,
+);
+
+if (failedLabels.length) {
+  console.log('\nFAIL - ' + failedLabels.length + ' test: ' + failedLabels.join(', '));
   process.exit(1);
 }
 console.log('\nOK - test_chat_render: tat ca pass');

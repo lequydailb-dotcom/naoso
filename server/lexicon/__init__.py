@@ -1,107 +1,106 @@
-"""Bộ từ vựng theo ngôn ngữ cho các CỔNG CHẶN - thay cho regex nhúng cứng tiếng Việt.
+"""Per-language word sets for Naota's GATES, replacing regexes that hard-coded Vietnamese.
 
-Vì sao có lớp này. Hành vi của Naota đang phụ thuộc vào việc người dùng gõ tiếng Việt ở hơn
-mười chỗ: cổng đường tắt tiết kiệm token, cổng một bước chỉ đọc, bộ bắt khai man hành động,
-bộ dò lời hứa suông, cò ghi ký ức, bộ dò bot bí. Mỗi chỗ là một `re.compile` chứa từ khoá
-tiếng Việt bỏ dấu.
+Why this layer exists. More than ten spots in Naota behaved differently depending on whether the
+user typed Vietnamese: the token-saving fast path, the one-step read-only gate, the false-action
+catcher, the empty-promise detector, the memory trigger, the stuck-bot detector. Each one was an
+`re.compile` full of unaccented Vietnamese keywords.
 
-**Chỗ nguy hiểm KHÔNG phải "ngôn ngữ không có bộ từ vựng", mà là "ngôn ngữ có NỬA bộ từ
-vựng".** Đo được trên mã thật trước khi sửa:
+**The danger is NOT a language with no word set; it is a language with HALF a word set.**
+Measured on the real code before the change:
 
-    "tóm tắt đơn hàng"    -> bị chặn đúng (mẫu `don hang` khớp)
-    "summarize my orders" -> LỌT qua đường tắt, vì `summarize` khớp ALLOW còn DENY tiếng Anh
-                             không có chữ "orders". Người dùng nhận một câu trả lời BỊA về
-                             đơn hàng của chính họ.
-    "สรุปยอดขายวันนี้"     -> không khớp gì cả -> `intent_uncertain` -> đi đường đầy đủ, AN TOÀN
+    "tóm tắt đơn hàng"    -> correctly blocked (the `don hang` pattern matches)
+    "summarize my orders" -> SLIPPED through the fast path: `summarize` matched ALLOW while the
+                             English DENY had no "orders". The user got an INVENTED answer about
+                             their own orders.
+    "สรุปยอดขายวันนี้"     -> matches nothing -> `intent_uncertain` -> full path, SAFE
 
-Tiếng Thái an toàn vì nó không khớp gì hết. Tiếng Anh nguy hiểm vì nó khớp một nửa. Bài học:
-**nửa bộ từ vựng tệ hơn không có bộ từ vựng nào**, nên hoặc làm cho đủ, hoặc tắt hẳn đường
-tối ưu cho ngôn ngữ đó.
+Thai was safe because it matched nothing at all; English was dangerous because it matched half.
+The lesson: **half a word set is worse than none**, so either make it complete or switch the
+optimisation off for that language.
 
-Luật suy biến (spec mục 4.3), theo LOẠI cổng chứ không theo một luật chung:
+How a missing set degrades (spec section 4.3) depends on the KIND of gate, not on one rule:
 
-  MỞ RỘNG QUYỀN  (đường tắt, một bước chỉ đọc)  -> không có lexicon thì TỪ CHỐI, đi đường
-                                                   đầy đủ. Trả giá bằng token, không trả giá
-                                                   bằng tính đúng.
-  BẮT LỖI        (khai man hành động, lời hứa)  -> không có lexicon thì KHÔNG được lặng lẽ
-                                                   cho qua; đánh dấu `unverified` để trace
-                                                   nhìn thấy được.
-  TRÌNH BÀY      (cắt câu, cron ra chữ)         -> suy biến thô, không ai chết.
+  WIDENS RIGHTS  (fast path, one-step read only) -> no lexicon means REFUSE and take the full
+                                                    path. The cost is tokens, never correctness.
+  CATCHES FAULTS (false action, promise)         -> no lexicon must NOT quietly pass; it is
+                                                    marked `unverified` so the trace shows it.
+  PRESENTATION   (sentence split, cron wording)  -> a rough fallback, nobody gets hurt.
 
-Một câu để nhớ: **thiếu bộ từ vựng làm Naota TỐN HƠN, không làm Naota LỎNG HƠN.**
+One line to remember: **a missing word set makes Naota COST MORE, never makes it LOOSER.**
 
-Thêm ngôn ngữ: thêm `lexicon/<mã>.py` khai đủ các tên trong `BAT_BUOC`. Thiếu tên nào thì
-`_kiem_parity` báo đỏ ngay lúc nạp chứ không để hỏng âm thầm giữa đường chạy.
-"""
-from __future__ import annotations
+Adding a language: add `lexicon/<code>.py` declaring every name in `BAT_BUOC`. A missing name
+fails loudly at load time instead of breaking silently halfway through a run."""
 
 import importlib
+from contextlib import suppress
 from types import ModuleType
-from typing import Dict, Optional
 
-# Tên các tập BẮT BUỘC mọi lexicon phải khai. Đặt tên theo Ý NGHĨA chứ không theo chỗ gọi,
-# để một tập dùng được ở nhiều cổng mà không phải đổi tên khi refactor chỗ gọi.
-BAT_BUOC = (
-    "DENY",              # fast path: dấu hiệu câu KHÔNG tự chứa (cần tool, cần dữ liệu live)
-    "ALLOW",             # fast path: dấu hiệu câu tự chứa (giải thích, viết lách, tính toán)
-    "WRITE_INTENT",      # có ý định GHI/thao tác ra ngoài
-    "STATE_REF",         # nhắc tới trạng thái/ngữ cảnh trước đó
-    "FALSE_ACTION",      # assistant KHAI đã làm xong một hành động
-    "ACTION_VERBS",      # động từ hành động (dùng chung cho FALSE_ACTION)
-    "QUANTITATIVE",      # câu trả lời có con số kèm đơn vị
-    "CAPABILITY_DENIAL", # assistant khai "không có tool"
-    "PROMISE",           # hứa sẽ báo lại sau
-    "REMEMBER",          # user bảo "ghi nhớ điều này"
-    "DENSE",             # lượt chat đáng chưng cất thành tri thức
-    "STUCK",             # chatbot tự nhận là bí
-    "MEMORY_CLAIM",      # assistant KHAI đã nhớ/quên/thu hồi (memory_receipt)
+# The sets EVERY lexicon must declare. Named after their MEANING rather than their caller, so one
+# set can serve several gates and survive a refactor of the call sites.
+BAT_BUOC: tuple[str, ...] = (
+    'DENY',  # fast path: the question is NOT self-contained (needs a tool, live data)
+    'ALLOW',  # fast path: the question is self-contained (explaining, writing, arithmetic)
+    'WRITE_INTENT',  # intends to WRITE or act on the outside world
+    'STATE_REF',  # refers to earlier state or context
+    'FALSE_ACTION',  # the assistant CLAIMS it finished an action
+    'ACTION_VERBS',  # action verbs (shared with FALSE_ACTION)
+    'QUANTITATIVE',  # the answer carries a number with a unit
+    'CAPABILITY_DENIAL',  # the assistant claims it "has no tool"
+    'PROMISE',  # promises to report back later
+    'REMEMBER',  # the user says "remember this"
+    'DENSE',  # a chat turn worth distilling into knowledge
+    'STUCK',  # a chatbot admitting it is stuck
+    'MEMORY_CLAIM',  # the assistant CLAIMS it remembered, forgot or recalled (memory_receipt)
 )
 
-_CACHE: Dict[str, Optional[ModuleType]] = {}
+# Language code -> its loaded module, or None once it is known to have no (complete) lexicon.
+_loaded: dict[str, ModuleType | None] = {}
 
 
-def _kiem_parity(mod: ModuleType, code: str) -> None:
-    thieu = [t for t in BAT_BUOC if not hasattr(mod, t)]
-    if thieu:
-        raise ImportError(
-            f"lexicon/{code}.py thiếu {', '.join(thieu)}. Mọi lexicon phải khai ĐỦ "
-            f"{len(BAT_BUOC)} tập, nếu không thì cổng nào dùng tập thiếu sẽ hỏng trong im lặng."
-        )
+def _require_complete(module: ModuleType, code: str) -> None:
+    missing = [name for name in BAT_BUOC if not hasattr(module, name)]
+    if not missing:
+        return
+    problem = (
+        f'lexicon/{code}.py thiếu {", ".join(missing)}. Mọi lexicon phải khai ĐỦ '
+        f'{len(BAT_BUOC)} tập, nếu không thì cổng nào dùng tập thiếu sẽ hỏng trong im lặng.'
+    )
+    raise ImportError(problem)
 
 
-def get(code: str) -> Optional[ModuleType]:
-    """Module lexicon của ngôn ngữ, hoặc None nếu chưa có.
+def _load(code: str) -> ModuleType | None:
+    found = None
+    # No file, or a file that misses a set: either way this language has no usable lexicon.
+    with suppress(ImportError):
+        candidate = importlib.import_module('lexicon.' + code)
+        _require_complete(candidate, code)
+        found = candidate
+    return found
 
-    None là một câu trả lời HỢP LỆ và nơi gọi PHẢI xử lý nó theo luật suy biến ở đầu file,
-    chứ không được coi như "dùng tạm tiếng Việt".
-    """
-    ma = str(code or "").strip().lower()
-    if not ma:
+
+def get(code: str) -> ModuleType | None:
+    """The lexicon module for a language, or None when there is none yet.
+
+    None is a VALID answer, and the caller MUST handle it by the degradation rules at the top of
+    this file, never treat it as "fall back to Vietnamese for now"."""
+    key = str(code or '').strip().lower()
+    if not key:
         return None
-    if ma in _CACHE:
-        return _CACHE[ma]
-    try:
-        mod = importlib.import_module(f"lexicon.{ma}")
-        _kiem_parity(mod, ma)
-    except ImportError:
-        mod = None
-    _CACHE[ma] = mod
-    return mod
+    if key not in _loaded:
+        _loaded[key] = _load(key)
+    return _loaded[key]
 
 
-def co(code: str) -> bool:
-    return get(code) is not None
+def co(code: str | None) -> bool:
+    """True when the language has a complete lexicon."""
+    return isinstance(get(code), ModuleType)
 
 
-def ma_list() -> tuple:
-    """Các ngôn ngữ đang CÓ bộ từ vựng. Quét thư mục thay vì khai tay, để thả một file vào
-    là dùng được ngay - đúng lời hứa "thêm ngôn ngữ là thêm dữ liệu"."""
+def ma_list() -> tuple[str, ...]:
+    """Languages that HAVE a word set. The folder is scanned rather than listed by hand, so
+    dropping in a file is enough, as promised by "a new language is just new data"."""
     import pathlib
-    thu_muc = pathlib.Path(__file__).parent
-    ra = []
-    for p in sorted(thu_muc.glob("*.py")):
-        if p.stem.startswith("_"):
-            continue
-        if co(p.stem):
-            ra.append(p.stem)
-    return tuple(ra)
+
+    here = pathlib.Path(__file__).parent
+    names = (path.stem for path in sorted(here.glob('*.py')))
+    return tuple(name for name in names if not name.startswith('_') and co(name))

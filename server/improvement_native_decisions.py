@@ -1,9 +1,10 @@
-"""Durable host image decisions in the existing improvement event/blob owners.
+"""Host decisions about native images, kept durably in the improvement event and blob stores.
 
-This validates joined data consistency and persistence, not native provenance.
-The trusted host callback must check current source/configuration and actual
-lease/generation in the supplied transaction. No caller or production route is
-enabled here, and no image decision substitutes for the accounting ACK.
+What is checked here is that the joined record is internally consistent and that it persists
+intact; native provenance is not proven. The trusted host callback is the one that must check the
+current source and configuration and the real lease and generation inside the transaction it is
+given. Nothing here turns on a caller or a production route, and an image decision never stands in
+for the accounting ACK.
 """
 
 from __future__ import annotations
@@ -12,238 +13,303 @@ import hashlib
 import inspect
 from contextlib import closing
 
-import improvement_store as IM
-from improvement_blobs import AssetUnavailable, MAX_ASSET_BYTES
+import improvement_store as store_mod
+from improvement_blobs import MAX_ASSET_BYTES, AssetUnavailable
 from improvement_native_protocol import (
+    MAX_PRIVATE_BYTES,
     _canonical,
     _digest,
     _fields,
     _parse,
     _uint,
-    MAX_PRIVATE_BYTES,
 )
+
+_SCOPE_KINDS = ('trial', 'operation')
+_PURPOSES = ('adapter_version', 'auth_status', 'sdk_version', 'query')
+_VERDICTS = ('allow', 'deny')
+_EVENT_KIND = 'native_image_decision'
+_MAX_BLOBS = MAX_PRIVATE_BYTES // MAX_ASSET_BYTES
+
+_JOINED_FIELDS = frozenset(
+    {
+        'version',
+        'launch_nonce',
+        'worker_pid',
+        'worker_birth',
+        'purpose',
+        'nonce',
+        'native_pid',
+        'native_birth',
+        'dispatch_hash',
+        'observation_hash',
+        'dispatch',
+        'image',
+    }
+)
+_DISPATCH_FIELDS = frozenset(
+    {
+        'version',
+        'purpose',
+        'basis',
+        'argument_consistency',
+        'environment_hash',
+        'source_policy_hash',
+    }
+)
+_RECORD_FIELDS = frozenset({'version', 'scope_hash', 'joined_hash', 'decision', 'blob_hashes'})
+# Fields the observed image must repeat exactly, type included.
+_IMAGE_ECHO = ('purpose', 'nonce', 'native_pid', 'native_birth', 'observation_hash')
+
+
+def _bad_decision():
+    return ValueError('invalid_native_decision')
+
+
+def _bad_scope():
+    return ValueError('invalid_native_attempt_scope')
+
+
+def _authority_changed():
+    return store_mod.ConflictError('native_decision_authority_changed')
+
+
+def _is_exact(value, kind, expected) -> bool:
+    """`value` has exactly type `kind` (no subclasses such as bool for int) and equals `expected`."""
+    return type(value) is kind and value == expected
 
 
 def attempt_scope(*, kind, brain_id, receipt, config_pin, capability_hash):
-    """Lexical attempt binding shared by the actual writer and historical reader."""
-    from improvement_native_protocol import _identity, _text, _tree
+    """The lexical binding of an attempt, shared by the live writer and the historical reader."""
+    from improvement_native_protocol import _identity, _text as _check_text, _tree as _check_tree
 
-    if type(kind) is not str or kind not in ('trial', 'operation'):
-        raise ValueError('invalid_native_attempt_scope')
-    _text(brain_id, 1000)
+    if not (type(kind) is str and kind in _SCOPE_KINDS):
+        raise _bad_scope()
+    _check_text(brain_id, 1000)
     _digest(capability_hash)
-    _tree(receipt)
-    _tree(config_pin)
-    if type(receipt) is not dict or type(config_pin) is not dict:
-        raise ValueError('invalid_native_attempt_scope')
-    return IM._hash(
-        {
-            'version': 1,
-            'kind': kind,
-            'brain_id': brain_id,
-            'identity': _identity(kind, receipt),
-            'workspace_hash': IM._hash(receipt),
-            'engine_config_hash': IM._hash(config_pin),
-            'capability_hash': capability_hash,
-        }
-    )
+    for tree in (receipt, config_pin):
+        _check_tree(tree)
+    if not (type(receipt) is dict and type(config_pin) is dict):
+        raise _bad_scope()
+    binding = {
+        'version': 1,
+        'kind': kind,
+        'brain_id': brain_id,
+        'identity': _identity(kind, receipt),
+        'workspace_hash': store_mod._hash(receipt),
+        'engine_config_hash': store_mod._hash(config_pin),
+        'capability_hash': capability_hash,
+    }
+    return store_mod._hash(binding)
 
 
-def _joined(value):
-    raw = _canonical(value)
-    value = _parse(raw)
-    _fields(
-        value,
-        {
-            'version',
-            'launch_nonce',
-            'worker_pid',
-            'worker_birth',
-            'purpose',
-            'nonce',
-            'native_pid',
-            'native_birth',
-            'dispatch_hash',
-            'observation_hash',
-            'dispatch',
-            'image',
-        },
+def _check_dispatch(dispatch, purpose) -> None:
+    _fields(dispatch, _DISPATCH_FIELDS)
+    well_formed = (
+        _is_exact(dispatch['version'], int, 1)
+        and dispatch['purpose'] == purpose
+        and _is_exact(dispatch['basis'], str, 'native_argument_consistency')
+        and type(dispatch['argument_consistency']) is dict
     )
-    if type(value['version']) is not int or value['version'] != 2:
-        raise ValueError('invalid_native_decision')
-    for key in ('launch_nonce', 'nonce', 'dispatch_hash', 'observation_hash'):
-        _digest(value[key])
-    for key in ('worker_pid', 'native_pid'):
-        _uint(value[key], 32)
-    for key in ('worker_birth', 'native_birth'):
-        _uint(value[key])
-    if (
-        type(value['purpose']) is not str
-        or value['purpose'] not in ('adapter_version', 'auth_status', 'sdk_version', 'query')
-        or value['nonce'] == value['launch_nonce']
-    ):
-        raise ValueError('invalid_native_decision')
-    dispatch = value['dispatch']
-    _fields(
-        dispatch,
-        {
-            'version',
-            'purpose',
-            'basis',
-            'argument_consistency',
-            'environment_hash',
-            'source_policy_hash',
-        },
-    )
-    if (
-        type(dispatch['version']) is not int
-        or dispatch['version'] != 1
-        or dispatch['purpose'] != value['purpose']
-        or type(dispatch['basis']) is not str
-        or dispatch['basis'] != 'native_argument_consistency'
-        or type(dispatch['argument_consistency']) is not dict
-    ):
-        raise ValueError('invalid_native_decision')
-    for key in ('environment_hash', 'source_policy_hash'):
-        _digest(dispatch[key])
-    if hashlib.sha256(_canonical(dispatch)).hexdigest() != value['dispatch_hash']:
-        raise ValueError('invalid_native_decision')
-    image = value['image']
-    if type(image) is not dict or image.get('type') != 'image_observed':
-        raise ValueError('invalid_native_decision')
-    # Reuse the actual host control grammar/hash recipe. Supplied consistency
-    # does not authenticate a peer, launch or native image by itself.
-    from improvement_native_transport import _decode_guardian_control2, _control_json
+    if not well_formed:
+        raise _bad_decision()
+    _digest(dispatch['environment_hash'])
+    _digest(dispatch['source_policy_hash'])
+
+
+def _check_image(image, joined) -> None:
+    if not (type(image) is dict and image.get('type') == 'image_observed'):
+        raise _bad_decision()
+    # Run the image through the host's real control grammar and hash recipe. Consistent input on
+    # its own still does not authenticate a peer, a launch or a native image.
+    from improvement_native_transport import _control_json, _decode_guardian_control2
 
     _decode_guardian_control2(
         _control_json(image),
-        launch_nonce=value['launch_nonce'],
+        launch_nonce=joined['launch_nonce'],
         expected_sequence=image.get('sequence'),
-        invocations=[{'purpose': value['purpose'], 'nonce': value['nonce']}],
-        worker_identity={key: value[key] for key in ('worker_pid', 'worker_birth')},
+        invocations=[{'purpose': joined['purpose'], 'nonce': joined['nonce']}],
+        worker_identity={
+            'worker_pid': joined['worker_pid'],
+            'worker_birth': joined['worker_birth'],
+        },
     )
-    if any(
-        type(image[key]) is not type(value[key]) or image[key] != value[key]
-        for key in ('purpose', 'nonce', 'native_pid', 'native_birth', 'observation_hash')
-    ):
-        raise ValueError('invalid_native_decision')
-    return value, raw
+    for name in _IMAGE_ECHO:
+        if not _is_exact(image[name], type(joined[name]), joined[name]):
+            raise _bad_decision()
 
 
-def _decision(current, connection, joined):
-    result = current(connection, _parse(_canonical(joined)))
-    if type(result) is not str or result not in ('allow', 'deny'):
-        if inspect.iscoroutine(result):
-            result.close()
+def _joined(value):
+    """Validate a joined dispatch + image record; returns (parsed record, canonical bytes)."""
+    encoded = _canonical(value)
+    record = _parse(encoded)
+    _fields(record, _JOINED_FIELDS)
+    if not _is_exact(record['version'], int, 2):
+        raise _bad_decision()
+    for name in ('launch_nonce', 'nonce', 'dispatch_hash', 'observation_hash'):
+        _digest(record[name])
+    _uint(record['worker_pid'], 32)
+    _uint(record['native_pid'], 32)
+    _uint(record['worker_birth'])
+    _uint(record['native_birth'])
+    purpose = record['purpose']
+    if type(purpose) is not str or purpose not in _PURPOSES:
+        raise _bad_decision()
+    if record['nonce'] == record['launch_nonce']:
+        raise _bad_decision()
+    _check_dispatch(record['dispatch'], purpose)
+    if hashlib.sha256(_canonical(record['dispatch'])).hexdigest() != record['dispatch_hash']:
+        raise _bad_decision()
+    _check_image(record['image'], record)
+    return record, encoded
+
+
+def _decision(current, conn, joined):
+    """Ask the host callback; any image that did not match is denied whatever it says."""
+    verdict = current(conn, _parse(_canonical(joined)))
+    if not (type(verdict) is str and verdict in _VERDICTS):
+        if inspect.iscoroutine(verdict):
+            verdict.close()
         raise ValueError('invalid_native_authority_decision')
-    return 'deny' if joined['image']['comparison']['matches'] is not True else result
+    if joined['image']['comparison']['matches'] is True:
+        return verdict
+    return 'deny'
+
+
+def _event_key(scope_hash, joined) -> str:
+    return 'native-image:' + store_mod._hash(
+        [scope_hash, joined['launch_nonce'], joined['purpose']]
+    )
+
+
+def _record_is_sound(record, scope_hash, joined_hash) -> bool:
+    blob_hashes = record['blob_hashes']
+    return (
+        _is_exact(record['version'], int, 1)
+        and record['scope_hash'] == scope_hash
+        and record['joined_hash'] == joined_hash
+        and type(record['decision']) is str
+        and record['decision'] in _VERDICTS
+        and type(blob_hashes) is list
+        and 1 <= len(blob_hashes) <= _MAX_BLOBS
+    )
+
+
+def _verify_record(blobs, brain, record, scope_hash, joined_hash, raw) -> None:
+    """Check a replayed record and that its blobs still hold exactly the joined bytes."""
+    _fields(record, _RECORD_FIELDS)
+    if not _record_is_sound(record, scope_hash, joined_hash):
+        raise AssetUnavailable('native_decision_evidence_unavailable')
+
+    def fetch(digest):
+        _digest(digest)
+        return blobs.read(brain, digest)
+
+    stored = b''.join(fetch(digest) for digest in record['blob_hashes'])
+    if stored != raw:
+        raise AssetUnavailable('native_decision_evidence_mismatch')
+
+
+def _requires_sync_callable(current) -> None:
+    usable = callable(current) and not (
+        inspect.iscoroutinefunction(current)
+        or inspect.iscoroutinefunction(getattr(current, '__call__', None))
+    )
+    if not usable:
+        raise ValueError('synchronous_native_authority_required')
+
+
+def _outcome(decision: str, record: dict) -> dict:
+    return {'decision': decision, 'durable_evidence_hash': store_mod._hash(record)}
+
+
+def _split_blobs(raw: bytes) -> list:
+    return [raw[start : start + MAX_ASSET_BYTES] for start in range(0, len(raw), MAX_ASSET_BYTES)]
+
+
+class _Request:
+    """One validated read or persist request: brain, joined record, its bytes and event key."""
+
+    def __init__(self, principal, joined, scope_hash, before_join=None):
+        self.brain = store_mod._brain(principal)
+        _digest(scope_hash)
+        if before_join is not None:
+            before_join()
+        self.joined, self.raw = _joined(joined)
+        self.scope_hash = scope_hash
+        self.joined_hash = hashlib.sha256(self.raw).hexdigest()
+        self.lookup = {'scope_hash': scope_hash, 'joined_hash': self.joined_hash}
+        self.key = _event_key(scope_hash, self.joined)
+
+    def replay(self, assets, conn):
+        return assets._replay(conn, self.brain, self.key, _EVENT_KIND, self.lookup)
+
+    def verify(self, assets, record) -> None:
+        _verify_record(
+            assets.blobs, self.brain, record, self.scope_hash, self.joined_hash, self.raw
+        )
 
 
 class NativeImageDecisionStore:
     def __init__(self, assets):
-        if type(assets) is not IM.ImprovementStore:
+        concrete = type(assets) is store_mod.ImprovementStore
+        if not concrete:
             raise TypeError('concrete_improvement_store_required')
         self.assets = assets
 
+    def _require_schema(self) -> None:
+        if store_mod.has_schema(self.assets.store):
+            return
+        raise PermissionError('improvement_store_unavailable')
+
     def read(self, principal, joined, *, scope_hash, connection=None):
-        """Read exact historical evidence; never authorize a current invocation.
+        """Read the exact historical evidence; this never authorises a current invocation.
 
-        A result publisher supplies its own final transaction connection to keep
-        the event/bytes check in the same publication boundary. No live source,
-        current callback, lease transition or native process is touched here.
+        A result publisher passes its own final transaction connection, so the event check and the
+        bytes check sit inside the same publication boundary. No live source, current callback,
+        lease transition or native process is touched.
         """
-        brain = IM._brain(principal)
-        _digest(scope_hash)
-        joined, raw = _joined(joined)
-        digest = hashlib.sha256(raw).hexdigest()
-        key = 'native-image:' + IM._hash([scope_hash, joined['launch_nonce'], joined['purpose']])
+        request = _Request(principal, joined, scope_hash)
 
-        def load(conn):
-            record = self.assets._replay(
-                conn,
-                brain,
-                key,
-                'native_image_decision',
-                {'scope_hash': scope_hash, 'joined_hash': digest},
-            )
-            if record is None:
-                raise PermissionError('native_decision_unavailable')
-            _fields(record, {'version', 'scope_hash', 'joined_hash', 'decision', 'blob_hashes'})
-            if (
-                type(record['version']) is not int
-                or record['version'] != 1
-                or record['scope_hash'] != scope_hash
-                or record['joined_hash'] != digest
-                or type(record['decision']) is not str
-                or record['decision'] not in ('allow', 'deny')
-                or type(record['blob_hashes']) is not list
-                or not 1 <= len(record['blob_hashes']) <= MAX_PRIVATE_BYTES // MAX_ASSET_BYTES
-            ):
-                raise AssetUnavailable('native_decision_evidence_unavailable')
-            chunks = []
-            for blob_hash in record['blob_hashes']:
-                _digest(blob_hash)
-                chunks.append(self.assets.blobs.read(brain, blob_hash))
-            if b''.join(chunks) != raw:
-                raise AssetUnavailable('native_decision_evidence_mismatch')
-            return {'decision': record['decision'], 'durable_evidence_hash': IM._hash(record)}
+        def load_from(conn):
+            found = request.replay(self.assets, conn)
+            if found is not None:
+                request.verify(self.assets, found)
+                return _outcome(found['decision'], found)
+            raise PermissionError('native_decision_unavailable')
 
-        if connection is not None:
-            return load(connection)
-        if not IM.has_schema(self.assets.store):
-            raise PermissionError('improvement_store_unavailable')
-        with closing(self.assets.store._conn()) as owned:
-            return load(owned)
+        if connection is None:
+            self._require_schema()
+            with closing(self.assets.store._conn()) as own_connection:
+                return load_from(own_connection)
+        return load_from(connection)
 
     def persist(self, principal, joined, *, scope_hash, current):
-        brain = IM._brain(principal)
-        _digest(scope_hash)
-        if (
-            not callable(current)
-            or inspect.iscoroutinefunction(current)
-            or inspect.iscoroutinefunction(getattr(current, '__call__', None))
-        ):
-            raise ValueError('synchronous_native_authority_required')
-        joined, raw = _joined(joined)
-        digest = hashlib.sha256(raw).hexdigest()
-        payload = {'scope_hash': scope_hash, 'joined_hash': digest}
-        key = 'native-image:' + IM._hash([scope_hash, joined['launch_nonce'], joined['purpose']])
-        assets = self.assets
-        if not IM.has_schema(assets.store):
-            raise PermissionError('improvement_store_unavailable')
-        with assets.store._Tx(assets.store) as connection:
-            decision = _decision(current, connection, joined)
-            record = assets._replay(connection, brain, key, 'native_image_decision', payload)
-            replayed = record is not None
-            if record is not None:
-                _fields(record, {'version', 'scope_hash', 'joined_hash', 'decision', 'blob_hashes'})
-                if (
-                    type(record['version']) is not int
-                    or record['version'] != 1
-                    or record['scope_hash'] != scope_hash
-                    or record['joined_hash'] != digest
-                    or type(record['decision']) is not str
-                    or record['decision'] not in ('allow', 'deny')
-                    or type(record['blob_hashes']) is not list
-                    or not 1 <= len(record['blob_hashes']) <= MAX_PRIVATE_BYTES // MAX_ASSET_BYTES
-                ):
-                    raise AssetUnavailable('native_decision_evidence_unavailable')
-                chunks = []
-                for blob_hash in record['blob_hashes']:
-                    _digest(blob_hash)
-                    chunks.append(assets.blobs.read(brain, blob_hash))
-                if b''.join(chunks) != raw:
-                    raise AssetUnavailable('native_decision_evidence_mismatch')
-                if record['decision'] != decision:
-                    raise IM.ConflictError('native_decision_authority_changed')
-            else:
-                hashes = [
-                    assets.blobs.write(brain, raw[offset : offset + MAX_ASSET_BYTES])
-                    for offset in range(0, len(raw), MAX_ASSET_BYTES)
+        request = _Request(
+            principal, joined, scope_hash, before_join=lambda: _requires_sync_callable(current)
+        )
+        owner = self.assets
+        self._require_schema()
+        with owner.store._Tx(owner.store) as tx:
+            verdict = _decision(current, tx, request.joined)
+            record = request.replay(owner, tx)
+            fresh = record is None
+            if fresh:
+                blob_hashes = [
+                    owner.blobs.write(request.brain, part) for part in _split_blobs(request.raw)
                 ]
-                record = {'version': 1, **payload, 'decision': decision, 'blob_hashes': hashes}
-            if _decision(current, connection, joined) != decision:
-                raise IM.ConflictError('native_decision_authority_changed')
-            if not replayed:
-                assets._event(connection, principal, key, 'native_image_decision', payload, record)
-        return {'decision': decision, 'durable_evidence_hash': IM._hash(record)}
+                record = {
+                    'version': 1,
+                    **request.lookup,
+                    'decision': verdict,
+                    'blob_hashes': blob_hashes,
+                }
+            else:
+                request.verify(owner, record)
+                if record['decision'] != verdict:
+                    raise _authority_changed()
+            # Ask again at the end: the authority must not have changed inside the transaction.
+            if _decision(current, tx, request.joined) != verdict:
+                raise _authority_changed()
+            if fresh:
+                owner._event(tx, principal, request.key, _EVENT_KIND, request.lookup, record)
+        return _outcome(verdict, record)

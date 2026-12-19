@@ -1,9 +1,9 @@
-"""Phase 9: tool write theo từng capability group.
+"""Phase 9: write tools, gated per capability group.
 
-Tiêu chí nghiệm thu của phase (spec mục 24): duplicate write bằng 0, resume sau
-restart không chạy lại action đã hoàn thành, UNKNOWN được reconcile hoặc dừng an
-toàn, tool không reconcile được thì về legacy, và audit nối được task/step/
-capability revision/provider request id.
+What the phase must prove (spec section 24): zero duplicate writes; a restart never re-runs an action
+that already finished; an UNKNOWN outcome is either reconciled or parked safely; a tool with no way
+to reconcile stays on the legacy path; and the audit trail ties together task, step, capability
+revision and provider request id.
 """
 
 from _paths import SERVER  # noqa: E402,F401
@@ -11,7 +11,9 @@ from _paths import SERVER  # noqa: E402,F401
 import asyncio
 import inspect
 import json
+import re
 import sqlite3
+from typing import NamedTuple
 
 from cryptography.fernet import Fernet
 
@@ -24,9 +26,13 @@ from context_runtime import ObserveRuntime
 from evidence_store import EvidenceStore
 from write_path_runtime import WritePathCanary, WritePolicy, parse_confirmation
 
+SESSION = 'session-phase9'
+EVENT_ARGS = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
+ASK_BLOCK = re.compile(r'<!--\s*NAOTA_ASK:\s*([\s\S]*?)\s*-->')
 
-def _profile(**overrides):
-    profile = {
+
+def write_profile(**changes):
+    base = {
         'id': 'calendar-write',
         'source_type': 'mcp',
         'name_pattern': 'calendar_create',
@@ -36,62 +42,61 @@ def _profile(**overrides):
         'reconcile_capability_id': '',
         'reconcile_success_marker': 'review 09:00',
     }
-    profile.update(overrides)
-    return profile
+    return {**base, **changes}
 
 
-def _settings(allocation=10_000, rolling=200_000, profiles=None, mode='canary'):
+def canary_settings(allocation=10_000, rolling=200_000, profiles=None, mode='canary'):
+    quota = {
+        'id': 'groq-test',
+        'provider': 'groq',
+        'model_pattern': 'llama-*',
+        'rolling_tpm': rolling,
+        'max_input_tokens': 8000,
+        'reserved_output_tokens': 600,
+        'window_seconds': 60,
+    }
+    if profiles is None:
+        profiles = [write_profile(allow_unreconcilable=True)]
+    write_canary = {
+        'policy_version': 'test-write-v1',
+        'allocation_basis_points': allocation,
+        'channels': ['dashboard'],
+        'provider_kinds': ['api'],
+        'min_resolver_score': 0.40,
+        'capability_profiles': profiles,
+    }
     return {
         'context_runtime': {
             'mode': mode,
-            'canary': {
-                'quota_profiles': [
-                    {
-                        'id': 'groq-test',
-                        'provider': 'groq',
-                        'model_pattern': 'llama-*',
-                        'rolling_tpm': rolling,
-                        'max_input_tokens': 8000,
-                        'reserved_output_tokens': 600,
-                        'window_seconds': 60,
-                    }
-                ]
-            },
-            'write_canary': {
-                'policy_version': 'test-write-v1',
-                'allocation_basis_points': allocation,
-                'channels': ['dashboard'],
-                'provider_kinds': ['api'],
-                'min_resolver_score': 0.40,
-                'capability_profiles': (
-                    [_profile(allow_unreconcilable=True)] if profiles is None else profiles
-                ),
-            },
+            'canary': {'quota_profiles': [quota]},
+            'write_canary': write_canary,
         }
     }
 
 
-def _write_tool(schema=None):
+CREATE_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'calendar_id': {'type': 'string'},
+        'start': {'type': 'string'},
+        'title': {'type': 'string'},
+    },
+    'required': ['calendar_id', 'start', 'title'],
+    'additionalProperties': False,
+}
+
+
+def create_tool(schema=None):
     return {
         'fn': 'calendar_create',
         'name': 'calendar_create',
         'server': 'calendar',
         'description': 'calendar create event tạo sự kiện lịch',
-        'schema': schema
-        or {
-            'type': 'object',
-            'properties': {
-                'calendar_id': {'type': 'string'},
-                'start': {'type': 'string'},
-                'title': {'type': 'string'},
-            },
-            'required': ['calendar_id', 'start', 'title'],
-            'additionalProperties': False,
-        },
+        'schema': schema or CREATE_SCHEMA,
     }
 
 
-def _read_tool():
+def list_tool():
     return {
         'fn': 'calendar_list',
         'name': 'calendar_list',
@@ -101,41 +106,57 @@ def _read_tool():
     }
 
 
-def _stack(tmp_path, settings=None, tools=None, routes=None, calls=None):
-    settings = settings or _settings()
-    brain = tmp_path / 'brain'
-    calls = calls if calls is not None else []
+def calendar_route(call, effect='write', mode='safe'):
+    return {
+        'source_type': 'mcp',
+        'source_id': 'calendar',
+        'effect': effect,
+        'required_mode': mode,
+        'health': 'healthy',
+        'call': call,
+    }
 
-    async def write_call(args):
+
+class Rig(NamedTuple):
+    """Everything one test needs: registry, runtime, evidence store, executor and the canary."""
+
+    brain: object
+    registry: CapabilityRegistry
+    runtime: ObserveRuntime
+    trace: object
+    store: EvidenceStore
+    executor: CapabilityExecutor
+    canary: WritePathCanary
+    calls: list
+    routes: dict
+
+
+def build_rig(tmp_path, settings=None, tools=None, routes=None, calls=None):
+    settings = settings or canary_settings()
+    brain = tmp_path / 'brain'
+    calls = [] if calls is None else calls
+
+    async def create_event(args):
         calls.append(dict(args))
         return {'event_id': 'evt_1', 'title': args.get('title')}
 
-    tools = tools if tools is not None else [_write_tool()]
-    routes = (
-        routes
-        if routes is not None
-        else {
-            'calendar_create': {
-                'source_type': 'mcp',
-                'source_id': 'calendar',
-                'effect': 'write',
-                'required_mode': 'safe',
-                'health': 'healthy',
-                'call': write_call,
-            }
-        }
-    )
+    if tools is None:
+        tools = [create_tool()]
+    if routes is None:
+        routes = {'calendar_create': calendar_route(create_event)}
+
     registry = CapabilityRegistry(tmp_path / 'registry')
     registry.refresh_tools(brain, tools, routes)
     runtime = ObserveRuntime(tmp_path / 'runtime', settings_reader=lambda: settings)
-    trace = runtime.start_turn('session-phase9', str(brain), 'dashboard')
+    trace = runtime.start_turn(SESSION, str(brain), 'dashboard')
     trace.registry_revision = registry.revision(brain)
+
     fernet = Fernet(Fernet.generate_key())
     store = EvidenceStore(
         runtime,
         tmp_path / 'runtime',
-        encryptor=lambda v: 'enc:' + fernet.encrypt(v.encode()).decode(),
-        decryptor=lambda v: fernet.decrypt(v[4:].encode()).decode(),
+        encryptor=lambda plain: 'enc:' + fernet.encrypt(plain.encode()).decode(),
+        decryptor=lambda sealed: fernet.decrypt(sealed[4:].encode()).decode(),
         ready_check=lambda: True,
     )
     executor = CapabilityExecutor(registry, runtime, store)
@@ -152,441 +173,345 @@ def _stack(tmp_path, settings=None, tools=None, routes=None, calls=None):
         lambda: settings,
         discover,
     )
-    return brain, registry, runtime, trace, store, executor, canary, calls, routes
+    return Rig(brain, registry, runtime, trace, store, executor, canary, calls, routes)
 
 
-def _prepare(stack, objective='tạo sự kiện lịch calendar create event'):
-    brain, _registry, _runtime, trace, _store, _executor, canary, _calls, _routes = stack
-    return asyncio.run(
-        canary.prepare(
-            trace, objective, str(brain), 'dashboard', 'groq', 'llama-3.3', 'api', 'actor-1'
-        )
+def admit(rig, objective='tạo sự kiện lịch calendar create event'):
+    pending = rig.canary.prepare(
+        rig.trace, objective, str(rig.brain), 'dashboard', 'groq', 'llama-3.3', 'api', 'actor-1'
     )
+    return asyncio.run(pending)
 
 
-# ------------------------------------------------------------------ admission
+def propose(rig, plan, args, session=SESSION):
+    return rig.canary.register_proposal(rig.trace, plan, args, session)
 
 
-def test_defaults_ship_disabled_and_fail_closed():
+def run_confirmed(rig, plan, invocation, call, args, timeout=5):
+    """Run the confirmed write for `invocation` (an id or an already loaded ledger row)."""
+    row = rig.runtime.get_invocation(invocation) if isinstance(invocation, str) else invocation
+    return rig.canary.execute_confirmed(rig.trace, row, call, args, timeout, plan.lease.actor_hash)
+
+
+def confirm_now(rig, plan, invocation_id, call=None, args=None, timeout=5):
+    call = call or rig.routes['calendar_create']['call']
+    return asyncio.run(run_confirmed(rig, plan, invocation_id, call, args or EVENT_ARGS, timeout))
+
+
+def confirmation_text(registered):
+    return f"XAC NHAN {registered['confirmation_code']}"
+
+
+def write_row_count(tmp_path):
+    db = sqlite3.connect(tmp_path / 'runtime' / 'runtime.db')
+    return db.execute("SELECT COUNT(*) FROM runtime_invocations WHERE effect='write'").fetchone()[0]
+
+
+def reopen_runtime(tmp_path):
+    settings = canary_settings()
+    return ObserveRuntime(tmp_path / 'runtime', settings_reader=lambda: settings)
+
+
+class RecordingSocket:
+    def __init__(self):
+        self.events = []
+
+    async def send_text(self, raw):
+        self.events.append(json.loads(raw))
+
+
+class SilentSocket:
+    async def send_text(self, raw):
+        pass
+
+
+def planner_returning(arguments, model='m', tokens_in=10, tokens_out=5, log=None):
+    async def fake_plan(*args):
+        if log is not None:
+            log.append(args)
+        return {
+            'status': 'ok',
+            'arguments': dict(arguments),
+            'model': model,
+            'input': tokens_in,
+            'output': tokens_out,
+        }
+
+    return fake_plan
+
+
+def wire_main(monkeypatch, main, rig, planner):
+    """Point main.py's write-path globals at this rig and silence usage recording."""
+    monkeypatch.setattr(main.engine, 'single_tool_plan', planner)
+    monkeypatch.setattr(main, '_CAPABILITY_EXECUTOR', rig.executor)
+    monkeypatch.setattr(main, '_CAPABILITY_REGISTRY', rig.registry)
+    monkeypatch.setattr(main, '_CONTEXT_RUNTIME', rig.runtime)
+    monkeypatch.setattr(main, '_WRITE_PATH', rig.canary)
+    monkeypatch.setattr(main, '_brain_root', lambda b: str(rig.brain))
+    monkeypatch.setattr(main.usage_store, 'record', lambda *a, **k: None)
+
+
+# ---- admission ----
+
+
+def test_shipped_defaults_are_off_and_closed():
     import config
 
-    block = config._DEFAULT['context_runtime']['write_canary']
-    assert block['allocation_basis_points'] == 0
-    assert block['capability_profiles'] == []
+    write_block = config._DEFAULT['context_runtime']['write_canary']
+    assert write_block['allocation_basis_points'] == 0
+    assert write_block['capability_profiles'] == []
     policy = WritePolicy.from_settings({'context_runtime': {'mode': 'canary'}})
     assert policy.allocation_basis_points == 0
     assert policy.capability_profiles == ()
 
 
-def test_no_write_group_enabled_means_no_write(tmp_path):
-    stack = _stack(tmp_path, _settings(profiles=[]))
-    plan = _prepare(stack)
+def test_no_enabled_group_means_nothing_writes(tmp_path):
+    rig = build_rig(tmp_path, canary_settings(profiles=[]))
+    plan = admit(rig)
     assert plan.action == 'not_applicable' and plan.reason == 'no_write_group_enabled'
-    assert not stack[7]
+    assert not rig.calls
 
 
-def test_capability_outside_allowlist_falls_back_to_legacy(tmp_path):
-    profiles = [_profile(name_pattern='mail_*', allow_unreconcilable=True)]
-    stack = _stack(tmp_path, _settings(profiles=profiles))
-    plan = _prepare(stack)
+def test_capability_not_on_allowlist_goes_legacy(tmp_path):
+    other_group = [write_profile(name_pattern='mail_*', allow_unreconcilable=True)]
+    rig = build_rig(tmp_path, canary_settings(profiles=other_group))
+    plan = admit(rig)
     assert plan.action == 'legacy' and plan.reason == 'capability_not_allowlisted'
-    assert not stack[7]
+    assert not rig.calls
 
 
-def test_capability_without_reconcile_path_stays_on_legacy(tmp_path):
-    """Spec: tool không reconcile được thì dùng legacy, trừ khi operator chấp nhận rõ."""
-    stack = _stack(tmp_path, _settings(profiles=[_profile()]))
-    plan = _prepare(stack)
+def test_capability_that_cannot_reconcile_goes_legacy(tmp_path):
+    """Spec: a tool with no reconcile path uses legacy unless the operator explicitly accepts it."""
+    rig = build_rig(tmp_path, canary_settings(profiles=[write_profile()]))
+    plan = admit(rig)
     assert plan.action == 'legacy' and plan.reason == 'capability_cannot_reconcile'
 
 
-def test_dangerous_and_readonly_capabilities_never_get_a_write_lease(tmp_path):
-    danger_routes = {
-        'calendar_create': {
-            'source_type': 'mcp',
-            'source_id': 'calendar',
-            'effect': 'dangerous',
-            'required_mode': 'full',
-            'health': 'healthy',
-            'call': lambda args: None,
-        }
-    }
-    stack = _stack(tmp_path / 'danger', routes=danger_routes)
-    assert _prepare(stack).action != 'propose'
+def test_dangerous_or_read_capabilities_get_no_write_lease(tmp_path):
+    def no_op(args):
+        return None
 
-    read_routes = {
-        'calendar_create': {
-            'source_type': 'mcp',
-            'source_id': 'calendar',
-            'effect': 'read',
-            'required_mode': 'readonly',
-            'health': 'healthy',
-            'call': lambda args: None,
-        }
-    }
-    stack2 = _stack(tmp_path / 'read', routes=read_routes)
-    assert _prepare(stack2).action != 'propose'
+    dangerous = {'calendar_create': calendar_route(no_op, effect='dangerous', mode='full')}
+    assert admit(build_rig(tmp_path / 'danger', routes=dangerous)).action != 'propose'
+
+    read_only = {'calendar_create': calendar_route(no_op, effect='read', mode='readonly')}
+    assert admit(build_rig(tmp_path / 'read', routes=read_only)).action != 'propose'
 
 
-def test_admission_exposes_one_exact_schema_and_reserves_quota(tmp_path):
-    stack = _stack(tmp_path)
-    plan = _prepare(stack)
+def test_admission_offers_exactly_one_schema_and_holds_quota(tmp_path):
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
     assert plan.action == 'propose' and plan.execution_path == 'write'
-    assert plan.tool_spec['function']['name'] == 'calendar_create'
-    assert plan.tool_spec['function']['parameters'] == _write_tool()['schema']
+    function = plan.tool_spec['function']
+    assert function['name'] == 'calendar_create'
+    assert function['parameters'] == create_tool()['schema']
     assert plan.lease.allowed_effect == 'write'
     assert plan.reservation_id.startswith('qa_')
-    assert not stack[7], 'admission tuyệt đối không được gọi tool'
+    assert not rig.calls, 'admission must never touch the tool'
 
 
-# --------------------------------------------------------------- confirmation
+# ---- confirmation ----
 
 
-def test_proposal_never_executes_and_requires_an_exact_code(tmp_path):
-    stack = _stack(tmp_path)
-    brain, _registry, runtime, trace, _store, _executor, canary, calls, _routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
+def test_proposal_does_not_run_and_needs_the_exact_code(tmp_path):
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    registered = propose(rig, plan, EVENT_ARGS)
     assert registered['status'] == 'prepared'
-    assert not calls, 'đề xuất không được chạm tool'
+    assert not rig.calls, 'a proposal must not touch the tool'
 
-    for vague in ('ok', 'đồng ý', 'ừ làm đi', 'yes', 'xác nhận'):
-        assert canary.pending_for('session-phase9', vague).action != 'execute', vague
-    confirmed = canary.pending_for('session-phase9', f"XAC NHAN {registered['confirmation_code']}")
+    for loose_reply in ('ok', 'đồng ý', 'ừ làm đi', 'yes', 'xác nhận'):
+        assert rig.canary.pending_for(SESSION, loose_reply).action != 'execute', loose_reply
+    confirmed = rig.canary.pending_for(SESSION, confirmation_text(registered))
     assert confirmed.action == 'execute'
     assert confirmed.invocation['status'] == 'PREPARED'
 
 
-def test_confirmation_executes_exactly_once_and_replay_is_refused(tmp_path):
-    stack = _stack(tmp_path)
-    brain, _registry, runtime, trace, _store, _executor, canary, calls, routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
-    call = routes['calendar_create']['call']
+def test_confirmed_write_runs_once_and_a_replay_is_rejected(tmp_path):
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    registered = propose(rig, plan, EVENT_ARGS)
 
-    first = asyncio.run(
-        canary.execute_confirmed(
-            trace,
-            runtime.get_invocation(registered['invocation_id']),
-            call,
-            args,
-            5,
-            plan.lease.actor_hash,
-        )
-    )
-    assert first['status'] == 'SUCCEEDED' and len(calls) == 1
+    first = confirm_now(rig, plan, registered['invocation_id'])
+    assert first['status'] == 'SUCCEEDED' and len(rig.calls) == 1
 
-    # Người dùng gõ lại mã lần hai: ledger đã CONSUMED nên không có gì để chạy.
-    assert (
-        canary.pending_for('session-phase9', f"XAC NHAN {registered['confirmation_code']}").action
-        != 'execute'
-    )
-    replay = asyncio.run(
-        canary.execute_confirmed(
-            trace,
-            runtime.get_invocation(registered['invocation_id']),
-            call,
-            args,
-            5,
-            plan.lease.actor_hash,
-        )
-    )
-    assert replay['status'] == 'REJECTED' and len(calls) == 1
+    # Typing the code a second time: the ledger row is CONSUMED, so nothing is waiting.
+    assert rig.canary.pending_for(SESSION, confirmation_text(registered)).action != 'execute'
+    replay = confirm_now(rig, plan, registered['invocation_id'])
+    assert replay['status'] == 'REJECTED' and len(rig.calls) == 1
 
 
-def test_same_intent_twice_reuses_one_idempotency_row(tmp_path):
-    stack = _stack(tmp_path)
-    brain, _registry, runtime, trace, _store, _executor, canary, calls, _routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    first = canary.register_proposal(trace, plan, args, 'session-phase9')
-    second = canary.register_proposal(trace, plan, args, 'session-phase9')
+def test_repeating_an_intent_reuses_its_idempotency_row(tmp_path):
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    first = propose(rig, plan, EVENT_ARGS)
+    second = propose(rig, plan, EVENT_ARGS)
     assert first['status'] == 'prepared' and second['status'] == 'duplicate'
     assert second['invocation_id'] == first['invocation_id']
-    db = sqlite3.connect(tmp_path / 'runtime' / 'runtime.db')
-    assert (
-        db.execute("SELECT COUNT(*) FROM runtime_invocations WHERE effect='write'").fetchone()[0]
-        == 1
-    )
+    assert write_row_count(tmp_path) == 1
 
 
-def test_second_write_on_the_same_resource_is_locked_out(tmp_path):
-    stack = _stack(tmp_path)
-    brain, _registry, runtime, trace, _store, _executor, canary, calls, _routes = stack
-    plan = _prepare(stack)
-    base = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    assert canary.register_proposal(trace, plan, base, 'session-phase9')['status'] == 'prepared'
-    other_title = {**base, 'title': 'Review lần hai'}
-    blocked = canary.register_proposal(trace, plan, other_title, 'session-phase9')
-    assert blocked['status'] == 'locked'
-    # Tài nguyên khác (slot khác) vẫn đi được.
-    other_slot = {**base, 'start': '2026-08-06T09:00'}
-    assert (
-        canary.register_proposal(trace, plan, other_slot, 'session-phase9')['status'] == 'prepared'
-    )
+def test_another_write_to_the_same_slot_is_locked(tmp_path):
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    assert propose(rig, plan, EVENT_ARGS)['status'] == 'prepared'
+    renamed = {**EVENT_ARGS, 'title': 'Review lần hai'}
+    assert propose(rig, plan, renamed)['status'] == 'locked'
+    # A different resource (another time slot) is still free.
+    moved = {**EVENT_ARGS, 'start': '2026-08-06T09:00'}
+    assert propose(rig, plan, moved)['status'] == 'prepared'
 
 
-def test_arguments_changed_after_approval_are_refused(tmp_path):
-    stack = _stack(tmp_path)
-    brain, _registry, runtime, trace, _store, _executor, canary, calls, routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
-    tampered = {**args, 'title': 'Chuyển tiền'}
-    result = asyncio.run(
-        canary.execute_confirmed(
-            trace,
-            runtime.get_invocation(registered['invocation_id']),
-            routes['calendar_create']['call'],
-            tampered,
-            5,
-            plan.lease.actor_hash,
-        )
-    )
-    assert result['status'] == 'FAILED_VALIDATION' and not calls
+def test_arguments_edited_after_approval_are_rejected(tmp_path):
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    registered = propose(rig, plan, EVENT_ARGS)
+    edited = {**EVENT_ARGS, 'title': 'Chuyển tiền'}
+    result = confirm_now(rig, plan, registered['invocation_id'], args=edited)
+    assert result['status'] == 'FAILED_VALIDATION' and not rig.calls
 
 
-# -------------------------------------------------------- UNKNOWN + reconcile
+# ---- UNKNOWN and reconcile ----
 
 
-def test_timeout_becomes_unknown_and_is_never_retried(tmp_path):
-    stack = _stack(tmp_path)
-    brain, _registry, runtime, trace, _store, _executor, canary, calls, _routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
+def test_timeout_turns_unknown_and_never_retries(tmp_path):
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    registered = propose(rig, plan, EVENT_ARGS)
 
-    async def hang(_args):
-        calls.append(dict(_args))
+    async def never_returns(args):
+        rig.calls.append(dict(args))
         await asyncio.sleep(5)
 
-    result = asyncio.run(
-        canary.execute_confirmed(
-            trace,
-            runtime.get_invocation(registered['invocation_id']),
-            hang,
-            args,
-            1,
-            plan.lease.actor_hash,
-        )
-    )
+    result = confirm_now(rig, plan, registered['invocation_id'], call=never_returns, timeout=1)
     assert result['status'] == 'UNKNOWN'
-    row = runtime.get_invocation(registered['invocation_id'])
+    row = rig.runtime.get_invocation(registered['invocation_id'])
     assert row['status'] == 'UNKNOWN' and row['error_code'] == 'write_timeout'
-    # Lock được GIỮ: không write mới nào được đè lên cùng tài nguyên.
-    assert (
-        canary.register_proposal(trace, plan, {**args, 'title': 'khác'}, 'session-phase9')['status']
-        == 'locked'
-    )
-    assert len(calls) == 1, 'UNKNOWN không bao giờ được chạy lại'
+    # The lock stays held: no new write may land on the same resource.
+    assert propose(rig, plan, {**EVENT_ARGS, 'title': 'khác'})['status'] == 'locked'
+    assert len(rig.calls) == 1, 'an UNKNOWN write is never run again'
 
 
-def test_unknown_is_resolved_by_a_read_not_by_rerunning_the_write(tmp_path):
-    read_route = {
-        'source_type': 'mcp',
-        'source_id': 'calendar',
-        'effect': 'read',
-        'required_mode': 'readonly',
-        'health': 'healthy',
-        'call': None,
-    }
+def test_unknown_is_settled_by_reading_not_by_rewriting(tmp_path):
     calls = []
 
-    async def write_call(args):
+    async def slow_create(args):
         calls.append(dict(args))
         await asyncio.sleep(5)
 
-    async def read_call(_args):
+    async def list_events(_args):
         return {'events': ['review 09:00']}
 
-    read_route['call'] = read_call
     routes = {
-        'calendar_create': {
-            'source_type': 'mcp',
-            'source_id': 'calendar',
-            'effect': 'write',
-            'required_mode': 'safe',
-            'health': 'healthy',
-            'call': write_call,
-        },
-        'calendar_list': read_route,
+        'calendar_create': calendar_route(slow_create),
+        'calendar_list': calendar_route(list_events, effect='read', mode='readonly'),
     }
-    tools = [_write_tool(), _read_tool()]
-    registry_probe = CapabilityRegistry(tmp_path / 'probe')
-    registry_probe.refresh_tools(tmp_path / 'brain', tools, routes)
-    read_id = [
-        x['capability_id']
-        for x in registry_probe.search('đọc danh sách', tmp_path / 'brain', 10)
-        if x['name'] == 'calendar_list'
-    ][0]
-    profiles = [_profile(reconcile_capability_id=read_id, reconcile_success_marker='review 09:00')]
-    stack = _stack(tmp_path, _settings(profiles=profiles), tools=tools, routes=routes, calls=calls)
-    brain, _registry, runtime, trace, _store, _executor, canary, calls, _routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
-    result = asyncio.run(
-        canary.execute_confirmed(
-            trace,
-            runtime.get_invocation(registered['invocation_id']),
-            write_call,
-            args,
-            1,
-            plan.lease.actor_hash,
+    tools = [create_tool(), list_tool()]
+    probe = CapabilityRegistry(tmp_path / 'probe')
+    probe.refresh_tools(tmp_path / 'brain', tools, routes)
+    matches = probe.search('đọc danh sách', tmp_path / 'brain', 10)
+    list_capability = next(m['capability_id'] for m in matches if m['name'] == 'calendar_list')
+    profiles = [
+        write_profile(
+            reconcile_capability_id=list_capability, reconcile_success_marker='review 09:00'
         )
+    ]
+    rig = build_rig(
+        tmp_path, canary_settings(profiles=profiles), tools=tools, routes=routes, calls=calls
     )
-    assert result['status'] == 'UNKNOWN'
+    plan = admit(rig)
+    registered = propose(rig, plan, EVENT_ARGS)
+    outcome = confirm_now(rig, plan, registered['invocation_id'], call=slow_create, timeout=1)
+    assert outcome['status'] == 'UNKNOWN'
 
+    row = rig.runtime.get_invocation(registered['invocation_id'])
     reconciled = asyncio.run(
-        canary.reconcile_unknown(
-            trace, runtime.get_invocation(registered['invocation_id']), str(brain), profiles[0]
-        )
+        rig.canary.reconcile_unknown(rig.trace, row, str(rig.brain), profiles[0])
     )
     assert reconciled['status'] == 'SUCCEEDED' and reconciled['landed'] is True
-    assert len(calls) == 1, 'reconcile chỉ được ĐỌC, không chạy lại write'
-    assert runtime.get_invocation(registered['invocation_id'])['status'] == 'SUCCEEDED'
+    assert len(rig.calls) == 1, 'reconcile may only READ, never rerun the write'
+    assert rig.runtime.get_invocation(registered['invocation_id'])['status'] == 'SUCCEEDED'
 
 
-def test_restart_marks_running_writes_unknown_without_rerunning(tmp_path):
-    stack = _stack(tmp_path)
-    brain, registry, runtime, trace, _store, _executor, canary, calls, _routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
-    runtime.start_write_invocation(trace, registered['invocation_id'], plan.lease.actor_hash)
-    runtime.close()
+def test_restart_parks_running_writes_as_unknown(tmp_path):
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    registered = propose(rig, plan, EVENT_ARGS)
+    rig.runtime.start_write_invocation(
+        rig.trace, registered['invocation_id'], plan.lease.actor_hash
+    )
+    rig.runtime.close()
 
-    # Tiến trình mới trên cùng file DB.
-    settings = _settings()
-    restarted = ObserveRuntime(tmp_path / 'runtime', settings_reader=lambda: settings)
-    stale = restarted.sweep_stale_writes(max_running_seconds=0)
-    assert [x['id'] for x in stale] == [registered['invocation_id']]
-    row = restarted.get_invocation(registered['invocation_id'])
+    # A fresh process opening the same database file.
+    reopened = reopen_runtime(tmp_path)
+    stale = reopened.sweep_stale_writes(max_running_seconds=0)
+    assert [item['id'] for item in stale] == [registered['invocation_id']]
+    row = reopened.get_invocation(registered['invocation_id'])
     assert row['status'] == 'UNKNOWN' and row['error_code'] == 'process_restart'
-    assert not calls, 'restart không bao giờ được tự chạy lại write'
+    assert not rig.calls, 'a restart never reruns a write by itself'
 
 
-def test_completed_write_survives_restart_and_is_not_repeated(tmp_path):
-    stack = _stack(tmp_path)
-    brain, _registry, runtime, trace, _store, _executor, canary, calls, routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
-    asyncio.run(
-        canary.execute_confirmed(
-            trace,
-            runtime.get_invocation(registered['invocation_id']),
-            routes['calendar_create']['call'],
-            args,
-            5,
-            plan.lease.actor_hash,
-        )
-    )
-    runtime.close()
+def test_finished_write_survives_restart_without_repeating(tmp_path):
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    registered = propose(rig, plan, EVENT_ARGS)
+    confirm_now(rig, plan, registered['invocation_id'])
+    rig.runtime.close()
 
-    settings = _settings()
-    restarted = ObserveRuntime(tmp_path / 'runtime', settings_reader=lambda: settings)
-    assert restarted.sweep_stale_writes(max_running_seconds=0) == []
-    assert restarted.get_invocation(registered['invocation_id'])['status'] == 'SUCCEEDED'
-    # Cùng ý định sau restart vẫn cho ra cùng idempotency key.
+    reopened = reopen_runtime(tmp_path)
+    assert reopened.sweep_stale_writes(max_running_seconds=0) == []
+    assert reopened.get_invocation(registered['invocation_id'])['status'] == 'SUCCEEDED'
+    # The same intent after a restart still produces the same idempotency key.
+    lease = plan.lease
     key = idempotency_key(
-        trace.task_id, plan.logical_action_id, plan.lease.capability_id, plan.lease.revision, args
+        rig.trace.task_id, plan.logical_action_id, lease.capability_id, lease.revision, EVENT_ARGS
     )
-    assert key == restarted.get_invocation(registered['invocation_id'])['idempotency_key']
-    assert len(calls) == 1
+    assert key == reopened.get_invocation(registered['invocation_id'])['idempotency_key']
+    assert len(rig.calls) == 1
 
 
-def test_tool_error_is_a_definitive_not_executed_result(tmp_path):
-    async def failing(args):
+def test_tool_error_counts_as_definitely_not_run(tmp_path):
+    async def rejecting(args):
         return 'ERROR: calendar rejected the event'
 
-    routes = {
-        'calendar_create': {
-            'source_type': 'mcp',
-            'source_id': 'calendar',
-            'effect': 'write',
-            'required_mode': 'safe',
-            'health': 'healthy',
-            'call': failing,
-        }
-    }
-    stack = _stack(tmp_path, routes=routes)
-    brain, _registry, runtime, trace, _store, _executor, canary, _calls, _routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
-    result = asyncio.run(
-        canary.execute_confirmed(
-            trace,
-            runtime.get_invocation(registered['invocation_id']),
-            failing,
-            args,
-            5,
-            plan.lease.actor_hash,
-        )
-    )
+    rig = build_rig(tmp_path, routes={'calendar_create': calendar_route(rejecting)})
+    plan = admit(rig)
+    registered = propose(rig, plan, EVENT_ARGS)
+    result = confirm_now(rig, plan, registered['invocation_id'], call=rejecting)
     assert result['status'] == 'FAILED_FINAL'
-    # Lỗi tường minh = chưa chạy, nên lock được nhả và ý định mới đi được.
-    assert (
-        canary.register_proposal(trace, plan, {**args, 'title': 'thử lại'}, 'session-phase9')[
-            'status'
-        ]
-        == 'prepared'
-    )
+    # An explicit error means it did not happen, so the lock is freed for a new intent.
+    assert propose(rig, plan, {**EVENT_ARGS, 'title': 'thử lại'})['status'] == 'prepared'
 
 
-# ------------------------------------------------------------------- audit
+# ---- audit ----
 
 
-def test_audit_links_task_step_revision_and_evidence(tmp_path):
-    stack = _stack(tmp_path)
-    brain, _registry, runtime, trace, _store, _executor, canary, _calls, routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
-    asyncio.run(
-        canary.execute_confirmed(
-            trace,
-            runtime.get_invocation(registered['invocation_id']),
-            routes['calendar_create']['call'],
-            args,
-            5,
-            plan.lease.actor_hash,
-        )
-    )
-    row = runtime.get_invocation(registered['invocation_id'])
-    assert row['task_id'] == trace.task_id and row['step_id'] == trace.step_id
+def test_audit_ties_task_step_revision_and_evidence(tmp_path):
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    registered = propose(rig, plan, EVENT_ARGS)
+    confirm_now(rig, plan, registered['invocation_id'])
+    row = rig.runtime.get_invocation(registered['invocation_id'])
+    assert row['task_id'] == rig.trace.task_id and row['step_id'] == rig.trace.step_id
     assert row['capability_revision'] == plan.lease.revision
     assert row['result_evidence_id'] and row['idempotency_key']
-    events = {e['event_type'] for e in runtime.list_events(trace.task_id)}
-    assert {'write.prepared', 'write.started', 'write.finished'} <= events
+    event_types = {event['event_type'] for event in rig.runtime.list_events(rig.trace.task_id)}
+    assert {'write.prepared', 'write.started', 'write.finished'} <= event_types
 
 
-def test_write_ledger_stores_no_raw_arguments(tmp_path):
-    stack = _stack(tmp_path)
-    brain, _registry, runtime, trace, _store, _executor, canary, _calls, routes = stack
-    plan = _prepare(stack)
-    secret_title = 'Bí mật không được lưu thô'
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': secret_title}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
-    asyncio.run(
-        canary.execute_confirmed(
-            trace,
-            runtime.get_invocation(registered['invocation_id']),
-            routes['calendar_create']['call'],
-            args,
-            5,
-            plan.lease.actor_hash,
-        )
-    )
-    runtime.close()
-    raw = (tmp_path / 'runtime' / 'runtime.db').read_bytes()
-    assert secret_title.encode('utf-8') not in raw
+def test_ledger_never_keeps_raw_arguments(tmp_path):
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    private_title = 'Bí mật không được lưu thô'
+    args = {**EVENT_ARGS, 'title': private_title}
+    registered = propose(rig, plan, args)
+    confirm_now(rig, plan, registered['invocation_id'], args=args)
+    rig.runtime.close()
+    db_bytes = (tmp_path / 'runtime' / 'runtime.db').read_bytes()
+    assert private_title.encode('utf-8') not in db_bytes
 
 
-def test_confirmation_parser_only_accepts_the_exact_token():
+def test_parser_takes_only_the_exact_token():
     assert parse_confirmation('XAC NHAN A1B2C3') == ('confirm', 'A1B2C3')
     assert parse_confirmation('xác nhận a1b2c3') == ('confirm', 'A1B2C3')
     assert parse_confirmation('huỷ') == ('cancel', '')
@@ -594,248 +519,170 @@ def test_confirmation_parser_only_accepts_the_exact_token():
     assert parse_confirmation('xac nhan') == ('', '')
 
 
-def test_main_confirmation_turn_makes_no_model_call():
+def test_confirmation_turn_in_main_calls_no_model():
     import main
 
-    source = inspect.getsource(main._execute_write_confirmation)
-    assert '_api_stream' not in source and 'single_tool_plan' not in source
-    proposal = inspect.getsource(main._execute_write_proposal)
-    assert proposal.count('single_tool_plan') == 1
-    assert 'route_call' not in proposal, 'vòng đề xuất không được gọi tool'
+    confirm_source = inspect.getsource(main._execute_write_confirmation)
+    assert '_api_stream' not in confirm_source and 'single_tool_plan' not in confirm_source
+    propose_source = inspect.getsource(main._execute_write_proposal)
+    assert propose_source.count('single_tool_plan') == 1
+    assert 'route_call' not in propose_source, 'the proposal turn must not call the tool'
 
 
-# ------------------------------------------------------------------- chaos
+# ---- chaos ----
 
 
-def test_concurrent_confirmations_execute_the_write_exactly_once(tmp_path):
-    """Chaos: nhiều lượt xác nhận đồng thời cho cùng ý định."""
-    stack = _stack(tmp_path)
-    brain, _registry, runtime, trace, _store, _executor, canary, calls, routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
-    invocation = runtime.get_invocation(registered['invocation_id'])
+def test_parallel_confirmations_write_exactly_once(tmp_path):
+    """Chaos: many confirmations for the same intent arriving at once."""
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    registered = propose(rig, plan, EVENT_ARGS)
+    invocation = rig.runtime.get_invocation(registered['invocation_id'])
+    create_call = rig.routes['calendar_create']['call']
 
-    async def race():
-        return await asyncio.gather(
-            *[
-                canary.execute_confirmed(
-                    trace,
-                    invocation,
-                    routes['calendar_create']['call'],
-                    args,
-                    5,
-                    plan.lease.actor_hash,
-                )
-                for _ in range(8)
-            ],
-            return_exceptions=True,
-        )
+    async def stampede():
+        attempts = [run_confirmed(rig, plan, invocation, create_call, EVENT_ARGS) for _ in range(8)]
+        return await asyncio.gather(*attempts, return_exceptions=True)
 
-    results = asyncio.run(race())
-    succeeded = [r for r in results if isinstance(r, dict) and r.get('status') == 'SUCCEEDED']
-    assert len(succeeded) == 1, results
-    assert len(calls) == 1, 'duplicate write phải bằng 0'
+    results = asyncio.run(stampede())
+    winners = [r for r in results if isinstance(r, dict) and r.get('status') == 'SUCCEEDED']
+    assert len(winners) == 1, results
+    assert len(rig.calls) == 1, 'there must be zero duplicate writes'
 
 
-def test_many_proposals_for_the_same_intent_yield_one_ledger_row(tmp_path):
-    """Chaos: người dùng bấm gửi lại nhiều lần cùng một yêu cầu."""
-    stack = _stack(tmp_path)
-    brain, _registry, runtime, trace, _store, _executor, canary, calls, _routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    statuses = [
-        canary.register_proposal(trace, plan, args, 'session-phase9')['status'] for _ in range(6)
-    ]
+def test_resubmitting_an_intent_keeps_one_ledger_row(tmp_path):
+    """Chaos: the user hits send again and again with the same request."""
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    statuses = [propose(rig, plan, EVENT_ARGS)['status'] for _ in range(6)]
     assert statuses[0] == 'prepared' and set(statuses[1:]) == {'duplicate'}
-    db = sqlite3.connect(tmp_path / 'runtime' / 'runtime.db')
-    assert (
-        db.execute("SELECT COUNT(*) FROM runtime_invocations WHERE effect='write'").fetchone()[0]
-        == 1
-    )
-    assert not calls
+    assert write_row_count(tmp_path) == 1
+    assert not rig.calls
 
 
-def test_expired_confirmation_cannot_be_used_and_releases_the_lock(tmp_path):
-    settings = _settings()
+def test_expired_code_is_dead_and_frees_the_lock(tmp_path):
+    settings = canary_settings()
     settings['context_runtime']['write_canary']['confirmation_ttl_seconds'] = 60
-    stack = _stack(tmp_path, settings)
-    brain, _registry, runtime, trace, _store, _executor, canary, calls, _routes = stack
-    plan = _prepare(stack)
-    args = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    registered = canary.register_proposal(trace, plan, args, 'session-phase9')
-    with runtime._lock:
-        db = runtime._conn()
+    rig = build_rig(tmp_path, settings)
+    plan = admit(rig)
+    registered = propose(rig, plan, EVENT_ARGS)
+    with rig.runtime._lock:
+        db = rig.runtime._conn()
         with db:
             db.execute(
                 'UPDATE runtime_invocations SET expires_at=? WHERE id=?',
                 (1.0, registered['invocation_id']),
             )
-    assert (
-        canary.pending_for('session-phase9', f"XAC NHAN {registered['confirmation_code']}").action
-        != 'execute'
-    )
-    runtime.sweep_stale_writes(max_running_seconds=0)
-    assert runtime.get_invocation(registered['invocation_id'])['status'] == 'FAILED_FINAL'
-    # Lock đã nhả nên ý định mới đi được.
-    assert (
-        canary.register_proposal(trace, plan, {**args, 'title': 'lần sau'}, 'session-phase9')[
-            'status'
-        ]
-        == 'prepared'
-    )
-    assert not calls
+    assert rig.canary.pending_for(SESSION, confirmation_text(registered)).action != 'execute'
+    rig.runtime.sweep_stale_writes(max_running_seconds=0)
+    assert rig.runtime.get_invocation(registered['invocation_id'])['status'] == 'FAILED_FINAL'
+    # With the lock gone a new intent can go ahead.
+    assert propose(rig, plan, {**EVENT_ARGS, 'title': 'lần sau'})['status'] == 'prepared'
+    assert not rig.calls
 
 
-# --------------------------------------------------- tích hợp qua main.py
+# ---- end to end through main.py ----
 
 
-def test_two_turn_flow_through_main_executes_once(tmp_path, monkeypatch):
-    """Đi qua đúng hai hàm dispatch của main.py, không gọi tắt vào module."""
+def test_two_turns_through_main_write_once(tmp_path, monkeypatch):
+    """Goes through main.py's two real dispatch functions instead of calling the module directly."""
     import main
 
-    stack = _stack(tmp_path)
-    brain, registry, runtime, trace, store, executor, canary, calls, routes = stack
-    plan = _prepare(stack)
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
     assert plan.action == 'propose'
 
-    approved = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-    planner_calls = []
-
-    async def fake_plan(*args):
-        planner_calls.append(args)
-        return {
-            'status': 'ok',
-            'arguments': dict(approved),
-            'model': 'llama-3.3',
-            'input': 90,
-            'output': 12,
-        }
-
-    class WS:
-        def __init__(self):
-            self.events = []
-
-        async def send_text(self, raw):
-            self.events.append(json.loads(raw))
+    planner_log = []
+    planner = planner_returning(
+        EVENT_ARGS, model='llama-3.3', tokens_in=90, tokens_out=12, log=planner_log
+    )
 
     async def fake_discover(mode, vault_root=None, **kwargs):
-        return stack[8] and (list(stack[8].keys()), stack[8])
+        return rig.routes and (list(rig.routes.keys()), rig.routes)
 
-    monkeypatch.setattr(main.engine, 'single_tool_plan', fake_plan)
-    monkeypatch.setattr(main, '_CAPABILITY_EXECUTOR', executor)
-    monkeypatch.setattr(main, '_CAPABILITY_REGISTRY', registry)
-    monkeypatch.setattr(main, '_CONTEXT_RUNTIME', runtime)
-    monkeypatch.setattr(main, '_WRITE_PATH', canary)
-    monkeypatch.setattr(main, '_brain_root', lambda b: str(brain))
-    monkeypatch.setattr(main.usage_store, 'record', lambda *a, **k: None)
+    wire_main(monkeypatch, main, rig, planner)
     monkeypatch.setattr(main.mcp_hub, 'discover_all', fake_discover)
     main._WRITE_PENDING_ARGS.clear()
 
-    ws = WS()
     text, _model = asyncio.run(
         main._execute_write_proposal(
-            plan, 'groq', 'secret', 'llama-3.3', 'off', ws, 'session-phase9', trace
+            plan, 'groq', 'secret', 'llama-3.3', 'off', RecordingSocket(), SESSION, rig.trace
         )
     )
-    assert len(planner_calls) == 1
-    assert not calls, 'vòng đề xuất tuyệt đối không được gọi tool'
+    assert len(planner_log) == 1
+    assert not rig.calls, 'the proposal turn must never call the tool'
     assert 'XAC NHAN' in text
     code = text.split('XAC NHAN ')[1].split()[0].strip()
 
-    # Câu ừ hử không kích hoạt được gì.
-    assert canary.pending_for('session-phase9', 'ok em làm đi').action != 'execute'
-    confirm_plan = canary.pending_for('session-phase9', f'xác nhận {code}')
+    # A casual "ok" triggers nothing.
+    assert rig.canary.pending_for(SESSION, 'ok em làm đi').action != 'execute'
+    confirm_plan = rig.canary.pending_for(SESSION, f'xác nhận {code}')
     assert confirm_plan.action == 'execute'
 
-    ws2 = WS()
-    result_text = asyncio.run(
+    reply = asyncio.run(
         main._execute_write_confirmation(
-            confirm_plan, ws2, 'session-phase9', trace, brain, 'groq', 'llama-3.3'
+            confirm_plan, RecordingSocket(), SESSION, rig.trace, rig.brain, 'groq', 'llama-3.3'
         )
     )
-    assert len(calls) == 1, 'write chạy đúng một lần'
-    assert 'Đã thực hiện xong' in result_text
-    assert len(planner_calls) == 1, 'vòng xác nhận không được gọi model'
+    assert len(rig.calls) == 1, 'the write runs exactly once'
+    assert 'Đã thực hiện xong' in reply
+    assert len(planner_log) == 1, 'the confirmation turn must not call the model'
 
-    # Gõ lại mã lần nữa: không còn ý định nào đang chờ.
-    assert canary.pending_for('session-phase9', f'XAC NHAN {code}').action != 'execute'
-    assert len(calls) == 1
-
-
-# --------------------------------------------------- duyệt bằng nút bấm
+    # Typing the code once more: nothing is pending any longer.
+    assert rig.canary.pending_for(SESSION, f'XAC NHAN {code}').action != 'execute'
+    assert len(rig.calls) == 1
 
 
-def test_proposal_offers_buttons_whose_label_carries_the_code(tmp_path, monkeypatch):
-    """Nút bấm gửi đi chính NHÃN của nó, nên nhãn phải mang mã của đúng ý định này.
+# ---- approving with a button ----
 
-    Nếu nhãn chỉ là "Xác nhận" trơn thì bấm nút và gõ nhầm một chữ là như nhau -
-    mất đúng tính chất an toàn đã chọn từ đầu.
+
+def test_buttons_carry_the_code_in_their_label(tmp_path, monkeypatch):
+    """A button sends its own LABEL, so the label must hold this intent's code.
+
+    A bare "Xác nhận" label would make a click no safer than a typo, throwing away the safety
+    property the code was chosen for.
     """
-    import json as _json
-    import re as _re
     import main
 
-    stack = _stack(tmp_path)
-    brain, registry, runtime, trace, store, executor, canary, calls, routes = stack
-    plan = _prepare(stack)
-    approved = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'Review'}
-
-    async def fake_plan(*args):
-        return {'status': 'ok', 'arguments': dict(approved), 'model': 'm', 'input': 10, 'output': 5}
-
-    class WS:
-        def __init__(self):
-            self.events = []
-
-        async def send_text(self, raw):
-            self.events.append(_json.loads(raw))
-
-    monkeypatch.setattr(main.engine, 'single_tool_plan', fake_plan)
-    monkeypatch.setattr(main, '_CAPABILITY_EXECUTOR', executor)
-    monkeypatch.setattr(main, '_CAPABILITY_REGISTRY', registry)
-    monkeypatch.setattr(main, '_CONTEXT_RUNTIME', runtime)
-    monkeypatch.setattr(main, '_WRITE_PATH', canary)
-    monkeypatch.setattr(main, '_brain_root', lambda b: str(brain))
-    monkeypatch.setattr(main.usage_store, 'record', lambda *a, **k: None)
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    wire_main(monkeypatch, main, rig, planner_returning(EVENT_ARGS))
     main._WRITE_PENDING_ARGS.clear()
 
-    ws = WS()
     text, _model = asyncio.run(
-        main._execute_write_proposal(plan, 'groq', 'secret', 'm', 'off', ws, 'session-nut', trace)
+        main._execute_write_proposal(
+            plan, 'groq', 'secret', 'm', 'off', RecordingSocket(), 'session-nut', rig.trace
+        )
     )
 
-    block = _re.search(r'<!--\s*NAOTA_ASK:\s*([\s\S]*?)\s*-->', text)
-    assert block, 'phải có khối nút bấm'
-    ask = _json.loads(block.group(1))
-    labels = [o['label'] for o in ask['options']]
-    assert any(l.startswith('Xác nhận ') for l in labels), labels
+    found = ASK_BLOCK.search(text)
+    assert found, 'there must be a button block'
+    ask = json.loads(found.group(1))
+    labels = [option['label'] for option in ask['options']]
+    assert any(label.startswith('Xác nhận ') for label in labels), labels
     assert 'Huỷ' in labels
 
-    confirm_label = next(l for l in labels if l.startswith('Xác nhận '))
-    # Nhãn nút phải nằm vừa giới hạn hiển thị của chip (40 ký tự).
+    confirm_label = next(label for label in labels if label.startswith('Xác nhận '))
+    # The chip shows at most 40 characters, so the label has to fit.
     assert len(confirm_label) <= 40
 
-    # Bấm nút = gửi đúng nhãn đó đi. Phải kích hoạt đúng ý định đang chờ.
-    assert canary.pending_for('session-nut', confirm_label).action == 'execute'
-    # Còn một chữ "xác nhận" trôi nổi thì vẫn không được.
-    assert canary.pending_for('session-nut', 'ok xác nhận đi').action != 'execute'
-    assert not calls, 'vòng đề xuất vẫn không chạm tool'
+    # Clicking sends that exact label, which must trigger the pending intent.
+    assert rig.canary.pending_for('session-nut', confirm_label).action == 'execute'
+    # A loose "xác nhận" floating in a sentence still does not.
+    assert rig.canary.pending_for('session-nut', 'ok xác nhận đi').action != 'execute'
+    assert not rig.calls, 'the proposal turn still leaves the tool alone'
 
 
-def test_button_block_is_stripped_before_the_turn_is_stored():
-    """Khối nút là thứ để VẼ, không phải thứ để lưu vào corpus tự học."""
-    import inspect
+def test_button_block_removed_before_saving_the_turn():
+    """The button block is for drawing, not for the self-learning corpus."""
     import main
 
-    source = inspect.getsource(main._persist_turn)
-    assert 'NAOTA_ASK' in source, 'vẫn phải bóc khối trước khi lưu'
+    persist_source = inspect.getsource(main._persist_turn)
+    assert 'NAOTA_ASK' in persist_source, 'the block must still be stripped before saving'
 
 
-def test_typed_confirmation_still_works_for_channels_without_buttons(tmp_path):
-    """Telegram không có nút; câu gõ tay phải còn nguyên tác dụng."""
-    from write_path_runtime import parse_confirmation
-
+def test_typed_code_still_works_where_there_are_no_buttons(tmp_path):
+    """Telegram has no buttons, so the typed sentence must keep working."""
     assert parse_confirmation('XAC NHAN A3F9K2') == ('confirm', 'A3F9K2')
     assert parse_confirmation('Xác nhận A3F9K2') == ('confirm', 'A3F9K2')
     assert parse_confirmation('xac nhan a3f9k2') == ('confirm', 'A3F9K2')
@@ -843,111 +690,68 @@ def test_typed_confirmation_still_works_for_channels_without_buttons(tmp_path):
     assert parse_confirmation('ok') == ('', '')
 
 
-def test_a_proposal_without_a_code_is_refused_not_shown_as_a_dead_button(tmp_path, monkeypatch):
-    """Không có mã thì không có cách nào duyệt - nút sẽ chết, câu gõ tay cũng vô nghĩa.
+SHORT_EVENT = {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'R'}
 
-    Bày ra lời đề xuất không duyệt được là để người dùng bấm vào hư không.
+
+def test_missing_code_refuses_instead_of_showing_a_dead_button(tmp_path, monkeypatch):
+    """Without a code there is no way to approve: the button would do nothing, and so would typing.
+
+    Showing a proposal nobody can approve just invites a click into the void.
     """
-    import json as _json
     import main
 
-    stack = _stack(tmp_path)
-    brain, registry, runtime, trace, store, executor, canary, calls, routes = stack
-    plan = _prepare(stack)
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    original_register = rig.canary.register_proposal
 
-    async def fake_plan(*args):
-        return {
-            'status': 'ok',
-            'arguments': {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'R'},
-            'model': 'm',
-            'input': 10,
-            'output': 5,
-        }
+    def register_dropping_code(*args, **kwargs):
+        answer = dict(original_register(*args, **kwargs))
+        answer['confirmation_code'] = ''  # as if the ledger came back without a code
+        return answer
 
-    real_register = canary.register_proposal
-
-    def register_without_code(*a, **k):
-        out = dict(real_register(*a, **k))
-        out['confirmation_code'] = ''  # mô phỏng sổ trả về thiếu mã
-        return out
-
-    class WS:
-        def __init__(self):
-            self.events = []
-
-        async def send_text(self, raw):
-            self.events.append(_json.loads(raw))
-
-    monkeypatch.setattr(main.engine, 'single_tool_plan', fake_plan)
-    monkeypatch.setattr(main, '_CAPABILITY_EXECUTOR', executor)
-    monkeypatch.setattr(main, '_CAPABILITY_REGISTRY', registry)
-    monkeypatch.setattr(main, '_CONTEXT_RUNTIME', runtime)
-    monkeypatch.setattr(main, '_WRITE_PATH', canary)
-    monkeypatch.setattr(main, '_brain_root', lambda b: str(brain))
-    monkeypatch.setattr(main.usage_store, 'record', lambda *a, **k: None)
-    monkeypatch.setattr(canary, 'register_proposal', register_without_code)
+    wire_main(monkeypatch, main, rig, planner_returning(SHORT_EVENT))
+    monkeypatch.setattr(rig.canary, 'register_proposal', register_dropping_code)
     main._WRITE_PENDING_ARGS.clear()
 
     text, _model = asyncio.run(
         main._execute_write_proposal(
-            plan, 'groq', 'secret', 'm', 'off', WS(), 'session-nomã', trace
+            plan, 'groq', 'secret', 'm', 'off', RecordingSocket(), 'session-nomã', rig.trace
         )
     )
 
-    assert 'NAOTA_ASK' not in text, 'không được bày nút không bấm được'
+    assert 'NAOTA_ASK' not in text, 'no unclickable buttons may be shown'
     assert 'không tạo được mã duyệt' in text
-    assert not calls, 'và tuyệt đối không chạm tool'
+    assert not rig.calls, 'and the tool is never touched'
 
 
-def test_the_code_survives_block_stripping_so_a_reload_is_not_a_dead_end(tmp_path, monkeypatch):
-    """Sau F5, dashboard KHÔNG dựng lại nút từ lịch sử.
+def test_code_outlives_block_stripping_so_reload_still_works(tmp_path, monkeypatch):
+    """After F5 the dashboard does NOT rebuild buttons from history.
 
-    Nếu mã chỉ nằm trong khối nút thì tải lại trang là mất đường duyệt. Nên mã phải
-    nằm cả trong phần chữ - đó là lý do vẫn giữ câu gõ tay dù đã có nút.
+    If the code lived only inside the button block, a reload would leave no way to approve. So it
+    also has to sit in the plain text, which is why typed confirmation stays alongside the buttons.
     """
-    import json as _json
-    import re as _re
     import main
 
-    stack = _stack(tmp_path)
-    brain, registry, runtime, trace, store, executor, canary, calls, routes = stack
-    plan = _prepare(stack)
-
-    async def fake_plan(*args):
-        return {
-            'status': 'ok',
-            'arguments': {'calendar_id': 'primary', 'start': '2026-08-05T09:00', 'title': 'R'},
-            'model': 'm',
-            'input': 10,
-            'output': 5,
-        }
-
-    class WS:
-        async def send_text(self, raw):
-            pass
-
-    monkeypatch.setattr(main.engine, 'single_tool_plan', fake_plan)
-    monkeypatch.setattr(main, '_CAPABILITY_EXECUTOR', executor)
-    monkeypatch.setattr(main, '_CAPABILITY_REGISTRY', registry)
-    monkeypatch.setattr(main, '_CONTEXT_RUNTIME', runtime)
-    monkeypatch.setattr(main, '_WRITE_PATH', canary)
-    monkeypatch.setattr(main, '_brain_root', lambda b: str(brain))
-    monkeypatch.setattr(main.usage_store, 'record', lambda *a, **k: None)
+    rig = build_rig(tmp_path)
+    plan = admit(rig)
+    wire_main(monkeypatch, main, rig, planner_returning(SHORT_EVENT))
     main._WRITE_PENDING_ARGS.clear()
 
     text, _model = asyncio.run(
-        main._execute_write_proposal(plan, 'groq', 'secret', 'm', 'off', WS(), 'session-f5', trace)
+        main._execute_write_proposal(
+            plan, 'groq', 'secret', 'm', 'off', SilentSocket(), 'session-f5', rig.trace
+        )
     )
 
-    block = _re.search(r'<!--\s*NAOTA_ASK:\s*([\s\S]*?)\s*-->', text)
-    code = _json.loads(block.group(1))['options'][0]['label'].split()[-1]
+    found = ASK_BLOCK.search(text)
+    code = json.loads(found.group(1))['options'][0]['label'].split()[-1]
 
-    # Đúng phép bóc mà bản lưu dùng.
-    stored = _re.sub(r'<!--\s*NAOTA_ASK:[\s\S]*?-->', '', text).strip()
-    assert 'NAOTA_ASK' not in stored
-    assert code in stored, 'mã phải còn trong phần chữ, không chỉ trong khối nút'
-    # Và gõ lại đúng câu đó vẫn duyệt được.
-    assert canary.pending_for('session-f5', f'XAC NHAN {code}').action == 'execute'
+    # The very same stripping the saved copy goes through.
+    saved = re.sub(r'<!--\s*NAOTA_ASK:[\s\S]*?-->', '', text).strip()
+    assert 'NAOTA_ASK' not in saved
+    assert code in saved, 'the code must remain in the text, not only inside the button block'
+    # And typing that sentence back still approves it.
+    assert rig.canary.pending_for('session-f5', f'XAC NHAN {code}').action == 'execute'
 
 
 if __name__ == '__main__':

@@ -1,249 +1,270 @@
-/* Đạo diễn hội thoại bằng giọng (dashboard/voice-turn.js) - thuần, chạy bằng node.
+/* The spoken conversation director (dashboard/voice-turn.js), pure logic run under node.
 
        node tests/js/test_voice_turn.js
 
-   Voice V1 (voice-call-spec phụ lục A1). Khoá các luật mượn từ livekit/agents:
-     1. Endpointing hai ngưỡng: câu kết bằng liên từ / dấu phẩy thì chờ lâu, còn lại chờ ngắn.
-     2. Cụm CHỜ ("khoan", "đợi chút", "wait") -> không gửi, sang waiting_for_user, dừng đọc.
-     3. Cụm DỪNG ("thôi", "stop") -> dừng đọc / dừng lượt, không gửi.
-     4. Chen ngang: tạm dừng trước; có chữ -> dừng thật và nhớ phần đã đọc; không chữ -> phát tiếp.
-     5. Không bao giờ chốt lượt rỗng.
-     6. Tin nền chỉ đọc khi rảnh; đang nói thì hoãn tới lúc rảnh.
-     7. Mất WebSocket thì trạng thái là reconnecting, đè lên mọi thứ khác. */
-const T = require('../../dashboard/voice-turn.js');
+   Voice V1 (voice-call-spec appendix A1). These checks pin the rules borrowed from
+   livekit/agents:
+     1. Two-level endpointing: a sentence ending in a conjunction or comma waits long, any
+        other sentence waits short.
+     2. HOLD phrases ("khoan", "đợi chút", "wait"): nothing is sent, the state becomes
+        waiting_for_user and reading stops.
+     3. STOP phrases ("thôi", "stop"): reading or the turn stops, nothing is sent.
+     4. Barge-in pauses first; real words make it a hard stop that remembers what was read,
+        no words means playback resumes.
+     5. An empty turn is never committed.
+     6. Background news is read only when idle, otherwise it waits.
+     7. Losing the WebSocket shows reconnecting, above every other state. */
+const voiceTurn = require('../../dashboard/voice-turn.js');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
-const types = (acts) => acts.map((a) => a.type);
-const has = (acts, t) => acts.some((a) => a.type === t);
+const hasAction = (actions, type) => actions.some((action) => action.type === type);
+const findAction = (actions, type) => actions.find((action) => action.type === type);
 
-// ---- 1. Endpointing ----
-const v = new T.VoiceTurn();
-check('mặc định minDelay 800, maxDelay 2200', v.opts.minDelay === 800 && v.opts.maxDelay === 2200);
-check('câu xong -> chờ ngắn', v.delayFor('mở trang việc') === 800);
-check("kết bằng 'và' -> chờ dài", v.delayFor('mở chrome và') === 2200);
-check('kết bằng dấu phẩy -> chờ dài', v.delayFor('mở chrome,') === 2200);
-check("kết bằng 'then' (Anh) -> chờ dài", v.delayFor('open chrome then') === 2200);
-check('looksUnfinished chuỗi rỗng = false', T.looksUnfinished('') === false);
-v.micOn();
-let a = v.interim('mở trang');
-check(
-  'interim: arm_endpoint kèm ms + state user_speaking',
-  has(a, 'arm_endpoint') && v.state === 'user_speaking',
-);
-a = v.interim('mở trang việc và');
-check('interim mới tính lại ms (bounce)', a.find((x) => x.type === 'arm_endpoint').ms === 2200);
+// A fresh director with the mic on, after the given setup steps (method names).
+function director(...steps) {
+  const turn = new voiceTurn.VoiceTurn();
+  turn.micOn();
+  for (const step of steps) turn[step]();
+  return turn;
+}
+const isWait = (text) => voiceTurn.isWaitPhrase(text);
+const isStop = (text) => voiceTurn.isStopPhrase(text);
+let actions;
 
-// ---- 2. Cụm CHỜ ----
-check('normalize: bỏ dấu câu, thường hoá', T.normalize('  Khoan, ĐÃ! ') === 'khoan đã');
-check("isWaitPhrase: 'khoan'", T.isWaitPhrase('khoan'));
-check("isWaitPhrase: 'Khoan đã nhé'", T.isWaitPhrase('Khoan đã nhé'));
-check("isWaitPhrase: 'Naota ơi, đợi anh chút'", T.isWaitPhrase('Naota ơi, đợi anh chút'));
-check("isWaitPhrase: 'để mình nghĩ đã'", T.isWaitPhrase('để mình nghĩ đã'));
-check("isWaitPhrase: 'hold on'", T.isWaitPhrase('hold on'));
+/* ---- 1. Endpointing ---- */
+const timing = new voiceTurn.VoiceTurn();
 check(
-  "isWaitPhrase: câu dài 'khoan, mở chrome' KHÔNG phải cụm chờ",
-  !T.isWaitPhrase('khoan, mở chrome'),
+  'defaults are minDelay 800 and maxDelay 2200',
+  timing.opts.minDelay === 800 && timing.opts.maxDelay === 2200,
 );
-check("isWaitPhrase: 'đợi' một mình", T.isWaitPhrase('đợi'));
-const w = new T.VoiceTurn();
-w.micOn();
-w.interim('khoan');
-a = w.endpoint('khoan');
-check('endpoint CHỜ: có hold, không commit', has(a, 'hold') && !has(a, 'commit'));
-check('endpoint CHỜ: state waiting_for_user', w.state === 'waiting_for_user');
-a = w.interim('mở trang việc');
-check('nói tiếp khi đang chờ -> user_speaking', w.state === 'user_speaking');
-a = w.endpoint('mở trang việc');
-check('rồi gửi bình thường', has(a, 'commit') && w.state === 'processing');
-const w2 = new T.VoiceTurn();
-w2.micOn();
-w2.ttsStart();
-a = w2.endpoint('từ từ');
+const delayCases = [
+  ['a finished sentence waits short', 'mở trang việc', 800],
+  ["ending in 'và' waits long", 'mở chrome và', 2200],
+  ['ending in a comma waits long', 'mở chrome,', 2200],
+  ["ending in English 'then' waits long", 'open chrome then', 2200],
+];
+for (const [label, text, ms] of delayCases) check(label, timing.delayFor(text) === ms);
+check('looksUnfinished is false for an empty string', voiceTurn.looksUnfinished('') === false);
+timing.micOn();
+actions = timing.interim('mở trang');
 check(
-  'CHỜ khi Naota đang đọc: dừng đọc + chờ',
-  has(a, 'stop_tts') && has(a, 'hold') && w2.state === 'waiting_for_user',
+  'interim arms the endpoint with ms and sets user_speaking',
+  hasAction(actions, 'arm_endpoint') && timing.state === 'user_speaking',
 );
-a = w2.waitTimeout();
-check('hết 90 giây chờ -> về listening', w2.state === 'listening');
+actions = timing.interim('mở trang việc và');
+check('a new interim recomputes the ms (bounce)', findAction(actions, 'arm_endpoint').ms === 2200);
 
-// ---- 2b. V3: nói lắp / lặp vẫn là CHỜ; ậm ừ lúc nghĩ thì chờ lâu ----
+/* ---- 2. HOLD phrases ---- */
 check(
-  "isWaitPhrase V3: 'từ từ đợi đợi đợi chút' (lặp) vẫn là CHỜ",
-  T.isWaitPhrase('từ từ đợi đợi đợi chút'),
+  'normalize drops punctuation and lowercases',
+  voiceTurn.normalize('  Khoan, ĐÃ! ') === 'khoan đã',
 );
-check(
-  "isWaitPhrase V3: 'khoan khoan đợi mình chút nhé'",
-  T.isWaitPhrase('khoan khoan đợi mình chút nhé'),
-);
-check(
-  "isWaitPhrase V3: 'đợi mình xem lại số liệu' KHÔNG phải CHỜ (có từ ngoài bộ)",
-  !T.isWaitPhrase('đợi mình xem lại số liệu'),
-);
-check("isWaitPhrase V3: 'để mình' (không có cụm trọn) KHÔNG phải CHỜ", !T.isWaitPhrase('để mình'));
-check("isStopPhrase V3: 'thôi thôi dừng lại' (lặp) là DỪNG", T.isStopPhrase('thôi thôi dừng lại'));
-check(
-  "isStopPhrase V3: 'thôi dừng việc đó lại' KHÔNG phải DỪNG",
-  !T.isStopPhrase('thôi dừng việc đó lại'),
-);
-check("endpointing V3: kết bằng 'ừm' -> chờ dài", v.delayFor('cho anh xem doanh thu ừm') === 2200);
-check("endpointing V3: kết bằng 'kiểu' -> chờ dài", v.delayFor('anh muốn nó kiểu') === 2200);
-check(
-  "endpointing V3: 'vậy à' là câu hỏi xong -> chờ ngắn",
-  v.delayFor('hôm nay lỗ vậy à') === 800,
-);
-check('chỉ gọi Naota -> chờ thêm để nghe phần yêu cầu', v.delayFor('Naota ơi') === 2200);
+check("isWaitPhrase: 'khoan'", isWait('khoan'));
+check("isWaitPhrase: 'Khoan đã nhé'", isWait('Khoan đã nhé'));
+check("isWaitPhrase: 'Naota ơi, đợi anh chút'", isWait('Naota ơi, đợi anh chút'));
+check("isWaitPhrase: 'để mình nghĩ đã'", isWait('để mình nghĩ đã'));
+check("isWaitPhrase: 'hold on'", isWait('hold on'));
+check("isWaitPhrase: the longer 'khoan, mở chrome' is NOT a hold", !isWait('khoan, mở chrome'));
+check("isWaitPhrase: 'đợi' alone", isWait('đợi'));
 
-// ---- 3. Cụm DỪNG ----
-check("isStopPhrase: 'thôi'", T.isStopPhrase('thôi'));
-check("isStopPhrase: 'dừng lại đi'", T.isStopPhrase('dừng lại đi'));
-check("isStopPhrase: 'stop'", T.isStopPhrase('stop'));
-check("isStopPhrase: 'thôi mở chrome' KHÔNG phải", !T.isStopPhrase('thôi mở chrome'));
-const s = new T.VoiceTurn();
-s.micOn();
-s.ttsStart();
-a = s.endpoint('thôi');
+const holding = director();
+holding.interim('khoan');
+actions = holding.endpoint('khoan');
 check(
-  'DỪNG khi đang đọc: stop_tts, không commit',
-  has(a, 'stop_tts') && !has(a, 'commit') && s.state === 'listening',
+  'a HOLD endpoint holds and does not commit',
+  hasAction(actions, 'hold') && !hasAction(actions, 'commit'),
 );
-const s2 = new T.VoiceTurn();
-s2.micOn();
-s2.turnStart();
-a = s2.endpoint('dừng lại');
-// trong cuộc gọi, lượt chỉ dừng khi bấm lại nút mic. "dừng lại" làm Naota im, lượt viết nốt.
+check('a HOLD endpoint moves to waiting_for_user', holding.state === 'waiting_for_user');
+holding.interim('mở trang việc');
+check('speaking again while held returns to user_speaking', holding.state === 'user_speaking');
+actions = holding.endpoint('mở trang việc');
+check('and then it sends normally', hasAction(actions, 'commit') && holding.state === 'processing');
+
+const holdWhileReading = director('ttsStart');
+actions = holdWhileReading.endpoint('từ từ');
 check(
-  'DỪNG khi đang xử lý: chỉ stop_tts, KHÔNG stop_turn, không commit',
-  has(a, 'stop_tts') && !has(a, 'stop_turn') && !has(a, 'commit') && s2.processing === true,
+  'HOLD while Naota reads stops reading and waits',
+  hasAction(actions, 'stop_tts') &&
+    hasAction(actions, 'hold') &&
+    holdWhileReading.state === 'waiting_for_user',
+);
+holdWhileReading.waitTimeout();
+check('after the 90 second wait it is back to listening', holdWhileReading.state === 'listening');
+
+/* ---- 2b. V3: stutters and repeats still HOLD; thinking fillers wait long ---- */
+check(
+  "V3 isWaitPhrase: repeated 'từ từ đợi đợi đợi chút' still holds",
+  isWait('từ từ đợi đợi đợi chút'),
+);
+check("V3 isWaitPhrase: 'khoan khoan đợi mình chút nhé'", isWait('khoan khoan đợi mình chút nhé'));
+check(
+  "V3 isWaitPhrase: 'đợi mình xem lại số liệu' has outside words, NOT a hold",
+  !isWait('đợi mình xem lại số liệu'),
+);
+check("V3 isWaitPhrase: 'để mình' lacks a full phrase, NOT a hold", !isWait('để mình'));
+check("V3 isStopPhrase: repeated 'thôi thôi dừng lại' is a STOP", isStop('thôi thôi dừng lại'));
+check("V3 isStopPhrase: 'thôi dừng việc đó lại' is NOT a STOP", !isStop('thôi dừng việc đó lại'));
+const fillerDelays = [
+  ["V3 endpointing: ending in 'ừm' waits long", 'cho anh xem doanh thu ừm', 2200],
+  ["V3 endpointing: ending in 'kiểu' waits long", 'anh muốn nó kiểu', 2200],
+  ["V3 endpointing: 'vậy à' closes a question, waits short", 'hôm nay lỗ vậy à', 800],
+  ['calling Naota by name alone waits for the request', 'Naota ơi', 2200],
+];
+for (const [label, text, ms] of fillerDelays) check(label, timing.delayFor(text) === ms);
+
+/* ---- 3. STOP phrases ---- */
+check("isStopPhrase: 'thôi'", isStop('thôi'));
+check("isStopPhrase: 'dừng lại đi'", isStop('dừng lại đi'));
+check("isStopPhrase: 'stop'", isStop('stop'));
+check("isStopPhrase: 'thôi mở chrome' is NOT one", !isStop('thôi mở chrome'));
+const stopReading = director('ttsStart');
+actions = stopReading.endpoint('thôi');
+check(
+  'STOP while reading: stop_tts, no commit',
+  hasAction(actions, 'stop_tts') &&
+    !hasAction(actions, 'commit') &&
+    stopReading.state === 'listening',
+);
+const stopWorking = director('turnStart');
+actions = stopWorking.endpoint('dừng lại');
+// During a call only pressing the mic again ends the turn; "dừng lại" silences Naota while the
+// turn keeps writing.
+check(
+  'STOP while processing: only stop_tts, NO stop_turn, no commit',
+  hasAction(actions, 'stop_tts') &&
+    !hasAction(actions, 'stop_turn') &&
+    !hasAction(actions, 'commit') &&
+    stopWorking.processing === true,
 );
 
-// ---- 4. Chen ngang ----
-const b = new T.VoiceTurn();
-b.micOn();
-b.turnStart();
-b.turnDone();
-b.ttsStart();
-check('đang đọc: state speaking', b.state === 'speaking');
-a = b.bargeStart();
+/* ---- 4. Barge-in ---- */
+const barging = director('turnStart', 'turnDone', 'ttsStart');
+check('reading puts the state at speaking', barging.state === 'speaking');
+actions = barging.bargeStart();
 check(
-  'bargeStart: pause_tts + listen, state interrupted',
-  has(a, 'pause_tts') && has(a, 'listen') && b.state === 'interrupted',
+  'bargeStart pauses tts, listens, state interrupted',
+  hasAction(actions, 'pause_tts') &&
+    hasAction(actions, 'listen') &&
+    barging.state === 'interrupted',
 );
-check('bargeStart lần hai khi đã interrupted: không làm gì', b.bargeStart().length === 0);
-a = b.bargeTimeout();
+check('a second bargeStart while interrupted does nothing', barging.bargeStart().length === 0);
+actions = barging.bargeTimeout();
 check(
-  'không có chữ: resume_tts + abort_listen, về speaking',
-  has(a, 'resume_tts') && has(a, 'abort_listen') && b.state === 'speaking',
+  'no words: resume_tts plus abort_listen, back to speaking',
+  hasAction(actions, 'resume_tts') &&
+    hasAction(actions, 'abort_listen') &&
+    barging.state === 'speaking',
 );
-a = b.bargeStart();
-a = b.interim('mở');
+barging.bargeStart();
+actions = barging.interim('mở');
 check(
-  'có chữ khi đang tạm dừng: stop_tts interrupted=true',
-  a.some((x) => x.type === 'stop_tts' && x.interrupted) && b.state === 'user_speaking',
+  'words during the pause: stop_tts with interrupted=true',
+  actions.some((action) => action.type === 'stop_tts' && action.interrupted) &&
+    barging.state === 'user_speaking',
 );
-check('interim khi tạm dừng cũng arm_endpoint', has(a, 'arm_endpoint'));
-b.setInterruptedAt('Doanh thu tháng này tăng');
-a = b.endpoint('cho xem chi tiết');
+check('an interim during the pause also arms the endpoint', hasAction(actions, 'arm_endpoint'));
+barging.setInterruptedAt('Doanh thu tháng này tăng');
+actions = barging.endpoint('cho xem chi tiết');
 check(
-  'commit mang interruptedAt rồi xoá',
-  a.find((x) => x.type === 'commit').interruptedAt === 'Doanh thu tháng này tăng' &&
-    b.interruptedAt === '',
+  'the commit carries interruptedAt and then clears it',
+  findAction(actions, 'commit').interruptedAt === 'Doanh thu tháng này tăng' &&
+    barging.interruptedAt === '',
 );
-const b2 = new T.VoiceTurn();
-check('bargeStart khi KHÔNG đang đọc: không làm gì', b2.bargeStart().length === 0);
-check('bargeTimeout khi không interrupted: không làm gì', b2.bargeTimeout().length === 0);
-const b3 = new T.VoiceTurn();
-b3.micOn();
-b3.ttsStart();
-b3.bargeStart();
-a = b3.interim('...');
-check('chữ không có ký tự -> vẫn tạm dừng', a.length === 0 && b3.state === 'interrupted');
+const notReading = new voiceTurn.VoiceTurn();
+check('bargeStart while NOT reading does nothing', notReading.bargeStart().length === 0);
+check('bargeTimeout while not interrupted does nothing', notReading.bargeTimeout().length === 0);
+const punctuationOnly = director('ttsStart', 'bargeStart');
+actions = punctuationOnly.interim('...');
+check(
+  'text with no letters keeps the pause',
+  actions.length === 0 && punctuationOnly.state === 'interrupted',
+);
 
-// ---- 5. Không chốt lượt rỗng ----
-const e = new T.VoiceTurn();
-e.micOn();
-a = e.endpoint('');
-check('endpoint rỗng: không commit', !has(a, 'commit') && e.state === 'listening');
-a = e.endpoint('   ...  ');
-check('endpoint toàn dấu: không commit', !has(a, 'commit'));
-
-// ---- 6. Tin nền hoãn ----
-const d = new T.VoiceTurn();
-d.micOn();
-d.ttsStart();
-check('đang nói: canSpeakNow false', !d.canSpeakNow());
-d.defer('Việc A xong');
-a = d.ttsEnd();
+/* ---- 5. Empty turns are never committed ---- */
+const empty = director();
+actions = empty.endpoint('');
 check(
-  'đọc xong: flush_deferred mang đúng tin',
-  a.some((x) => x.type === 'flush_deferred' && x.texts[0] === 'Việc A xong'),
+  'an empty endpoint does not commit',
+  !hasAction(actions, 'commit') && empty.state === 'listening',
 );
-check('flush xong thì rỗng', d.deferred.length === 0);
-const d2 = new T.VoiceTurn();
-d2.micOn();
-d2.interim('đang nói');
-check('người dùng đang nói: canSpeakNow false', !d2.canSpeakNow());
+actions = empty.endpoint('   ...  ');
+check('a punctuation-only endpoint does not commit', !hasAction(actions, 'commit'));
 
-// ---- 6b. V3: câu tiến độ khi xử lý lâu ----
-const f = new T.VoiceTurn();
-f.micOn();
-f.turnStart(1000);
-check('filler: mới 1 giây chưa có chữ -> chưa nói', f.fillerCheck(2000).length === 0);
-a = f.fillerCheck(3600);
-check('filler: quá 2,5 giây chưa có chữ -> speak_filler', has(a, 'speak_filler'));
-check('filler: chỉ nói MỘT lần mỗi lượt', f.fillerCheck(9000).length === 0);
-const f2 = new T.VoiceTurn();
-f2.micOn();
-f2.turnStart(1000);
-f2.noteSpoke();
-check('filler: đã có chữ ra loa thì không nói', f2.fillerCheck(9000).length === 0);
-const f3 = new T.VoiceTurn();
-f3.micOn();
-f3.turnStart(1000);
-f3.toolCall('pos_statistics');
-check('filler: đang gọi tool thì nói sớm hơn (1,2 giây)', f3.fillerCheck(2300).length === 1);
-const f4 = new T.VoiceTurn();
-f4.micOn();
-f4.turnStart(1000);
-f4.turnDone();
-check('filler: lượt đã xong thì không nói', f4.fillerCheck(9000).length === 0);
-const f5 = new T.VoiceTurn();
-f5.micOn();
-f5.turnStart(1000);
-f5.fillerCheck(9000);
-f5.turnDone();
-f5.turnStart(20000);
-check('filler: lượt mới tính lại từ đầu', f5.fillerCheck(23000).length === 1);
-
-// ---- 7. WebSocket và tool ----
-const r = new T.VoiceTurn();
-r.micOn();
-r.turnStart();
-a = r.wsDown();
-check('mất WS: reconnecting đè lên processing', r.state === 'reconnecting');
-a = r.wsUp();
-check('WS về: trở lại processing', r.state === 'processing');
-a = r.toolCall('naota_ui');
+/* ---- 6. Deferred background news ---- */
+const deferring = director('ttsStart');
+check('while speaking canSpeakNow is false', !deferring.canSpeakNow());
+deferring.defer('Việc A xong');
+actions = deferring.ttsEnd();
 check(
-  'tool_call: state processing kèm tool',
-  r.state === 'processing' && a[a.length - 1].tool === 'naota_ui',
+  'when reading ends flush_deferred carries the right news',
+  actions.some((action) => action.type === 'flush_deferred' && action.texts[0] === 'Việc A xong'),
 );
-a = r.turnDone();
-check('turn_done: về listening, tool xoá', r.state === 'listening' && r.tool === '');
-a = r.errorMic('not-allowed');
-check('lỗi mic: state error', r.state === 'error');
-r.clearError();
-r.micOff();
-check('micOff: idle', r.state === 'idle');
-r.setBackground(2);
-r.setSlow(true);
-check('cờ phụ không đổi state', r.state === 'idle' && r.background === 2 && r.slow === true);
+check('the queue is empty after the flush', deferring.deferred.length === 0);
+const userTalking = director();
+userTalking.interim('đang nói');
+check('while the user talks canSpeakNow is false', !userTalking.canSpeakNow());
 
-if (fails.length) {
-  console.log('\nFAIL:', fails.length, fails);
+/* ---- 6b. V3: a progress line when processing runs long ---- */
+// Each case starts a turn at t=1000ms, runs its own setup, then asks fillerCheck at some time.
+function startedTurn() {
+  const turn = director();
+  turn.turnStart(1000);
+  return turn;
+}
+const slow = startedTurn();
+check('filler: after 1 second with no words, stay quiet', slow.fillerCheck(2000).length === 0);
+actions = slow.fillerCheck(3600);
+check('filler: past 2.5 seconds with no words, speak_filler', hasAction(actions, 'speak_filler'));
+check('filler: said only ONCE per turn', slow.fillerCheck(9000).length === 0);
+const spoke = startedTurn();
+spoke.noteSpoke();
+check('filler: silent once words reached the speaker', spoke.fillerCheck(9000).length === 0);
+const toolBusy = startedTurn();
+toolBusy.toolCall('pos_statistics');
+check(
+  'filler: a running tool speaks earlier (1.2 seconds)',
+  toolBusy.fillerCheck(2300).length === 1,
+);
+const finished = startedTurn();
+finished.turnDone();
+check('filler: silent once the turn is done', finished.fillerCheck(9000).length === 0);
+const nextTurn = startedTurn();
+nextTurn.fillerCheck(9000);
+nextTurn.turnDone();
+nextTurn.turnStart(20000);
+check('filler: a new turn starts the count over', nextTurn.fillerCheck(23000).length === 1);
+
+/* ---- 7. WebSocket and tools ---- */
+const link = director('turnStart');
+link.wsDown();
+check('WebSocket lost: reconnecting overrides processing', link.state === 'reconnecting');
+link.wsUp();
+check('WebSocket back: processing again', link.state === 'processing');
+actions = link.toolCall('naota_ui');
+check(
+  'tool_call: processing with the tool name',
+  link.state === 'processing' && actions[actions.length - 1].tool === 'naota_ui',
+);
+link.turnDone();
+check('turn_done: back to listening, tool cleared', link.state === 'listening' && link.tool === '');
+link.errorMic('not-allowed');
+check('mic error: state error', link.state === 'error');
+link.clearError();
+link.micOff();
+check('micOff: idle', link.state === 'idle');
+link.setBackground(2);
+link.setSlow(true);
+check(
+  'side flags leave the state alone',
+  link.state === 'idle' && link.background === 2 && link.slow === true,
+);
+
+if (failed.length) {
+  console.log('\nFAIL:', failed.length, failed);
   process.exit(1);
 }
 console.log('\nOK - voice-turn');

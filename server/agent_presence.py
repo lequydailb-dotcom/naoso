@@ -1,19 +1,19 @@
-"""Keep the Auto registry in step with the assistant files that are really in the brain.
+"""Giữ sổ Auto khớp với những file trợ lý thật sự đang có trong bộ não.
 
-One function, `sync`, for every place where the host looks at a brain's assistants (the Auto list of the Partners
-page, a pack install or uninstall). It does three things, all of them the host's own bookkeeping:
+Chỉ một hàm, `sync`, cho mọi chỗ host nhìn vào các trợ lý của một bộ não (danh sách Auto ở trang
+Partners, lúc cài hay gỡ một gói). Nó làm ba việc, đều là sổ sách riêng của host:
 
-1. An `active` key whose file is gone becomes `missing` (as before: every gate of that key closes).
-2. An `active` key whose file is there gets its origin recorded: the Store pack that placed the file, untouched, or
-   nothing when the file is the user's own.
-3. A `missing` key whose file is back is restored without asking when there is nothing to decide
-   (`GoalStore.agent_restore`): the same pack put its own file back, or Auto is off and no goal is open.
+1. Khoá `active` mà file đã mất thì thành `missing` (như trước: mọi cổng của khoá đó đóng lại).
+2. Khoá `active` còn file thì được ghi nguồn gốc: gói Store đã đặt file đó (chưa ai sửa), hoặc để
+   trống khi file là của chính người dùng.
+3. Khoá `missing` mà file đã trở lại thì được nhận lại không cần hỏi khi chẳng có gì phải quyết
+   (`GoalStore.agent_restore`): cùng gói đặt lại đúng file của nó, hoặc Auto đang tắt và không có
+   mục tiêu nào mở.
 
-Why (owner report 2026-11-11): uninstalling and installing a Store pack again left all 17 of its assistants on
-"Auto: needs confirmation", one card at a time, on every reinstall. The question exists so that a different file under
-an old name cannot inherit a running Auto. A pack putting its own assistant back is not that case, and neither is an
-assistant with Auto off and nothing open.
-"""
+Vì sao (chủ báo 11/11/2026): gỡ rồi cài lại một gói Store làm cả 17 trợ lý của nó nằm ở "Auto: cần
+xác nhận", bấm từng thẻ một, lần cài lại nào cũng vậy. Câu hỏi đó có để một file khác mang tên cũ
+không thừa hưởng được Auto đang chạy. Gói đặt lại trợ lý của chính nó không phải trường hợp ấy, trợ
+lý tắt Auto mà không có gì đang mở cũng không phải."""
 
 from __future__ import annotations
 
@@ -23,63 +23,66 @@ ORIGIN_PACK = 'pack:'
 
 
 def pack_map(root: str) -> dict:
-    """{slug: pack id} of the untouched pack assistants in this brain. Empty when the pack ledger cannot be read."""
+    """{slug: id gói} của các trợ lý gói chưa bị sửa trong bộ não này; rỗng khi không đọc được sổ gói."""
     try:
         import pack_vault
 
         return pack_vault.agent_packs(root)
-    except Exception as e:  # noqa: BLE001 - the Auto list must never fail over the pack ledger
-        print(f'[agent presence] pack ledger: {type(e).__name__}: {e}', file=sys.stderr)
+    except Exception as error:  # noqa: BLE001 - sổ gói hỏng không được làm hỏng danh sách Auto
+        print(f'[agent presence] pack ledger: {type(error).__name__}: {error}', file=sys.stderr)
         return {}
 
 
 def pack_name(pack_id: str) -> str:
-    """The pack's name as its Store card shows it, in the reader's language. The id when the pack cannot be read.
+    """Tên gói đúng như thẻ Store hiện, theo ngôn ngữ người đọc; trả id khi không đọc được gói.
 
-    Read from the manifest, not from `packs.installed()`: a pack that is switched off is listed there without its
-    name, while its assistants are still in the brain and may still be waiting."""
+    Đọc từ manifest chứ không từ `packs.installed()`: gói đang tắt nằm trong đó mà không có tên,
+    trong khi trợ lý của nó vẫn ở trong bộ não và có thể vẫn đang chờ."""
+    fallback = str(pack_id)
     try:
         import localefmt
         import packs
 
-        folder = packs.PACKS_DIR / str(pack_id)
+        folder = packs.PACKS_DIR / fallback
         if packs.PACKS_DIR.resolve() not in folder.resolve().parents:
-            return str(pack_id)
-        manifest = next((folder / n for n in packs.MANIFEST_TEN if (folder / n).is_file()), None)
+            return fallback
+        candidates = (folder / filename for filename in packs.MANIFEST_TEN)
+        manifest = next((path for path in candidates if path.is_file()), None)
         data = packs._doc_file(manifest) if manifest else {}
-        name = packs._ngon_ngu(
-            (data or {}).get('name') if isinstance(data, dict) else None, str(pack_id)
-        )
-        vi = packs._chon(name, 'vi') or str(pack_id)
-        return localefmt.chu(vi, name.get('en') or vi)
+        raw_name = data.get('name') if isinstance(data, dict) else None
+        names = packs._ngon_ngu(raw_name, fallback)
+        vietnamese = packs._chon(names, 'vi') or fallback
+        return localefmt.chu(vietnamese, names.get('en') or vietnamese)
     except Exception:  # noqa: BLE001
-        return str(pack_id)
+        return fallback
 
 
 def sync(store, root: str, slugs, packs=None) -> dict:
-    """Bring the registry of brain `root` in step with `slugs`, the assistants that have a file right now.
+    """Đưa sổ của bộ não `root` về khớp với `slugs`, các trợ lý đang có file ngay lúc này.
 
-    `packs` is `pack_map(root)` when the caller already has it. Returns {"missing": [slug], "restored": [slug]} so
-    the caller knows whether anything changed. Goals of a restored assistant with Auto on are woken, as after the
-    owner's own "same assistant"."""
-    have = {str(s) for s in (slugs or ())}
-    packs = pack_map(root) if packs is None else packs
-    origins = store.agent_origins(root)
-    out = {'missing': [], 'restored': []}
-    for a in store.agents(root):
-        key, slug = a['agent_key'], a['slug']
-        origin = (ORIGIN_PACK + packs[slug]) if slug in packs else ''
-        if a['status'] == 'active':
-            if slug not in have:
-                store.agent_mark_missing(root, key)
-                out['missing'].append(slug)
-            elif origins.get(key, '') != origin:
+    `packs` là `pack_map(root)` khi nơi gọi đã có sẵn. Trả {"missing": [slug], "restored": [slug]}
+    để nơi gọi biết có gì đổi không. Trợ lý được nhận lại mà Auto đang bật thì mục tiêu của nó được
+    đánh thức, giống như khi chủ tự bấm "cùng trợ lý"."""
+    present = {str(slug) for slug in slugs or ()}
+    owners = pack_map(root) if packs is None else packs
+    recorded = store.agent_origins(root)
+    changes = {'missing': [], 'restored': []}
+    for entry in store.agents(root):
+        key = entry['agent_key']
+        slug = entry['slug']
+        status = entry['status']
+        origin = ORIGIN_PACK + owners[slug] if slug in owners else ''
+        on_disk = slug in present
+        if status == 'active' and not on_disk:
+            store.agent_mark_missing(root, key)
+            changes['missing'].append(slug)
+        elif status == 'active':
+            if recorded.get(key, '') != origin:
                 store.agent_set_origin(root, key, origin)
-        elif a['status'] == 'missing' and slug in have:
-            back = store.agent_restore(root, key, origin=origin)
-            if back is None:
-                continue
-            out['restored'].append(slug)
-            if back['enabled']:
-                store.wake_agent_goals(root, key, 'trợ lý có file trở lại')
-    return out
+        elif status == 'missing' and on_disk:
+            restored = store.agent_restore(root, key, origin=origin)
+            if restored is not None:
+                changes['restored'].append(slug)
+                if restored['enabled']:
+                    store.wake_agent_goals(root, key, 'trợ lý có file trở lại')
+    return changes

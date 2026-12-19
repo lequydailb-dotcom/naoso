@@ -1,23 +1,20 @@
-"""share_store.py - kho LINK CHIA SẺ CÔNG KHAI của từng file trong brain.
+"""Public share links for files in a brain (and for whole conversations).
 
-Một link là một token ngẫu nhiên trỏ tới (brain, đường dẫn file). Ai cầm link đều xem được,
-KHÔNG cần đăng nhập - đó là toàn bộ mục đích: người dùng làm một trang .html hay một ghi chú
-.md rồi gửi cho người khác xem ngay.
+A link is a random token that points at (brain, file path). Anyone holding it can open the file
+WITHOUT signing in; that is the whole point: the owner builds an .html page or writes an .md note
+and sends it for someone to read right away.
 
-Ba điều quyết định hình dạng kho này:
+Three decisions shape this store:
 
-1. TOKEN LÀ THỨ DUY NHẤT CHẶN NGƯỜI LẠ, nên nó phải không đoán được. `secrets.token_urlsafe(18)`
-   cho 144 bit ngẫu nhiên. Không dùng uuid4 (chỉ 122 bit và có phần đoán được), không dùng
-   tên file băm ra (đoán được tên file là đoán được link).
-
-2. LINK TRỎ TỚI FILE THẬT, không chụp lại nội dung. Sửa file thì người
-   xem tải lại là thấy bản mới. Nên kho chỉ giữ ĐƯỜNG DẪN, và mọi phép kiểm quyền đọc file
-   vẫn đi qua rào chống traversal chung của server lúc phục vụ, không phải lúc tạo link.
-
-3. MỘT FILE CHỈ CÓ MỘT LINK. Bấm Chia sẻ lần hai trên cùng file thì trả lại đúng token cũ chứ
-   không đẻ token mới: người ta đã gửi link đi rồi, đẻ thêm là mỗi lần bấm lại một link khác
-   mà link cũ vẫn sống, không ai thu lại được.
-"""
+1. THE TOKEN IS THE ONLY THING KEEPING STRANGERS OUT, so it must be unguessable.
+   `secrets.token_urlsafe(18)` gives 144 random bits. Not uuid4 (122 bits, partly predictable),
+   not a hash of the file name (guess the name, guess the link).
+2. A LINK POINTS AT THE LIVE FILE, never at a copy. Edit the file and a reload shows the new
+   version. So only the PATH is kept, and every check on reading the file still goes through the
+   server's shared traversal guard when the link is served, not when it is created.
+3. ONE FILE, ONE LINK. Pressing Share again on the same file returns the existing token instead of
+   a new one: the link may already be out there, and minting another on each press would leave
+   the old ones alive with no way to take them all back."""
 
 import json
 import os
@@ -26,232 +23,253 @@ import secrets
 import threading
 import time
 import unicodedata
-from pathlib import Path
+from contextlib import suppress
 
-from config import STATE_DIR
+import config
 import localefmt
 
-_LOCK = threading.RLock()
-STORE = STATE_DIR / 'share_links.json'
+_STORE_LOCK = threading.RLock()
+STORE = config.STATE_DIR / 'share_links.json'
 
-# Trần số link. Kho là một file JSON đọc/ghi nguyên khối, và nó nằm trên đường phục vụ MỌI
-# lượt mở link công khai, nên không được phép phình vô hạn.
+# Upper bound on links. The store is one JSON file read and written whole, on the path of EVERY
+# public link visit, so it cannot be allowed to grow without limit.
 MAX_LINKS = 2000
 
-
-def _read_raw() -> dict:
-    try:
-        d = json.loads(STORE.read_text(encoding='utf-8'))
-    except Exception:
-        return {}
-    return d if isinstance(d, dict) else {}
-
-
-def _write_raw(d: dict) -> None:
-    STORE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STORE.with_suffix('.json.tmp')
-    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding='utf-8')
-    os.replace(tmp, STORE)  # thay nguyên khối: đọc song song không bao giờ thấy file dở
-
-
-def _norm_path(p: str) -> str:
-    """Chuẩn hoá đường dẫn để SO SÁNH (tìm link đã có của cùng một file).
-
-    KHÔNG phải hàng rào bảo mật: rào chống traversal nằm ở `_safe_serve_path` phía server, chạy
-    lúc phục vụ. Ở đây chỉ cần hai cách viết cùng một file quy về một chuỗi.
-    """
-    return str(p or '').strip().replace('\\', '/').lstrip('/')
-
-
-def create(brain: str, path: str, nhan: str = '') -> dict:
-    """Tạo (hoặc lấy lại) link của một file. Trả bản ghi kèm `token`."""
-    brain = str(brain or 'brain')
-    path = _norm_path(path)
-    if not path:
-        raise ValueError(localefmt.chu('Thiếu đường dẫn file', 'Missing file path'))
-    with _LOCK:
-        d = _read_raw()
-        for tok, ban in d.items():
-            if (
-                isinstance(ban, dict)
-                and not is_conversation(ban)
-                and ban.get('brain') == brain
-                and _norm_path(ban.get('path')) == path
-            ):
-                return dict(ban, token=tok)  # đã có link: trả lại đúng cái cũ
-        if len(d) >= MAX_LINKS:
-            raise ValueError(
-                localefmt.chu(
-                    f'Đã đạt trần {MAX_LINKS} link chia sẻ, gỡ bớt link cũ trước',
-                    f'Reached the limit of {MAX_LINKS} share links, remove some old links first',
-                )
-            )
-        tok = secrets.token_urlsafe(18)
-        d[tok] = {'brain': brain, 'path': path, 'nhan': str(nhan or ''), 'tao_luc': time.time()}
-        _write_raw(d)
-        return dict(d[tok], token=tok)
-
-
-def _find(d: dict, ident: str):
-    """(token, record) for an address: the random token itself, or a custom slug (any case)."""
-    if ident in d and isinstance(d[ident], dict):
-        return ident, d[ident]
-    low = ident.lower()
-    if not SLUG_RE.match(low):
-        return None, None
-    for tok, ban in d.items():
-        if isinstance(ban, dict) and ban.get('slug') == low:
-            return tok, ban
-    return None, None
-
-
-def get(token: str):
-    """Bản ghi của một token, hoặc None. Đây là cửa DUY NHẤT của đường công khai.
-
-    `token` is the address in the URL: the random token, or the custom slug set on the Share links page. The record
-    always carries the random `token` (the internal id the stats and the dashboard key on)."""
-    tok = str(token or '').strip()
-    if not tok:
-        return None
-    tok, ban = _find(_read_raw(), tok)
-    if not isinstance(ban, dict):
-        return None
-    if is_conversation(ban):
-        return dict(ban, token=tok) if ban.get('session_id') else None
-    if not ban.get('path'):
-        return None
-    return dict(ban, token=tok)
-
-
-def remove(token: str) -> bool:
-    """Thu hồi một link. Sau lệnh này link cũ trả 404 cho tất cả mọi người."""
-    tok = str(token or '').strip()
-    with _LOCK:
-        d = _read_raw()
-        if tok not in d:
-            return False
-        d.pop(tok, None)
-        _write_raw(d)
-        return True
-
-
-def rename(token: str, nhan: str):
-    """Đổi tên hiển thị của một link. Rỗng = bỏ tên tự đặt, trang lại tự lấy tiêu đề
-    file. Trả bản ghi mới, hoặc None nếu token không có. Token và đường dẫn KHÔNG đổi: link đã
-    gửi đi vẫn sống."""
-    tok = str(token or '').strip()
-    ten = ' '.join(str(nhan or '').split())[:120]
-    with _LOCK:
-        d = _read_raw()
-        ban = d.get(tok)
-        if not isinstance(ban, dict):
-            return None
-        ban['nhan'] = ten
-        _write_raw(d)
-        return dict(ban, token=tok)
-
-
-# ---------------------------------------------------------------- custom address (slug)
-#
-# "ngoài đổi tên thì có thể đổi được đường dẫn phía sau". A link can carry a readable address,
-# /s/vibecode-naota, next to its random token. Three rules:
-#
-# 1. The random token KEEPS working. Links already sent out must not break, and the token is the unguessable one, so
-#    keeping it opens nothing new. Revoking kills both at once.
-# 2. Only one slug per link. Changing it frees the old slug (it then answers 404), clearing it leaves the token only.
-# 3. A slug is guessable by design. The dashboard says so next to the field; whoever wants a private link keeps the
-#    random token.
+# ---- Custom address (slug) -----------------------------------------------------------------
+# The owner asked to be able to change the part after /s/ as well as the name, so a link can
+# carry a readable address such as /s/vibecode-naota beside its random token. Rules:
+# 1. The random token KEEPS working. Links already sent must not break, and the token is the
+#    unguessable one, so keeping it exposes nothing new. Revoking removes both together.
+# 2. One slug per link. Changing it releases the old slug (which then answers 404); clearing it
+#    leaves only the token.
+# 3. A slug can be guessed by design. The dashboard says so next to the field; anyone who wants a
+#    private link keeps the random token.
 SLUG_MIN, SLUG_MAX = 3, 64
 SLUG_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$')
 
+# ---- Conversation links --------------------------------------------------------------------
+# A whole conversation can be shared for someone else to read, like a file link and listed on
+# the same Share links page: same store, same tokens, told apart by `loai: "hoi_thoai"`.
+# One deliberate difference: a conversation link is a SNAPSHOT up to the moment Share was
+# pressed, not a live view. A file is edited on purpose; a conversation just keeps growing, and
+# a private question typed AFTER the link went out must not leak. Sharing the same conversation
+# again moves the cut-off to now and KEEPS the token, so whoever has the link sees the new part
+# without a new link being sent. The cut-off is the (ts, id) pair of the last message, matching
+# the session store's `ORDER BY ts, id`.
+KIND_CONVERSATION = 'hoi_thoai'
+
+_NAME_LIMIT = 120
+_MISSING = (None, None)
+
+
+def _read_raw() -> dict:
+    stored = None
+    with suppress(Exception):
+        stored = json.loads(STORE.read_text(encoding='utf-8'))
+    return stored if isinstance(stored, dict) else {}
+
+
+def _write_raw(links: dict) -> None:
+    STORE.parent.mkdir(parents=True, exist_ok=True)
+    staging = STORE.with_suffix('.json.tmp')
+    staging.write_text(json.dumps(links, ensure_ascii=False, indent=2), encoding='utf-8')
+    # Swapped in whole, so a reader running at the same time never sees half a file.
+    os.replace(staging, STORE)
+
+
+def _norm_path(raw: str) -> str:
+    """Normalise a path for COMPARISON, so two spellings of one file find the same link.
+
+    This is NOT the security fence: traversal is stopped by the server's `_safe_serve_path`
+    when the link is served."""
+    return str(raw or '').strip().replace('\\', '/').lstrip('/')
+
+
+def _public(record: dict, token: str) -> dict:
+    return {**record, 'token': token}
+
+
+def _limit_error() -> ValueError:
+    return ValueError(
+        localefmt.chu(
+            f'Đã đạt trần {MAX_LINKS} link chia sẻ, gỡ bớt link cũ trước',
+            f'Reached the limit of {MAX_LINKS} share links, remove some old links first',
+        )
+    )
+
+
+def _clean_name(nhan) -> str:
+    return ' '.join(str(nhan or '').split())[:_NAME_LIMIT]
+
+
+def _file_link(links: dict, brain: str, path: str):
+    """(token, record) of the existing link for this file, or (None, None)."""
+    for token, record in links.items():
+        is_file = isinstance(record, dict) and not is_conversation(record)
+        if is_file and record.get('brain') == brain and _norm_path(record.get('path')) == path:
+            return token, record
+    return _MISSING
+
+
+def _conversation_link(links: dict, session: str):
+    for token, record in links.items():
+        if is_conversation(record) and record.get('session_id') == session:
+            return token, record
+    return _MISSING
+
+
+def _add(links: dict, record: dict) -> dict:
+    if len(links) >= MAX_LINKS:
+        raise _limit_error()
+    token = secrets.token_urlsafe(18)
+    links[token] = record
+    _write_raw(links)
+    return _public(record, token)
+
+
+def create(brain: str, path: str, nhan: str = '') -> dict:
+    """Create the link of a file, or return the one it already has. The record carries `token`."""
+    owner = str(brain or 'brain')
+    target = _norm_path(path)
+    if not target:
+        raise ValueError(localefmt.chu('Thiếu đường dẫn file', 'Missing file path'))
+    with _STORE_LOCK:
+        links = _read_raw()
+        token, existing = _file_link(links, owner, target)
+        if existing is not None:
+            return _public(existing, token)
+        record = {'brain': owner, 'path': target, 'nhan': str(nhan or ''), 'tao_luc': time.time()}
+        return _add(links, record)
+
+
+def _find(links: dict, address: str):
+    """(token, record) for an address: either the random token itself or a custom slug, in any
+    letter case."""
+    direct = links.get(address)
+    if address in links and isinstance(direct, dict):
+        return address, direct
+    wanted = address.lower()
+    if SLUG_RE.match(wanted):
+        for token, record in links.items():
+            if isinstance(record, dict) and record.get('slug') == wanted:
+                return token, record
+    return _MISSING
+
+
+def get(token: str) -> dict | None:
+    """The record behind an address, or None. This is the ONLY way in for the public route.
+
+    `token` is what the URL holds: the random token, or the custom slug set on the Share links
+    page. The record always carries the random `token`, the internal id stats and the dashboard
+    use."""
+    address = str(token or '').strip()
+    found, record = _find(_read_raw(), address) if address else _MISSING
+    usable = False
+    if isinstance(record, dict):
+        usable = record.get('session_id') if is_conversation(record) else record.get('path')
+    return _public(record, found) if usable else None
+
+
+def remove(token: str) -> bool:
+    """Revoke a link: from now on it answers 404 for everyone."""
+    key = str(token or '').strip()
+    with _STORE_LOCK:
+        links = _read_raw()
+        present = key in links
+        if present:
+            del links[key]
+            _write_raw(links)
+    return present
+
+
+def rename(token: str, nhan: str) -> dict | None:
+    """Change a link's display name. Empty drops the custom name and the page falls back to the
+    file's own title. Returns the updated record, or None for an unknown token. Token and path
+    stay the same, so links already sent keep working."""
+    key = str(token or '').strip()
+    name = _clean_name(nhan)
+    with _STORE_LOCK:
+        links = _read_raw()
+        record = links.get(key)
+        if not isinstance(record, dict):
+            return None
+        record['nhan'] = name
+        _write_raw(links)
+        return _public(record, key)
+
 
 def slugify(text: str) -> str:
-    """'Vibecode Naota GitHub!' -> 'vibecode-naota-github'. Strips Vietnamese marks (đ -> d)."""
-    t = unicodedata.normalize('NFD', str(text or '')).replace('đ', 'd').replace('Đ', 'D')
-    t = ''.join(c for c in t if unicodedata.category(c) != 'Mn').lower()
-    t = re.sub(r'[^a-z0-9]+', '-', t).strip('-')
-    return re.sub(r'-{2,}', '-', t)[:SLUG_MAX].strip('-')
+    """'Vibecode Naota GitHub!' -> 'vibecode-naota-github', with Vietnamese marks removed
+    (đ -> d)."""
+    decomposed = unicodedata.normalize('NFD', str(text or ''))
+    decomposed = decomposed.replace('đ', 'd').replace('Đ', 'D')
+    plain = ''.join(ch for ch in decomposed if unicodedata.category(ch) != 'Mn').lower()
+    dashed = re.sub(r'[^a-z0-9]+', '-', plain).strip('-')
+    return re.sub(r'-{2,}', '-', dashed)[:SLUG_MAX].strip('-')
 
 
-def set_slug(token: str, slug: str):
-    """Give a link a custom address, or clear it with an empty `slug`. Returns the new record, None when the token is
-    unknown; raises ValueError when the slug is too short or already taken."""
-    tok = str(token or '').strip()
-    raw = str(slug or '').strip()
-    new = slugify(raw)
-    if raw and len(new) < SLUG_MIN:
+def _slug_taken(links: dict, own_token: str, slug: str) -> bool:
+    for token, record in links.items():
+        if token == own_token:
+            continue
+        if token.lower() == slug or (isinstance(record, dict) and record.get('slug') == slug):
+            return True
+    return False
+
+
+def set_slug(token: str, slug: str) -> dict | None:
+    """Set a link's custom address, or clear it when `slug` is empty. Returns the updated record,
+    None for an unknown token; raises ValueError when the slug is too short or already used."""
+    key = str(token or '').strip()
+    typed = str(slug or '').strip()
+    wanted = slugify(typed)
+    if typed and len(wanted) < SLUG_MIN:
         raise ValueError(
             localefmt.chu(
                 f'Đường dẫn cần ít nhất {SLUG_MIN} chữ hoặc số',
                 f'The address needs at least {SLUG_MIN} letters or digits',
             )
         )
-    with _LOCK:
-        d = _read_raw()
-        ban = d.get(tok)
-        if not isinstance(ban, dict):
+    with _STORE_LOCK:
+        links = _read_raw()
+        record = links.get(key)
+        if not isinstance(record, dict):
             return None
-        if new:
-            for other, b in d.items():
-                if other == tok:
-                    continue
-                if other.lower() == new or (isinstance(b, dict) and b.get('slug') == new):
-                    raise ValueError(
-                        localefmt.chu(
-                            'Đường dẫn này đã có link khác dùng',
-                            'Another link already uses this address',
-                        )
-                    )
-            ban['slug'] = new
+        if not wanted:
+            record.pop('slug', None)
+        elif _slug_taken(links, key, wanted):
+            raise ValueError(
+                localefmt.chu(
+                    'Đường dẫn này đã có link khác dùng',
+                    'Another link already uses this address',
+                )
+            )
         else:
-            ban.pop('slug', None)
-        _write_raw(d)
-        return dict(ban, token=tok)
+            record['slug'] = wanted
+        _write_raw(links)
+        return _public(record, key)
 
 
 def public_path(ban) -> str:
-    """The address to hand out: /s/<slug> when the link has one, else /s/<token>."""
-    return '/s/' + (str(ban.get('slug') or '') or str(ban.get('token') or ''))
+    """The address to give out: /s/<slug> when the link has one, otherwise /s/<token>."""
+    address = str(ban.get('slug') or '') or str(ban.get('token') or '')
+    return f'/s/{address}'
 
 
 def list_links(brain: str = '') -> list:
-    """Mọi link đang sống, mới nhất trước. Lọc theo brain nếu truyền."""
-    d = _read_raw()
-    ra = [
-        dict(v, token=k)
-        for k, v in d.items()
-        if isinstance(v, dict) and (not brain or v.get('brain') == brain)
+    """All live links, newest first; only that brain's when `brain` is given."""
+    wanted = [
+        _public(record, token)
+        for token, record in _read_raw().items()
+        if isinstance(record, dict) and (not brain or record.get('brain') == brain)
     ]
-    ra.sort(key=lambda x: x.get('tao_luc') or 0, reverse=True)
-    return ra
+    return sorted(wanted, key=lambda link: link.get('tao_luc') or 0, reverse=True)
 
 
-def for_file(brain: str, path: str):
-    """Link đã có của đúng file này, hoặc None. Dùng để nút Chia sẻ biết mình đang bật hay tắt."""
-    brain = str(brain or 'brain')
-    path = _norm_path(path)
-    for tok, ban in _read_raw().items():
-        if (
-            isinstance(ban, dict)
-            and not is_conversation(ban)
-            and ban.get('brain') == brain
-            and _norm_path(ban.get('path')) == path
-        ):
-            return dict(ban, token=tok)
-    return None
-
-
-# ---------------------------------------------------------------- link HỘI THOẠI
-#
-# Chia sẻ cả một đoạn hội thoại cho người khác đọc, giống link file và
-# quản lý chung ở trang Link chia sẻ. Cùng kho, cùng token, phân biệt bằng `loai: "hoi_thoai"`.
-#
-# Khác link file ở MỘT điều có chủ đích: link hội thoại là ẢNH CHỤP tới lúc bấm chia sẻ, không
-# phải bản sống. File thì người chia sẻ sửa có chủ ý; hội thoại thì cứ thế dài thêm, và câu hỏi
-# riêng tư gõ SAU khi gửi link không được tự lọt ra ngoài. Bấm Chia sẻ lại trên cùng hội thoại
-# thì dời mốc tới hiện tại và GIỮ token: người đã có link thấy thêm phần mới, không link mới nào
-# phải gửi lại. Mốc là cặp (ts, id) của tin cuối, đúng thứ tự `ORDER BY ts, id` của kho phiên.
-KIND_CONVERSATION = 'hoi_thoai'
+def for_file(brain: str, path: str) -> dict | None:
+    """The existing link of exactly this file, or None, so the Share button knows its state."""
+    token, record = _file_link(_read_raw(), str(brain or 'brain'), _norm_path(path))
+    return None if record is None else _public(record, token)
 
 
 def is_conversation(ban) -> bool:
@@ -259,44 +277,33 @@ def is_conversation(ban) -> bool:
 
 
 def create_conversation(session_id: str, brain: str = '', nhan: str = '', moc=None) -> dict:
-    """Tạo link cho một hội thoại, hoặc DỜI MỐC của link đã có tới `moc` (giữ token)."""
-    sid = str(session_id or '').strip()
-    if not sid:
+    """Create the link of a conversation, or MOVE the cut-off of its existing link to `moc`
+    (the token stays)."""
+    session = str(session_id or '').strip()
+    if not session:
         raise ValueError(localefmt.chu('Thiếu mã hội thoại', 'Missing conversation id'))
-    moc = list(moc) if moc else None
-    with _LOCK:
-        d = _read_raw()
-        for tok, ban in d.items():
-            if is_conversation(ban) and ban.get('session_id') == sid:
-                ban['moc'] = moc
-                ban['cap_nhat_luc'] = time.time()
-                _write_raw(d)
-                return dict(ban, token=tok)
-        if len(d) >= MAX_LINKS:
-            raise ValueError(
-                localefmt.chu(
-                    f'Đã đạt trần {MAX_LINKS} link chia sẻ, gỡ bớt link cũ trước',
-                    f'Reached the limit of {MAX_LINKS} share links, remove some old links first',
-                )
-            )
-        tok = secrets.token_urlsafe(18)
-        d[tok] = {
+    cutoff = list(moc) if moc else None
+    with _STORE_LOCK:
+        links = _read_raw()
+        token, existing = _conversation_link(links, session)
+        if existing is not None:
+            existing['moc'] = cutoff
+            existing['cap_nhat_luc'] = time.time()
+            _write_raw(links)
+            return _public(existing, token)
+        record = {
             'loai': KIND_CONVERSATION,
-            'session_id': sid,
+            'session_id': session,
             'brain': str(brain or ''),
             'path': '',
-            'nhan': ' '.join(str(nhan or '').split())[:120],
-            'moc': moc,
+            'nhan': _clean_name(nhan),
+            'moc': cutoff,
             'tao_luc': time.time(),
         }
-        _write_raw(d)
-        return dict(d[tok], token=tok)
+        return _add(links, record)
 
 
-def for_conversation(session_id: str):
-    """Link đã có của hội thoại này, hoặc None."""
-    sid = str(session_id or '').strip()
-    for tok, ban in _read_raw().items():
-        if is_conversation(ban) and ban.get('session_id') == sid:
-            return dict(ban, token=tok)
-    return None
+def for_conversation(session_id: str) -> dict | None:
+    """The existing link of this conversation, or None."""
+    token, record = _conversation_link(_read_raw(), str(session_id or '').strip())
+    return None if record is None else _public(record, token)

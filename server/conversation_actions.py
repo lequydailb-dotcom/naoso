@@ -1,252 +1,369 @@
-"""Inbox row actions that reach the platform: view profile, block, delete, leave a group.
+"""Actions on an inbox row that act on the platform itself: profile, block, delete, leave a group.
 
-Offers what Messenger's own row menu offers ("View profile", "Block", "Delete chat"), on Facebook Pages
-and on Zalo. What each platform allows through its API decides what each action really does, and the dashboard says
-so before anyone clicks:
+These mirror the row menu of Messenger ("View profile", "Block", "Delete chat") for Facebook Pages
+and for Zalo. What a platform's API permits decides what each action really does, and the
+dashboard explains that before anyone clicks:
 
-  - Profile. Messenger: name and picture from the User Profile API; Facebook never gives an app the person's profile
-    link. Instagram: name, @username, picture and a link to instagram.com/<username>. Zalo personal account: display
-    name, Zalo name, avatar and phone when the person shares it (`naota-zalo friend info`). Groups have no profile.
-  - Block (offered on EVERY channel since the owner asked on 2026-11-20: "chặn thì ở các kênh luôn"). Messenger: the
-    Page's block list (`POST /<page>/blocked` with the PSID). Zalo personal account: `naota-zalo friend block`. Every
-    other chat (Instagram, comments, Telegram, a Zalo group...) has no block in its API, so it is blocked in Naota only:
-    the bot stays quiet, the chat is hidden and new messages never bring it back or count as unread (`unblock` undoes
-    it, and on Messenger and Zalo also lifts the block on the platform).
-  - Leave (2026-11-20, owner: "nút rời nhóm ở zalo"). A Zalo group the account is in: `naota-zalo group leave`.
-  - Delete. A Facebook or Instagram comment thread: the top-level comment is deleted on the platform (its replies go
-    with it). A Threads reply cannot be deleted by anyone but its author, so it is hidden under the post. Zalo personal
-    account: the conversation is deleted on Zalo (`naota-zalo conv delete`). Messenger and
-    Instagram direct messages: Meta lets no app delete them, so only the copy in Naota goes. In every case the
-    conversation then leaves the Naota inbox. When the platform refuses, nothing is deleted in Naota either, so the
-    owner can retry instead of losing the record of something still online.
+  - Profile. Messenger gives the name and picture through the User Profile API, never the
+    person's profile link. Instagram gives the name, @username and picture, linked to
+    instagram.com/<username>. A personal Zalo account gives display name, Zalo name, avatar and
+    the phone number when the person shares it (`naota-zalo friend info`). Groups have no profile.
+  - Block, offered on EVERY channel since the owner asked for it on 2026-11-20 ("chặn thì ở các
+    kênh luôn"). Messenger uses the Page block list (`POST /<page>/blocked` with the PSID); a
+    personal Zalo account uses `naota-zalo friend block`. Every other chat (Instagram, comments,
+    Telegram, a Zalo group...) has no block in its API, so the block lives in Naota alone: the bot
+    stays silent, the chat is hidden, and new messages neither bring it back nor count as unread.
+    `unblock` reverses it, and on Messenger and Zalo it also lifts the platform block.
+  - Leave (2026-11-20, owner: "nút rời nhóm ở zalo"): for a Zalo group the account belongs to,
+    `naota-zalo group leave`.
+  - Delete. For a Facebook or Instagram comment thread the top-level comment is deleted on the
+    platform, taking its replies with it. Only the author can delete a Threads reply, so it is
+    hidden under the post instead. On a personal Zalo account the conversation is deleted on Zalo
+    (`naota-zalo conv delete`). Meta lets no app delete Messenger or Instagram direct messages, so
+    only Naota's copy goes. In every case the conversation then leaves the Naota inbox. If the
+    platform refuses, Naota deletes nothing either, so the owner can try again rather than lose
+    track of something that is still online.
 
-Each function takes a conversation as `conversations.chi_tiet` returns it and never raises: errors come back as text.
+Every function takes a conversation in the shape `conversations.chi_tiet` returns and never
+raises; failures come back as text.
 """
+
 from __future__ import annotations
 
 import json
-from typing import Optional
 
 import channel_accounts
 import localefmt
 
-PROFILE, BLOCK, DELETE_REMOTE, LEAVE = "profile", "block", "delete_remote", "leave"
+PROFILE = 'profile'
+BLOCK = 'block'
+DELETE_REMOTE = 'delete_remote'
+LEAVE = 'leave'
+_CLI_TIMEOUT = 40
+_REMOTE_DONE = {'ok': True, 'remote': True}
+_LOCAL_ONLY = {'ok': True, 'remote': False}
 
+# Comment and DM kinds on the Messenger channel, told apart by the chat id prefix.
+_MESSENGER_PREFIXES = (('cmt:', 'fb_comment'), ('igc:', 'ig_comment'), ('ig:', 'ig_dm'))
 
-def _raw_account(c: dict) -> str:
-    key = str(c.get("channel_account_id") or "")
-    return key.split(":", 1)[1] if ":" in key else key
-
-
-def kind(c: dict) -> str:
-    """messenger_dm, fb_comment, ig_dm, ig_comment, zalo_private, zalo_group, or "" for any other chat."""
-    ch = str(c.get("channel") or "")
-    chat = str(c.get("external_chat_id") or "")
-    if ch == "messenger":
-        if chat.startswith("cmt:"):
-            return "fb_comment"
-        if chat.startswith("igc:"):
-            return "ig_comment"
-        if chat.startswith("ig:"):
-            return "ig_dm"
-        return "messenger_dm"
-    if ch == "zalo_personal":
-        return "zalo_group" if str(c.get("chat_type") or "") == "group" else "zalo_private"
-    if ch == "threads":
-        return "threads_comment"
-    return ""
-
-
-# What each kind of chat can do on its platform. The dashboard reads the same table (`capabilities`). BLOCK here means
-# blocked ON THE PLATFORM; every other chat can still be blocked in Naota only (see `block`).
+# What each kind of chat can do on its platform; the dashboard reads this same table through
+# `capabilities`. BLOCK here means blocked ON THE PLATFORM; any other chat can still be blocked
+# inside Naota only (see `block`).
 _CAN = {
-    "messenger_dm": {PROFILE, BLOCK},
-    "ig_dm": {PROFILE},
-    "fb_comment": {DELETE_REMOTE},
-    "ig_comment": {DELETE_REMOTE},
-    "zalo_private": {PROFILE, BLOCK, DELETE_REMOTE},
-    "zalo_group": {DELETE_REMOTE, LEAVE},
-    # Threads: the profile is threads.net/@username; only the author may delete a reply, so "delete" hides it.
-    "threads_comment": {PROFILE, DELETE_REMOTE},
+    'messenger_dm': {PROFILE, BLOCK},
+    'ig_dm': {PROFILE},
+    'fb_comment': {DELETE_REMOTE},
+    'ig_comment': {DELETE_REMOTE},
+    'zalo_private': {PROFILE, BLOCK, DELETE_REMOTE},
+    'zalo_group': {DELETE_REMOTE, LEAVE},
+    # Threads: the profile is threads.net/@username, and since only the author can delete a
+    # reply, "delete" hides it.
+    'threads_comment': {PROFILE, DELETE_REMOTE},
 }
 
 
-def capabilities(c: dict) -> list:
-    return sorted(_CAN.get(kind(c), set()))
+def _account_key(conv: dict) -> str:
+    """The account id without its "<channel>:" prefix."""
+    key = str(conv.get('channel_account_id') or '')
+    _prefix, sep, rest = key.partition(':')
+    return rest if sep else key
 
 
-def _no(what: str) -> dict:
-    return {"ok": False, "error": localefmt.chu(f"Kênh này không cho {what} qua Naota",
-                                                f"This channel does not allow {what} from Naota")}
+def _chat_id(conv: dict) -> str:
+    return str(conv.get('external_chat_id') or '')
 
 
-def _messenger_creds(c: dict) -> dict:
+def kind(conv: dict) -> str:
+    """One of messenger_dm, fb_comment, ig_dm, ig_comment, zalo_private, zalo_group,
+    threads_comment, or "" for any other chat."""
+    channel = str(conv.get('channel') or '')
+    if channel == 'messenger':
+        chat = _chat_id(conv)
+        return next(
+            (name for prefix, name in _MESSENGER_PREFIXES if chat.startswith(prefix)),
+            'messenger_dm',
+        )
+    if channel == 'zalo_personal':
+        is_group = str(conv.get('chat_type') or '') == 'group'
+        return 'zalo_group' if is_group else 'zalo_private'
+    return 'threads_comment' if channel == 'threads' else ''
+
+
+def _actions_for(conv: dict) -> set:
+    return _CAN.get(kind(conv)) or set()
+
+
+def _allowed(conv: dict, action: str) -> bool:
+    return action in _actions_for(conv)
+
+
+def capabilities(conv: dict) -> list:
+    """The platform actions this chat supports, sorted (the dashboard shows matching buttons)."""
+    return sorted(_actions_for(conv))
+
+
+def _failure(message) -> dict:
+    return {'ok': False, 'error': message}
+
+
+def _not_offered(what: str) -> dict:
+    return _failure(
+        localefmt.chu(
+            f'Kênh này không cho {what} qua Naota', f'This channel does not allow {what} from Naota'
+        )
+    )
+
+
+def _page_credentials(conv: dict) -> dict:
+    """page_id and access_token of the Messenger account behind the conversation."""
     import messenger_bot
-    return messenger_bot.split_credentials(channel_accounts.get_token(_raw_account(c)))
+
+    stored = channel_accounts.get_token(_account_key(conv))
+    return messenger_bot.split_credentials(stored)
 
 
-def _graph_error(d: dict, fallback: str) -> str:
+def _explain_graph(answer: dict, fallback: str) -> str:
     import messenger_bot
-    e = (d or {}).get("error") or {}
-    return messenger_bot._explain_error(e.get("code"), e.get("message") or fallback, e.get("error_subcode"))
+
+    problem = (answer or {}).get('error') or {}
+    return messenger_bot._explain_error(
+        problem.get('code'), problem.get('message') or fallback, problem.get('error_subcode')
+    )
 
 
-async def _graph(method: str, path: str, token: str, params: Optional[dict] = None, client=None) -> dict:
+def _decode_reply(reply) -> dict:
+    try:
+        return reply.json() or {}
+    except Exception:
+        return {'error': {'message': f'HTTP {reply.status_code}'}}
+
+
+async def _graph(
+    method: str, path: str, token: str, params: dict | None = None, client=None
+) -> dict:
+    """One Graph API call. Network and decoding failures come back as {"error": {"message"}}."""
     import httpx
     import messenger_bot
-    own = client is None
-    client = client or httpx.AsyncClient(timeout=20)
+
+    session = client if client is not None else httpx.AsyncClient(timeout=20)
+    query = dict(params or {})
+    query['access_token'] = token
     try:
-        r = await client.request(method, f"{messenger_bot.GRAPH}/{path}", params={**(params or {}), "access_token": token})
-        try:
-            return r.json() or {}
-        except Exception:
-            return {"error": {"message": f"HTTP {r.status_code}"}}
-    except Exception as e:
-        return {"error": {"message": f"{type(e).__name__}: {e}"}}
+        return _decode_reply(
+            await session.request(method, f'{messenger_bot.GRAPH}/{path}', params=query)
+        )
+    except Exception as exc:
+        return {'error': {'message': f'{type(exc).__name__}: {exc}'}}
     finally:
-        if own:
-            await client.aclose()
+        if client is None:
+            await session.aclose()
 
 
-def _zalo_conn(c: dict) -> tuple:
-    """(session {"home"}, error) of the Zalo personal account a conversation belongs to."""
+def _refused(answer: dict, success_key: str = 'success') -> bool:
+    return bool(answer.get('error')) or not answer.get(success_key, True)
+
+
+def _zalo_session(conv: dict) -> tuple:
+    """(session {"home"}, error) for the personal Zalo account the conversation belongs to."""
     import zalo_cli
     import zalo_personal_channel as zc
-    conn = zc.ket_noi_theo_id(_raw_account(c))
-    home = zalo_cli.home_of(conn) if conn else ""
-    if not home:
-        return None, localefmt.chu("tài khoản Zalo này chưa đăng nhập hoặc đã tắt", "this Zalo account is not signed in or is off")
-    return {"home": home}, ""
+
+    linked = zc.ket_noi_theo_id(_account_key(conv))
+    home = zalo_cli.home_of(linked) if linked else ''
+    if home:
+        return {'home': home}, ''
+    return None, localefmt.chu(
+        'tài khoản Zalo này chưa đăng nhập hoặc đã tắt',
+        'this Zalo account is not signed in or is off',
+    )
 
 
-async def profile(c: dict) -> dict:
-    """{"ok", "name", "username", "picture", "url", "phone", "note"} for the person in a one-to-one chat."""
-    k = kind(c)
-    if PROFILE not in _CAN.get(k, set()):
-        return _no(localefmt.chu("xem trang cá nhân", "viewing a profile"))
-    who = str(c.get("external_chat_id") or "")
-    base = {"ok": True, "name": str(c.get("customer_name") or c.get("title") or ""), "username": "", "picture": "",
-            "url": "", "phone": "", "note": ""}
-    if k == "threads_comment":
-        user = str(base["name"] or "").lstrip("@").strip()
-        if not user:
-            return {**base, "note": localefmt.chu("Chưa biết tên tài khoản Threads của người này.",
-                                                  "This person's Threads username is not known yet.")}
-        return {**base, "name": "@" + user, "username": user, "url": "https://www.threads.net/@" + user}
-    if k in ("messenger_dm", "ig_dm"):
-        cr = _messenger_creds(c)
-        if not cr.get("access_token"):
-            return {"ok": False, "error": localefmt.chu("tài khoản Messenger này chưa có token", "this Messenger account has no token")}
-        uid = who[3:] if k == "ig_dm" else who
-        fields = "name,username,profile_pic" if k == "ig_dm" else "name,first_name,last_name,profile_pic"
-        d = await _graph("GET", uid, cr["access_token"], {"fields": fields})
-        if d.get("error"):
-            return {**base, "note": _graph_error(d, "profile lookup failed")}
-        name = str(d.get("name") or " ".join(x for x in (d.get("first_name"), d.get("last_name")) if x) or base["name"])
-        out = {**base, "name": name, "picture": str(d.get("profile_pic") or "")}
-        if k == "ig_dm" and d.get("username"):
-            out.update(username=str(d["username"]), url="https://www.instagram.com/" + str(d["username"]).strip("@/"))
-        if k == "messenger_dm":
-            out["note"] = localefmt.chu("Facebook không cho ứng dụng lấy link trang cá nhân của khách.",
-                                        "Facebook does not give apps a customer's profile link.")
-        return out
-    sess, err = _zalo_conn(c)
-    if not sess:
-        return {"ok": False, "error": err}
+async def _zalo(conv: dict, command: list, args: list, options=None):
+    """Run one naota-zalo command for the conversation's account.
+
+    Returns (ok, data, error text), or (None, None, error dict) when the account is not usable.
+    """
     import zalo_cli
-    ok, data, err = await zalo_cli.run_cli(sess, ["friend", "info"], [who], timeout=40)
+
+    session, problem = _zalo_session(conv)
+    if not session:
+        return None, None, _failure(problem)
+    extra = {} if options is None else {'options': options}
+    return await zalo_cli.run_cli(session, command, args, **extra, timeout=_CLI_TIMEOUT)
+
+
+async def _zalo_action(conv: dict, command: list, args: list, done: dict, options=None) -> dict:
+    """`done` when the command succeeds, otherwise the account or CLI error."""
+    ok, _data, problem = await _zalo(conv, command, args, options)
+    if ok is None:
+        return problem
+    return dict(done) if ok else _failure(str(problem or '')[:300])
+
+
+def _threads_profile(base: dict) -> dict:
+    handle = str(base['name'] or '').lstrip('@').strip()
+    if not handle:
+        note = localefmt.chu(
+            'Chưa biết tên tài khoản Threads của người này.',
+            "This person's Threads username is not known yet.",
+        )
+        return {**base, 'note': note}
+    return {
+        **base,
+        'name': '@' + handle,
+        'username': handle,
+        'url': 'https://www.threads.net/@' + handle,
+    }
+
+
+async def _meta_profile(conv: dict, base: dict, instagram: bool) -> dict:
+    creds = _page_credentials(conv)
+    if not creds.get('access_token'):
+        return _failure(
+            localefmt.chu(
+                'tài khoản Messenger này chưa có token', 'this Messenger account has no token'
+            )
+        )
+    who = _chat_id(conv)
+    if instagram:
+        found = await _graph(
+            'GET', who[3:], creds['access_token'], {'fields': 'name,username,profile_pic'}
+        )
+    else:
+        found = await _graph(
+            'GET', who, creds['access_token'], {'fields': 'name,first_name,last_name,profile_pic'}
+        )
+    if found.get('error'):
+        return {**base, 'note': _explain_graph(found, 'profile lookup failed')}
+    pieces = [part for part in (found.get('first_name'), found.get('last_name')) if part]
+    name = found.get('name') or ' '.join(pieces) or base['name']
+    result = {**base, 'name': str(name), 'picture': str(found.get('profile_pic') or '')}
+    if instagram and found.get('username'):
+        handle = str(found['username'])
+        result['username'] = handle
+        result['url'] = 'https://www.instagram.com/' + handle.strip('@/')
+    if not instagram:
+        result['note'] = localefmt.chu(
+            'Facebook không cho ứng dụng lấy link trang cá nhân của khách.',
+            "Facebook does not give apps a customer's profile link.",
+        )
+    return result
+
+
+async def _zalo_profile(conv: dict, base: dict) -> dict:
+    who = _chat_id(conv)
+    ok, data, problem = await _zalo(conv, ['friend', 'info'], [who])
+    if ok is None:
+        return problem
     if not ok:
-        return {**base, "note": str(err or "")[:200]}
-    p = ((data or {}).get("changed_profiles") or {}).get(who) or {}
-    return {**base, "name": str(p.get("displayName") or p.get("zaloName") or base["name"]),
-            "username": str(p.get("zaloName") or ""), "picture": str(p.get("avatar") or ""),
-            "phone": str(p.get("phoneNumber") or "")}
+        return {**base, 'note': str(problem or '')[:200]}
+    person = ((data or {}).get('changed_profiles') or {}).get(who) or {}
+    return {
+        **base,
+        'name': str(person.get('displayName') or person.get('zaloName') or base['name']),
+        'username': str(person.get('zaloName') or ''),
+        'picture': str(person.get('avatar') or ''),
+        'phone': str(person.get('phoneNumber') or ''),
+    }
 
 
-async def block(c: dict) -> dict:
-    """Block the person of a chat on the platform when it allows it. {"ok", "remote": bool} or {"ok": False, "error"}.
-
-    `remote` False: the platform has no block, so the caller blocks in Naota only (never an error: the owner asked for
-    Block on every channel)."""
-    k = kind(c)
-    if BLOCK not in _CAN.get(k, set()):
-        return {"ok": True, "remote": False}
-    who = str(c.get("external_chat_id") or "")
-    if k == "messenger_dm":
-        cr = _messenger_creds(c)
-        d = await _graph("POST", f"{cr.get('page_id', '')}/blocked", cr.get("access_token", ""),
-                         {"psid": json.dumps([who])})
-        if d.get("error") or not d.get(who, True):
-            return {"ok": False, "error": _graph_error(d, "block failed")}
-        return {"ok": True, "remote": True}
-    sess, err = _zalo_conn(c)
-    if not sess:
-        return {"ok": False, "error": err}
-    import zalo_cli
-    ok, _d, err = await zalo_cli.run_cli(sess, ["friend", "block"], [who], timeout=40)
-    return {"ok": True, "remote": True} if ok else {"ok": False, "error": str(err or "")[:300]}
+async def profile(conv: dict) -> dict:
+    """{"ok", "name", "username", "picture", "url", "phone", "note"} for the other person in a
+    one-to-one chat."""
+    chat_kind = kind(conv)
+    if not _allowed(conv, PROFILE):
+        return _not_offered(localefmt.chu('xem trang cá nhân', 'viewing a profile'))
+    base = dict.fromkeys(('username', 'picture', 'url', 'phone', 'note'), '')
+    base = {'ok': True, 'name': str(conv.get('customer_name') or conv.get('title') or ''), **base}
+    if chat_kind == 'threads_comment':
+        return _threads_profile(base)
+    if chat_kind in ('messenger_dm', 'ig_dm'):
+        return await _meta_profile(conv, base, chat_kind == 'ig_dm')
+    return await _zalo_profile(conv, base)
 
 
-async def unblock(c: dict) -> dict:
-    """Lift a block on the platform where `block` put one there. {"ok", "remote": bool} or {"ok": False, "error"}."""
-    k = kind(c)
-    if BLOCK not in _CAN.get(k, set()):
-        return {"ok": True, "remote": False}
-    who = str(c.get("external_chat_id") or "")
-    if k == "messenger_dm":
-        cr = _messenger_creds(c)
-        d = await _graph("DELETE", f"{cr.get('page_id', '')}/blocked", cr.get("access_token", ""), {"psid": who})
-        if d.get("error") or not d.get("success", True):
-            return {"ok": False, "error": _graph_error(d, "unblock failed")}
-        return {"ok": True, "remote": True}
-    sess, err = _zalo_conn(c)
-    if not sess:
-        return {"ok": False, "error": err}
-    import zalo_cli
-    ok, _d, err = await zalo_cli.run_cli(sess, ["friend", "unblock"], [who], timeout=40)
-    return {"ok": True, "remote": True} if ok else {"ok": False, "error": str(err or "")[:300]}
+async def _page_block_list(
+    conv: dict, method: str, psid: str, success_key: str, failed: str
+) -> dict:
+    creds = _page_credentials(conv)
+    path = f'{creds.get("page_id", "")}/blocked'
+    answer = await _graph(method, path, creds.get('access_token', ''), {'psid': psid})
+    if _refused(answer, success_key):
+        return _failure(_explain_graph(answer, failed))
+    return dict(_REMOTE_DONE)
 
 
-async def leave(c: dict) -> dict:
-    """Leave a group on its platform (a Zalo group). {"ok"} or {"ok": False, "error"}."""
-    if LEAVE not in _CAN.get(kind(c), set()):
-        return _no(localefmt.chu("rời nhóm", "leaving a group"))
-    sess, err = _zalo_conn(c)
-    if not sess:
-        return {"ok": False, "error": err}
-    import zalo_cli
-    ok, _d, err = await zalo_cli.run_cli(sess, ["group", "leave"], [str(c.get("external_chat_id") or "")], timeout=40)
-    return {"ok": True} if ok else {"ok": False, "error": str(err or "")[:300]}
+async def block(conv: dict) -> dict:
+    """Block the chat's person on the platform where possible: {"ok", "remote": bool}, or
+    {"ok": False, "error"}.
+
+    `remote` False means the platform has no block, so the caller blocks inside Naota only. That
+    is never an error, because the owner asked for Block on every channel.
+    """
+    if not _allowed(conv, BLOCK):
+        return dict(_LOCAL_ONLY)
+    who = _chat_id(conv)
+    if kind(conv) == 'messenger_dm':
+        return await _page_block_list(conv, 'POST', json.dumps([who]), who, 'block failed')
+    return await _zalo_action(conv, ['friend', 'block'], [who], _REMOTE_DONE)
 
 
-async def delete_remote(c: dict) -> dict:
-    """Delete the conversation (or the comment) on the platform where it can be. {"ok", "remote": bool}."""
-    k = kind(c)
-    if DELETE_REMOTE not in _CAN.get(k, set()):
-        return {"ok": True, "remote": False}
-    chat = str(c.get("external_chat_id") or "")
-    if k == "threads_comment":
-        # Threads lets only the author delete a reply: the owner can hide it under their post, which is what Delete does.
-        import threads_bot
-        bot = threads_bot.ThreadsBot(channel_accounts.get_token(_raw_account(c)), "", None, giau_trang_thai=True)
-        d = await bot.hide_reply(chat, True)
-        return {"ok": True, "remote": True} if d.get("ok") else {"ok": False, "error": d.get("error", "")}
-    if k in ("fb_comment", "ig_comment"):
-        cr = _messenger_creds(c)
-        cid = chat.split(":", 1)[1]
-        d = await _graph("DELETE", cid, cr.get("access_token", ""))
-        if d.get("error") or not d.get("success", True):
-            e = (d.get("error") or {})
-            # Already gone on the platform (deleted by hand, or by the commenter): nothing left to delete there.
-            if str(e.get("code")) == "100" and "does not exist" in str(e.get("message") or ""):
-                return {"ok": True, "remote": False}
-            return {"ok": False, "error": _graph_error(d, "delete failed")}
-        return {"ok": True, "remote": True}
-    sess, err = _zalo_conn(c)
-    if not sess:
-        return {"ok": False, "error": err}
-    import zalo_cli
-    ok, _d, err = await zalo_cli.run_cli(sess, ["conv", "delete"], [chat],
-                                         options=["-t", "1" if k == "zalo_group" else "0"], timeout=40)
-    return {"ok": True, "remote": True} if ok else {"ok": False, "error": str(err or "")[:300]}
+async def unblock(conv: dict) -> dict:
+    """Remove a platform block that `block` placed: {"ok", "remote": bool} or {"ok": False, "error"}."""
+    if not _allowed(conv, BLOCK):
+        return dict(_LOCAL_ONLY)
+    who = _chat_id(conv)
+    if kind(conv) == 'messenger_dm':
+        return await _page_block_list(conv, 'DELETE', who, 'success', 'unblock failed')
+    return await _zalo_action(conv, ['friend', 'unblock'], [who], _REMOTE_DONE)
+
+
+async def leave(conv: dict) -> dict:
+    """Leave a group on its platform (a Zalo group): {"ok"} or {"ok": False, "error"}."""
+    if not _allowed(conv, LEAVE):
+        return _not_offered(localefmt.chu('rời nhóm', 'leaving a group'))
+    return await _zalo_action(conv, ['group', 'leave'], [_chat_id(conv)], {'ok': True})
+
+
+async def _hide_threads_reply(conv: dict, chat: str) -> dict:
+    # Only the author can delete a Threads reply; the owner can hide it under their own post,
+    # and that is what Delete does here.
+    import threads_bot
+
+    bot = threads_bot.ThreadsBot(
+        channel_accounts.get_token(_account_key(conv)), '', None, giau_trang_thai=True
+    )
+    outcome = await bot.hide_reply(chat, True)
+    return dict(_REMOTE_DONE) if outcome.get('ok') else _failure(outcome.get('error', ''))
+
+
+def _already_gone(problem: dict) -> bool:
+    """Graph error 100 "does not exist": removed by hand or by the commenter already."""
+    return str(problem.get('code')) == '100' and 'does not exist' in str(
+        problem.get('message') or ''
+    )
+
+
+async def _delete_comment(conv: dict, chat: str) -> dict:
+    creds = _page_credentials(conv)
+    comment_id = chat.split(':', 1)[1]
+    answer = await _graph('DELETE', comment_id, creds.get('access_token', ''))
+    if not _refused(answer):
+        return dict(_REMOTE_DONE)
+    if _already_gone(answer.get('error') or {}):
+        return dict(_LOCAL_ONLY)
+    return _failure(_explain_graph(answer, 'delete failed'))
+
+
+async def delete_remote(conv: dict) -> dict:
+    """Delete the conversation (or comment) on the platform where possible: {"ok", "remote": bool}."""
+    if not _allowed(conv, DELETE_REMOTE):
+        return dict(_LOCAL_ONLY)
+    chat_kind = kind(conv)
+    chat = _chat_id(conv)
+    if chat_kind == 'threads_comment':
+        return await _hide_threads_reply(conv, chat)
+    if chat_kind in ('fb_comment', 'ig_comment'):
+        return await _delete_comment(conv, chat)
+    group_flag = '1' if chat_kind == 'zalo_group' else '0'
+    return await _zalo_action(conv, ['conv', 'delete'], [chat], _REMOTE_DONE, ['-t', group_flag])

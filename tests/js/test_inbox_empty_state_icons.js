@@ -1,72 +1,77 @@
-/* Chatbot inbox, empty state: only the illustration on top is large and faded.
-
-       node tests/js/test_inbox_empty_state_icons.js
-
-   The rule that sizes the illustration was written as `.ht-empty svg`, a descendant selector, so it also caught every
-   other icon inside the block: the (i) help icon next to the sentence and the plug icon inside the "Add channel" button
-   were drawn at 34px and half transparent. On a phone the (i) then wrapped under the sentence and the button looked
-   broken. The rule now targets the direct child only; this file keeps it that way and keeps the nested icons nested. */
+/*
+ * In the empty Chatbot inbox, only the illustration at the top is drawn large and faded.
+ *
+ *   node tests/js/test_inbox_empty_state_icons.js
+ *
+ * The sizing rule was written as `.ht-empty svg`, a descendant selector, so it also caught the
+ * other icons in the block: the (i) help icon beside the sentence and the plug icon in the
+ * "Add channel" button came out 34px wide and half transparent. On a phone the (i) then wrapped
+ * under the sentence and the button looked broken. The rule now targets the direct child; this
+ * file keeps it so and checks the nested icons are still nested.
+ */
 const fs = require('fs');
 const path = require('path');
-const root = path.join(__dirname, '..', '..');
-const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
-const CSS = read('dashboard/console.css');
-const CV = read('dashboard/conversations.js');
 
-let fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const ROOT = path.join(__dirname, '..', '..');
+const consoleCss = fs.readFileSync(path.join(ROOT, 'dashboard/console.css'), 'utf8');
+const conversationsSource = fs.readFileSync(path.join(ROOT, 'dashboard/conversations.js'), 'utf8');
+
+const failures = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : `  [${detail}]`;
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}${note}`);
+  if (!passed) failures.push(label);
 }
 
-// Every rule whose selector list sizes an svg inside .ht-empty.
-const rules = [];
-CSS.replace(/([^{}]+)\{([^{}]*)\}/g, function (m, sel, body) {
-  sel
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .split(',')
-    .forEach(function (s) {
-      s = s.trim();
-      if (/\.ht-empty\b/.test(s) && /svg$/.test(s)) rules.push({ sel: s, body: body });
-    });
-  return m;
-});
-const big = rules.filter((r) => /width:\s*34px/.test(r.body));
+// Each single selector that sizes an svg inside .ht-empty, paired with its declarations.
+const svgRules = [];
+for (const [, selectorList, declarations] of consoleCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+  const selectors = selectorList.replace(/\/\*[\s\S]*?\*\//g, '').split(',');
+  for (const raw of selectors) {
+    const selector = raw.trim();
+    if (/\.ht-empty\b/.test(selector) && /svg$/.test(selector)) {
+      svgRules.push({ selector, declarations });
+    }
+  }
+}
+const selectorList = JSON.stringify(svgRules.map((rule) => rule.selector));
+const illustrationRules = svgRules.filter((rule) => /width:\s*34px/.test(rule.declarations));
+const illustrationSelector = illustrationRules[0] && illustrationRules[0].selector;
+
+check('there is one 34px illustration rule', illustrationRules.length === 1, selectorList);
 check(
-  'the 34px illustration rule exists',
-  big.length === 1,
-  JSON.stringify(rules.map((r) => r.sel)),
-);
-check(
-  'it targets the direct child only',
-  big.length === 1 && /^\.ht-empty\s*>\s*svg$/.test(big[0].sel),
-  big[0] && big[0].sel,
+  'that rule targets the direct child only',
+  illustrationRules.length === 1 && /^\.ht-empty\s*>\s*svg$/.test(illustrationSelector),
+  illustrationSelector,
 );
 check(
   'no descendant rule enlarges or fades every svg in the block',
-  !rules.some((r) => /^\.ht-empty\s+svg$/.test(r.sel)),
-  JSON.stringify(rules.map((r) => r.sel)),
+  !svgRules.some((rule) => /^\.ht-empty\s+svg$/.test(rule.selector)),
+  selectorList,
 );
 
-// The nested icons this protects are still there, and the illustration is still the first child.
-const at = CV.search(/listEl\.innerHTML =\s*'<div class="ht-empty">' \+\s*ic\('messages-square'\)/);
-check('the empty inbox opens with the illustration as a direct child', at !== -1);
-const blk = CV.slice(at, at + 1200);
-check('the help icon sits inside the sentence', /'<b>'[^;]*infoBtn\(\)[^;]*'<\/b>'/.test(blk));
+// The nested icons being protected are still there, and the illustration is still first.
+const emptyStart = conversationsSource.search(
+  /listEl\.innerHTML =\s*'<div class="ht-empty">' \+\s*ic\('messages-square'\)/,
+);
+check('the empty inbox starts with the illustration as a direct child', emptyStart !== -1);
+const emptyMarkup = conversationsSource.slice(emptyStart, emptyStart + 1200);
 check(
-  'the Add channel button carries its own icon',
-  /class="s-btn ht-mo-kenh"[^;]*ic\('plug'\)/.test(blk),
+  'the help icon sits inside the sentence',
+  /'<b>'[^;]*infoBtn\(\)[^;]*'<\/b>'/.test(emptyMarkup),
+);
+check(
+  'the Add channel button has its own icon',
+  /class="s-btn ht-mo-kenh"[^;]*ic\('plug'\)/.test(emptyMarkup),
 );
 check(
   'the sentence and its help icon share one centred line',
-  /\.ht-empty b\s*\{[^}]*display:\s*inline-flex[^}]*align-items:\s*center/.test(CSS),
+  /\.ht-empty b\s*\{[^}]*display:\s*inline-flex[^}]*align-items:\s*center/.test(consoleCss),
 );
 
 console.log();
-if (fails.length) {
-  console.log('FAILED ' + fails.length + ': ' + fails.join(', '));
+if (failures.length) {
+  console.log(`FAILED ${failures.length}: ${failures.join(', ')}`);
   process.exit(1);
 }
 console.log('OK - test_inbox_empty_state_icons: all pass');

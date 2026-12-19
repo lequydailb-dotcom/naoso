@@ -1,109 +1,149 @@
-"""Encrypted observation2 history checks shared by the two existing owners.
+"""History checks for encrypted observation2 traces, shared by the two existing append owners.
 
-No schema, lease or completion authority lives here. Late gaps remain gaps, and
-late completion/drain never closes an active successful trace. Legacy target reads
-retain their existing semantics; they do not newly authenticate an entire history
-that was injected through SQL outside these append owners.
-"""
+Nothing here owns a schema, a lease or the right to complete a trace. A gap that arrives late is
+still a gap, and a late completion or drain never closes an active successful trace. Legacy
+target reads keep their current meaning: they do not newly vouch for a whole history someone
+injected with SQL behind the append owners' backs."""
 
 import hashlib
 
-import improvement_store as IM
+import improvement_store
 from improvement_blobs import AssetUnavailable
 from improvement_native_observation import observation_binding, validate_observation2
 from improvement_native_protocol import _canonical, _parse
 
+_SEQUENCE_LIMIT = 2**63
+_PACKET_ERRORS = (ValueError, TypeError, KeyError)
+_MISMATCH = 'native_trace_metadata_mismatch'
+
+
+def _conflict(code: str):
+    return improvement_store.ConflictError(code)
+
+
+def _digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
 
 def is_observation2(value):
-    return type(value) is dict and type(value.get('version')) is int and value['version'] == 2
+    if type(value) is not dict:
+        return False
+    version = value.get('version')
+    return type(version) is int and version == 2
+
+
+def _well_formed(packet) -> bool:
+    if not is_observation2(packet):
+        return False
+    number = packet.get('sequence')
+    if type(number) is not int or not 0 < number < _SEQUENCE_LIMIT:
+        return False
+    body = packet.get('body')
+    return type(body) is dict and type(body.get('type')) is str
 
 
 def candidate(value):
-    raw = _canonical(value)
-    packet = _parse(raw)
-    if (
-        not is_observation2(packet)
-        or type(packet.get('sequence')) is not int
-        or not 1 <= packet['sequence'] < 2**63
-        or type(packet.get('body')) is not dict
-        or type(packet['body'].get('type')) is not str
-    ):
-        raise ValueError('invalid_native_trace_packet')
-    return packet, raw
+    encoded = _canonical(value)
+    parsed = _parse(encoded)
+    if _well_formed(parsed):
+        return parsed, encoded
+    raise ValueError('invalid_native_trace_packet')
 
 
 def reject_v2_history(rows, decode):
-    # V1 serialization/validation is intentionally unchanged. Only detect the
-    # newly forbidden version mix, including before returning a V1 replay.
-    for row in rows:
-        if is_observation2(decode(row)):
-            raise IM.ConflictError('native_trace_version_mixed')
+    # Version 1 serialization and validation stay exactly as they were; this only catches the
+    # newly forbidden mix of versions, before a version 1 replay is returned too.
+    if any(is_observation2(decode(row)) for row in rows):
+        raise _conflict('native_trace_version_mixed')
+
+
+class _Walk:
+    """Running order state while packets are checked one by one, in sequence order."""
+
+    def __init__(self, kind, receipt):
+        self.kind = kind
+        self.receipt = receipt
+        self.binding = None
+        self.last = 0
+        self.per_source = {'guardian': 0, 'worker': 0}
+        self.frozen = False
+
+    def _stored_row_matches(self, row, value, number, canonical: bytes) -> bool:
+        if _digest(canonical) != row['payload_hash']:
+            return False
+        flag = row['late']
+        return type(flag) is int and flag in (0, 1) and value.get('sequence') == number
+
+    def advance(self, number, value, row, late):
+        """Check one packet against everything before it and return the validated packet."""
+        has_row = row is not None
+        canonical = _canonical(value)
+        if has_row and not self._stored_row_matches(row, value, number, canonical):
+            raise AssetUnavailable(_MISMATCH)
+        if number == 1:
+            self.binding = observation_binding(value, kind=self.kind, receipt=self.receipt)
+        origin = value.get('source')
+        if origin not in self.per_source:
+            raise ValueError('invalid_native_trace_source')
+        arrived_late = bool(row['late']) if has_row else late
+        # Global order: strictly increasing, and gapless unless the packet came late.
+        if number <= self.last or not (arrived_late or number == self.last + 1):
+            raise _conflict('native_trace_sequence_gap')
+        source_seq = value.get('source_sequence')
+        previous = self.per_source[origin]
+        in_order = type(source_seq) is int and source_seq > previous
+        if not in_order or not (arrived_late or source_seq == previous + 1):
+            raise _conflict('native_trace_source_sequence_gap')
+        packet = validate_observation2(
+            value,
+            binding=self.binding,
+            expected_sequence=number,
+            expected_source_sequence=source_seq,
+        )
+        if has_row and packet['body']['type'] != row['kind']:
+            raise AssetUnavailable(_MISMATCH)
+        if not arrived_late:
+            if self.frozen:
+                raise _conflict('native_trace_frozen')
+            # A punctual drain from the guardian closes the trace to further punctual packets.
+            self.frozen = origin == 'guardian' and packet['body']['type'] == 'drained'
+        self.last = number
+        self.per_source[origin] = source_seq
+        return packet
 
 
 def validate_history(
     rows, decode, *, kind, receipt, incoming=None, raw=None, late=False, selected=None
 ):
-    """Validate one packet at a time; never retain the full decrypted stream.
+    """Check the packets one at a time, never holding the whole decrypted stream.
 
-    Incoming late packets may fill gaps if both global and per-source order stay
-    strict. Source counters never infer authorization or cross-source phase order.
-    """
-    metadata = {row['sequence']: row for row in rows}
-    replay = metadata.get(incoming['sequence']) if incoming is not None else None
-    if replay is not None and replay['payload_hash'] != hashlib.sha256(raw).hexdigest():
-        raise IM.ConflictError('native_trace_payload_conflict')
-    sequence = sorted(set(metadata) | ({incoming['sequence']} if incoming is not None else set()))
-    if not sequence or sequence[0] != 1 or receipt is None:
-        raise IM.ConflictError('native_trace_binding_anchor_missing')
-    binding = None
-    last, sources, frozen, result = 0, {'guardian': 0, 'worker': 0}, False, None
-    for number in sequence:
-        row = metadata.get(number)
-        stored = row is not None
-        value = decode(row) if stored else incoming
+    A late incoming packet may fill a gap as long as both the global order and the per-source
+    order stay strict. Source counters never imply authorization or a phase order across
+    sources. Returns the validated packet numbered `selected`, if any."""
+    by_sequence = {row['sequence']: row for row in rows}
+    numbers = set(by_sequence)
+    if incoming is not None:
+        replay = by_sequence.get(incoming['sequence'])
+        if replay is not None and replay['payload_hash'] != _digest(raw):
+            raise _conflict('native_trace_payload_conflict')
+        numbers.add(incoming['sequence'])
+    ordered = sorted(numbers)
+    if receipt is None or not ordered or ordered[0] != 1:
+        raise _conflict('native_trace_binding_anchor_missing')
+    walk = _Walk(kind, receipt)
+    chosen = None
+    for number in ordered:
+        row = by_sequence.get(number)
+        value = incoming if row is None else decode(row)
         if not is_observation2(value):
-            raise IM.ConflictError('native_trace_version_mixed')
+            raise _conflict('native_trace_version_mixed')
         try:
-            actual_raw = _canonical(value)
-            if stored and (
-                hashlib.sha256(actual_raw).hexdigest() != row['payload_hash']
-                or type(row['late']) is not int
-                or row['late'] not in (0, 1)
-                or value.get('sequence') != number
-            ):
-                raise AssetUnavailable('native_trace_metadata_mismatch')
-            if number == 1:
-                binding = observation_binding(value, kind=kind, receipt=receipt)
-            source = value.get('source')
-            if source not in sources:
-                raise ValueError('invalid_native_trace_source')
-            is_late = bool(row['late']) if stored else late
-            if number <= last or (not is_late and number != last + 1):
-                raise IM.ConflictError('native_trace_sequence_gap')
-            source_number = value.get('source_sequence')
-            if (
-                type(source_number) is not int
-                or source_number <= sources[source]
-                or (not is_late and source_number != sources[source] + 1)
-            ):
-                raise IM.ConflictError('native_trace_source_sequence_gap')
-            packet = validate_observation2(
-                value,
-                binding=binding,
-                expected_sequence=number,
-                expected_source_sequence=source_number,
-            )
-            if stored and row['kind'] != packet['body']['type']:
-                raise AssetUnavailable('native_trace_metadata_mismatch')
-            if frozen and not is_late:
-                raise IM.ConflictError('native_trace_frozen')
-            if not is_late and source == 'guardian' and packet['body']['type'] == 'drained':
-                frozen = True
-            last, sources[source] = number, source_number
-            if number == selected:
-                result = packet
-        except (ValueError, TypeError, KeyError) as error:
-            if stored:
+            packet = walk.advance(number, value, row, late)
+        except _PACKET_ERRORS as error:
+            # A stored row that fails is damaged history; a bad incoming packet is the caller's.
+            if row is not None:
                 raise AssetUnavailable('native_trace_history_unavailable') from error
             raise
-    return result
+        if number == selected:
+            chosen = packet
+    return chosen

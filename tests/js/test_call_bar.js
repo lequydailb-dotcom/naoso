@@ -1,125 +1,129 @@
-// Thanh gọi (call-bar.js) và dây nối của kiểu "bấm mic là gọi" (spec mục 4).
+// The call bar (call-bar.js) and the wiring behind "press the mic to start a call" (spec section 4).
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const root = path.join(__dirname, '..', '..');
-const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
 const { create, clock } = require('../../dashboard/call-bar.js');
 
-class Node {
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepo = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+
+// A bare DOM element: just enough for call-bar.js to build its children and set attributes.
+class FakeElement {
   constructor(tag) {
     this.tag = tag;
-    this.children = [];
+    this.className = '';
     this.textContent = '';
     this.hidden = false;
+    this.children = [];
     this.dataset = {};
     this.attrs = {};
-    this.className = '';
   }
-  appendChild(c) {
-    this.children.push(c);
-    return c;
+  appendChild(child) {
+    this.children.push(child);
+    return child;
   }
-  set innerHTML(v) {
+  set innerHTML(_html) {
     this.children = [];
   }
-  setAttribute(k, v) {
-    this.attrs[k] = v;
+  setAttribute(name, value) {
+    this.attrs[name] = value;
   }
-  getAttribute(k) {
-    return this.attrs[k];
+  getAttribute(name) {
+    return this.attrs[name];
   }
 }
-const doc = { createElement: (t) => new Node(t) };
-const t = (k, p) => (p && p.tool ? `${k}(${p.tool})` : k);
+const translate = (key, vars) => (vars && vars.tool ? `${key}(${vars.tool})` : key);
 
-// 1. hiển thị, trạng thái, đồng hồ, nút
-let now = 1000,
-  ticks = [];
-const calls = [];
-const el = new Node('div');
-el.hidden = true;
+// ---------- 1. display, state, clock, buttons ----------
+let now = 1000;
+const intervalCallbacks = [];
+const userActions = [];
+const host = new FakeElement('div');
+host.hidden = true;
 const bar = create({
-  el,
-  document: doc,
-  t,
+  el: host,
+  document: { createElement: (tag) => new FakeElement(tag) },
+  t: translate,
   now: () => now,
-  setInterval: (fn) => {
-    ticks.push(fn);
-    return ticks.length;
-  },
+  setInterval: (callback) => intervalCallbacks.push(callback),
   clearInterval: () => {},
-  onMute: (want) => calls.push(['mute', want]),
-  onHangup: () => calls.push(['hangup']),
+  onMute: (wanted) => userActions.push(['mute', wanted]),
+  onHangup: () => userActions.push(['hangup']),
 });
-const [dot, engine, state, clk, mute, hang] = el.children;
+const [, engineLabel, stateLabel, clockLabel, muteButton, hangupButton] = host.children;
+
 bar.show('ChatGPT Live');
-assert.equal(el.hidden, false);
-assert.equal(engine.textContent, 'ChatGPT Live');
-assert.equal(el.dataset.state, 'connecting');
-assert.equal(state.textContent, 'call.connecting');
-assert.equal(hang.textContent, 'call.hangup');
-assert.equal(clk.textContent, '00:00');
+assert.equal(host.hidden, false);
+assert.equal(engineLabel.textContent, 'ChatGPT Live');
+assert.equal(host.dataset.state, 'connecting');
+assert.equal(stateLabel.textContent, 'call.connecting');
+assert.equal(hangupButton.textContent, 'call.hangup');
+assert.equal(clockLabel.textContent, '00:00');
+
 now += 65000;
-ticks[0]();
-assert.equal(clk.textContent, '01:05', 'clock advances');
+intervalCallbacks[0]();
+assert.equal(clockLabel.textContent, '01:05', 'clock advances');
+
 bar.setState('working', 'POS');
-assert.equal(state.textContent, 'call.working(POS)');
+assert.equal(stateLabel.textContent, 'call.working(POS)');
 bar.setState('working');
-assert.equal(state.textContent, 'call.working_plain');
+assert.equal(stateLabel.textContent, 'call.working_plain');
 bar.setState('nonsense');
-assert.equal(el.dataset.state, 'listening', 'unknown state falls back to listening');
-mute.onclick();
-assert.deepEqual(calls.at(-1), ['mute', true]);
+assert.equal(host.dataset.state, 'listening', 'unknown state falls back to listening');
+
+muteButton.onclick();
+assert.deepEqual(userActions.at(-1), ['mute', true]);
 bar.setMuted(true);
-assert.equal(el.dataset.state, 'muted');
-assert.equal(mute.textContent, 'call.unmute');
-assert.equal(mute.getAttribute('aria-pressed'), 'true');
-hang.onclick();
-assert.deepEqual(calls.at(-1), ['hangup']);
+assert.equal(host.dataset.state, 'muted');
+assert.equal(muteButton.textContent, 'call.unmute');
+assert.equal(muteButton.getAttribute('aria-pressed'), 'true');
+
+hangupButton.onclick();
+assert.deepEqual(userActions.at(-1), ['hangup']);
 bar.hide();
-assert.equal(el.hidden, true);
+assert.equal(host.hidden, true);
 assert.equal(bar.isVisible(), false);
 assert.equal(clock(3725), '1:02:05');
 
-// 2. dây nối trong app.js / index.html / console.js
-const app = read('dashboard/app.js');
-const html = read('dashboard/index.html');
-const con = read('dashboard/console.js');
+// ---------- 2. wiring in app.js / index.html / console.js ----------
+const appJs = readRepo('dashboard/app.js');
+const indexHtml = readRepo('dashboard/index.html');
+const consoleJs = readRepo('dashboard/console.js');
 assert.match(
-  html,
+  indexHtml,
   /<div class="call-bar" id="callBar" hidden><\/div>\s*<div class="transcript" id="chatArea"[^>]*>/,
   'call bar sits right above the chat',
 );
 assert.match(
-  html,
+  indexHtml,
   /call-bar\.js\?v=\d+"><\/script>\s*<script src="\/static\/app\.js/,
   'call-bar.js loads before app.js',
 );
 assert.match(
-  con,
+  consoleJs,
   /CHAT_NODE_IDS = \[['"]callBar['"], ['"]chatArea['"]/,
   'call bar follows the chat to the Chat page',
 );
-assert.ok(!/\.code === ['"]Space['"]/.test(app), 'Space no longer opens the mic');
+assert.ok(!/\.code === ['"]Space['"]/.test(appJs), 'Space no longer opens the mic');
 assert.match(
-  app,
+  appJs,
   /if \(ev\.code === 'Escape'\) \{\s*\n[\s\S]{0,400}stopHandsFree\(\)/,
   'Esc still hangs up',
 );
-assert.match(app, /fetch\('\/voice\/call'\)/, 'mode comes from the call engine');
-// only the FIRST connection of a call falls back to Basic; mid-call it retries and waits
+assert.match(appJs, /fetch\('\/voice\/call'\)/, 'mode comes from the call engine');
+// Only a call's FIRST connection falls back to Basic; mid-call it retries and waits
 // (test_voice_focus_app.js runs both cases).
 assert.match(
-  app,
+  appJs,
   /if \(talkMode && !sawReady\)\s*return callConnected \? reconnectBroken\(wakePhrase, tryNo\) : fallBackToStandard\(\);/,
   'Live that cannot start falls back to Basic only before the call has connected',
 );
-assert.match(app, /voice\.muted = callMicMuted/, 'mute stops the basic path from reopening the mic');
-assert.match(app, /refreshCallBar\(\);\s*\n\}/, 'orb updates also update the call bar');
-const vi = JSON.parse(read('dashboard/i18n/vi.json'));
-const en = JSON.parse(read('dashboard/i18n/en.json'));
-for (const k of [
+assert.match(appJs, /voice\.muted = callMicMuted/, 'mute stops the basic path from reopening the mic');
+assert.match(appJs, /refreshCallBar\(\);\s*\n\}/, 'orb updates also update the call bar');
+
+const viDictionary = JSON.parse(readRepo('dashboard/i18n/vi.json'));
+const enDictionary = JSON.parse(readRepo('dashboard/i18n/en.json'));
+const callKeys = [
   'call.connecting',
   'call.listening',
   'call.speaking',
@@ -134,10 +138,14 @@ for (const k of [
   'call.engine_basic',
   'call.engine_api',
   'call.fallback',
-]) {
-  assert.equal(typeof vi[k], 'string', 'vi ' + k);
-  assert.equal(typeof en[k], 'string', 'en ' + k);
+];
+for (const key of callKeys) {
+  assert.equal(typeof viDictionary[key], 'string', 'vi ' + key);
+  assert.equal(typeof enDictionary[key], 'string', 'en ' + key);
 }
-assert.ok(!/song công/i.test(JSON.stringify(vi)), 'no "song công" in user-facing strings');
-assert.ok(!/Space/.test(vi['bar.mic']), 'mic tooltip no longer mentions Space');
+assert.ok(
+  !/song công/i.test(JSON.stringify(viDictionary)),
+  'no "song công" in user-facing strings',
+);
+assert.ok(!/Space/.test(viDictionary['bar.mic']), 'mic tooltip no longer mentions Space');
 console.log('OK - call bar');

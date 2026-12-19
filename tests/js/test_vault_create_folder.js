@@ -1,18 +1,32 @@
+// Creating a folder from the vault tree: the right parent, a safe cancel, failures that do no harm.
 const fs = require('fs');
 const assert = require('assert');
 const path = require('path');
-const source = fs.readFileSync(path.join(__dirname, '../../dashboard/console.js'), 'utf8');
-// _vtAddFolder asks for the name and posts through two shared helpers; they are run with it, for real.
-const helpers = ['_fileOpError\\(\\w+, \\w+\\)', '_askFileName\\(\\w+, \\w+\\)']
-  .map((sig) => source.match(new RegExp('\\tasync function ' + sig + ' \\{[\\s\\S]*?\\n\\t\\}'))[0])
-  .join('\n');
-const fn =
-  helpers + '\n' + source.match(/\tasync function _vtAddFolder\(\w+, \w+\) \{[\s\S]*?\n\t\}/)[0];
-async function run(rel, isDir, name, ok = true, win = { t: (k) => k }) {
-  const calls = [],
-    reveals = [],
-    errors = [];
-  const add = new Function(
+
+const consoleSource = fs.readFileSync(path.join(__dirname, '../../dashboard/console.js'), 'utf8');
+
+// Cut one indented async function out of console.js, from its signature to its closing brace.
+const extractAsync = (signature) =>
+  consoleSource.match(new RegExp('\\tasync function ' + signature + ' \\{[\\s\\S]*?\\n\\t\\}'))[0];
+
+// _vtAddFolder asks for a name and posts through two shared helpers, so those run for real too.
+const sharedHelpers = ['_fileOpError\\(\\w+, \\w+\\)', '_askFileName\\(\\w+, \\w+\\)'].map(extractAsync);
+const addFolderSource = [
+  ...sharedHelpers,
+  consoleSource.match(/\tasync function _vtAddFolder\(\w+, \w+\) \{[\s\S]*?\n\t\}/)[0],
+].join('\n');
+
+const plainWindow = { t: (key) => key };
+
+// Build _vtAddFolder against fakes and run it once, recording what it did.
+async function addFolder(rel, isDir, typedName, serverAccepts = true, fakeWindow = plainWindow) {
+  const record = { calls: [], reveals: [], errors: [] };
+  const fakeFetch = async (url, opts) => {
+    record.calls.push({ url, fields: Object.fromEntries(opts.body) });
+    const reply = serverAccepts ? { ok: true } : { error: 'Cannot create' };
+    return { ok: serverAccepts, json: async () => reply };
+  };
+  const build = new Function(
     'prompt',
     'FormData',
     'fbrain',
@@ -20,59 +34,86 @@ async function run(rel, isDir, name, ok = true, win = { t: (k) => k }) {
     '_vtRevealInTree',
     'alert',
     'window',
-    fn + ';return _vtAddFolder',
-  )(
-    () => name,
+    addFolderSource + ';return _vtAddFolder',
+  );
+  const vtAddFolder = build(
+    () => typedName,
     FormData,
     () => 'brain',
-    async (url, opts) => {
-      calls.push({ url, fields: Object.fromEntries(opts.body) });
-      return { ok, json: async () => (ok ? { ok: true } : { error: 'Cannot create' }) };
-    },
-    async (...args) => reveals.push(args),
-    (msg) => errors.push(msg),
-    win,
+    fakeFetch,
+    async (...args) => record.reveals.push(args),
+    (message) => record.errors.push(message),
+    fakeWindow,
   );
-  await add(rel, isDir);
-  return { calls, reveals, errors };
+  await vtAddFolder(rel, isDir);
+  return record;
 }
-(async () => {
-  const folder = await run('brain/Parent', true, 'Child');
-  assert.equal(folder.calls[0].url, '/files/mkdir');
-  assert.deepStrictEqual(folder.calls[0].fields, {
+
+// A window whose name box types "Child" and records what the save handler answered.
+function windowWithNameBox(answers) {
+  return {
+    t: (key) => key,
+    NaotaTextEdit: {
+      open: async (options) => {
+        const problem = await options.save('Child');
+        answers.push(problem);
+        return !problem;
+      },
+    },
+  };
+}
+
+async function main() {
+  // Clicking a folder creates the child inside it and reveals it in the tree.
+  const inFolder = await addFolder('brain/Parent', true, 'Child');
+  assert.equal(inFolder.calls[0].url, '/files/mkdir');
+  assert.deepStrictEqual(inFolder.calls[0].fields, {
     brain: 'brain',
     path: 'brain/Parent',
     name: 'Child',
   });
-  assert.deepStrictEqual(folder.reveals, [['brain/Parent/Child', true]]);
-  const file = await run('brain/Parent/note.md', false, 'Sibling');
-  assert.equal(file.calls[0].fields.path, 'brain/Parent');
-  const cancel = await run('brain', true, null);
-  assert.equal(cancel.calls.length, 0);
-  const error = await run('brain', true, 'Child', false);
-  assert.equal(error.reveals.length, 0);
-  assert.deepStrictEqual(error.errors, ['Cannot create']);
-  // With the name box loaded (the normal case) the server's sentence goes back INTO the box, which stays open: no
-  // browser alert, and nothing is revealed until a name is accepted.
-  const shown = [];
-  const box = (ok) => ({
-    t: (k) => k,
-    NaotaTextEdit: {
-      open: async (o) => {
-        const e = await o.save('Child');
-        shown.push(e);
-        return !e;
-      },
-    },
-  });
-  const refused = await run('brain', true, 'unused', false, box());
-  assert.deepStrictEqual(shown, ['Cannot create']);
-  assert.equal(refused.reveals.length, 0);
-  assert.equal(refused.errors.length, 0);
-  const accepted = await run('brain/Parent', true, 'unused', true, box());
-  assert.deepStrictEqual(accepted.reveals, [['brain/Parent/Child', true]]);
+  assert.deepStrictEqual(inFolder.reveals, [['brain/Parent/Child', true]]);
+
+  // Clicking a file creates a sibling in the file's folder.
+  const nextToFile = await addFolder('brain/Parent/note.md', false, 'Sibling');
+  assert.equal(nextToFile.calls[0].fields.path, 'brain/Parent');
+
+  // Cancelling the prompt sends nothing.
+  const cancelled = await addFolder('brain', true, null);
+  assert.equal(cancelled.calls.length, 0);
+
+  // A refusal reveals nothing and shows the server's message.
+  const refusedPlain = await addFolder('brain', true, 'Child', false);
+  assert.equal(refusedPlain.reveals.length, 0);
+  assert.deepStrictEqual(refusedPlain.errors, ['Cannot create']);
+
+  // With the name box present (the usual case) the server's message goes back into the open box:
+  // no browser alert, and nothing is revealed until a name is accepted.
+  const boxAnswers = [];
+  const refusedInBox = await addFolder(
+    'brain',
+    true,
+    'unused',
+    false,
+    windowWithNameBox(boxAnswers),
+  );
+  assert.deepStrictEqual(boxAnswers, ['Cannot create']);
+  assert.equal(refusedInBox.reveals.length, 0);
+  assert.equal(refusedInBox.errors.length, 0);
+
+  const acceptedInBox = await addFolder(
+    'brain/Parent',
+    true,
+    'unused',
+    true,
+    windowWithNameBox([]),
+  );
+  assert.deepStrictEqual(acceptedInBox.reveals, [['brain/Parent/Child', true]]);
+
   console.log('OK create folder uses selected parent; cancellation and failures are safe');
-})().catch((e) => {
-  console.error(e);
+}
+
+main().catch((err) => {
+  console.error(err);
   process.exit(1);
 });

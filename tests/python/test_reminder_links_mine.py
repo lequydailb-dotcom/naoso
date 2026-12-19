@@ -200,9 +200,9 @@ cards_src = cards_js.read_text(encoding='utf-8') if cards_js.exists() else ''
 html_idx = (Path(ROOT) / 'dashboard' / 'index.html').read_text(encoding='utf-8')
 check(
     'CANARY: the cards ask the store for their real state',
-    'fetch("/my-tasks?brain=" + encodeURIComponent(b))' in cards_src
+    "fetch('/my-tasks?brain=' + encodeURIComponent(brain))" in cards_src
     and '.nt-mt:not([data-st])' in cards_src
-    and 'show(c, done(t, c.getAttribute("data-date")))' in cards_src,
+    and "show(card, done(task, card.getAttribute('data-date')))" in cards_src,
 )
 check(
     'a card that lands in the chat loads that code and runs it',

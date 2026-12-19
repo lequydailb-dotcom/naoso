@@ -1,178 +1,158 @@
-"""Closed immutable view identity; shape and hashes never grant runtime authority."""
+"""The closed, immutable identity of a view; neither its shape nor its hashes grant runtime power."""
 
-from __future__ import annotations
-
-import json
 import re
+from json import loads
 
-from improvement_blobs import MAX_ASSET_BYTES
-from improvement_store import _hash, _json
+import improvement_blobs as blobs
+import improvement_store as store
 
-_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
-_HASH = re.compile(r'[0-9a-f]{64}\Z')
-_SKILL = re.compile(r'skills/([a-z0-9][a-z0-9_-]{0,127})/SKILL\.md\Z')
-_DEVICES = {
-    'con',
-    'prn',
-    'aux',
-    'nul',
-    *(f'com{i}' for i in range(1, 10)),
-    *(f'lpt{i}' for i in range(1, 10)),
-}
-_FIELDS = {
-    'version',
-    'evidence_class',
-    'brain_id',
-    'experiment_id',
-    'context_id',
-    'context_generation',
-    'comparison_id',
-    'comparison_hash',
-    'definition_hash',
-    'arm_ordinal',
-    'arm_hash',
-    'candidate_id',
-    'variant',
-    'target',
-    'engine_config_hash',
-    'baseline_context_hash',
-    'contract_hash',
-    'case_set_hash',
-    'grant_hash',
-    'scope_hash',
-    'policy_version',
-    'source_authority_hash',
-    'semantic',
-    'assets',
-}
-_HASH_FIELDS = {
-    'comparison_hash',
-    'definition_hash',
-    'arm_hash',
-    'engine_config_hash',
-    'baseline_context_hash',
-    'contract_hash',
-    'case_set_hash',
-    'grant_hash',
-    'scope_hash',
-    'source_authority_hash',
-}
-_TARGET = {
-    'target_id',
-    'base_revision_id',
-    'base_hash',
-    'base_generation',
-    'canonical_ref',
-    'identity',
-    'protected_hash',
-    'ownership',
-}
-_SEMANTIC = {'receipt_id', 'binding_hash', 'assessment_hash', 'dependency_hash', 'owner_event_key'}
-_ASSET = {
-    'id',
-    'canonical_ref',
-    'before_hash',
-    'content_hash',
-    'identity',
-    'authority_hash',
-    'origin',
-}
+_INVALID = 'invalid_effective_view'
+_NOT_JSON = (TypeError, UnicodeError, RecursionError)
+_ID_SHAPE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z')
+_HASH_SHAPE = re.compile(r'[0-9a-f]{64}\Z')
+_SKILL_PATH = re.compile(r'skills/([a-z0-9][a-z0-9_-]{0,127})/SKILL\.md\Z')
+_OWNERSHIPS = ('user_protected', 'user_managed')
+# Windows device names: a skill folder spelled like one cannot be created or opened safely.
+_DEVICES = frozenset(
+    ['con', 'prn', 'aux', 'nul'] + [f'{port}{n}' for port in ('com', 'lpt') for n in range(1, 10)]
+)
+_HASH_FIELDS = frozenset(
+    'comparison_hash definition_hash arm_hash engine_config_hash baseline_context_hash'
+    ' contract_hash case_set_hash grant_hash scope_hash source_authority_hash'.split()
+)
+_ID_FIELDS = ('experiment_id', 'context_id', 'comparison_id', 'candidate_id')
+_VIEW_KEYS = (
+    _HASH_FIELDS
+    | set(_ID_FIELDS)
+    | {'version', 'evidence_class', 'brain_id', 'context_generation', 'arm_ordinal', 'variant'}
+    | {'target', 'policy_version', 'semantic', 'assets'}
+)
+_TARGET_IDS = ('target_id', 'base_revision_id')
+_TARGET_HASHES = ('base_hash', 'identity', 'protected_hash')
+_TARGET_KEYS = {*_TARGET_IDS, *_TARGET_HASHES, 'base_generation', 'canonical_ref', 'ownership'}
+_SEMANTIC_HASHES = ('binding_hash', 'assessment_hash', 'dependency_hash')
+_SEMANTIC_KEYS = {'receipt_id', *_SEMANTIC_HASHES, 'owner_event_key'}
+_ASSET_HASHES = ('before_hash', 'content_hash', 'identity', 'authority_hash')
+_ASSET_KEYS = {'id', 'canonical_ref', *_ASSET_HASHES, 'origin'}
+_LARGEST = 2**63 - 1
 
 
-def _require(condition):
-    if not condition:
-        raise ValueError('invalid_effective_view')
+def _ensure(condition):
+    if condition:
+        return
+    raise ValueError(_INVALID)
 
 
-def _fields(value, expected):
-    _require(type(value) is dict and value.keys() == expected)
+def _closed(record, keys):
+    """A dict with exactly `keys`, no more and no fewer."""
+    _ensure(type(record) is dict and record.keys() == keys)
 
 
-def _identifier(value):
-    _require(type(value) is str and _ID.fullmatch(value) is not None)
+def _matches(pattern, value):
+    return type(value) is str and pattern.fullmatch(value) is not None
 
 
-def _digest(value):
-    _require(type(value) is str and _HASH.fullmatch(value) is not None)
+def _is_id(value):
+    _ensure(_matches(_ID_SHAPE, value))
 
 
-def _integer(value, minimum=1, maximum=2**63 - 1):
-    _require(type(value) is int and minimum <= value <= maximum)
+def _is_hash(value):
+    _ensure(_matches(_HASH_SHAPE, value))
 
 
-def _text(value, maximum):
-    _require(
-        type(value) is str
-        and 1 <= len(value) <= maximum
-        and value == value.strip()
-        and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+def _count(value, low=1, high=_LARGEST):
+    _ensure(type(value) is int and low <= value and value <= high)
+
+
+def _short_text(value, maximum):
+    """Nonempty, already trimmed, no longer than `maximum`, and free of control characters."""
+    clean = type(value) is str and all(32 <= ord(ch) != 127 for ch in value)
+    _ensure(clean and 0 < len(value) <= maximum and value.strip() == value)
+
+
+def _every(check, record, names):
+    for name in names:
+        check(record[name])
+
+
+def _canonical(value):
+    """The value after one canonical JSON round trip, refused when it is too big or not JSON."""
+    try:
+        encoded = store._json(value).encode('utf-8')
+        _ensure(blobs.MAX_ASSET_BYTES >= len(encoded))
+        return loads(encoded)
+    except _NOT_JSON as failure:
+        raise ValueError(_INVALID) from failure
+
+
+def _check_header(view):
+    _closed(view, _VIEW_KEYS)
+    _count(view['version'], 1, 1)
+    _ensure(view['evidence_class'] == 'technical' and view['variant'] in ('baseline', 'candidate'))
+    _short_text(view['brain_id'], 1000)
+    _every(_is_id, view, _ID_FIELDS)
+    _every(_is_hash, view, _HASH_FIELDS)
+    _count(view['context_generation'])
+    _count(view['policy_version'], 0)
+    _count(view['arm_ordinal'], 1, 3)
+
+
+def _check_target(target):
+    """Returns the skill path the target names, after checking the whole target."""
+    _closed(target, _TARGET_KEYS)
+    _every(_is_id, target, _TARGET_IDS)
+    _every(_is_hash, target, _TARGET_HASHES)
+    _count(target['base_generation'])
+    _ensure(target['ownership'] in _OWNERSHIPS)
+    skill_path = target['canonical_ref']
+    found = _SKILL_PATH.fullmatch(skill_path) if type(skill_path) is str else None
+    _ensure(found is not None and found[1] not in _DEVICES)
+    return skill_path
+
+
+def _check_semantic(semantic):
+    _closed(semantic, _SEMANTIC_KEYS)
+    _is_id(semantic['receipt_id'])
+    _every(_is_hash, semantic, _SEMANTIC_HASHES)
+    event_key = semantic['owner_event_key']
+    if event_key is not None:
+        _short_text(event_key, 160)
+        _ensure(len(event_key) >= 8)
+
+
+def _check_asset(view, target, skill_path):
+    listed = view['assets']
+    _ensure(type(listed) is list and len(listed) == 1)
+    (asset,) = listed
+    _closed(asset, _ASSET_KEYS)
+    _is_id(asset['id'])
+    _every(_is_hash, asset, _ASSET_HASHES)
+    is_baseline = view['variant'] == 'baseline'
+    expected_id = target['base_revision_id'] if is_baseline else view['candidate_id']
+    bound = (
+        asset['id'] == expected_id
+        and asset['canonical_ref'] == skill_path
+        and asset['before_hash'] == target['base_hash']
+        and asset['identity'] == target['identity']
+        and asset['authority_hash'] == view['source_authority_hash']
+        and asset['origin'] == view['variant']
     )
+    _ensure(bound)
+    # A baseline view must point at the unchanged base content.
+    _ensure(not is_baseline or asset['content_hash'] == target['base_hash'])
 
 
 def view_manifest(value):
-    """Validate detached metadata only; the host still verifies every actual binding."""
-    try:
-        raw = _json(value).encode('utf-8')
-        _require(len(raw) <= MAX_ASSET_BYTES)
-        value = json.loads(raw)
-    except (TypeError, UnicodeError, RecursionError) as error:
-        raise ValueError('invalid_effective_view') from error
-    _fields(value, _FIELDS)
-    _integer(value['version'], 1, 1)
-    _require(
-        value['evidence_class'] == 'technical' and value['variant'] in ('baseline', 'candidate')
-    )
-    _text(value['brain_id'], 1000)
-    for key in ('experiment_id', 'context_id', 'comparison_id', 'candidate_id'):
-        _identifier(value[key])
-    for key in _HASH_FIELDS:
-        _digest(value[key])
-    _integer(value['context_generation'])
-    _integer(value['policy_version'], 0)
-    _integer(value['arm_ordinal'], 1, 3)
-
-    target = value['target']
-    _fields(target, _TARGET)
-    for key in ('target_id', 'base_revision_id'):
-        _identifier(target[key])
-    for key in ('base_hash', 'identity', 'protected_hash'):
-        _digest(target[key])
-    _integer(target['base_generation'])
-    _require(target['ownership'] in ('user_protected', 'user_managed'))
-    path = target['canonical_ref']
-    match = _SKILL.fullmatch(path) if type(path) is str else None
-    _require(match is not None and match[1] not in _DEVICES)
-
-    semantic = value['semantic']
-    _fields(semantic, _SEMANTIC)
-    _identifier(semantic['receipt_id'])
-    for key in ('binding_hash', 'assessment_hash', 'dependency_hash'):
-        _digest(semantic[key])
-    if semantic['owner_event_key'] is not None:
-        _text(semantic['owner_event_key'], 160)
-        _require(len(semantic['owner_event_key']) >= 8)
-
-    assets = value['assets']
-    _require(type(assets) is list and len(assets) == 1)
-    asset = assets[0]
-    _fields(asset, _ASSET)
-    _identifier(asset['id'])
-    for key in ('before_hash', 'content_hash', 'identity', 'authority_hash'):
-        _digest(asset[key])
-    baseline = value['variant'] == 'baseline'
-    _require(
-        asset['id'] == (target['base_revision_id'] if baseline else value['candidate_id'])
-        and asset['canonical_ref'] == path
-        and asset['before_hash'] == target['base_hash']
-        and asset['identity'] == target['identity']
-        and asset['authority_hash'] == value['source_authority_hash']
-        and asset['origin'] == value['variant']
-    )
-    if baseline:
-        _require(asset['content_hash'] == target['base_hash'])
-    return value
+    """Checks the detached metadata only; the host still verifies every real binding itself."""
+    view = _canonical(value)
+    _check_header(view)
+    target = view['target']
+    skill_path = _check_target(target)
+    _check_semantic(view['semantic'])
+    _check_asset(view, target, skill_path)
+    return view
 
 
 def view_hash(value):
-    """Hash the validated canonical projection without IDs or a self-referential hash."""
-    return _hash(view_manifest(value))
+    """The hash of the checked canonical projection, which holds no ids nor a hash of itself."""
+    return store._hash(view_manifest(value))

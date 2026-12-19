@@ -1,78 +1,86 @@
-// voice-live.js, nhánh WebRTC của ChatGPT Live (voice-call-spec mục 3.4).
-// Khoá: chờ ready rồi mới chọn đường; transport webrtc thì KHÔNG đẩy PCM mà dựng peer connection có
-// kênh oai-events, gửi offer, đặt answer; onReady chỉ báo SAU khi bắt tay xong (câu gọi Naota gửi
-// trước lúc đó không có phiên nào nhận); lỗi lúc chờ answer báo đúng một lần; tắt mic tắt track;
-// khung tool_result tới onToolResult; đường PCM cũ không đổi.
+// The WebRTC branch of ChatGPT Live inside voice-live.js (voice-call-spec section 3.4).
+// What is pinned down here: the client waits for "ready" before picking a path; with the webrtc
+// transport it streams NO PCM and instead opens a peer connection with an oai-events channel,
+// sends an offer and applies the answer. onReady fires only AFTER that handshake, because a line
+// Naota sends earlier has no session to land in. An error while waiting for the answer is
+// reported exactly once, muting turns the track off, tool_result frames reach onToolResult, and
+// the older PCM path behaves as before.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const tests = [];
-const test = (name, fn) => tests.push([name, fn]);
-const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
-function setup() {
-  const log = { sent: [], peers: [], scriptProcessors: 0, channels: [] };
-  class FakeWS {
+const cases = [];
+const test = (name, body) => cases.push([name, body]);
+const wait = (ms = 0) => new Promise((done) => setTimeout(done, ms));
+
+const CALLBACK_NAMES = ['onReady', 'onStarted', 'onError', 'onClosed', 'onToolResult', 'onStopped'];
+
+// A socket the test drives by hand: it opens on the next tick and pushes server frames on demand.
+function makeSocketClass(record) {
+  class StubSocket {
     constructor(url) {
       this.url = url;
       this.readyState = 0;
-      FakeWS.last = this;
+      StubSocket.last = this;
       setTimeout(() => {
         this.readyState = 1;
-        this.onopen && this.onopen();
+        if (this.onopen) this.onopen();
       }, 0);
     }
-    send(s) {
-      log.sent.push(JSON.parse(s));
+    send(raw) {
+      record.sent.push(JSON.parse(raw));
     }
     close() {
       this.readyState = 3;
     }
-    serverSend(obj) {
-      this.onmessage && this.onmessage({ data: JSON.stringify(obj) });
+    serverSend(frame) {
+      if (this.onmessage) this.onmessage({ data: JSON.stringify(frame) });
     }
   }
-  FakeWS.OPEN = 1;
-  class FakePC {
+  StubSocket.OPEN = 1;
+  return StubSocket;
+}
+
+function makePeerClass(record) {
+  return class StubPeer {
     constructor() {
       this.connectionState = 'new';
       this.iceGatheringState = 'complete';
       this.closed = false;
-      log.peers.push(this);
       this.track = null;
+      record.peers.push(this);
     }
     addTransceiver(kind, init) {
       this.kind = kind;
       this.direction = init.direction;
-      const pc = this;
-      return {
-        sender: {
-          replaceTrack: async (t) => {
-            pc.track = t;
-          },
-        },
+      const peer = this;
+      const replaceTrack = async (next) => {
+        peer.track = next;
       };
+      return { sender: { replaceTrack } };
     }
-    createDataChannel(name) {
-      log.channels.push(name);
+    createDataChannel(label) {
+      record.channels.push(label);
       return {};
     }
     async createOffer() {
       return { type: 'offer', sdp: 'v=0 offer' };
     }
-    async setLocalDescription(d) {
-      this.localDescription = d;
+    async setLocalDescription(desc) {
+      this.localDescription = desc;
     }
-    async setRemoteDescription(d) {
-      this.remoteDescription = d;
+    async setRemoteDescription(desc) {
+      this.remoteDescription = desc;
     }
     close() {
       this.closed = true;
     }
-  }
-  const track = { enabled: true, stop() {} };
-  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
-  class AC {
+  };
+}
+
+function makeAudioContextClass(record) {
+  const node = () => ({ connect() {}, disconnect() {} });
+  return class StubAudioContext {
     constructor() {
       this.sampleRate = 16000;
       this.currentTime = 0;
@@ -85,11 +93,11 @@ function setup() {
       return Promise.resolve();
     }
     createMediaStreamSource() {
-      return { connect() {}, disconnect() {} };
+      return node();
     }
     createScriptProcessor() {
-      log.scriptProcessors++;
-      return { connect() {}, disconnect() {} };
+      record.scriptProcessors++;
+      return node();
     }
     createAnalyser() {
       return { fftSize: 512, getFloatTimeDomainData() {}, connect() {} };
@@ -97,22 +105,30 @@ function setup() {
     createBuffer() {
       return { getChannelData: () => ({ set() {} }), duration: 0 };
     }
-  }
-  const window = {
-    AudioContext: AC,
-    location: { protocol: 'http:', host: 'x' },
   };
-  const context = {
-    window,
-    WebSocket: FakeWS,
-    RTCPeerConnection: FakePC,
+}
+
+// Loads a fresh copy of voice-live.js in its own sandbox so every case starts clean.
+function loadVoiceLive() {
+  const record = { sent: [], peers: [], scriptProcessors: 0, channels: [] };
+  const micTrack = { enabled: true, stop() {} };
+  const micStream = { getTracks: () => [micTrack], getAudioTracks: () => [micTrack] };
+  const Socket = makeSocketClass(record);
+  const pageWindow = {
+    AudioContext: makeAudioContextClass(record),
+    location: { host: 'x', protocol: 'http:' },
+  };
+  const sandbox = {
+    window: pageWindow,
+    WebSocket: Socket,
+    RTCPeerConnection: makePeerClass(record),
     MediaStream: function () {},
     Audio: function () {
       this.play = () => Promise.resolve();
       this.pause = () => {};
     },
-    navigator: { mediaDevices: { getUserMedia: async () => stream } },
-    location: window.location,
+    navigator: { mediaDevices: { getUserMedia: async () => micStream } },
+    location: pageWindow.location,
     setTimeout,
     clearTimeout,
     setInterval,
@@ -127,152 +143,172 @@ function setup() {
     String,
     console,
   };
-  vm.runInNewContext(fs.readFileSync('dashboard/voice-live.js', 'utf8'), context);
-  return { live: window.NaotaVoiceLive, FakeWS, log, track };
+  vm.runInNewContext(fs.readFileSync('dashboard/voice-live.js', 'utf8'), sandbox);
+  return { voice: pageWindow.NaotaVoiceLive, socket: () => Socket.last, record, micTrack };
 }
 
-function events() {
-  const seen = [];
-  const opts = {};
-  ['onReady', 'onStarted', 'onError', 'onClosed', 'onToolResult', 'onStopped'].forEach((n) => {
-    opts[n] = (...a) => seen.push([n, ...a]);
-  });
-  return { opts, seen };
+// Callbacks that just note down every call in order.
+function recordCallbacks() {
+  const calls = [];
+  const callbacks = {};
+  for (const name of CALLBACK_NAMES) callbacks[name] = (...args) => calls.push([name, ...args]);
+  const fired = (name) => calls.some((entry) => entry[0] === name);
+  return { callbacks, calls, fired };
 }
 
-test('webrtc: waits for ready, sends offer with oai-events, reports ready only after the answer', async () => {
-  const { live, FakeWS, log, track } = setup();
-  const { opts, seen } = events();
-  const started = live.start(opts);
-  await tick(5);
-  FakeWS.last.serverSend({
+// Starts a call, lets the socket open, then sends the server's "ready" frame. The pending start
+// promise comes back wrapped, because returning it bare from an async function would make the
+// caller wait for the whole handshake.
+async function startAndReady(env, callbacks, readyFrame) {
+  const callStarted = env.voice.start(callbacks);
+  await wait(5);
+  env.socket().serverSend(readyFrame);
+  return { callStarted };
+}
+
+test('webrtc: offer goes out after ready with an oai-events channel, and ready is only reported once the answer lands', async () => {
+  const env = loadVoiceLive();
+  const { voice, record, micTrack } = env;
+  const { callbacks, calls, fired } = recordCallbacks();
+  const { callStarted } = await startAndReady(env, callbacks, {
     type: 'ready',
     provider: 'chatgpt',
     transport: 'webrtc',
     session_id: 's1',
   });
-  await tick(5);
-  const offer = log.sent.find((m) => m.type === 'webrtc_offer');
-  assert.ok(offer, 'offer sent');
+  await wait(5);
+
+  const offer = record.sent.find((frame) => frame.type === 'webrtc_offer');
+  assert.ok(offer, 'an offer was sent');
   assert.equal(offer.sdp, 'v=0 offer');
-  assert.deepEqual(log.channels, ['oai-events']);
-  assert.equal(log.peers.length, 1);
-  assert.equal(log.peers[0].track, track, 'mic track goes to the peer connection');
-  assert.equal(log.scriptProcessors, 0, 'no PCM capture on the WebRTC path');
-  assert.ok(!seen.some((e) => e[0] === 'onReady'), 'ready withheld until the handshake finishes');
-  FakeWS.last.serverSend({ type: 'webrtc_answer', sdp: 'v=0 answer' });
-  assert.equal(await started, true);
-  assert.equal(log.peers[0].remoteDescription.sdp, 'v=0 answer');
-  const order = seen.map((e) => e[0]);
-  assert.ok(order.indexOf('onStarted') < order.indexOf('onReady'));
-  assert.equal(live.transport(), 'webrtc');
-  assert.equal(JSON.stringify(live.progress()), JSON.stringify({ played: 1, total: 1 }));
+  assert.deepEqual(record.channels, ['oai-events']);
+  assert.equal(record.peers.length, 1);
+  const peer = record.peers[0];
+  assert.equal(peer.track, micTrack, 'mic track goes to the peer connection');
+  assert.equal(record.scriptProcessors, 0, 'no PCM capture on the WebRTC path');
+  assert.ok(!fired('onReady'), 'ready withheld until the handshake finishes');
 
-  live.setMuted(true);
-  assert.equal(track.enabled, false, 'mute disables the mic track');
-  live.setMuted(false);
-  assert.equal(track.enabled, true);
+  env.socket().serverSend({ type: 'webrtc_answer', sdp: 'v=0 answer' });
+  assert.equal(await callStarted, true);
+  assert.equal(peer.remoteDescription.sdp, 'v=0 answer');
+  const callOrder = calls.map((entry) => entry[0]);
+  assert.ok(callOrder.indexOf('onStarted') < callOrder.indexOf('onReady'));
+  assert.equal(voice.transport(), 'webrtc');
+  assert.equal(JSON.stringify(voice.progress()), JSON.stringify({ played: 1, total: 1 }));
 
-  FakeWS.last.serverSend({
-    type: 'tool_result',
-    name: 'ask_naota',
-    text: '## Doanh thu\n12 triệu',
-  });
+  voice.setMuted(true);
+  assert.equal(micTrack.enabled, false, 'mute disables the mic track');
+  voice.setMuted(false);
+  assert.equal(micTrack.enabled, true);
+
+  const report = '## Doanh thu\n12 triệu';
+  env.socket().serverSend({ type: 'tool_result', name: 'ask_naota', text: report });
   assert.deepEqual(
-    seen.find((e) => e[0] === 'onToolResult'),
-    ['onToolResult', 'ask_naota', '## Doanh thu\n12 triệu'],
+    calls.find((entry) => entry[0] === 'onToolResult'),
+    ['onToolResult', 'ask_naota', report],
   );
 
-  live.stop();
-  assert.equal(log.peers[0].closed, true, 'stop closes the peer connection');
-  assert.equal(live.transport(), 'pcm');
+  voice.stop();
+  assert.equal(peer.closed, true, 'stop closes the peer connection');
+  assert.equal(voice.transport(), 'pcm');
 });
 
-test('webrtc: a server error while waiting for the answer is reported once and closes', async () => {
-  const { live, FakeWS } = setup();
-  const { opts, seen } = events();
-  const started = live.start(opts);
-  await tick(5);
-  FakeWS.last.serverSend({ type: 'ready', transport: 'webrtc' });
-  await tick(5);
-  FakeWS.last.serverSend({
+test('webrtc: a server error before the answer is reported a single time and the call closes', async () => {
+  const env = loadVoiceLive();
+  const { callbacks, calls, fired } = recordCallbacks();
+  const { callStarted } = await startAndReady(env, callbacks, {
+    type: 'ready',
+    transport: 'webrtc',
+  });
+  await wait(5);
+  env.socket().serverSend({
     type: 'error',
     message: 'ChatGPT Live không mở được: thread does not support realtime',
   });
-  assert.equal(await started, false);
-  const errors = seen.filter((e) => e[0] === 'onError');
-  assert.equal(errors.length, 1, 'exactly one error');
-  assert.match(errors[0][1], /ChatGPT Live/);
-  assert.ok(seen.some((e) => e[0] === 'onClosed'));
+  assert.equal(await callStarted, false);
+  const errorCalls = calls.filter((entry) => entry[0] === 'onError');
+  assert.equal(errorCalls.length, 1, 'exactly one error');
+  assert.match(errorCalls[0][1], /ChatGPT Live/);
+  assert.ok(fired('onClosed'));
 });
 
-test('pcm providers keep the old path: ScriptProcessor, no peer connection, ready forwarded', async () => {
-  const { live, FakeWS, log } = setup();
-  const { opts, seen } = events();
-  const started = live.start(opts);
-  await tick(5);
-  FakeWS.last.serverSend({ type: 'ready', provider: 'gemini', transport: 'pcm' });
-  assert.equal(await started, true);
-  assert.equal(log.scriptProcessors, 1);
-  assert.equal(log.peers.length, 0);
-  assert.ok(seen.some((e) => e[0] === 'onReady'));
-  assert.equal(live.transport(), 'pcm');
-  live.stop();
+test('pcm providers stay on the old path: a ScriptProcessor, no peer, ready passed straight on', async () => {
+  const env = loadVoiceLive();
+  const { callbacks, fired } = recordCallbacks();
+  const { callStarted } = await startAndReady(env, callbacks, {
+    type: 'ready',
+    provider: 'gemini',
+    transport: 'pcm',
+  });
+  assert.equal(await callStarted, true);
+  assert.equal(env.record.scriptProcessors, 1);
+  assert.equal(env.record.peers.length, 0);
+  assert.ok(fired('onReady'));
+  assert.equal(env.voice.transport(), 'pcm');
+  env.voice.stop();
 });
 
-// nối sớm lúc người dùng còn đang nói câu đánh thức: bắt tay xong mà CHƯA giữ mic (bộ nghe
-// của trình duyệt còn giữ mic, điện thoại chỉ cho một bên), mic gắn sau bằng attachMic.
-test('webrtc deferMic: handshake without the mic, attachMic adds it to the same peer', async () => {
-  const { live, FakeWS, log, track } = setup();
-  let mics = 0;
-  const { opts, seen } = events();
-  const started = live.start(Object.assign(opts, { deferMic: true }));
-  await tick(5);
-  FakeWS.last.serverSend({ type: 'ready', provider: 'chatgpt', transport: 'webrtc' });
-  await tick(5);
-  assert.equal(log.peers.length, 1);
-  assert.equal(log.peers[0].track, null, 'no mic track during the early handshake');
-  assert.equal(live.hasMic(), false);
-  FakeWS.last.serverSend({ type: 'webrtc_answer', sdp: 'v=0 answer' });
-  assert.equal(await started, true);
-  assert.ok(
-    seen.some((e) => e[0] === 'onReady'),
-    'the call is ready before the mic joins',
-  );
-  assert.equal(await live.attachMic(), true);
-  assert.equal(log.peers[0].track, track, 'mic joins the existing peer, no second handshake');
-  assert.equal(log.peers.length, 1);
-  assert.equal(live.hasMic(), true);
-  assert.equal(await live.attachMic(), true, 'a second attach is a no-op');
-  live.setMuted(true);
-  assert.equal(track.enabled, false, 'mute still works after a late attach');
-  live.stop();
+// Early connect while the owner is still saying the wake phrase: the handshake completes WITHOUT
+// the mic, because the browser's listener still owns it and a phone gives the mic to one side
+// only. The mic is plugged in afterwards through attachMic.
+test('webrtc deferMic: the handshake runs micless and attachMic plugs the mic into that same peer', async () => {
+  const env = loadVoiceLive();
+  const { voice, record, micTrack } = env;
+  const { callbacks, fired } = recordCallbacks();
+  const { callStarted } = await startAndReady(env, Object.assign(callbacks, { deferMic: true }), {
+    type: 'ready',
+    provider: 'chatgpt',
+    transport: 'webrtc',
+  });
+  await wait(5);
+  assert.equal(record.peers.length, 1);
+  assert.equal(record.peers[0].track, null, 'no mic track during the early handshake');
+  assert.equal(voice.hasMic(), false);
+
+  env.socket().serverSend({ type: 'webrtc_answer', sdp: 'v=0 answer' });
+  assert.equal(await callStarted, true);
+  assert.ok(fired('onReady'), 'the call is ready before the mic joins');
+
+  assert.equal(await voice.attachMic(), true);
+  assert.equal(record.peers[0].track, micTrack, 'mic joins the existing peer, no second handshake');
+  assert.equal(record.peers.length, 1);
+  assert.equal(voice.hasMic(), true);
+  assert.equal(await voice.attachMic(), true, 'attaching again changes nothing');
+  voice.setMuted(true);
+  assert.equal(micTrack.enabled, false, 'mute still works after a late attach');
+  voice.stop();
 });
 
-test('pcm deferMic: ready without capture, attachMic starts the ScriptProcessor', async () => {
-  const { live, FakeWS, log } = setup();
-  const { opts } = events();
-  const started = live.start(Object.assign(opts, { deferMic: true }));
-  await tick(5);
-  FakeWS.last.serverSend({ type: 'ready', provider: 'gemini', transport: 'pcm' });
-  assert.equal(await started, true);
-  assert.equal(log.scriptProcessors, 0, 'no capture before attachMic');
-  assert.equal(await live.attachMic(), true);
-  assert.equal(log.scriptProcessors, 1);
-  live.stop();
+test('pcm deferMic: ready arrives with no capture, and attachMic is what starts the ScriptProcessor', async () => {
+  const env = loadVoiceLive();
+  const { callbacks } = recordCallbacks();
+  const { callStarted } = await startAndReady(env, Object.assign(callbacks, { deferMic: true }), {
+    type: 'ready',
+    provider: 'gemini',
+    transport: 'pcm',
+  });
+  assert.equal(await callStarted, true);
+  assert.equal(env.record.scriptProcessors, 0, 'no capture before attachMic');
+  assert.equal(await env.voice.attachMic(), true);
+  assert.equal(env.record.scriptProcessors, 1);
+  env.voice.stop();
 });
 
-(async () => {
-  let failures = 0;
-  for (const [name, fn] of tests) {
+async function runAll() {
+  let failedCount = 0;
+  for (const [name, body] of cases) {
     try {
-      await fn();
+      await body();
       console.log('ok', name);
     } catch (error) {
-      failures++;
+      failedCount++;
       console.error('FAIL', name, error.message);
     }
   }
-  if (failures) process.exitCode = 1;
-  else console.log('OK - voice-live WebRTC');
-})();
+  if (failedCount) {
+    process.exitCode = 1;
+    return;
+  }
+  console.log('OK - voice-live WebRTC');
+}
+runAll();

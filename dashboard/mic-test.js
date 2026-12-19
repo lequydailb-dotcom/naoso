@@ -1,179 +1,178 @@
-/* mic-test.js - "Test mic" and "Test speaker" in Settings > Voice.
+/* mic-test.js - the "Test mic" and "Test speaker" buttons in Settings > Voice.
 
-   Every automatic check runs on silence, so a muted mic, a level slider at zero or a privacy
-   shutter all pass and the call simply hears nothing. Only a person speaking can settle that: the
-   meter moves for 5 seconds and the peak is reported, with a hint when it stayed near zero. The
-   mic is opened with the same options as a call (echo cancellation, noise suppression, gain), so
-   what the meter shows is what Naota hears. Both tests use the mic and speaker picked right beside
-   them (audio-devices.js), and a finished mic test fills the pickers (the browser names devices only once allowed).
+   Automatic checks all run on silence, so a muted mic, an input level at zero or a privacy shutter
+   pass every one of them and the call just hears nothing. Only someone talking can tell: the meter
+   runs for 5 seconds and the loudest level is reported, with a hint when it stayed close to zero.
+   The mic opens with the same options a call uses (echo cancellation, noise suppression, gain),
+   so the meter shows what Naota will hear. Both tests use the mic and speaker chosen right next
+   to them (audio-devices.js), and a finished mic test refreshes those pickers (browsers only
+   name devices once access was granted).
 
-   Pure helpers (level, verdict) are exported for node tests; the button wiring runs only in a page. */
+   The pure helpers (level, verdict) are exported for node tests; the buttons are wired only in a
+   page. */
 (function () {
 	'use strict';
 
-	var TEST_MS = 5000;
-	var QUIET = 0.04,
-		LOW = 0.12; // peak level under QUIET = nothing heard; under LOW = very faint
+	const TEST_MS = 5000;
+	// A peak below QUIET means nothing was heard; below FAINT, very little.
+	const QUIET = 0.04;
+	const FAINT = 0.12;
+	const CALL_AUDIO = {
+		echoCancellation: true,
+		noiseSuppression: true,
+		autoGainControl: true,
+		channelCount: 1,
+	};
+	// [frequency in Hz, start offset in seconds] of the two chime notes.
+	const CHIME = [
+		[660, 0],
+		[880, 0.25],
+	];
 
-	// RMS of a block of float samples, scaled so ordinary speech sits mid-meter (0..1).
-	function level(samples) {
-		var n = samples ? samples.length : 0;
-		if (!n) return 0;
-		var sum = 0;
-		for (var i = 0; i < n; i++) sum += samples[i] * samples[i];
-		return Math.min(1, Math.sqrt(sum / n) * 4);
-	}
+	// Root mean square of a block of float samples, scaled so normal speech lands mid-meter (0..1).
+	const level = (samples) => {
+		const count = samples ? samples.length : 0;
+		let energy = 0;
+		for (let index = 0; index < count; index++) energy += samples[index] * samples[index];
+		return count ? Math.min(1, Math.sqrt(energy / count) * 4) : 0;
+	};
 
-	// "silent" | "low" | "ok" for the loudest level seen during the test.
-	function verdict(peak) {
-		if (!(peak >= QUIET)) return 'silent';
-		return peak < LOW ? 'low' : 'ok';
-	}
+	// 'silent', 'low' or 'ok' for the loudest level measured during the test.
+	const verdict = (peak) => (!(peak >= QUIET) ? 'silent' : peak < FAINT ? 'low' : 'ok');
 
-	var api = { level: level, verdict: verdict, TEST_MS: TEST_MS };
+	const api = { level, verdict, TEST_MS };
 	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 	if (typeof window === 'undefined' || typeof document === 'undefined') return;
 	window.NaotaMicTest = api;
 
-	var t = function (k, p) {
+	// Runs `work`, swallowing whatever it throws (and giving `fallback` back instead).
+	function quietly(work, fallback) {
 		try {
-			return window.t ? window.t(k, p) : k;
+			return work();
+		} catch {
+			return fallback;
+		}
+	}
+	const say = (key, vars) => quietly(() => (window.t ? window.t(key, vars) : key), key);
+	const byId = (id) => document.getElementById(id);
+	const RESULT_KEYS = {
+		ok: 'settings.vc_mic_ok',
+		low: 'settings.vc_mic_low',
+		silent: 'settings.vc_mic_silent',
+	};
+	let busy = false;
+
+	const audioContext = () => new (window.AudioContext || window.webkitAudioContext)();
+
+	function openMic() {
+		const devices = window.NaotaAudioDevices;
+		if (devices) return devices.getMic(CALL_AUDIO);
+		return navigator.mediaDevices.getUserMedia({ audio: CALL_AUDIO });
+	}
+
+	// Animate the meter for TEST_MS and resolve with the highest level seen.
+	function measure(analyser, meter) {
+		const block = new Float32Array(analyser.fftSize);
+		const stopAt = Date.now() + TEST_MS;
+		let loudest = 0;
+		const tick = (resolve) => {
+			analyser.getFloatTimeDomainData(block);
+			const now = level(block);
+			if (now > loudest) loudest = now;
+			meter.style.width = Math.round(now * 100) + '%';
+			if (Date.now() < stopAt) requestAnimationFrame(() => tick(resolve));
+			else resolve(loudest);
+		};
+		return new Promise(tick);
+	}
+
+	const testMic = async () => {
+		const meter = byId('vcMicBar');
+		const result = byId('vcMicResult');
+		const button = byId('vcMicTest');
+		if (busy || !meter || !result) return;
+		busy = true;
+		if (button) button.disabled = true;
+		result.textContent = say('settings.vc_mic_speak');
+		let stream = null;
+		let context = null;
+		try {
+			stream = await openMic();
+			context = audioContext();
+			const analyser = context.createAnalyser();
+			analyser.fftSize = 2048;
+			context.createMediaStreamSource(stream).connect(analyser);
+			const peak = await measure(analyser, meter);
+			result.textContent = say(RESULT_KEYS[verdict(peak)], { pct: Math.round(peak * 100) });
 		} catch (e) {
-			return k;
+			result.textContent = say('settings.vc_mic_denied', { err: (e && e.name) || 'error' });
+		} finally {
+			quietly(() => stream && stream.getTracks().forEach((track) => track.stop()));
+			quietly(() => context && context.close());
+			meter.style.width = '0%';
+			if (button) button.disabled = false;
+			busy = false;
+			quietly(() => window.NaotaAudioDevices && window.NaotaAudioDevices.refresh());
 		}
 	};
-	var running = false;
 
-	function el(id) {
-		return document.getElementById(id);
-	}
-
-	async function testMic() {
-		if (running) return;
-		var bar = el('vcMicBar'),
-			out = el('vcMicResult'),
-			btn = el('vcMicTest');
-		if (!bar || !out) return;
-		running = true;
-		if (btn) btn.disabled = true;
-		out.textContent = t('settings.vc_mic_speak');
-		var stream = null,
-			ctx = null,
-			peak = 0;
-		try {
-			var micOptions = {
-				echoCancellation: true,
-				noiseSuppression: true,
-				autoGainControl: true,
-				channelCount: 1,
-			};
-			var dev = window.NaotaAudioDevices;
-			stream = await (dev
-				? dev.getMic(micOptions)
-				: navigator.mediaDevices.getUserMedia({ audio: micOptions }));
-			var AC = window.AudioContext || window.webkitAudioContext;
-			ctx = new AC();
-			var an = ctx.createAnalyser();
-			an.fftSize = 2048;
-			ctx.createMediaStreamSource(stream).connect(an);
-			var buf = new Float32Array(an.fftSize);
-			var end = Date.now() + TEST_MS;
-			await new Promise(function (done) {
-				(function frame() {
-					an.getFloatTimeDomainData(buf);
-					var lv = level(buf);
-					if (lv > peak) peak = lv;
-					bar.style.width = Math.round(lv * 100) + '%';
-					if (Date.now() < end) requestAnimationFrame(frame);
-					else done();
-				})();
-			});
-			var pct = { pct: Math.round(peak * 100) };
-			var v = verdict(peak);
-			out.textContent =
-				v === 'ok'
-					? t('settings.vc_mic_ok', pct)
-					: v === 'low'
-						? t('settings.vc_mic_low', pct)
-						: t('settings.vc_mic_silent', pct);
-		} catch (e) {
-			out.textContent = t('settings.vc_mic_denied', { err: (e && e.name) || 'error' });
-		} finally {
-			try {
-				if (stream)
-					stream.getTracks().forEach(function (tr) {
-						tr.stop();
-					});
-			} catch (e) {}
-			try {
-				if (ctx) ctx.close();
-			} catch (e) {}
-			bar.style.width = '0%';
-			if (btn) btn.disabled = false;
-			running = false;
-			try {
-				if (window.NaotaAudioDevices) window.NaotaAudioDevices.refresh();
-			} catch (e) {}
+	// Two rising notes through `context`, then the context is closed.
+	function playChime(context) {
+		const gain = context.createGain();
+		gain.connect(context.destination);
+		for (const [frequency, offset] of CHIME) {
+			const tone = context.createOscillator();
+			tone.frequency.value = frequency;
+			tone.connect(gain);
+			tone.start(context.currentTime + offset);
+			tone.stop(context.currentTime + offset + 0.22);
 		}
+		const envelope = gain.gain;
+		envelope.setValueAtTime(0.0001, context.currentTime);
+		envelope.exponentialRampToValueAtTime(0.3, context.currentTime + 0.03);
+		envelope.exponentialRampToValueAtTime(0.0001, context.currentTime + 0.5);
+		setTimeout(() => quietly(() => context.close()), 800);
 	}
 
-	// A short two-note chime on the default output, so "I hear nothing" can be told apart from
-	// "the speaker is off".
-	function testSpeaker() {
-		var out = el('vcMicResult');
+	// A short chime on the chosen output, so "I hear nothing" is told apart from "the speaker is off".
+	const testSpeaker = () => {
+		const result = byId('vcMicResult');
+		const show = (key) => {
+			if (result) result.textContent = say(key);
+		};
+		const fail = () => show('settings.vc_spk_fail');
 		try {
-			var AC = window.AudioContext || window.webkitAudioContext;
-			var ctx = new AC(); // made inside the press: an iPhone only lets a context made by one sound
-			var chime = function () {
+			// Created inside the press: an iPhone only allows sound from a context made by one.
+			const context = audioContext();
+			const chime = () => {
 				try {
-					var g = ctx.createGain();
-					g.connect(ctx.destination);
-					[
-						[660, 0],
-						[880, 0.25],
-					].forEach(function (note) {
-						var o = ctx.createOscillator();
-						o.frequency.value = note[0];
-						o.connect(g);
-						o.start(ctx.currentTime + note[1]);
-						o.stop(ctx.currentTime + note[1] + 0.22);
-					});
-					g.gain.setValueAtTime(0.0001, ctx.currentTime);
-					g.gain.exponentialRampToValueAtTime(0.3, ctx.currentTime + 0.03);
-					g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.5);
-					setTimeout(function () {
-						try {
-							ctx.close();
-						} catch (e) {}
-					}, 800);
-					if (out) out.textContent = t('settings.vc_spk_played');
-				} catch (e) {
-					if (out) out.textContent = t('settings.vc_spk_fail');
+					playChime(context);
+					show('settings.vc_spk_played');
+				} catch {
+					fail();
 				}
 			};
-			var dev = window.NaotaAudioDevices;
-			// Where the context can be routed, the chime waits for the picked speaker, or it would start on the default
-			// one. Elsewhere (Safari, iPhone) it plays at once, still inside the press, as before.
-			if (dev && dev.applySpeaker && typeof ctx.setSinkId === 'function')
-				dev.applySpeaker(ctx).then(chime, chime);
-			else chime();
-		} catch (e) {
-			if (out) out.textContent = t('settings.vc_spk_fail');
+			const devices = window.NaotaAudioDevices;
+			// When the context can be routed, wait for the chosen speaker, or the chime would begin
+			// on the default one. Elsewhere (Safari, iPhone) play at once, still inside the press.
+			const routable = devices && devices.applySpeaker && typeof context.setSinkId === 'function';
+			if (!routable) return chime();
+			devices.applySpeaker(context).then(chime, chime);
+		} catch {
+			fail();
 		}
+	};
+
+	function wireOnce(button, handler) {
+		if (!button || button._wired) return;
+		button._wired = true;
+		button.addEventListener('click', handler);
 	}
 
-	function wire() {
-		var m = el('vcMicTest'),
-			s = el('vcSpkTest');
-		if (m && !m._wired) {
-			m._wired = true;
-			m.addEventListener('click', testMic);
-		}
-		if (s && !s._wired) {
-			s._wired = true;
-			s.addEventListener('click', testSpeaker);
-		}
-	}
+	const wire = () => {
+		wireOnce(byId('vcMicTest'), testMic);
+		wireOnce(byId('vcSpkTest'), testSpeaker);
+	};
 	if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wire);
 	else wire();
 })();

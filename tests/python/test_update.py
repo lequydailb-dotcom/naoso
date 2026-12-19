@@ -544,7 +544,7 @@ check(
 )
 check(
     'tin tức chỉ hiện tóm tắt, không render toàn bộ body trong thẻ',
-    'var sub = news ? (it.summary || "")' in _panel_js and 'it.body' not in _panel_js,
+    "var sub = news ? it.summary || ''" in _panel_js and 'it.body' not in _panel_js,
 )
 check('nút chuông được dời lên header mobile', 'bellHome' in _mobile_js and 'bellToHeader()' in _mobile_js)
 

@@ -42,16 +42,19 @@ import voice_note
 from bot_gateway import HangLuot, dong_vet, ten_tool, trace_wanted
 
 
-def parse_chat_ids(raw):
+def parse_chat_ids(raw) -> list[str]:
     """Turn the whitelist setting into a clean list of id strings.
 
     Accepts a list/tuple or one string separated by commas, semicolons or whitespace. Blank items
     and repeats are dropped, first occurrence wins. Group ids are negative numbers, so the values
     stay strings and the minus sign is left alone. An empty result means nobody is filtered out.
     """
-    if raw is None:
-        return []
-    pieces = raw if isinstance(raw, (list, tuple)) else re.split(r'[,;\s]+', str(raw))
+    if isinstance(raw, (list, tuple)):
+        pieces = raw
+    elif raw is None:
+        pieces = ()
+    else:
+        pieces = re.split(r'[,;\s]+', str(raw))
     seen = []
     for piece in pieces:
         cleaned = str(piece).strip()
@@ -65,7 +68,7 @@ TG_FILE_URL = 'https://api.telegram.org/file/bot{token}/{path}'
 TG_TEXT_MAX = 4096  # hard ceiling of one Telegram text message
 
 # The "/" menu Telegram shows. Command names allow only a-z, 0-9 and "_" (skills with "-" are typed).
-BOT_COMMANDS = [
+BOT_COMMANDS: list[dict[str, str]] = [
     {'command': 'help', 'description': 'Trợ giúp'},
     {'command': 'status', 'description': 'Engine, model, vault, trạng thái'},
     {'command': 'skills', 'description': 'Liệt kê skill có sẵn'},
@@ -100,8 +103,8 @@ MAX_DOWNLOAD_MB = 20  # a bot may only download files up to this size
 # One message's worth of characters, leaving headroom for MarkdownV2 escaping.
 MAX_CHUNK = bot_split.CHANNELS['telegram'].max_len
 ALBUM_WAIT = 1.5  # seconds of quiet before the parts of an album are answered together
-RETRY_429 = 2
-RETRY_MAX_WAIT = 30
+RETRIES_ON_429 = 2  # how often one call sits out Telegram's flood limit before giving up
+LONGEST_429_WAIT_S = 30  # cap on a single `retry_after`, so one call never stalls for minutes
 
 # Human mode (giau_trang_thai=True). A dedicated bot once posted "busy with the previous question,
 # send /stop" in the middle of a group conversation: that both outed it as a machine and taught
@@ -121,7 +124,7 @@ CAU_LOI_NGUOI_THAT = (
 )
 
 
-def _im_khi_hong() -> dict:
+def _im_khi_hong() -> dict[str, object]:
     """The reply of a broken turn in human mode: flagged silent, so the channel sends nothing."""
     return {'text': '', 'files': [], 'im_lang': True}
 
@@ -131,7 +134,7 @@ def _im_khi_hong() -> dict:
 MARK_THOAI = stt.MARK_THOAI
 
 
-def _caption_command_text(ingested, caption):
+def _caption_command_text(ingested: str | None, caption: str | None) -> str:
     """Build the turn text for a message that is only an attachment (photo, file, voice).
 
     A caption that is a command (e.g. "/notes ...") has to come first, or the dispatcher never sees
@@ -183,7 +186,7 @@ class _Vault:
         return text
 
 
-def md_to_mdv2(text: str) -> str:
+def md_to_mdv2(text: str | None) -> str:
     """Convert common markdown to MarkdownV2: code and links are kept, headings and **bold** turn
     into bold, and every other special character is escaped."""
     vault = _Vault()
@@ -224,7 +227,7 @@ def _cut_point(text: str, size: int) -> int:
     return size
 
 
-def _chunks(text: str, size: int = MAX_CHUNK) -> list:
+def _chunks(text: str, size: int = MAX_CHUNK) -> list[str]:
     """Split text into message-sized pieces without cutting words or markup in half (a cut inside
     `**bold**` made that piece fail MarkdownV2 and go out as plain text)."""
     rest = str(text or '')
@@ -240,59 +243,93 @@ def _chunks(text: str, size: int = MAX_CHUNK) -> list:
     return pieces
 
 
-def other_text(msg: dict):
+def other_text(msg: dict) -> str | None:
     """Describe a message that carries neither text nor a file, or return None.
 
     These used to be dropped without a word, so a customer sharing a delivery address or a phone
     number got no answer at all.
     """
-    venue = msg.get('venue') or {}
-    location = msg.get('location') or {}
-    if venue:
-        location = venue.get('location') or location
-        labels = [str(venue.get('title') or ''), str(venue.get('address') or '')]
-        place = ' - '.join(label for label in labels if label)
-        line = f'[location: {location.get("latitude")}, {location.get("longitude")} {place}]'
-        return line.replace(' ]', ']')
-    if location:
-        return f'[location: {location.get("latitude")}, {location.get("longitude")}]'
-
-    contact = msg.get('contact') or {}
-    if contact:
-        who = ' '.join(
-            part for part in (contact.get('first_name'), contact.get('last_name')) if part
-        )
-        phone = contact.get('phone_number') or ''
-        return localefmt.chu(
-            f'[Người dùng gửi danh bạ: {who}: {phone}]',
-            f'[The user shared a contact: {who}: {phone}]',
-        )
-
-    sticker = msg.get('sticker') or {}
-    if sticker:
-        emoji = sticker.get('emoji') or ''
-        return localefmt.chu(
-            f'[Người dùng gửi một sticker {emoji}]'.replace(' ]', ']'),
-            f'[The user sent a sticker {emoji}]'.replace(' ]', ']'),
-        )
-
-    poll = msg.get('poll') or {}
-    if poll:
-        question = poll.get('question') or ''
-        choices = '; '.join(str(option.get('text') or '') for option in (poll.get('options') or []))
-        return localefmt.chu(
-            f'[Người dùng tạo bình chọn: {question} ({choices})]',
-            f'[The user posted a poll: {question} ({choices})]',
-        )
+    for describe in (_describe_place, _describe_contact, _describe_sticker, _describe_poll):
+        line = describe(msg)
+        if line:
+            return line
     return None
+
+
+def _describe_place(msg: dict) -> str | None:
+    """A shared venue (with its name and address) or a bare location pin."""
+    venue = msg.get('venue') or {}
+    spot = (venue.get('location') if venue else None) or msg.get('location') or {}
+    if not venue and not spot:
+        return None
+    coords = f'{spot.get("latitude")}, {spot.get("longitude")}'
+    if not venue:
+        return f'[location: {coords}]'
+    labels = (str(venue.get('title') or ''), str(venue.get('address') or ''))
+    place = ' - '.join(label for label in labels if label)
+    return f'[location: {coords} {place}]'.replace(' ]', ']')
+
+
+def _describe_contact(msg: dict) -> str | None:
+    card = msg.get('contact') or {}
+    if not card:
+        return None
+    names = (card.get('first_name'), card.get('last_name'))
+    who = ' '.join(part for part in names if part)
+    phone = card.get('phone_number') or ''
+    return localefmt.chu(
+        f'[Người dùng gửi danh bạ: {who}: {phone}]',
+        f'[The user shared a contact: {who}: {phone}]',
+    )
+
+
+def _describe_sticker(msg: dict) -> str | None:
+    sticker = msg.get('sticker') or {}
+    if not sticker:
+        return None
+    emoji = sticker.get('emoji') or ''
+    return localefmt.chu(
+        f'[Người dùng gửi một sticker {emoji}]'.replace(' ]', ']'),
+        f'[The user sent a sticker {emoji}]'.replace(' ]', ']'),
+    )
+
+
+def _describe_poll(msg: dict) -> str | None:
+    vote = msg.get('poll') or {}
+    if not vote:
+        return None
+    question = vote.get('question') or ''
+    choices = '; '.join(str(choice.get('text') or '') for choice in (vote.get('options') or []))
+    return localefmt.chu(
+        f'[Người dùng tạo bình chọn: {question} ({choices})]',
+        f'[The user posted a poll: {question} ({choices})]',
+    )
+
+
+def _retry_after(response) -> int:
+    """Seconds Telegram asks a 429 to wait (`parameters.retry_after`), clamped to 1..30."""
+    try:
+        hint = (response.json() or {}).get('parameters') or {}
+        delay = int(hint.get('retry_after') or 1)
+    except Exception:
+        delay = 1
+    return min(max(delay, 1), LONGEST_429_WAIT_S)
+
+
+def _upload_size_problem(size: int) -> str:
+    """Why a file of `size` bytes cannot be sent at all, or '' when it can."""
+    if size <= 0:
+        return 'File rỗng'
+    if size > MAX_DOC_MB * MB:
+        return f'File {size // MB}MB vượt trần {MAX_DOC_MB}MB của Telegram bot'
+    return ''
 
 
 def _place(payload: dict, thread_id=None, reply_to=None) -> dict:
     """Put the forum topic and the quoted message (both optional) on a send payload."""
-    if thread_id:
-        payload['message_thread_id'] = thread_id
-    if reply_to:
-        payload['reply_parameters'] = {'message_id': reply_to, 'allow_sending_without_reply': True}
+    quoted = {'message_id': reply_to, 'allow_sending_without_reply': True}
+    payload.update({'message_thread_id': thread_id} if thread_id else {})
+    payload.update({'reply_parameters': quoted} if reply_to else {})
     return payload
 
 
@@ -394,28 +431,23 @@ class TelegramBot(HangLuot):
     def _url(self, method):
         return TG_API.format(token=self.token, method=method)
 
-    def _topic_of(self, chat):
+    def _topic_of(self, chat) -> int | None:
         """Forum topic of the chat's latest message. Uses getattr because some callers create the
         bot without running __init__."""
         topics = getattr(self, '_topic', None) or {}
         return topics.get(str(chat))
 
-    async def _post(self, client, method, **kwargs):
+    async def _post(self, client, method, **request):
         """POST to a Bot API method and sit out HTTP 429 (`parameters.retry_after`) up to
-        RETRY_429 times. Without this a 429 on the MarkdownV2 attempt fell through to the plain
+        RETRIES_ON_429 times. Without this a 429 on the MarkdownV2 attempt fell through to the plain
         attempt, got the same 429, and the piece was lost."""
-        attempt = 0
-        while True:
-            response = await client.post(self._url(method), **kwargs)
-            if response.status_code != 429 or attempt >= RETRY_429:
-                return response
-            attempt += 1
-            try:
-                body = response.json() or {}
-                delay = int((body.get('parameters') or {}).get('retry_after') or 1)
-            except Exception:
-                delay = 1
-            await asyncio.sleep(min(max(delay, 1), RETRY_MAX_WAIT))
+        response = await client.post(self._url(method), **request)
+        for _ in range(RETRIES_ON_429):
+            if response.status_code != 429:
+                break
+            await asyncio.sleep(_retry_after(response))
+            response = await client.post(self._url(method), **request)
+        return response
 
     async def _day_menu_lenh(self, client):
         """Publish the "/" command menu, checking the answer, for every scope.
@@ -431,42 +463,45 @@ class TelegramBot(HangLuot):
         Chatbot page and the Telegram status can say it.
         """
         problems = []
-        for label in ('default', 'all_private_chats', 'all_group_chats'):
-            body = {'commands': self.commands}
-            if label != 'default':
-                body['scope'] = {'type': label}
-            try:
-                response = await client.post(self._url('setMyCommands'), json=body)
-                answer = response.json() or {}
-                if not answer.get('ok'):
-                    reason = answer.get('description') or f'HTTP {response.status_code}'
-                    problems.append(f'{label}: {reason}')
-            except Exception as exc:
-                problems.append(f'{label}: {type(exc).__name__}: {exc}')
-        if not problems:
-            self.loi_menu_lenh = ''
-            return
+        for scope in ('default', 'all_private_chats', 'all_group_chats'):
+            problem = await self._push_menu(client, scope)
+            if problem:
+                problems.append(problem)
         summary = '; '.join(problems)
-        self.loi_menu_lenh = localefmt.chu(
+        self.loi_menu_lenh = summary and localefmt.chu(
             f'Không đặt được menu lệnh / trên Telegram ({summary}). '
             'Bot vẫn hiểu lệnh khi gõ tay, chỉ là danh sách không tự sổ ra.',
             f'Could not set the / command menu on Telegram ({summary}). '
             'The bot still understands typed commands, the list just does not pop up.',
         )
-        print(f'[telegram command menu] {summary}', file=sys.stderr)
+        if summary:
+            print(f'[telegram command menu] {summary}', file=sys.stderr)
+
+    async def _push_menu(self, client, scope):
+        """Publish the menu for one scope: '' when Telegram took it, else '<scope>: <why>'."""
+        body = {'commands': self.commands}
+        if scope != 'default':
+            body['scope'] = {'type': scope}
+        try:
+            response = await client.post(self._url('setMyCommands'), json=body)
+            answer = response.json() or {}
+            if answer.get('ok'):
+                return ''
+            reason = answer.get('description') or f'HTTP {response.status_code}'
+        except Exception as exc:
+            return f'{scope}: {type(exc).__name__}: {exc}'
+        return f'{scope}: {reason}'
 
     async def _send(self, client, chat, text, reply_markup=None, thread_id=None, reply_to=None):
         # "(không có nội dung)" is a debugging line; in human mode saying nothing is better.
         if self.giau_trang_thai and not str(text or '').strip():
             return
         text = text or '(không có nội dung)'
-        thread_id = thread_id or self._topic_of(chat)
+        topic = thread_id or self._topic_of(chat)
         # A dedicated bot's answer may be split by the Agent into short messages (bot_split): one
         # Telegram message per part with a short pause in between. The owner's bot never splits.
-        if self.giau_trang_thai:
-            parts = bot_split.outgoing(text, bot_split.splits('telegram'))
-        else:
-            parts = [text]
+        human = self.giau_trang_thai
+        parts = bot_split.outgoing(text, bot_split.splits('telegram')) if human else [text]
         pieces = []
         for part_no, part in enumerate(parts):
             for piece in _chunks(part) or [part]:
@@ -477,7 +512,7 @@ class TelegramBot(HangLuot):
                 await asyncio.sleep(bot_split.PART_PAUSE_S)
             # Only the first piece quotes the question; the rest simply follow it.
             payload = _place(
-                {'chat_id': chat, 'text': piece}, thread_id, reply_to if index == 0 else None
+                {'chat_id': chat, 'text': piece}, topic, reply_to if index == 0 else None
             )
             if reply_markup is not None and index == last:
                 payload['reply_markup'] = reply_markup  # buttons ride on the last message only
@@ -515,29 +550,32 @@ class TelegramBot(HangLuot):
         inbox is different: the owner is watching the compose box, and a false "sent" is worse
         than an error. Works without the poller by opening its own client.
         """
-        text = str(text or '').strip()
-        if not text:
+        message = str(text or '').strip()
+        if message == '':
             return False, 'tin rỗng'
-        reason = ''
         async with httpx.AsyncClient(timeout=30.0) as client:
-            for piece in _chunks(text):
-                sent = False
-                for formatted in (True, False):
-                    body = {'chat_id': chat, 'text': piece}
-                    if formatted:
-                        body.update(text=md_to_mdv2(piece), parse_mode='MarkdownV2')
-                    try:
-                        response = await self._post(client, 'sendMessage', json=body)
-                        answer = response.json() if response.content else {}
-                    except Exception as exc:
-                        return False, f'{type(exc).__name__}: {exc}'
-                    if answer.get('ok'):
-                        sent = True
-                        break
-                    reason = str(answer.get('description') or f'HTTP {response.status_code}')
-                if not sent:
-                    return False, reason or 'Telegram từ chối'
+            for piece in _chunks(message):
+                problem = await self._send_checked(client, chat, piece)
+                if problem:
+                    return False, problem
         return True, ''
+
+    async def _send_checked(self, client, chat, piece) -> str:
+        """Send one piece (MarkdownV2 first, then plain): '' once Telegram accepts it, else why."""
+        reason = ''
+        for formatted in (True, False):
+            body = {'chat_id': chat, 'text': piece}
+            if formatted:
+                body.update(text=md_to_mdv2(piece), parse_mode='MarkdownV2')
+            try:
+                response = await self._post(client, 'sendMessage', json=body)
+                answer = response.json() if response.content else {}
+            except Exception as exc:
+                return f'{type(exc).__name__}: {exc}'
+            if answer.get('ok'):
+                return ''
+            reason = str(answer.get('description') or f'HTTP {response.status_code}')
+        return reason or 'Telegram từ chối'
 
     async def send_file(self, path, caption='', chat=None, thread_id=None):
         """Send one file, by default to the first whitelisted id (the owner). Returns (ok, error).
@@ -546,29 +584,28 @@ class TelegramBot(HangLuot):
         other audio with sendAudio. Everything else, and anything Telegram refused in those forms,
         goes as a document.
         """
-        chat = chat or (self.chat_ids[0] if self.chat_ids else '')
-        if not chat:
+        target = chat or (self.chat_ids[0] if self.chat_ids else '')
+        if not target:
             return False, 'Chưa cấu hình chat_id'
         try:
             file = Path(str(path))
             if not file.is_file():
                 return False, f'File không tồn tại: {path}'
             size = file.stat().st_size
-            if size == 0:
-                return False, 'File rỗng'
-            if size > MAX_DOC_MB * MB:
-                return False, f'File {size // MB}MB vượt trần {MAX_DOC_MB}MB của Telegram bot'
+            refusal = _upload_size_problem(size)
+            if refusal:
+                return False, refusal
             content = file.read_bytes()
         except Exception as exc:
             return False, f'{type(exc).__name__}: {exc}'
 
-        form = {'chat_id': chat}
-        thread_id = thread_id or self._topic_of(chat)
-        if thread_id:
-            form['message_thread_id'] = str(thread_id)
-        caption = (caption or '')[:1000]
-        if caption:
-            form['caption'] = caption
+        form = {'chat_id': target}
+        topic = thread_id or self._topic_of(target)
+        if topic:
+            form['message_thread_id'] = str(topic)
+        note = (caption or '')[:1000]
+        if note:
+            form['caption'] = note
         suffix = file.suffix.lower()
 
         def as_field(field):
@@ -614,7 +651,7 @@ class TelegramBot(HangLuot):
             except Exception as exc:
                 return False, f'{type(exc).__name__}: {exc}'
 
-    async def _send_voice(self, client, data, path) -> bool:
+    async def _send_voice(self, client, fields, mp3_path) -> bool:
         """Try to send a Naota voice note as a real voice message; True if Telegram accepted it.
 
         Only Ogg Opus through sendVoice gets the waveform and the speed button (an mp3 shows up as a
@@ -622,24 +659,22 @@ class TelegramBot(HangLuot):
         the Opus copy, or Telegram refused it (e.g. a Premium user who blocks voice messages).
         """
         try:
-            opus = await voice_note.as_opus(path)
+            ogg_audio = await voice_note.as_opus(mp3_path)
         except Exception as exc:  # noqa: BLE001 - the mp3 still goes out, never lose the note
             print(
                 f'[telegram] no voice message, sending the mp3: {type(exc).__name__}: {exc}',
                 file=sys.stderr,
             )
             return False
-        if not opus:
+        if not ogg_audio:
             return False
-        form = dict(data)
-        length = voice_note.opus_seconds(opus)
+        voice_form = dict(fields)
+        length = voice_note.opus_seconds(ogg_audio)
         if length:
-            form['duration'] = str(length)
-        ogg_name = Path(path).with_suffix('.ogg').name
+            voice_form['duration'] = str(length)
+        upload = {'voice': (Path(mp3_path).with_suffix('.ogg').name, ogg_audio, 'audio/ogg')}
         try:
-            response = await self._post(
-                client, 'sendVoice', data=form, files={'voice': (ogg_name, opus, 'audio/ogg')}
-            )
+            response = await self._post(client, 'sendVoice', data=voice_form, files=upload)
             if response.json().get('ok'):
                 return True
             print(
@@ -659,7 +694,7 @@ class TelegramBot(HangLuot):
         with contextlib.suppress(Exception):
             await client.post(self._url('sendChatAction'), json=body)
 
-    async def _keep_typing(self, client, chat, thread_id=None):
+    async def _keep_typing(self, client, chat, topic=None):
         """Keep the "typing..." dots lit for the whole turn (human mode).
 
         This replaces the "Naota is working..." message: the person waiting sees the other side is
@@ -667,7 +702,7 @@ class TelegramBot(HangLuot):
         the loop.
         """
         while True:
-            await self._typing(client, chat, thread_id)
+            await self._typing(client, chat, topic)
             await asyncio.sleep(TYPING_REFRESH_S)
 
     # ---- Status message: sent silently, edited as the turn moves, left behind as the trail ----
@@ -700,15 +735,15 @@ class TelegramBot(HangLuot):
         except Exception as exc:
             print(f'[telegram status edit] {exc}', file=sys.stderr)
 
-    def _dong_vet(self, tools, giay):
+    def _dong_vet(self, tools, seconds):
         """Final wording of the status message. The rule is `bot_gateway.dong_vet`, shared with
         Zalo; this method stays as the hook tests and callers use."""
-        return dong_vet(tools, giay)
+        return dong_vet(tools, seconds)
 
     # ---- Channel meta: where the message came from (private or group, who sent it) ----
-    def _build_meta(self, msg):
-        chat_info = msg.get('chat') or {}
-        sender = msg.get('from') or {}
+    def _build_meta(self, message):
+        chat_info = message.get('chat') or {}
+        sender = message.get('from') or {}
         full_name = ' '.join(
             part for part in (sender.get('first_name', ''), sender.get('last_name', '')) if part
         ).strip()
@@ -721,29 +756,32 @@ class TelegramBot(HangLuot):
             'username': sender.get('username', ''),
             # The SENDER's id (differs from chat_id in groups); the inbox keys customers on it.
             'user_id': str(sender.get('id') or ''),
-            'message_id': msg.get('message_id'),
+            'message_id': message.get('message_id'),
             'bot_username': self.bot_username,
-            'mentioned': self._co_nhac_ten(msg),
-            'reply_to_bot': self._replies_to_me(msg),
+            'mentioned': self._co_nhac_ten(message),
+            'reply_to_bot': self._replies_to_me(message),
             # The forum topic, so the answer goes back into it. Only for a real topic message: a
             # plain supergroup also puts message_thread_id on replies, and sending with it fails.
-            'thread_id': msg.get('message_thread_id') if msg.get('is_topic_message') else None,
+            'thread_id': message.get('message_thread_id')
+            if message.get('is_topic_message')
+            else None,
         }
-        if msg.get('_video_path'):
-            meta['video_path'] = msg['_video_path']
+        if message.get('_video_path'):
+            meta['video_path'] = message['_video_path']
         # The text being replied to: staff answering the bot's question name its request code
         # there (staff_requests.pick).
-        quoted = self._reply_to_text(msg)
+        quoted = self._reply_to_text(message)
         if quoted:
             meta['reply_to_text'] = quoted
         return meta
 
     @staticmethod
-    def _reply_to_text(msg):
-        replied = msg.get('reply_to_message') or {}
+    def _reply_to_text(message) -> str:
+        """Text (or caption) of the message this one replies to, capped at 1000 characters."""
+        replied = message.get('reply_to_message') or {}
         return str(replied.get('text') or replied.get('caption') or '')[:1000]
 
-    def _co_nhac_ten(self, msg):
+    def _co_nhac_ten(self, message):
         """Does this message name this very bot?
 
         Dedicated bots in groups only speak when called, so this must be right: while nothing set
@@ -757,8 +795,8 @@ class TelegramBot(HangLuot):
             return False
         handle = '@' + str(self.bot_username or '').lower()
         for text_key, entity_key in (('text', 'entities'), ('caption', 'caption_entities')):
-            body = msg.get(text_key) or ''
-            for entity in msg.get(entity_key) or []:
+            body = message.get(text_key) or ''
+            for entity in message.get(entity_key) or []:
                 kind = entity.get('type')
                 if kind == 'mention' and self.bot_username:
                     start = entity.get('offset') or 0
@@ -775,9 +813,9 @@ class TelegramBot(HangLuot):
         # and dropping this fallback brings back the silent "named but mute" bug. The lookahead
         # stops "@shopbot" from claiming every call meant for "@shopbotvn".
         pattern = re.compile(re.escape(handle) + r'(?![A-Za-z0-9_])', re.I)
-        return any(pattern.search(str(msg.get(key) or '')) for key in ('text', 'caption'))
+        return any(pattern.search(str(message.get(key) or '')) for key in ('text', 'caption'))
 
-    def _anh_cua_tin_duoc_tra_loi(self, msg):
+    def _anh_cua_tin_duoc_tra_loi(self, message):
         """If this message replies to a photo (or an image sent as a file) AND calls the bot, return
         a stand-in message carrying just that image for `_ingest_attachment` to download.
 
@@ -786,19 +824,19 @@ class TelegramBot(HangLuot):
         bot to see an image in a group. No call to the bot in a group means None: other people's
         pictures are not downloaded for nothing.
         """
-        replied = msg.get('reply_to_message') or {}
+        replied = message.get('reply_to_message') or {}
         document = replied.get('document') or {}
         image_file = str(document.get('mime_type') or '').startswith('image/')
         if not replied.get('photo') and not image_file:
             return None
-        private = str((msg.get('chat') or {}).get('type') or '') == 'private'
-        called = private or self._co_nhac_ten(msg) or self._replies_to_me(msg)
+        private = str((message.get('chat') or {}).get('type') or '') == 'private'
+        called = private or self._co_nhac_ten(message) or self._replies_to_me(message)
         if not called:
             return None
         return {
             'photo': replied.get('photo') or [],
             'document': document if image_file else None,
-            'chat': msg.get('chat') or {},
+            'chat': message.get('chat') or {},
             'message_id': replied.get('message_id'),
         }
 
@@ -862,7 +900,7 @@ class TelegramBot(HangLuot):
             return 'thay_nhom'
         return ''
 
-    async def _bao_su_kien(self, msg):
+    async def _bao_su_kien(self, message):
         """Report group service messages, which Naota hears whatever Telegram's privacy mode says.
 
         Each kind is a case where silence means breakage:
@@ -875,20 +913,21 @@ class TelegramBot(HangLuot):
             mentions may not, so this is the dependable way to learn about a group; without it,
             typing /id in a group still left the dashboard empty.
         """
-        if not self.event_fn:
+        notify = self.event_fn
+        if not notify:
             return
-        kind = self._group_event_kind(msg)
+        kind = self._group_event_kind(message)
         if not kind:
             return
-        chat_info = msg.get('chat') or {}
+        chat_info = message.get('chat') or {}
         info = {
             'chat_id': str(chat_info.get('id', '')),
             'chat_title': chat_info.get('title', ''),
             'chat_type': chat_info.get('type', ''),
-            'chat_id_moi': str(msg.get('migrate_to_chat_id') or ''),
+            'chat_id_moi': str(message.get('migrate_to_chat_id') or ''),
         }
         try:
-            await self.event_fn(kind, info)
+            await notify(kind, info)
         except Exception as exc:
             print(f'[telegram group event] {type(exc).__name__}: {exc}', file=sys.stderr)
 
@@ -935,7 +974,8 @@ class TelegramBot(HangLuot):
         for Naota rather than a canned reply, so the engine words it for whoever is listening,
         owner or customer. Swallowing a voice note silently is the one outcome not allowed.
         """
-        if not self.stt_fn:
+        transcriber = self.stt_fn
+        if not transcriber:
             return stt.loi_thanh_dong('thieu_key')
         size = media.get('file_size') or 0
         if size and size > MAX_DOWNLOAD_MB * MB:
@@ -946,13 +986,12 @@ class TelegramBot(HangLuot):
         if problem:
             return stt.loi_thanh_dong('loi', f'không tải được tin thoại về ({problem})')
         try:
-            result = await self.stt_fn(audio, name)
+            result = await transcriber(audio, name) or {}
         except Exception as exc:
             result = {
                 'ok': False,
                 'noi_voi_naota': stt.loi_thanh_dong('loi', f'{type(exc).__name__}: {exc}'),
             }
-        result = result or {}
         if not result.get('ok'):
             return result.get('noi_voi_naota') or stt.loi_thanh_dong('loi')
         block = stt.khoi_thoai(result.get('text'), 'Telegram')
@@ -963,30 +1002,30 @@ class TelegramBot(HangLuot):
         return block
 
     # ---- Uploads: save the file and describe it (with its path) for the engine ----
-    async def _ingest_attachment(self, client, msg):
-        caption = (msg.get('caption') or '').strip()
+    async def _ingest_attachment(self, client, message):
+        caption = (message.get('caption') or '').strip()
 
         def with_caption(line):
             return f'{line}\n{caption}' if caption else line
 
-        voice = msg.get('voice') or msg.get('audio')
+        voice = message.get('voice') or message.get('audio')
         if voice:
             # A recording is an instruction, not a file to store: it is heard and run as a question.
             return await self._hear_voice(client, voice, caption)
-        document = msg.get('document')
-        photos = msg.get('photo') or []
+        document = message.get('document')
+        sizes = message.get('photo') or []
         if document:
             kind, wanted = 'file', document
-            name = document.get('file_name') or f'file_{msg.get("message_id")}'
-        elif photos:
+            name = document.get('file_name') or f'file_{message.get("message_id")}'
+        elif sizes:
             # Telegram lists the sizes smallest first: the last one is the sharpest.
-            kind, wanted = 'ảnh', photos[-1]
-            name = f'photo_{msg.get("message_id")}.jpg'
+            kind, wanted = 'ảnh', sizes[-1]
+            name = f'photo_{message.get("message_id")}.jpg'
         else:
-            video = msg.get('video') or msg.get('video_note')
+            video = message.get('video') or message.get('video_note')
             if video:
-                return await self._save_video(client, msg, video, with_caption)
-            return other_text(msg)
+                return await self._save_video(client, message, video, with_caption)
+            return other_text(message)
 
         size = wanted.get('file_size') or 0
         if size and size > MAX_DOWNLOAD_MB * MB:
@@ -995,13 +1034,13 @@ class TelegramBot(HangLuot):
                 f'Telegram bot chỉ cho tải file dưới {MAX_DOWNLOAD_MB}MB - không tải về được. '
                 'Hãy báo user và gợi ý cách gửi khác.]'
             )
-        media_kind = 'image' if photos else 'file'
+        media_kind = 'image' if sizes else 'file'
         try:
             data = await self._fetch(client, wanted.get('file_id'))
             if data is None:
                 inbound_media.log_failure('telegram', media_kind, 'getFile returned no file_path')
                 return inbound_media.failed_note(media_kind, 'Telegram', caption)
-            target = self._free_name(self._inbox_for(msg), name)
+            target = self._free_name(self._inbox_for(message), name)
             target.write_bytes(data)
             return with_caption(
                 f'[Người dùng gửi {kind} qua Telegram, gateway đã tải về: {target}]'
@@ -1178,12 +1217,13 @@ class TelegramBot(HangLuot):
                 '[telegram] 409 conflict: this token is polled somewhere else. Run it in one place.',
                 file=sys.stderr,
             )
-            await asyncio.sleep(20)
-            return
-        self.status = 'error'
-        self.last_error = description or localefmt.chu('getUpdates lỗi', 'getUpdates failed')
-        print(f'[telegram] getUpdates refused: {description}', file=sys.stderr)
-        await asyncio.sleep(10)
+            pause = 20
+        else:
+            self.status = 'error'
+            self.last_error = description or localefmt.chu('getUpdates lỗi', 'getUpdates failed')
+            print(f'[telegram] getUpdates refused: {description}', file=sys.stderr)
+            pause = 10
+        await asyncio.sleep(pause)
 
     async def _loop(self):
         async with httpx.AsyncClient(timeout=40.0) as client:
@@ -1218,47 +1258,48 @@ class TelegramBot(HangLuot):
         if tap:
             await self._handle_callback(client, tap)
             return
-        msg = update.get('message') or update.get('edited_message') or {}
-        chat = str((msg.get('chat') or {}).get('id', ''))
-        if not chat:
+        message = update.get('message') or update.get('edited_message') or {}
+        chat = str((message.get('chat') or {}).get('id', ''))
+        if chat == '':
             return
-        if update.get('edited_message') and msg.get('location'):
+        if update.get('edited_message') and message.get('location'):
             return  # a live location moving: many edits, none of them a new question
         # Service events come before the whitelist: which group the bot was just dropped into
         # matters most precisely when that group is not allowed yet.
-        await self._bao_su_kien(msg)
-        if self.chat_ids and chat not in self.chat_ids:
+        await self._bao_su_kien(message)
+        allowed = not self.chat_ids or chat in self.chat_ids
+        if not allowed:
             await self._send(client, chat, 'Bạn không có quyền dùng bot Naota này.')
             return
-        if msg.get('is_topic_message') and msg.get('message_thread_id'):
-            self._topic[chat] = msg['message_thread_id']
+        if message.get('is_topic_message') and message.get('message_thread_id'):
+            self._topic[chat] = message['message_thread_id']
         else:
             self._topic.pop(chat, None)
-        text = (msg.get('text') or '').strip()
-        if not text:
-            if msg.get('media_group_id'):
-                self._album_add(client, chat, msg)
+        body = (message.get('text') or '').strip()
+        if not body:
+            if message.get('media_group_id'):
+                self._album_add(client, chat, message)
                 return
             # Attachment only. The caption may be a command ("/notes ..."): it goes first so the
             # dispatcher sees it, followed by the "[downloaded: path]" line for the skill.
-            ingested = await self._ingest_attachment(client, msg) or ''
-            text = _caption_command_text(ingested, msg.get('caption'))
+            ingested = await self._ingest_attachment(client, message) or ''
+            body = _caption_command_text(ingested, message.get('caption'))
         else:
             # Replying to a photo while calling the bot ("@bot look at this"): fetch that photo as
             # if it were attached to this message.
-            stand_in = self._anh_cua_tin_duoc_tra_loi(msg)
+            stand_in = self._anh_cua_tin_duoc_tra_loi(message)
             if stand_in:
                 extra = await self._ingest_attachment(client, stand_in) or ''
                 if extra:
-                    text = f'{text}\n{extra}'
-        if text:
-            await self._dispatch(client, chat, text, self._build_meta(msg))
+                    body = f'{body}\n{extra}'
+        if body:
+            await self._dispatch(client, chat, body, self._build_meta(message))
 
     # ---- Albums: photos sent together arrive as separate messages ----
-    def _album_add(self, client, chat, msg):
-        group_id = str(msg.get('media_group_id'))
+    def _album_add(self, client, chat, message):
+        group_id = str(message.get('media_group_id'))
         album = self._albums.setdefault(group_id, {'msgs': [], 'task': None})
-        album['msgs'].append(msg)
+        album['msgs'].append(message)
         pending = album['task']
         if pending and not pending.done():
             pending.cancel()
@@ -1301,34 +1342,34 @@ class TelegramBot(HangLuot):
             self._url('answerCallbackQuery'), json={'callback_query_id': tap_id, 'text': notice}
         )
 
-    async def _handle_callback(self, client, cq):
+    async def _handle_callback(self, client, tap):
         """An inline button was tapped: acknowledge it (stops the spinner) and edit the message to
         show the next step."""
-        tap_id = cq.get('id')
-        msg = cq.get('message') or {}
-        chat = str((msg.get('chat') or {}).get('id', ''))
+        tap_id = tap.get('id')
+        message = tap.get('message') or {}
+        chat = str((message.get('chat') or {}).get('id', ''))
         if self.chat_ids and chat not in self.chat_ids:
             with contextlib.suppress(Exception):
                 await self._answer_tap(client, tap_id, 'Không có quyền')
             return
-        outcome = await self.callback_fn(cq.get('data') or '', chat) if self.callback_fn else None
+        outcome = await self.callback_fn(tap.get('data') or '', chat) if self.callback_fn else None
         # Always acknowledge so Telegram stops the spinner; an alert shows as a toast.
         try:
             await self._answer_tap(client, tap_id, (outcome or {}).get('alert', ''))
         except Exception as exc:
             print(f'[telegram answerCallback] {exc}', file=sys.stderr)
         if outcome and 'chosen' in outcome:
-            await self._retire_keyboard(client, msg, outcome.get('chosen') or '')
+            await self._retire_keyboard(client, message, outcome.get('chosen') or '')
             spoken = str(outcome.get('as_message') or '').strip()
             if spoken:
                 # The tap stands for the person sending this reply, so it takes the typed path.
-                meta = self._build_meta(dict(msg, **{'from': cq.get('from') or {}}))
+                meta = self._build_meta(dict(message, **{'from': tap.get('from') or {}}))
                 meta['reply_to_bot'] = True
                 await self._dispatch(client, chat, spoken, meta)
             return
         if not outcome or 'text' not in outcome:
             return
-        edit = {'chat_id': chat, 'message_id': msg.get('message_id'), 'text': outcome['text']}
+        edit = {'chat_id': chat, 'message_id': message.get('message_id'), 'text': outcome['text']}
         keyboard = outcome.get('reply_markup')
         if keyboard is not None:
             edit['reply_markup'] = keyboard  # an empty one removes the buttons once done
@@ -1370,17 +1411,16 @@ class TelegramBot(HangLuot):
     def start(self):
         self._stop = False
         self.status = 'starting'
-        if not self._task or self._task.done():
+        if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop())
 
     def stop(self):
         self._stop = True
         self.status = 'stopped'
-        for running in list(self._current.values()):
-            if running and not running.done():
-                running.cancel()
-        self._current.clear()
-        self._cho.clear()
-        if self._task:
-            self._task.cancel()
-            self._task = None
+        for turn in [task for task in self._current.values() if task and not task.done()]:
+            turn.cancel()
+        for registry in (self._current, self._cho):
+            registry.clear()
+        poller, self._task = self._task, None
+        if poller:
+            poller.cancel()

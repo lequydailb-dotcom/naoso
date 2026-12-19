@@ -1,40 +1,42 @@
-/* Chạy handler cảm ứng thật của lightbox trên DOM tối thiểu, không cần browser. */
+/* Drives the real lightbox touch handlers from chat-render.js on a bare-bones fake DOM,
+   so pinch, pan and the actual-size mode can be checked without a browser. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-function classes() {
-  const names = new Set();
+function fakeClassList() {
+  const active = new Set();
   return {
-    add: (name) => names.add(name),
-    remove: (name) => names.delete(name),
-    contains: (name) => names.has(name),
+    add: (name) => active.add(name),
+    remove: (name) => active.delete(name),
+    contains: (name) => active.has(name),
     toggle: (name, force) => {
-      if (force === undefined ? !names.has(name) : force) names.add(name);
-      else names.delete(name);
+      const turnOn = force === undefined ? !active.has(name) : force;
+      if (turnOn) active.add(name);
+      else active.delete(name);
     },
   };
 }
-function element(extra = {}) {
+
+// A node that records the last listener per event name, plus any extra fields given.
+function fakeNode(fields = {}) {
   const listeners = {};
-  return Object.assign(
-    {
-      listeners,
-      style: {},
-      classList: classes(),
-      addEventListener(name, fn) {
-        listeners[name] = fn;
-      },
-      closest() {
-        return null;
-      },
+  const base = {
+    listeners,
+    style: {},
+    classList: fakeClassList(),
+    addEventListener(eventName, handler) {
+      listeners[eventName] = handler;
     },
-    extra,
-  );
+    closest() {
+      return null;
+    },
+  };
+  return Object.assign(base, fields);
 }
 
-const img = element({ offsetWidth: 200, offsetHeight: 200 });
-const frame = element({
+const picture = fakeNode({ offsetWidth: 200, offsetHeight: 200 });
+const viewport = fakeNode({
   clientWidth: 300,
   clientHeight: 300,
   scrollLeft: 0,
@@ -43,95 +45,113 @@ const frame = element({
     return { left: 0, top: 0 };
   },
 });
-const title = element();
-const lb = element({
+const caption = fakeNode();
+const partsBySelector = { '.nt-lb-img': picture, '.nt-lb-khung': viewport, '.nt-lb-ten': caption };
+const overlay = fakeNode({
   querySelector(selector) {
-    return { '.nt-lb-img': img, '.nt-lb-khung': frame, '.nt-lb-ten': title }[selector];
+    return partsBySelector[selector];
   },
   contains(node) {
-    return node === img || node === frame || node === title;
+    return node === picture || node === viewport || node === caption;
   },
   remove() {},
 });
-const document = {
-  body: element({ appendChild() {} }),
-  createElement() {
-    return lb;
-  },
-  addEventListener() {},
+
+let clock = 1000;
+const fakeWindow = { t: (key) => key, ic: () => '', addEventListener() {} };
+const zeroPadding = {
+  paddingLeft: '0px',
+  paddingRight: '0px',
+  paddingTop: '0px',
+  paddingBottom: '0px',
 };
-const window = { t: (key) => key, ic: () => '', addEventListener() {} };
-let now = 1000;
-const sandbox = {
-  window,
-  document,
+const context = {
+  window: fakeWindow,
+  document: {
+    body: fakeNode({ appendChild() {} }),
+    createElement() {
+      return overlay;
+    },
+    addEventListener() {},
+  },
   history: { pushState() {}, back() {} },
-  getComputedStyle: () => ({
-    paddingLeft: '0px',
-    paddingRight: '0px',
-    paddingTop: '0px',
-    paddingBottom: '0px',
-  }),
-  Date: { now: () => now },
+  getComputedStyle: () => zeroPadding,
+  Date: { now: () => clock },
   console,
 };
-vm.runInNewContext(
-  fs.readFileSync(path.join(__dirname, '../../dashboard/chat-render.js'), 'utf8'),
-  sandbox,
-);
-window.NaotaLightbox.open('data:image/png;base64,AA==', 'ảnh thử');
+const rendererPath = path.join(__dirname, '../../dashboard/chat-render.js');
+vm.runInNewContext(fs.readFileSync(rendererPath, 'utf8'), context);
+fakeWindow.NaotaLightbox.open('data:image/png;base64,AA==', 'ảnh thử');
 
-let prevented = 0;
-function touch(name, points) {
-  frame.listeners[name]({
-    touches: points.map(([x, y]) => ({ clientX: x, clientY: y })),
+let defaultsBlocked = 0;
+// Fires a touch event on the viewport; each finger is an [x, y] pair.
+function fireTouch(eventName, fingers) {
+  viewport.listeners[eventName]({
+    touches: fingers.map(([x, y]) => ({ clientX: x, clientY: y })),
     preventDefault() {
-      prevented++;
+      defaultsBlocked++;
     },
   });
 }
-const check = (label, ok) => {
-  console.log((ok ? 'ok   ' : 'FAIL ') + label);
-  if (!ok) process.exitCode = 1;
-};
+function clickPicture() {
+  picture.listeners.click({ stopPropagation() {}, preventDefault() {} });
+}
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) process.exitCode = 1;
+}
 
-touch('touchstart', [
+// Two fingers spreading from 100px apart to 200px apart doubles the zoom.
+const pinchStart = [
   [100, 150],
   [200, 150],
-]);
-touch('touchmove', [
+];
+fireTouch('touchstart', pinchStart);
+fireTouch('touchmove', [
   [50, 150],
   [250, 150],
 ]);
 check(
-  'chụm mở phóng ảnh 2x, không phóng cả trang',
-  img.style.transform.includes('scale(2)') && lb.classList.contains('pinch') && prevented >= 2,
+  'spreading fingers zooms the picture 2x instead of the page',
+  picture.style.transform.includes('scale(2)') &&
+    overlay.classList.contains('pinch') &&
+    defaultsBlocked >= 2,
 );
-img.listeners.click({ stopPropagation() {}, preventDefault() {} });
-check('click phát sinh sau pinch không bật chế độ cỡ thật', !lb.classList.contains('that'));
+// The browser fires a click after the pinch; it must not switch on actual-size mode.
+clickPicture();
+check(
+  'click left over from the pinch does not enter actual size',
+  !overlay.classList.contains('that'),
+);
 
-touch('touchend', [[150, 150]]);
-touch('touchmove', [[190, 150]]);
-check('một ngón kéo ảnh đã zoom', img.style.transform.includes('translate(40px, 0px)'));
+// Lifting one finger leaves a one-finger drag that pans the zoomed picture.
+fireTouch('touchend', [[150, 150]]);
+fireTouch('touchmove', [[190, 150]]);
+check(
+  'one finger pans the zoomed picture',
+  picture.style.transform.includes('translate(40px, 0px)'),
+);
 
-touch('touchend', []);
-touch('touchstart', [
-  [100, 150],
-  [200, 150],
-]);
-touch('touchmove', [
+// Pinching back in to half the distance returns to fit-to-screen.
+fireTouch('touchend', []);
+fireTouch('touchstart', pinchStart);
+fireTouch('touchmove', [
   [125, 150],
   [175, 150],
 ]);
-check('chụm lại về ảnh vừa màn', img.style.transform === '' && !lb.classList.contains('pinch'));
-
-now += 500;
-img.listeners.click({ stopPropagation() {}, preventDefault() {} });
-touch('touchstart', [[150, 150]]);
-touch('touchmove', [[100, 150]]);
 check(
-  'chế độ cỡ thật vẫn kéo được bằng cảm ứng',
-  lb.classList.contains('that') && frame.scrollLeft === 50,
+  'pinching in returns to fit-to-screen',
+  picture.style.transform === '' && !overlay.classList.contains('pinch'),
 );
 
-if (!process.exitCode) console.log('\nOK - test_lightbox_gesture_dom: tất cả pass');
+// A real click later turns on actual size, where a drag scrolls the viewport instead.
+clock += 500;
+clickPicture();
+fireTouch('touchstart', [[150, 150]]);
+fireTouch('touchmove', [[100, 150]]);
+check(
+  'actual-size mode still scrolls with a finger',
+  overlay.classList.contains('that') && viewport.scrollLeft === 50,
+);
+
+if (!process.exitCode) console.log('\nOK - test_lightbox_gesture_dom: all passed');

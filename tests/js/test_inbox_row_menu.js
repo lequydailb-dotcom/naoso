@@ -231,8 +231,9 @@ const TED = fs.readFileSync(
 );
 check(
   'the edit box has a one-line mode for a name: one row, Enter saves',
-  /rows="' \+ \(o\.singleLine \? 1 : 6\)/.test(TED) &&
-    /e\.ctrlKey \|\| e\.metaKey \|\| o\.singleLine/.test(TED),
+  /const lines = oneLine \? 1 : 6;/.test(TED) &&
+    /rows="' \+ lines/.test(TED) &&
+    /event\.ctrlKey \|\| event\.metaKey \|\| options\.singleLine/.test(TED),
 );
 
 // View profile, Block, Delete, by what the platform allows.

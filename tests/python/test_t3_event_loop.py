@@ -1,19 +1,23 @@
-"""T3 hiệu năng (sau bench T4): học, phán xử, nhịp không được giữ event loop (GOAL mục 10, quy ước R5 của T1).
+"""T3, hiệu năng sau bench T4: việc học, phán xử và nhịp pulse không được chặn event loop
+(GOAL mục 10, quy ước R5 của T1).
 
     python tests/run.py t3_event_loop -v
 
-Cách đo như R5 (tests/python/test_team_t1_review.py) và test_resonance_perf.py: kho thật nhưng LÀM CHẬM (time.sleep ở
-mỗi lần mở kết nối SQLite của kho phán xử và kho resonance, và ở các hàm kho chính), một bộ hẹn giờ 5 ms chạy suốt; nếu
-còn I/O nào chạy trên luồng event loop thì khoảng trống lớn nhất vượt 100 ms. Engine GIẢ, không model thật nào.
+Cách đo giống R5 (tests/python/test_team_t1_review.py) và test_resonance_perf.py: dùng kho thật
+nhưng cố ý làm chậm (time.sleep mỗi lần kho phán xử hay kho resonance mở kết nối SQLite, và trong
+các hàm kho chính), đồng thời cho một nhịp hẹn giờ 5 ms chạy liên tục. Chỉ cần một thao tác I/O
+lọt lên luồng event loop là khoảng nghỉ dài nhất vượt 100 ms. Engine là bản giả, không gọi model.
 
-1. Lô phán xử nhóm (tin của chủ -> lô -> lượt tự lên tiếng), tin chủ động ở chat riêng, chờ rồi gỡ chờ và xét lại: loop
-   không bị giữ quá 100 ms, kết quả vẫn đúng (quyết định, dòng sổ `judge_batch` chốt `ok`, người gửi được gọi).
-2. Huỷ lô ngay sau khi đã giữ chỗ (đang ở bước chuẩn bị): dòng sổ được hoàn, engine không được gọi.
-3. Nhịp pulse (chiếu outbox, bước code, lần thức, lượt quét, đề xuất) với mọi hàm của host chậm: loop không bị giữ.
-4. Bộ chiếu: hai nhịp liền nhau không chiếu lại dòng đã `done`, không ghi lại trạng thái không đổi, không đọc từng dòng;
-   lý do đổi trạng thái thì chỉ dòng đó được ghi.
-5. Qua main.py (review T3 P P2-3): route reaction chat riêng `POST /sessions/{id}/messages/{mid}/reaction` và lần thức
-   nhịp chat riêng cuối lượt chat (`_pulse_wake_dm`) với kho chậm: không hàm kho nào chạy trên luồng event loop.
+Các phần:
+1. Lô phán xử nhóm (tin chủ, lô, lượt tự lên tiếng) và tin chủ động ở chat riêng (chờ, gỡ chờ,
+   xét lại): loop không bị chặn quá 100 ms, kết quả vẫn đúng (quyết định, dòng sổ `judge_batch`
+   chốt `ok`, người gửi được gọi).
+2. Huỷ lô ngay sau bước giữ chỗ: dòng sổ được hoàn, engine không chạy.
+3. Nhịp pulse (chiếu outbox, bước code, lần thức, lượt quét, đề xuất) khi mọi hàm host đều chậm.
+4. Bộ chiếu: hai nhịp liền nhau không chiếu lại dòng `done`, không ghi trạng thái không đổi, không
+   đọc từng dòng; khi một lý do đổi trạng thái thì chỉ dòng của lý do đó được ghi.
+5. Đi qua main.py (review T3 P P2-3): route `POST /sessions/{id}/messages/{mid}/reaction` của chat
+   riêng và lần thức nhịp chat riêng cuối lượt (`_pulse_wake_dm`) với kho chậm.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -23,7 +27,7 @@ import os
 import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,470 +40,514 @@ import agent_pulse as AP  # noqa: E402
 import agent_pulse_host as H  # noqa: E402
 import resonance_store as RS  # noqa: E402
 
-SLOW = 0.25  # hàm kho chính
-SLOW_CONN = 0.11  # mỗi lần mở kết nối SQLite: một lần mở trên luồng loop là đủ vượt ngưỡng 100 ms
-LIMIT_MS = 100.0
-LOOP_THREAD = {'id': None}
-ON_LOOP: list = []
+STORE_DELAY = 0.25  # độ trễ thêm vào các hàm kho chính
+CONNECT_DELAY = 0.11  # mỗi lần mở SQLite: một lần trên luồng loop đã đủ vượt 100 ms
+MAX_GAP_MS = 100.0
+loop_thread = {'id': None}
+calls_on_loop: list = []
 
 
-def slow(fn, s=SLOW, name=''):
-    def wrap(*a, **k):
-        if threading.get_ident() == LOOP_THREAD['id']:
-            ON_LOOP.append(name or getattr(fn, '__name__', '?'))
-        time.sleep(s)
-        return fn(*a, **k)
-
-    return wrap
+def on_loop_thread():
+    return threading.get_ident() == loop_thread['id']
 
 
-async def max_gap(coro_factory):
-    LOOP_THREAD['id'] = threading.get_ident()
-    beats = []
-    stop = asyncio.Event()
+def delayed(fn, delay=STORE_DELAY, name=''):
+    """Bọc fn: ngủ trước khi chạy, và ghi tên lại nếu bị gọi ngay trên luồng event loop."""
+    label = name or getattr(fn, '__name__', '?')
 
-    async def beat():
-        while not stop.is_set():
-            t0 = time.perf_counter()
+    def slowed(*args, **kwargs):
+        if on_loop_thread():
+            calls_on_loop.append(label)
+        time.sleep(delay)
+        return fn(*args, **kwargs)
+
+    return slowed
+
+
+def slow_patch(owner, attr, delay=STORE_DELAY, name=''):
+    return patch.object(owner, attr, side_effect=delayed(getattr(owner, attr), delay, name))
+
+
+async def measure_gap(flow):
+    """Chạy flow() cạnh một nhịp 5 ms; trả (khoảng nghỉ dài nhất tính bằng ms, kết quả flow)."""
+    loop_thread['id'] = threading.get_ident()
+    intervals = []
+    done = asyncio.Event()
+
+    async def heartbeat():
+        while not done.is_set():
+            started = time.perf_counter()
             await asyncio.sleep(0.005)
-            beats.append(time.perf_counter() - t0)
+            intervals.append(time.perf_counter() - started)
 
-    p = asyncio.create_task(beat())
+    ticker = asyncio.create_task(heartbeat())
     await asyncio.sleep(0.02)
     try:
-        out = await coro_factory()
+        result = await flow()
     finally:
-        stop.set()
-        await p
-    return round(max(beats) * 1000, 1), out
+        done.set()
+        await ticker
+    return round(max(intervals) * 1000, 1), result
 
 
-def slow_stores(w, extra=()):
-    """Patch: mở kết nối chậm cho kho phán xử và kho resonance (sổ lượt, lý do, Cộng hưởng), cộng các hàm kho chính."""
-    ps = [
-        patch.object(w.js, '_conn', side_effect=slow(w.js._conn, SLOW_CONN, 'judge._conn')),
-        patch.object(w.gs, '_conn', side_effect=slow(w.gs._conn, SLOW_CONN, 'resonance._conn')),
-        patch.object(
-            w.js, 'add_decision', side_effect=slow(w.js.add_decision, name='add_decision')
-        ),
-        patch.object(w.js, 'cases', side_effect=slow(w.js.cases, name='cases')),
-        patch.object(w.gs, 'agent_any', side_effect=slow(w.gs.agent_any, name='agent_any')),
-        patch.object(
-            w.ledger, 'reserve', side_effect=slow(w.ledger.reserve, name='ledger.reserve')
-        ),
-        patch.object(
-            w.ledger,
-            'mark_engine',
-            side_effect=slow(w.ledger.mark_engine, name='ledger.mark_engine'),
-        ),
-        patch.object(w.ledger, 'settle', side_effect=slow(w.ledger.settle, name='ledger.settle')),
-        patch.object(w.ledger, 'refund', side_effect=slow(w.ledger.refund, name='ledger.refund')),
+def slow_world_stores(world):
+    """Làm chậm kết nối của kho phán xử và kho resonance, cùng các hàm kho hay dùng."""
+    judge_store, goal_store, ledger = world.js, world.gs, world.ledger
+    return [
+        slow_patch(judge_store, '_conn', CONNECT_DELAY, 'judge._conn'),
+        slow_patch(goal_store, '_conn', CONNECT_DELAY, 'resonance._conn'),
+        slow_patch(judge_store, 'add_decision', name='add_decision'),
+        slow_patch(judge_store, 'cases', name='cases'),
+        slow_patch(goal_store, 'agent_any', name='agent_any'),
+        slow_patch(ledger, 'reserve', name='ledger.reserve'),
+        slow_patch(ledger, 'mark_engine', name='ledger.mark_engine'),
+        slow_patch(ledger, 'settle', name='ledger.settle'),
+        slow_patch(ledger, 'refund', name='ledger.refund'),
     ]
-    return ps + list(extra)
 
 
-class Many:
-    def __init__(self, ps):
-        self.ps = ps
-
-    def __enter__(self):
-        for p in self.ps:
-            p.__enter__()
-        return self
-
-    def __exit__(self, *exc):
-        for p in reversed(self.ps):
-            p.__exit__(*exc)
-        return False
+def run_patched(patches, flow):
+    """Áp mọi patch (gỡ theo thứ tự ngược) rồi đo flow."""
+    with ExitStack() as stack:
+        for item in patches:
+            stack.enter_context(item)
+        return asyncio.run(measure_gap(flow))
 
 
-QUESTION = 'Cả nhóm ơi, ai biết cách xử lý doanh thu tháng này không?'
+def judge_batch_rows(world):
+    return [row for row in world.ledger.rows() if row['purpose'] == 'judge_batch']
 
-# ═════ 1a. lô phán xử nhóm với kho chậm ═════
-w = World(
-    'loop-team', enabled=('lan', 'minh', 'hoa'), roles={'minh': 'doanh thu', 'hoa': 'doanh thu'}
+
+TEAM_QUESTION = 'Cả nhóm ơi, ai biết cách xử lý doanh thu tháng này không?'
+REVENUE_ROLES = {'minh': 'doanh thu', 'hoa': 'doanh thu'}
+
+
+# ---- 1a. Lô phán xử nhóm khi kho chậm ----
+
+team_world = World('loop-team', enabled=('lan', 'minh', 'hoa'), roles=REVENUE_ROLES)
+team_world.jeng.decide = lambda prompt: batch(
+    **{team_world.k('minh'): ('speak', 0.95), team_world.k('hoa'): ('silent', 0.1)}
 )
-w.jeng.decide = lambda prompt: batch(**{w.k('minh'): ('speak', 0.95), w.k('hoa'): ('silent', 0.1)})
-w.runner._bind_loop()
-sub = w.runner.submit(w.team_id, QUESTION, client_msg_id='loop-1')
-ON_LOOP.clear()
+team_world.runner._bind_loop()
+team_submit = team_world.runner.submit(team_world.team_id, TEAM_QUESTION, client_msg_id='loop-1')
+calls_on_loop.clear()
 
 
 async def team_flow():
-    await w.runner.run_message(sub)
-    await w.runner.wait_background()
+    await team_world.runner.run_message(team_submit)
+    await team_world.runner.wait_background()
 
 
-with Many(slow_stores(w)):
-    gap, _ = asyncio.run(max_gap(team_flow))
-check('lô phán xử nhóm với kho chậm: event loop không bị giữ quá 100 ms', gap < LIMIT_MS, gap)
-check('lô phán xử nhóm: không hàm kho nào chạy trên luồng event loop', not ON_LOOP, ON_LOOP[:8])
-mine = [
+gap, _ = run_patched(slow_world_stores(team_world), team_flow)
+check('lô phán xử nhóm, kho chậm: loop không bị chặn quá 100 ms', gap < MAX_GAP_MS, gap)
+check(
+    'lô phán xử nhóm: không có hàm kho nào chạy trên luồng loop',
+    not calls_on_loop,
+    calls_on_loop[:8],
+)
+
+source_event = f"msg:{team_submit['message_id']}"
+message_decisions = [
     d
-    for d in w.decisions()
-    if d['source_event'] == f"msg:{sub['message_id']}" and d['kind'] == 'message'
+    for d in team_world.decisions()
+    if d['source_event'] == source_event and d['kind'] == 'message'
 ]
-vol = [d for d in mine if d['verdict'] == 'speak' and d['volunteer']]
-check(
-    'lô phán xử nhóm vẫn xong đúng: minh được chọn tự lên tiếng, hoa im có lý do',
-    [w.slug_of[d['agent_key']] for d in vol] == ['minh']
-    and any(w.slug_of[d['agent_key']] == 'hoa' and d['verdict'] == 'silent' for d in mine),
-    mine,
-)
-calls = w.judge_calls()
-check(
-    'lô phán xử nhóm: đúng một dòng judge_batch, đã qua mốc engine và chốt ok',
-    len(calls) == 1 and calls[0]['status'] == 'ok' and calls[0].get('engine'),
-    calls,
+volunteers = [d for d in message_decisions if d['verdict'] == 'speak' and d['volunteer']]
+hoa_silent = any(
+    team_world.slug_of[d['agent_key']] == 'hoa' and d['verdict'] == 'silent'
+    for d in message_decisions
 )
 check(
-    'lượt tự lên tiếng của minh đã chạy (engine lượt nhóm giả)',
-    [c['agent'] for c in w.eng.roles('member_volunteer')] == [w.k('minh')],
-    w.eng.calls,
+    'lô phán xử nhóm cho kết quả đúng: minh tự lên tiếng, hoa im lặng có lý do',
+    [team_world.slug_of[d['agent_key']] for d in volunteers] == ['minh'] and hoa_silent,
+    message_decisions,
+)
+judge_calls = team_world.judge_calls()
+check(
+    'lô phán xử nhóm: một dòng judge_batch duy nhất, đã qua mốc engine, chốt ok',
+    len(judge_calls) == 1 and judge_calls[0]['status'] == 'ok' and judge_calls[0].get('engine'),
+    judge_calls,
+)
+volunteer_turns = [c['agent'] for c in team_world.eng.roles('member_volunteer')]
+check(
+    'lượt tự lên tiếng của minh đã chạy trên engine nhóm giả',
+    volunteer_turns == [team_world.k('minh')],
+    team_world.eng.calls,
 )
 
-# ═════ 1b. tin chủ động ở chat riêng, chờ, gỡ chờ, xét lại, gửi ═════
-w2 = World('loop-dm', enabled=('lan',))
-key = w2.k('lan')
-answers = [
+
+# ---- 1b. Tin chủ động ở chat riêng: chờ, gỡ chờ, xét lại, gửi ----
+
+dm_world = World('loop-dm', enabled=('lan',))
+dm_agent = dm_world.k('lan')
+dm_context = f'dm:{dm_agent}'
+DM_DRAFT = 'Em nhắc lịch họp chiều nay'
+scripted_verdicts = [
     '{"verdict":"wait","score":0.5,"reason":"đợi chủ","wait_for":["owner_message"]}',
     '{"verdict":"speak","score":0.95,"reason":"đúng lúc"}',
 ]
-w2.jeng.decide = lambda prompt: answers.pop(0)
-sent = []
+dm_world.jeng.decide = lambda prompt: scripted_verdicts.pop(0)
+delivered = []
 
 
-def sender(decision, payload, mode):
-    if threading.get_ident() == LOOP_THREAD['id']:
-        ON_LOOP.append('sender')
-    time.sleep(SLOW)
-    sent.append((decision['verdict'], payload.get('draft'), mode))
+def slow_sender(decision, payload, mode):
+    if on_loop_thread():
+        calls_on_loop.append('sender')
+    time.sleep(STORE_DELAY)
+    delivered.append((decision['verdict'], payload.get('draft'), mode))
 
 
-w2.judge.register_sender(sender)
-w2.judge.try_spend = slow(lambda k, p: (True, ''), name='try_spend')
-ON_LOOP.clear()
+dm_world.judge.register_sender(slow_sender)
+dm_world.judge.try_spend = delayed(lambda k, p: (True, ''), name='try_spend')
+calls_on_loop.clear()
 
 
 async def dm_flow():
-    d = await w2.judge.judge_proactive(
-        agent_key=key,
-        context_ref=f'dm:{key}',
-        draft='Em nhắc lịch họp chiều nay',
+    first = await dm_world.judge.judge_proactive(
+        agent_key=dm_agent,
+        context_ref=dm_context,
+        draft=DM_DRAFT,
         source_event='pulse:test:1',
         origin='pulse',
     )
-    w2.now[0] += 5
-    items = await asyncio.to_thread(w2.judge.release_waits, f'dm:{key}', {'kind': 'owner_message'})
-    got = await w2.judge.process_released(items)
-    return d, items, got
+    dm_world.now[0] += 5
+    released = await asyncio.to_thread(
+        dm_world.judge.release_waits, dm_context, {'kind': 'owner_message'}
+    )
+    rejudged = await dm_world.judge.process_released(released)
+    return first, released, rejudged
 
 
-with Many(slow_stores(w2)):
-    gap, (d1, items, got) = asyncio.run(max_gap(dm_flow))
+gap, (first_verdict, released, rejudged) = run_patched(slow_world_stores(dm_world), dm_flow)
 check(
-    'tin chủ động + gỡ chờ + xét lại ở chat riêng với kho chậm: event loop không bị giữ quá 100 ms',
-    gap < LIMIT_MS,
+    'chat riêng (chủ động, gỡ chờ, xét lại) với kho chậm: loop không bị chặn quá 100 ms',
+    gap < MAX_GAP_MS,
     gap,
 )
 check(
-    'chat riêng: không hàm kho hay người gửi nào chạy trên luồng event loop',
-    not ON_LOOP,
-    ON_LOOP[:8],
+    'chat riêng: không có hàm kho hay người gửi nào chạy trên luồng loop',
+    not calls_on_loop,
+    calls_on_loop[:8],
 )
 check(
-    'chat riêng: lần đầu chờ, gỡ bằng tin của chủ, xét lại thành nói và người gửi được gọi một lần',
-    d1['verdict'] == 'wait'
-    and len(items) == 1
-    and [x['verdict'] for x in got] == ['speak']
-    and sent == [('speak', 'Em nhắc lịch họp chiều nay', 'send')],
-    (d1, items, got, sent),
+    'chat riêng: lần đầu chờ, tin của chủ gỡ chờ, xét lại thành nói, người gửi được gọi đúng một lần',
+    first_verdict['verdict'] == 'wait'
+    and len(released) == 1
+    and [r['verdict'] for r in rejudged] == ['speak']
+    and delivered == [('speak', DM_DRAFT, 'send')],
+    (first_verdict, released, rejudged, delivered),
 )
-wst = w2.js.waits_of(key)
-check("chat riêng: lần chờ đã khép 'rejudged'", [x['status'] for x in wst] == ['rejudged'], wst)
-calls2 = [r for r in w2.ledger.rows() if r['purpose'] == 'judge_batch']
+dm_waits = dm_world.js.waits_of(dm_agent)
 check(
-    'chat riêng: hai dòng judge_batch (lần đầu và lần xét lại), đều chốt ok',
-    len(calls2) == 2 and all(r['status'] == 'ok' for r in calls2),
-    calls2,
+    "chat riêng: lần chờ khép lại ở 'rejudged'",
+    [w['status'] for w in dm_waits] == ['rejudged'],
+    dm_waits,
+)
+dm_rows = judge_batch_rows(dm_world)
+check(
+    'chat riêng: hai dòng judge_batch (lần đầu và lần xét lại), cả hai chốt ok',
+    len(dm_rows) == 2 and all(r['status'] == 'ok' for r in dm_rows),
+    dm_rows,
 )
 
-# ═════ 2. huỷ ngay sau khi giữ chỗ: dòng sổ được hoàn, không gọi engine ═════
-w3 = World(
-    'loop-cancel', enabled=('lan', 'minh', 'hoa'), roles={'minh': 'doanh thu', 'hoa': 'doanh thu'}
+
+# ---- 2. Huỷ ngay sau khi giữ chỗ: dòng sổ được hoàn, không gọi engine ----
+
+cancel_world = World('loop-cancel', enabled=('lan', 'minh', 'hoa'), roles=REVENUE_ROLES)
+cancel_world.runner._bind_loop()
+cancel_submit = cancel_world.runner.submit(
+    cancel_world.team_id, TEAM_QUESTION, client_msg_id='loop-3'
 )
-w3.runner._bind_loop()
-sub3 = w3.runner.submit(w3.team_id, QUESTION, client_msg_id='loop-3')
-ctx3 = w3.runner._judge_message_ctx(w3.team_id, int(sub3['message_id']), QUESTION, [])
-reserved = threading.Event()
-orig_reserve = w3.ledger.reserve
+cancel_ctx = cancel_world.runner._judge_message_ctx(
+    cancel_world.team_id, int(cancel_submit['message_id']), TEAM_QUESTION, []
+)
+slot_reserved = threading.Event()
+real_reserve = cancel_world.ledger.reserve
 
 
-def reserve_then_flag(*a, **k):
-    out = orig_reserve(*a, **k)
-    reserved.set()
-    return out
+def reserve_and_signal(*args, **kwargs):
+    result = real_reserve(*args, **kwargs)
+    slot_reserved.set()
+    return result
 
 
 async def cancel_flow():
-    t = asyncio.ensure_future(w3.judge.judge_team_message(ctx3))
-    while not reserved.is_set():
+    judging = asyncio.ensure_future(cancel_world.judge.judge_team_message(cancel_ctx))
+    while not slot_reserved.is_set():
         await asyncio.sleep(0.005)
-    await asyncio.sleep(0.05)  # đang ở bước đọc ca (chậm) sau khi đã giữ chỗ
-    t.cancel()
+    await asyncio.sleep(0.05)  # lúc này lô đang đọc ca (bị làm chậm), chỗ đã được giữ
+    judging.cancel()
     try:
-        await t
+        await judging
     except asyncio.CancelledError:
         return 'cancelled'
     return 'finished'
 
 
-with (
-    patch.object(w3.ledger, 'reserve', side_effect=reserve_then_flag),
-    patch.object(w3.js, 'cases', side_effect=slow(w3.js.cases, 0.4)),
-):
-    gap, res = asyncio.run(max_gap(cancel_flow))
-rows3 = [r for r in w3.ledger.rows() if r['purpose'] == 'judge_batch']
+cancel_patches = [
+    patch.object(cancel_world.ledger, 'reserve', side_effect=reserve_and_signal),
+    slow_patch(cancel_world.js, 'cases', 0.4),
+]
+gap, outcome = run_patched(cancel_patches, cancel_flow)
+cancel_rows = judge_batch_rows(cancel_world)
 check(
-    'huỷ lô sau khi giữ chỗ: lô bị huỷ, dòng judge_batch được hoàn, engine không được gọi',
-    res == 'cancelled'
-    and len(rows3) == 1
-    and rows3[0]['status'] == 'refunded'
-    and not w3.jeng.prompts,
-    (res, rows3, len(w3.jeng.prompts)),
+    'huỷ lô sau khi giữ chỗ: lô dừng, dòng judge_batch được hoàn, engine không chạy',
+    outcome == 'cancelled'
+    and len(cancel_rows) == 1
+    and cancel_rows[0]['status'] == 'refunded'
+    and not cancel_world.jeng.prompts,
+    (outcome, cancel_rows, len(cancel_world.jeng.prompts)),
 )
-check('huỷ lô: event loop vẫn không bị giữ', gap < LIMIT_MS, gap)
+check('huỷ lô: loop vẫn không bị chặn', gap < MAX_GAP_MS, gap)
 
-# ═════ 3. nhịp pulse với mọi hàm của host chậm ═════
-TEMP = Path(tempfile.mkdtemp(prefix='naota-t3-loop-pulse-'))
-st = RS.GoalStore(TEMP / 'resonance.sqlite3')
-owner = RS.Principal('owner', 'owner', str(TEMP))
-pkey = st.agent_set_enabled(owner, 'a0', True)['agent_key']
-T0 = time.time()
-AP.set_state(st, pkey, '*', 'on', at=T0)
-pctx = f'dm:{pkey}'
-AP.ensure_row(st, pkey, pctx, at=T0)
-with st._Tx(st) as c:
-    c.execute(
+
+# ---- 3. Nhịp pulse khi mọi hàm của host đều chậm ----
+
+PULSE_DIR = Path(tempfile.mkdtemp(prefix='naota-t3-loop-pulse-'))
+pulse_store = RS.GoalStore(PULSE_DIR / 'resonance.sqlite3')
+pulse_owner = RS.Principal('owner', 'owner', str(PULSE_DIR))
+pulse_agent = pulse_store.agent_set_enabled(pulse_owner, 'a0', True)['agent_key']
+START = time.time()
+AP.set_state(pulse_store, pulse_agent, '*', 'on', at=START)
+pulse_context = f'dm:{pulse_agent}'
+AP.ensure_row(pulse_store, pulse_agent, pulse_context, at=START)
+with pulse_store._Tx(pulse_store) as tx:
+    tx.execute(
         'UPDATE agent_pulse SET next_due_at=? WHERE agent_key=? AND context_ref=?',
-        (T0 - 1, pkey, pctx),
+        (START - 1, pulse_agent, pulse_context),
     )
-box = {'proposed': [], 'engine': 0, 'projected': 0, 'snapshots': 0}
+tally = {'proposed': [], 'engine': 0, 'projected': 0, 'snapshots': 0}
+PROPOSAL = {
+    'action': 'propose',
+    'source_ref': 'task:t1',
+    'title': 'Cập nhật việc cũ',
+    'brief': 'Việc cũ chưa cập nhật',
+}
+STALE_JOB = {'source_ref': 'task:t1', 'version': '1', 'kind': 'stale_job', 'summary': 'Việc cũ'}
 
 
-def engine_for(key, ctx, purpose):
-    async def run_(req):
-        await req['engine_started']()
-        box['engine'] += 1
-        return {
-            'text': json.dumps(
-                {
-                    'action': 'propose',
-                    'source_ref': 'task:t1',
-                    'title': 'Cập nhật việc cũ',
-                    'brief': 'Việc cũ chưa cập nhật',
-                }
-            ),
-            'tokens_in': 1,
-            'tokens_out': 1,
-        }
+def fake_engine_for(key, ctx, purpose):
+    async def fake_run(request):
+        await request['engine_started']()
+        tally['engine'] += 1
+        return {'text': json.dumps(PROPOSAL), 'tokens_in': 1, 'tokens_out': 1}
 
-    return 'fake', 'fake-model', run_
+    return 'fake', 'fake-model', fake_run
 
 
-def project_pending():
-    box['projected'] += 1
+def count_projection():
+    tally['projected'] += 1
 
 
-def busy_snapshot():
-    box['snapshots'] += 1
+def take_busy_snapshot():
+    tally['snapshots'] += 1
     return lambda key: False
 
 
+def record_proposal(key, ctx, item, src):
+    tally['proposed'].append((key, ctx, item, src))
+    return 'msg:9'
+
+
 deps = H.PulseHostDeps(
-    store=slow(lambda: st, SLOW_CONN, 'store'),
-    agents=slow(lambda: [{'agent_key': pkey, 'brain_id': str(TEMP)}], name='agents'),
-    contexts=slow(lambda key: [f'dm:{key}'], name='contexts'),
-    busy=slow(lambda key: False, name='busy'),
-    busy_snapshot=slow(busy_snapshot, name='busy_snapshot'),
-    try_busy=slow(lambda key, tok: True, name='try_busy'),
-    release_busy=slow(lambda key, tok: None, name='release_busy'),
-    opportunities=slow(
-        lambda key, ctx, iv: [
-            {'source_ref': 'task:t1', 'version': '1', 'kind': 'stale_job', 'summary': 'Việc cũ'}
-        ],
-        name='opportunities',
-    ),
-    persona=slow(lambda key: 'Bạn là trợ lý.', name='persona'),
-    engine_for=slow(engine_for, name='engine_for'),
-    can_enqueue=slow(lambda key, ctx: False, name='can_enqueue'),
-    propose=slow(
-        lambda key, ctx, item, src: box['proposed'].append((key, ctx, item, src)) or 'msg:9',
-        name='propose',
-    ),
-    interacted=slow(lambda p: False, name='interacted'),
-    project_pending=slow(project_pending, name='project_pending'),
-    clock=lambda: T0 + 1,
+    store=delayed(lambda: pulse_store, CONNECT_DELAY, 'store'),
+    agents=delayed(lambda: [{'agent_key': pulse_agent, 'brain_id': str(PULSE_DIR)}], name='agents'),
+    contexts=delayed(lambda key: [f'dm:{key}'], name='contexts'),
+    busy=delayed(lambda key: False, name='busy'),
+    busy_snapshot=delayed(take_busy_snapshot, name='busy_snapshot'),
+    try_busy=delayed(lambda key, tok: True, name='try_busy'),
+    release_busy=delayed(lambda key, tok: None, name='release_busy'),
+    opportunities=delayed(lambda key, ctx, iv: [STALE_JOB], name='opportunities'),
+    persona=delayed(lambda key: 'Bạn là trợ lý.', name='persona'),
+    engine_for=delayed(fake_engine_for, name='engine_for'),
+    can_enqueue=delayed(lambda key, ctx: False, name='can_enqueue'),
+    propose=delayed(record_proposal, name='propose'),
+    interacted=delayed(lambda p: False, name='interacted'),
+    project_pending=delayed(count_projection, name='project_pending'),
+    clock=lambda: START + 1,
     spawn=asyncio.ensure_future,
 )
-host = H.PulseHost(deps, budget=slow(lambda key, purpose, at=None: (True, ''), name='budget'))
-ON_LOOP.clear()
+host = H.PulseHost(deps, budget=delayed(lambda key, purpose, at=None: (True, ''), name='budget'))
+calls_on_loop.clear()
 
 
 async def pulse_flow():
-    out = await host.tick()
+    summary = await host.tick()
     await host.wait_idle(60)
-    return out
+    return summary
 
 
-with patch.object(st, '_conn', side_effect=slow(st._conn, SLOW_CONN, 'resonance._conn')):
-    gap, out = asyncio.run(max_gap(pulse_flow))
-check(
-    'nhịp pulse với kho và hàm host chậm: event loop không bị giữ quá 100 ms', gap < LIMIT_MS, gap
+gap, tick_summary = run_patched(
+    [slow_patch(pulse_store, '_conn', CONNECT_DELAY, 'resonance._conn')], pulse_flow
 )
+check('nhịp pulse, kho và host chậm: loop không bị chặn quá 100 ms', gap < MAX_GAP_MS, gap)
 check(
-    'nhịp pulse: không hàm kho hay hàm host nào chạy trên luồng event loop',
-    not ON_LOOP,
-    ON_LOOP[:8],
+    'nhịp pulse: không có hàm kho hay hàm host nào chạy trên luồng loop',
+    not calls_on_loop,
+    calls_on_loop[:8],
 )
-with closing(st._conn()) as c:
-    scans = [
-        dict(r) for r in c.execute("SELECT status FROM agent_calls WHERE purpose='scan'").fetchall()
-    ]
+with closing(pulse_store._conn()) as conn:
+    scan_rows = conn.execute("SELECT status FROM agent_calls WHERE purpose='scan'").fetchall()
+    scans = [dict(r) for r in scan_rows]
 check(
-    'nhịp pulse vẫn chạy đúng: chiếu outbox một lần, một lần thức, một lượt quét chốt ok, một đề xuất',
-    box['projected'] == 1
-    and out.get('claims') == 1
-    and box['engine'] == 1
+    'nhịp pulse vẫn đúng: chiếu outbox một lần, thức một lần, một lượt quét chốt ok, một đề xuất',
+    tally['projected'] == 1
+    and tick_summary.get('claims') == 1
+    and tally['engine'] == 1
     and scans == [{'status': 'ok'}]
-    and len(box['proposed']) == 1,
-    (box, out, scans),
+    and len(tally['proposed']) == 1,
+    (tally, tick_summary, scans),
 )
 check(
-    'nhịp pulse: trạng thái bận đọc MỘT lần cho cả nhịp (busy_snapshot), không gọi busy từng agent',
-    box['snapshots'] == 1,
-    box,
+    'nhịp pulse: trạng thái bận đọc một lần cho cả nhịp (busy_snapshot), không hỏi busy từng agent',
+    tally['snapshots'] == 1,
+    tally,
 )
 
-# ═════ 4. bộ chiếu: không chiếu lại dòng đã done, chỉ ghi trạng thái đã đổi ═════
-w4 = World('loop-projector', enabled=('lan', 'minh', 'hoa'))
-tsid = w4.team['session_id']
-log_ids = []
-for i, slug in enumerate(('lan', 'minh', 'hoa') * 2):
-    mid, _ = w4.ss.append_team_message(
-        tsid, 'assistant', f'Trả lời {i}', author_kind='agent', author_ref=w4.k(slug)
+
+# ---- 4. Bộ chiếu: không chiếu lại dòng done, chỉ ghi trạng thái thật sự đổi ----
+
+projector_world = World('loop-projector', enabled=('lan', 'minh', 'hoa'))
+team_session = projector_world.team['session_id']
+reaction_log_ids = []
+for index, slug in enumerate(('lan', 'minh', 'hoa') * 2):
+    agent_key = projector_world.k(slug)
+    message_id, _ = projector_world.ss.append_team_message(
+        team_session, 'assistant', f'Trả lời {index}', author_kind='agent', author_ref=agent_key
     )
-    got = w4.tm.set_reaction_ex(
-        team_id=w4.team_id,
-        session_id=tsid,
-        message_id=mid,
-        agent_key=w4.k(slug),
+    saved = projector_world.tm.set_reaction_ex(
+        team_id=projector_world.team_id,
+        session_id=team_session,
+        message_id=message_id,
+        agent_key=agent_key,
         task_id=None,
         content_sha='x',
         value='like',
         reasons=[],
         comment='',
-        nonce=f'n{i}',
+        nonce=f'n{index}',
     )
-    log_ids.append(got['log_id'])
-first = w4.pj.project_pending()
-with closing(w4.tm._conn()) as c:
-    states = [r[0] for r in c.execute('SELECT effect_state FROM team_reaction_log').fetchall()]
-    statuses = [r[0] for r in c.execute('SELECT status FROM team_reactions').fetchall()]
+    reaction_log_ids.append(saved['log_id'])
+projector_world.pj.project_pending()
+
+
+def first_column(conn, sql):
+    return [row[0] for row in conn.execute(sql).fetchall()]
+
+
+with closing(projector_world.tm._conn()) as conn:
+    effect_states = first_column(conn, 'SELECT effect_state FROM team_reaction_log')
+    reaction_statuses = first_column(conn, 'SELECT status FROM team_reactions')
 check(
-    'bộ chiếu: lần đầu chiếu hết sáu dòng (done), reaction chờ xem xét',
-    states == ['done'] * 6 and statuses == ['pending_review'] * 6,
-    (states, statuses),
+    'bộ chiếu: nhịp đầu chiếu cả sáu dòng (done), reaction ở trạng thái chờ xem xét',
+    effect_states == ['done'] * 6 and reaction_statuses == ['pending_review'] * 6,
+    (effect_states, reaction_statuses),
 )
 
-counts = {}
+call_counts = {}
 
 
-def count(obj, name):
-    fn = getattr(obj, name)
+def counting_patch(owner, attr):
+    original = getattr(owner, attr)
 
-    def wrap(*a, **k):
-        counts[name] = counts.get(name, 0) + 1
-        return fn(*a, **k)
+    def counted(*args, **kwargs):
+        call_counts[attr] = call_counts.get(attr, 0) + 1
+        return original(*args, **kwargs)
 
-    return patch.object(obj, name, side_effect=wrap)
+    return patch.object(owner, attr, side_effect=counted)
 
 
-watch = [
-    count(w4.pj, '_apply'),
-    count(w4.pj, 'project'),
-    count(w4.tm, 'set_reaction_status'),
-    count(w4.tm, 'reaction_log_row'),
-    count(w4.tm, 'reaction_of'),
-    count(w4.tm, 'open_reaction_rows'),
-    count(w4.tm, 'reaction_log_rows'),
-    count(w4.tm, 'mark_reaction_effects'),
+projector, team_store = projector_world.pj, projector_world.tm
+watched = [counting_patch(projector, name) for name in ('_apply', 'project')]
+watched += [
+    counting_patch(team_store, name)
+    for name in (
+        'set_reaction_status',
+        'reaction_log_row',
+        'reaction_of',
+        'open_reaction_rows',
+        'reaction_log_rows',
+        'mark_reaction_effects',
+    )
 ]
-with Many(watch):
-    ev1 = w4.pj.project_pending()
-    ev2 = w4.pj.project_pending()
+with ExitStack() as stack:
+    for item in watched:
+        stack.enter_context(item)
+    second_events = projector.project_pending()
+    third_events = projector.project_pending()
 check(
     'bộ chiếu: hai nhịp liền nhau không chiếu lại dòng done (không _apply, project, mark)',
-    not counts.get('_apply')
-    and not counts.get('project')
-    and not counts.get('mark_reaction_effects'),
-    counts,
+    not call_counts.get('_apply')
+    and not call_counts.get('project')
+    and not call_counts.get('mark_reaction_effects'),
+    call_counts,
 )
 check(
-    'bộ chiếu: không ghi lại trạng thái không đổi, không gói WS thừa',
-    not counts.get('set_reaction_status') and ev1 == [] and ev2 == [],
-    (counts, ev1, ev2),
+    'bộ chiếu: không ghi lại trạng thái giữ nguyên, không có gói WS thừa',
+    not call_counts.get('set_reaction_status') and second_events == [] and third_events == [],
+    (call_counts, second_events, third_events),
 )
 check(
-    'bộ chiếu: đối soát đọc theo lô (một câu reaction, một câu nhật ký mỗi nhịp), không đọc từng dòng',
-    counts.get('open_reaction_rows') == 2
-    and counts.get('reaction_log_rows') == 2
-    and not counts.get('reaction_log_row')
-    and not counts.get('reaction_of'),
-    counts,
+    'bộ chiếu: đối soát đọc theo lô (mỗi nhịp một câu reaction, một câu nhật ký), không đọc lẻ từng dòng',
+    call_counts.get('open_reaction_rows') == 2
+    and call_counts.get('reaction_log_rows') == 2
+    and not call_counts.get('reaction_log_row')
+    and not call_counts.get('reaction_of'),
+    call_counts,
 )
 
-# Lý do của một reaction được nhận (đang xem xét): chỉ đúng reaction đó được ghi lại.
-row = w4.tm.reaction_log_row(log_ids[0])
-rid = int(row['effect_refs']['reason_id'])
-cl = AL.WakeReasons(w4.gs).claim(rid, purpose='reaction_review', obligation=False)
-counts.clear()
-with Many([count(w4.tm, 'set_reaction_status')]):
-    ev3 = w4.pj.project_pending()
-with closing(w4.tm._conn()) as c:
-    by = {
-        int(r[0]): r[1] for r in c.execute('SELECT log_id, status FROM team_reactions').fetchall()
+
+# Nhận một lý do (sang trạng thái xem xét): chỉ reaction gắn với lý do đó được ghi lại.
+def reason_of(log_id):
+    refs = team_store.reaction_log_row(log_id)['effect_refs'] or {}
+    return int(refs.get('reason_id') or 0)
+
+
+claimed_reason = int(team_store.reaction_log_row(reaction_log_ids[0])['effect_refs']['reason_id'])
+claim = AL.WakeReasons(projector_world.gs).claim(
+    claimed_reason, purpose='reaction_review', obligation=False
+)
+call_counts.clear()
+with counting_patch(team_store, 'set_reaction_status'):
+    review_events = projector.project_pending()
+with closing(team_store._conn()) as conn:
+    status_by_log = {
+        int(row[0]): row[1]
+        for row in conn.execute('SELECT log_id, status FROM team_reactions').fetchall()
     }
-same_reason = [
-    lid
-    for lid in log_ids
-    if int((w4.tm.reaction_log_row(lid)['effect_refs'] or {}).get('reason_id') or 0) == rid
-]
+affected = [log_id for log_id in reaction_log_ids if reason_of(log_id) == claimed_reason]
+
+
+def expected_status(log_id):
+    return 'reviewing' if log_id in affected else 'pending_review'
+
+
 check(
-    "bộ chiếu: lý do đổi trạng thái thì chỉ các reaction của lý do đó được ghi 'reviewing'",
-    cl['outcome'] == 'claimed'
-    and counts.get('set_reaction_status') == len(same_reason)
-    and all(by[lid] == ('reviewing' if lid in same_reason else 'pending_review') for lid in log_ids)
-    and len(ev3) == len(same_reason),
-    (cl['outcome'], counts, by, same_reason, len(ev3)),
+    "bộ chiếu: lý do đổi trạng thái thì chỉ reaction của lý do đó chuyển 'reviewing'",
+    claim['outcome'] == 'claimed'
+    and call_counts.get('set_reaction_status') == len(affected)
+    and all(status_by_log[log_id] == expected_status(log_id) for log_id in reaction_log_ids)
+    and len(review_events) == len(affected),
+    (claim['outcome'], call_counts, status_by_log, affected, len(review_events)),
 )
 
-# ═════ 5. qua main.py: route reaction chat riêng và lần thức nhịp cuối lượt chat (review T3 P P2-3) ═════
+
+# ---- 5. Qua main.py: route reaction chat riêng và lần thức nhịp cuối lượt (review T3 P P2-3) ----
 import httpx  # noqa: E402
 import main  # noqa: E402
 
 
-def _no_real_engine(*a, **k):
+def refuse_real_engine(*args, **kwargs):
     raise AssertionError('test không được dựng engine thật')
 
 
-main.team_engine.build = _no_real_engine
-main._team_engine_for = _no_real_engine
-main._pulse_engine_for = _no_real_engine
-mss = main.get_store()
-dsid = mss.create_session(brain='brain', channel='web')
-dmid = mss.append_message(dsid, 'assistant', 'Câu trả lời để thả cảm xúc')
-names = (
+main.team_engine.build = refuse_real_engine
+main._team_engine_for = refuse_real_engine
+main._pulse_engine_for = refuse_real_engine
+session_store = main.get_store()
+dm_session = session_store.create_session(brain='brain', channel='web')
+dm_message = session_store.append_message(dm_session, 'assistant', 'Câu trả lời để thả cảm xúc')
+SLOWED_SESSION_METHODS = (
     'get_session',
     'message_row',
     'dm_nonce_owner',
@@ -507,73 +555,60 @@ names = (
     'dm_reaction_of',
     'report_receipt_by_message',
 )
+REACTION_URL = f'/sessions/{dm_session}/messages/{dm_message}/reaction'
 
 
-async def warm_up():
-    # Request đầu tiên qua main.app dựng bảng route lười của FastAPI (~270 ms trên luồng loop, không phải mã T3; review T3
-    # vòng 2 P2-3): gửi một request hỏng (400, không ghi gì) TRƯỚC khi đo, ngưỡng giữ nguyên.
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=main.app), base_url='http://127.0.0.1:8080'
-    ) as cl_:
-        return await cl_.post(
-            f'/sessions/{dsid}/messages/{dmid}/reaction', json={'value': 'khong-co'}
-        )
+async def post_reaction(body):
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:8080') as client:
+        return await client.post(REACTION_URL, json=body)
 
 
-warm = asyncio.run(warm_up())
+# FastAPI dựng bảng route lười ở request đầu (khoảng 270 ms trên luồng loop, không thuộc mã T3;
+# review T3 vòng 2 P2-3). Gửi trước một request hỏng (400, không ghi gì) rồi mới đo, ngưỡng không đổi.
+warmup = asyncio.run(post_reaction({'value': 'khong-co'}))
 check(
-    'làm nóng route trước khi đo: request hỏng bị từ chối, không ghi reaction',
-    warm.status_code == 400 and mss.dm_reaction_of(dsid, dmid) is None,
-    (warm.status_code, warm.text[:200]),
+    'làm nóng route trước khi đo: request hỏng bị từ chối, không có reaction nào được ghi',
+    warmup.status_code == 400 and session_store.dm_reaction_of(dm_session, dm_message) is None,
+    (warmup.status_code, warmup.text[:200]),
 )
-ON_LOOP.clear()
+calls_on_loop.clear()
 
 
 async def reaction_flow():
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=main.app), base_url='http://127.0.0.1:8080'
-    ) as cl_:
-        return await cl_.post(
-            f'/sessions/{dsid}/messages/{dmid}/reaction',
-            json={'value': 'like', 'reasons': [], 'nonce': 'loop-react-1'},
-        )
+    return await post_reaction({'value': 'like', 'reasons': [], 'nonce': 'loop-react-1'})
 
 
-with Many([patch.object(mss, n, side_effect=slow(getattr(mss, n), name=n)) for n in names]):
-    gap, resp = asyncio.run(max_gap(reaction_flow))
-check(
-    'route reaction chat riêng: trả 200 và ghi reaction',
-    resp.status_code == 200 and resp.json().get('ok'),
-    resp.text[:300],
+gap, response = run_patched(
+    [slow_patch(session_store, name, name=name) for name in SLOWED_SESSION_METHODS], reaction_flow
 )
 check(
-    'route reaction chat riêng với kho chậm: event loop không bị giữ quá 100 ms',
-    gap < LIMIT_MS,
-    gap,
+    'route reaction chat riêng: trả 200 và đã ghi reaction',
+    response.status_code == 200 and response.json().get('ok'),
+    response.text[:300],
 )
+check('route reaction chat riêng, kho chậm: loop không bị chặn quá 100 ms', gap < MAX_GAP_MS, gap)
 check(
-    'route reaction chat riêng: không hàm kho nào chạy trên luồng event loop',
-    not ON_LOOP,
-    ON_LOOP[:8],
+    'route reaction chat riêng: không có hàm kho nào chạy trên luồng loop',
+    not calls_on_loop,
+    calls_on_loop[:8],
 )
 
-ON_LOOP.clear()
+calls_on_loop.clear()
 
 
 async def wake_flow():
-    main._pulse_wake_dm(
-        'brain', 'khong-co'
-    )  # gọi đồng bộ từ cuối lượt chat, như trong websocket_endpoint
+    # Gọi đồng bộ y như cuối lượt chat trong websocket_endpoint.
+    main._pulse_wake_dm('brain', 'khong-co')
     await asyncio.sleep(0.4)
     return True
 
 
-with patch.object(main, '_pulse_store', side_effect=slow(main._pulse_store, name='pulse_store')):
-    gap, _w = asyncio.run(max_gap(wake_flow))
+gap, _ = run_patched([slow_patch(main, '_pulse_store', name='pulse_store')], wake_flow)
 check(
-    'thức nhịp chat riêng cuối lượt chat: kho chạy ở luồng phụ, event loop không bị giữ',
-    gap < LIMIT_MS and not ON_LOOP,
-    (gap, ON_LOOP[:4]),
+    'thức nhịp chat riêng cuối lượt chat: kho chạy ở luồng phụ, loop không bị chặn',
+    gap < MAX_GAP_MS and not calls_on_loop,
+    (gap, calls_on_loop[:4]),
 )
 
 finish()

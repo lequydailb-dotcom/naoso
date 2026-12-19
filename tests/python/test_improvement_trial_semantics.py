@@ -1,9 +1,4 @@
-"""Typed source records for a trial's context snapshot.
-
-Each source carries its own projection and hashes. The rendered context the
-model sees must contain protected text verbatim, but private evidence from a
-source must never leak into it just because the source is listed.
-"""
+"""Source pins for a trial keep their private inputs apart from the context text the model sees."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -16,16 +11,18 @@ import unittest
 from pathlib import Path
 
 SCRATCH = Path(tempfile.mkdtemp(prefix='trial-semantics-'))
-# Point state into scratch before any NAOTA module reads the environment.
-SCRATCH_ENV_FOLDERS = {
-    'NAOTA_STATE_DIR': 'state',
-    'BRAIN_PATH': 'brain',
-    'BRAINS_DIR': 'brains',
-    'OBSIDIAN_VAULT_PATH': 'vault',
-    'SOURCES_PATH': 'sources',
-}
-for variable, folder in SCRATCH_ENV_FOLDERS.items():
-    os.environ[variable] = str(SCRATCH / folder)
+
+# Every location the server modules read must point inside the throwaway folder
+# before they are imported, otherwise they would touch the real brain.
+ISOLATED_DIRS = (
+    ('NAOTA_STATE_DIR', 'state'),
+    ('BRAIN_PATH', 'brain'),
+    ('BRAINS_DIR', 'brains'),
+    ('OBSIDIAN_VAULT_PATH', 'vault'),
+    ('SOURCES_PATH', 'sources'),
+)
+for env_name, folder in ISOLATED_DIRS:
+    os.environ[env_name] = str(SCRATCH / folder)
 
 from improvement_store import _hash
 
@@ -34,63 +31,70 @@ if importlib.util.find_spec('improvement_trial_semantics'):
 else:
     S = None
 
+OWNER_TEXT = ' Full owner rule\r\n' * 300
 EMPTY_MEMBERSHIP = {'files': [], 'links': []}
+FAKE_DIGEST = 'a' * 64
 
 
 def with_projection(source, projection):
-    """Copy a source with a new projection and matching hashes."""
+    """Copy a source pin, swap its payload and keep both hashes consistent with it."""
     changed = copy.deepcopy(source)
     changed['projection'] = projection
     changed['hash'] = changed['projection_hash'] = _hash(projection)
     return changed
 
 
+def owner_profile_pin():
+    return {
+        'kind': 'file',
+        'ref': 'owner-profile',
+        'locator': {'root': str(SCRATCH), 'relative': 'profile.md'},
+        'role': 'protected',
+        'required': True,
+        'present': True,
+        'identity': _hash('owner-incarnation'),
+        'hash': hashlib.sha256(OWNER_TEXT.encode()).hexdigest(),
+        'projection': OWNER_TEXT,
+        'projection_hash': _hash(OWNER_TEXT),
+    }
+
+
+def membership_pin():
+    return {
+        'kind': 'sql',
+        'ref': 'session-membership',
+        'locator': {'database': str(SCRATCH / 'sessions.sqlite3'), 'scope': 'session-1'},
+        'role': 'authority',
+        'required': True,
+        'present': True,
+        'identity': _hash('database-incarnation'),
+        'hash': _hash(EMPTY_MEMBERSHIP),
+        'projection': copy.deepcopy(EMPTY_MEMBERSHIP),
+        'projection_hash': _hash(EMPTY_MEMBERSHIP),
+    }
+
+
 class SemanticTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(S, 'Typed host context source records are missing')
         self.surface = {'kind': 'synthetic-dashboard', 'session_id': 'session-1', 'language': 'en'}
-        self.raw = ' Full owner rule\r\n' * 300
-        self.owner = {
-            'kind': 'file',
-            'ref': 'owner-profile',
-            'locator': {'root': str(SCRATCH), 'relative': 'profile.md'},
-            'role': 'protected',
-            'required': True,
-            'present': True,
-            'identity': _hash('owner-incarnation'),
-            'hash': hashlib.sha256(self.raw.encode()).hexdigest(),
-            'projection': self.raw,
-            'projection_hash': _hash(self.raw),
-        }
-        self.sql = {
-            'kind': 'sql',
-            'ref': 'session-membership',
-            'locator': {'database': str(SCRATCH / 'sessions.sqlite3'), 'scope': 'session-1'},
-            'role': 'authority',
-            'required': True,
-            'present': True,
-            'identity': _hash('database-incarnation'),
-            'hash': _hash(EMPTY_MEMBERSHIP),
-            'projection': copy.deepcopy(EMPTY_MEMBERSHIP),
-            'projection_hash': _hash(EMPTY_MEMBERSHIP),
-        }
+        self.raw = OWNER_TEXT
+        self.owner = owner_profile_pin()
+        self.sql = membership_pin()
 
-    def capture(self, sources=None, **changes):
+    def capture(self, sources=None, **overrides):
+        """Capture with the two default pins unless the test hands in its own list."""
+        content = overrides.pop('content', self.raw + 'Rendered source list.')
+        complete_plan = overrides.pop('complete_plan', True)
         return S.capture_semantics(
             surface=self.surface,
             sources=sources or [self.owner, self.sql],
-            content=changes.pop('content', self.raw + 'Rendered source list.'),
-            complete_plan=changes.pop('complete_plan', True),
-            **changes,
+            content=content,
+            complete_plan=complete_plan,
+            **overrides,
         )
 
-    def owner_at(self, relative, **fields):
-        locator = {'root': str(SCRATCH), 'relative': relative}
-        return {**self.owner, 'locator': locator, **fields}
-
-    # What a valid capture keeps ----------------------------------------------
-
-    def test_typed_sources_and_exact_protected_bytes_are_preserved(self):
+    def test_typed_pins_survive_and_owner_bytes_reach_the_context(self):
         snapshot = self.capture()
         self.assertEqual(snapshot['version'], 2)
         self.assertEqual(snapshot['sources'], [self.owner, self.sql])
@@ -98,44 +102,19 @@ class SemanticTests(unittest.TestCase):
         self.assertEqual(S.validate_capture(snapshot), snapshot)
         self.assertEqual(snapshot['baseline_context']['coverage'], 'complete')
 
-    def test_rendered_metadata_does_not_implicitly_append_source_payloads(self):
-        private_sql = with_projection(
+    def test_pin_payload_is_not_appended_to_the_rendered_text(self):
+        hidden = with_projection(
             self.sql, {'internal_permission_projection': 'private evidence, not model input'}
         )
-        snapshot = self.capture([self.owner, private_sql])
+        snapshot = self.capture([self.owner, hidden])
         self.assertNotIn('private evidence', snapshot['baseline_context']['content'])
         self.assertIn('private evidence', str(snapshot['sources']))
 
-    def test_protected_sql_text_and_frozen_runtime_have_distinct_roles(self):
-        project_rules = ' Full project rules\r\n'
-        protected_sql = {
-            **with_projection(self.sql, project_rules),
-            'ref': 'project-rules',
-            'role': 'protected',
-        }
-        clock_and_usage = {'clock': '2026-10-23T11:00:00+07:00', 'usage': {'in': 10, 'out': 5}}
-        runtime = {
-            **with_projection(self.sql, clock_and_usage),
-            'kind': 'runtime',
-            'ref': 'clock-usage',
-            'role': 'volatile',
-            'locator': {'name': 'frozen_clock_and_usage'},
-        }
-        snapshot = self.capture(
-            [self.owner, protected_sql, runtime],
-            content=self.raw + project_rules + 'Rendered frozen clock',
-        )
-        self.assertEqual(S.validate_capture(snapshot), snapshot)
-        snapshot['sources'][-1]['hash'] = 'a' * 64
-        with self.assertRaises(ValueError):
-            S.validate_capture(snapshot)
-
-    # Plan hash versus capture --------------------------------------------------
-
-    def test_absent_optional_and_new_source_membership_change_the_snapshot(self):
-        optional_missing = self.owner_at(
-            'optional.md',
+    def test_adding_an_absent_optional_pin_moves_the_plan_only(self):
+        optional = dict(self.owner)
+        optional.update(
             ref='optional-rule',
+            locator={'root': str(SCRATCH), 'relative': 'optional.md'},
             required=False,
             present=False,
             identity=None,
@@ -143,76 +122,103 @@ class SemanticTests(unittest.TestCase):
             projection=None,
             projection_hash=None,
         )
-        before = self.capture()
-        after = self.capture([self.owner, self.sql, optional_missing])
-        self.assertNotEqual(before['plan_hash'], after['plan_hash'])
-        self.assertEqual(before['baseline_context'], after['baseline_context'])
-        optional_missing['required'] = True
+        without_optional = self.capture()
+        with_optional = self.capture([self.owner, self.sql, optional])
+        self.assertNotEqual(without_optional['plan_hash'], with_optional['plan_hash'])
+        self.assertEqual(without_optional['baseline_context'], with_optional['baseline_context'])
+        # An absent pin may not claim to be required.
+        optional['required'] = True
         with self.assertRaises(ValueError):
-            self.capture([self.owner, optional_missing])
+            self.capture([self.owner, optional])
 
-    def test_observation_change_preserves_plan_but_changes_capture(self):
-        before = self.capture()
-        pinned_sql = with_projection(self.sql, {**EMPTY_MEMBERSHIP, 'files': ['newly-pinned.md']})
-        after = self.capture([self.owner, pinned_sql])
-        self.assertEqual(before['plan_hash'], after['plan_hash'])
-        self.assertNotEqual(before, after)
+    def test_new_observation_keeps_the_plan_but_not_the_capture(self):
+        earlier = self.capture()
+        grown = with_projection(self.sql, {'files': ['newly-pinned.md'], 'links': []})
+        later = self.capture([self.owner, grown])
+        self.assertEqual(earlier['plan_hash'], later['plan_hash'])
+        self.assertNotEqual(earlier, later)
 
-    # What is refused -----------------------------------------------------------
-
-    def test_rehashed_or_truncated_protected_source_cannot_keep_old_raw_hash(self):
-        truncated = copy.deepcopy(self.owner)
-        truncated['projection'] = truncated['projection'][:100]
-        truncated['projection_hash'] = _hash(truncated['projection'])
+    def test_shortened_owner_text_cannot_reuse_the_full_text_hash(self):
+        shortened = copy.deepcopy(self.owner)
+        shortened['projection'] = shortened['projection'][:100]
+        shortened['projection_hash'] = _hash(shortened['projection'])
         with self.assertRaises(ValueError):
-            self.capture([truncated])
+            self.capture([shortened])
         with self.assertRaisesRegex(ValueError, 'protected_text_not_rendered'):
             self.capture(content='Owner text was silently omitted')
 
-    def test_closed_fields_role_pairings_and_plan_are_validated(self):
-        invalid_edits = (
+    def test_unknown_fields_bad_role_pairs_and_forged_plan_are_refused(self):
+        bad_edits = (
             {'extra': True},
             {'role': 'volatile'},
             {'kind': 'unknown'},
-            {'projection_hash': 'a' * 64},
+            {'projection_hash': FAKE_DIGEST},
         )
-        for edit in invalid_edits:
+        for edit in bad_edits:
             with self.subTest(change=edit), self.assertRaises(ValueError):
                 self.capture([{**self.owner, **edit}])
         snapshot = self.capture()
-        snapshot['plan_hash'] = 'a' * 64
+        snapshot['plan_hash'] = FAKE_DIGEST
         with self.assertRaises(ValueError):
             S.validate_capture(snapshot)
 
-    def test_file_locator_is_portable_and_duplicate_ref_or_alias_rejected(self):
+    def test_file_paths_must_be_portable_and_refs_unique_ignoring_case(self):
+        def pin_at(relative):
+            return {**self.owner, 'locator': {'root': str(SCRATCH), 'relative': relative}}
+
         for relative in ('../out.md', 'C:drive.md', 'CON', 'a:stream'):
             with self.subTest(relative=relative), self.assertRaises(ValueError):
-                self.capture([self.owner_at(relative)])
+                self.capture([pin_at(relative)])
+        same_ref_upper = {**self.owner, 'ref': 'OWNER-PROFILE'}
         with self.assertRaises(ValueError):
-            self.capture([self.owner, {**self.owner, 'ref': 'OWNER-PROFILE'}])
-        # Same file under a different ref, differing only by letter case.
-        case_alias = self.owner_at('PROFILE.md', ref='alias')
+            self.capture([self.owner, same_ref_upper])
+        same_file_upper = {**pin_at('PROFILE.md'), 'ref': 'alias'}
         with self.assertRaises(ValueError):
-            self.capture([self.owner, case_alias])
+            self.capture([self.owner, same_file_upper])
 
-    def test_unknown_coverage_is_not_upgraded_and_credentials_reject(self):
+    def test_partial_plan_stays_unknown_and_secrets_are_refused(self):
         snapshot = self.capture(complete_plan=False)
         self.assertEqual(snapshot['baseline_context']['coverage'], 'unknown')
         with self.assertRaises(ValueError):
             self.capture(content='api_key=sk-' + 'a' * 40)
-        secret_sql = with_projection(self.sql, {'api_key': 'sensitive-value'})
+        leaking = with_projection(self.sql, {'api_key': 'sensitive-value'})
         with self.assertRaises(ValueError):
-            self.capture([secret_sql])
+            self.capture([leaking])
 
-    def test_oversize_prompt_or_source_is_rejected_instead_of_cut(self):
+    def test_too_large_text_is_refused_rather_than_trimmed(self):
+        one_mebibyte = 1024 * 1024
         with self.assertRaisesRegex(ValueError, 'large'):
-            self.capture(content='x' * (1024 * 1024 + 1))
+            self.capture(content='x' * (one_mebibyte + 1))
         with self.assertRaises(ValueError):
             self.capture(complete_plan=1)
 
-    def test_file_discovery_requires_metadata_instead_of_raw_target_text(self):
+    def test_protected_sql_text_and_frozen_runtime_keep_their_own_roles(self):
+        project_rules = ' Full project rules\r\n'
+        rules_pin = with_projection(
+            {**self.sql, 'ref': 'project-rules', 'role': 'protected'}, project_rules
+        )
+        frozen = {'clock': '2026-10-23T11:00:00+07:00', 'usage': {'in': 10, 'out': 5}}
+        runtime_pin = with_projection(
+            {
+                **self.sql,
+                'kind': 'runtime',
+                'ref': 'clock-usage',
+                'role': 'volatile',
+                'locator': {'name': 'frozen_clock_and_usage'},
+            },
+            frozen,
+        )
+        rendered = self.raw + project_rules + 'Rendered frozen clock'
+        snapshot = self.capture([self.owner, rules_pin, runtime_pin], content=rendered)
+        self.assertEqual(S.validate_capture(snapshot), snapshot)
+        snapshot['sources'][-1]['hash'] = FAKE_DIGEST
+        with self.assertRaises(ValueError):
+            S.validate_capture(snapshot)
+
+    def test_discovery_pin_needs_metadata_not_the_file_text(self):
+        discovery = {**self.owner, 'role': 'discovery'}
         with self.assertRaisesRegex(ValueError, 'discovery_metadata'):
-            self.capture([{**self.owner, 'role': 'discovery'}])
+            self.capture([discovery])
 
 
 if __name__ == '__main__':

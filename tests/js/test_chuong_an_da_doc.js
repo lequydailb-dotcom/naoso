@@ -1,82 +1,85 @@
-/* Chuông thông báo: đọc rồi thì ẩn, Đọc tất cả là trống, mỗi tin có nút ... (một danh sách có nút lọc).
+/* Chuông thông báo: tin đã đọc thì ẩn, "Đọc tất cả" làm danh sách trống, tin nào cũng có nút ...
+   (gom về một danh sách có bộ lọc).
 
        node tests/js/test_chuong_an_da_doc.js
 
-   Ghi nhận: "khi anh đã đọc rồi nó phải ẩn các thông báo đi, ấn đọc tất cả phải xoá
-   hết các thông báo đi và có nút x để xoá thông báo đó khỏi hàng đợi", và "anh đã ấn Không cần
-   báo rồi nhưng nó vẫn hiện ra".
+   Người dùng báo hai chuyện. Một: đọc rồi thì thông báo phải ẩn, bấm đọc tất cả phải xoá hết, và
+   cần nút để gỡ từng thông báo khỏi hàng đợi. Hai: đã bấm "Không cần báo" mà tin vẫn hiện.
 
-   Chạy THẬT notifications.js trên một trang giả tối thiểu (không jsdom): server giả trả hòm thư và
-   tin tức, rồi soi HTML danh sách mà file vẽ ra. */
+   Cách kiểm: chạy chính notifications.js (và bell-panel.js) trên một trang giả tối giản, không
+   jsdom. Server giả trả hòm thư và tin tức, rồi đọc HTML danh sách mà file vẽ ra. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const JS = fs.readFileSync(path.join(ROOT, 'dashboard', 'notifications.js'), 'utf8');
-const PANEL = fs.readFileSync(path.join(ROOT, 'dashboard', 'bell-panel.js'), 'utf8');
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
-const EN = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'en.json'), 'utf8'));
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const readText = (...parts) => fs.readFileSync(path.join(dashboardDir, ...parts), 'utf8');
+const notificationsSrc = readText('notifications.js');
+const bellPanelSrc = readText('bell-panel.js');
+const viStrings = JSON.parse(readText('i18n', 'vi.json'));
+const enStrings = JSON.parse(readText('i18n', 'en.json'));
 
-const fails = [];
-const check = (name, cond, extra) => {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const failures = [];
+const check = (label, passed, detail) => {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failures.push(label);
 };
 
-// ---- fake page ----
-const els = {};
-function el(id) {
-  if (!els[id]) {
-    els[id] = {
-      id,
-      hidden: false,
-      innerHTML: '',
-      textContent: '',
-      disabled: false,
-      dataset: {},
-      className: '',
-      _h: {},
-      classList: { toggle() {}, add() {}, remove() {} },
-      addEventListener(ev, fn) {
-        (this._h[ev] = this._h[ev] || []).push(fn);
-      },
-      setAttribute() {},
-      querySelector: () => null,
-      querySelectorAll: () => [],
-    };
-  }
-  return els[id];
+// ----- Trang giả -----
+// Mỗi id là một phần tử giả, tạo lần đầu khi được hỏi; listener lưu theo tên sự kiện để test tự
+// gọi lại như người bấm.
+const elementsById = {};
+function getElement(elementId) {
+  if (elementsById[elementId]) return elementsById[elementId];
+  const element = {
+    id: elementId,
+    hidden: false,
+    innerHTML: '',
+    textContent: '',
+    disabled: false,
+    dataset: {},
+    className: '',
+    _h: {},
+    classList: { toggle() {}, add() {}, remove() {} },
+    addEventListener(eventName, handler) {
+      if (!this._h[eventName]) this._h[eventName] = [];
+      this._h[eventName].push(handler);
+    },
+    setAttribute() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  elementsById[elementId] = element;
+  return element;
 }
-const store = {};
+
+const storageData = {};
 global.localStorage = {
-  getItem: (k) => (k in store ? store[k] : null),
-  setItem: (k, v) => {
-    store[k] = String(v);
+  getItem: (key) => (key in storageData ? storageData[key] : null),
+  setItem: (key, value) => {
+    storageData[key] = String(value);
   },
 };
 global.document = {
   readyState: 'complete',
   hidden: false,
-  getElementById: el,
+  getElementById: getElement,
   addEventListener() {},
 };
 global.location = { search: '', pathname: '/', origin: 'http://x' };
 global.history = { replaceState() {} };
 global.window = global;
-window.t = (k, p) => {
-  let s = VI[k] || k;
-  if (p)
-    Object.keys(p).forEach((n) => {
-      s = s.replace('{' + n + '}', p[n]);
-    });
-  return s;
+// Dịch theo vi.json và thay các {chỗ trống} bằng tham số.
+window.t = (key, params) => {
+  let text = viStrings[key] || key;
+  for (const name of Object.keys(params || {})) text = text.replace('{' + name + '}', params[name]);
+  return text;
 };
 window.addEventListener = () => {};
-window.ic = (n) => '<svg data-ic="' + n + '"></svg>';
+window.ic = (iconName) => '<svg data-ic="' + iconName + '"></svg>';
 
-let thu = [
+// ----- Server giả -----
+const inboxItems = [
   { id: 'a1', kind: 'report', title: 'Chưa đọc 1', body: 'x', ts: 1, read: false },
   { id: 'a2', kind: 'report', title: 'Đã đọc 1', body: 'x', ts: 1, read: true },
   { id: 'a3', kind: 'report', title: 'Đã đọc 2', body: 'x', ts: 1, read: true },
@@ -91,157 +94,183 @@ let thu = [
     session_id: 's1',
   },
 ];
-const goi = [];
-global.fetch = (url, opt) => {
-  goi.push([url, opt && opt.body]);
-  let d = {};
-  if (url.startsWith('/inbox?')) d = { items: thu, unread: thu.filter((x) => !x.read).length };
-  else if (url === '/notifications')
-    d = {
-      items: [
-        { id: 'n1', kind: 'community', title: 'Tin 1' },
-        { id: 'n2', kind: 'community', title: 'Tin 2' },
-      ],
-    };
-  else if (url === '/notifications/read') d = { read: [] };
-  else if (url === '/inbox/read') {
-    const b = JSON.parse((opt && opt.body) || '{}');
-    thu.forEach((x) => {
-      if (b.all || (b.ids || []).includes(x.id) || b.id === x.id) x.read = true;
-    });
-    d = { ok: true, unread: thu.filter((x) => !x.read).length };
-  }
-  return Promise.resolve({ ok: true, json: () => Promise.resolve(d) });
-};
-const cho = () => new Promise((r) => setTimeout(r, 20));
+const newsItems = [
+  { id: 'n1', kind: 'community', title: 'Tin 1' },
+  { id: 'n2', kind: 'community', title: 'Tin 2' },
+];
+const unreadCount = () => inboxItems.filter((item) => !item.read).length;
+const requestLog = [];
 
-new Function(PANEL)(); // bell-panel.js loads lazily in the app; here it is simply there first
-new Function(JS)();
-const list = el('notificationList');
+function markInboxRead(rawBody) {
+  const request = JSON.parse(rawBody || '{}');
+  for (const item of inboxItems) {
+    const targeted = (request.ids || []).includes(item.id) || request.id === item.id;
+    if (request.all || targeted) item.read = true;
+  }
+  return { ok: true, unread: unreadCount() };
+}
+function fakeServer(url, rawBody) {
+  if (url.startsWith('/inbox?')) return { items: inboxItems, unread: unreadCount() };
+  if (url === '/notifications') return { items: newsItems };
+  if (url === '/notifications/read') return { read: [] };
+  if (url === '/inbox/read') return markInboxRead(rawBody);
+  return {};
+}
+global.fetch = (url, options) => {
+  const rawBody = options && options.body;
+  requestLog.push([url, rawBody]);
+  const payload = fakeServer(url, rawBody);
+  return Promise.resolve({ ok: true, json: () => Promise.resolve(payload) });
+};
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+// Trong app bell-panel.js được nạp muộn; ở đây cho nó có sẵn trước.
+new Function(bellPanelSrc)();
+new Function(notificationsSrc)();
+const listEl = getElement('notificationList');
+const readAllButton = getElement('notificationReadAll');
+
+// Chọn một mục trong menu lọc, qua đúng listener click của khung chuông.
+function chooseFilter(filterName) {
+  const fakeTarget = {
+    closest: (selector) => (selector === '[data-f]' ? { dataset: { f: filterName } } : null),
+  };
+  for (const handler of getElement('notificationPanel')._h.click) handler({ target: fakeTarget });
+}
+function pressReadAll() {
+  for (const handler of readAllButton._h.click) handler();
+}
+const readRequests = () => requestLog.filter(([url]) => url === '/inbox/read');
 
 (async () => {
-  await cho();
-  let h = list.innerHTML;
+  await settle();
+  let markup = listEl.innerHTML;
   check(
-    'một danh sách: chỉ hiện thông báo chưa đọc',
-    h.includes('Chưa đọc 1') && h.includes('Cần bạn 1') && !h.includes('Đã đọc 1'),
-    h.slice(0, 200),
+    'một danh sách duy nhất, chỉ có tin chưa đọc',
+    markup.includes('Chưa đọc 1') && markup.includes('Cần bạn 1') && !markup.includes('Đã đọc 1'),
+    markup.slice(0, 200),
   );
-  // Two read inbox notices, plus the two news items a first opening marks read (only important news starts unread).
+  // Hai thư đã đọc, cộng hai tin chung mà lần mở đầu tự đánh dấu đã đọc (chỉ tin quan trọng mới
+  // bắt đầu ở trạng thái chưa đọc).
   check(
-    'cuối danh sách có dòng xem lại thông báo đã đọc (đếm đúng 4: 2 thư, 2 tin chung)',
-    h.includes('data-noti-xemdadoc') && h.includes(VI['noti.show_read'].replace('{count}', '4')),
-    h.slice(-200),
-  );
-  check(
-    'mỗi tin có nút ... (thay cho nút X trên thẻ)',
-    (h.match(/data-noti-more/g) || []).length >= 2,
+    'cuối danh sách có dòng xem lại tin đã đọc, đếm đúng 4 (2 thư, 2 tin chung)',
+    markup.includes('data-noti-xemdadoc') &&
+      markup.includes(viStrings['noti.show_read'].replace('{count}', '4')),
+    markup.slice(-200),
   );
   check(
-    'tin cần bạn có màu riêng và nút chính ngay trên thẻ',
-    /class="noti-row c-need unread/.test(h) && h.includes('data-noti-go'),
+    'tin nào cũng có nút ... (thay nút X trên thẻ)',
+    (markup.match(/data-noti-more/g) || []).length >= 2,
   );
-  check('tin kết quả việc là màu xanh lá', /class="noti-row c-done unread/.test(h));
-  check('tin chia theo ngày', h.includes('class="noti-day"'));
+  check(
+    'tin cần bạn có màu riêng và nút hành động ngay trên thẻ',
+    /class="noti-row c-need unread/.test(markup) && markup.includes('data-noti-go'),
+  );
+  check('tin báo kết quả việc mang màu xanh lá', /class="noti-row c-done unread/.test(markup));
+  check('tin được chia nhóm theo ngày', markup.includes('class="noti-day"'));
 
-  // The filter menu, through the panel's own click handler: pick "Needs you", then "Mark these read".
-  const pick = (f) =>
-    el('notificationPanel')._h.click.forEach((fn) =>
-      fn({ target: { closest: (sel) => (sel === '[data-f]' ? { dataset: { f } } : null) } }),
-    );
-  pick('need');
-  await cho();
-  h = list.innerHTML;
+  // Chọn "Cần bạn" trong menu lọc, rồi "Đọc hết mục này".
+  chooseFilter('need');
+  await settle();
+  markup = listEl.innerHTML;
   check(
     'lọc Cần bạn: chỉ còn tin cần bạn',
-    h.includes('Cần bạn 1') && !h.includes('Chưa đọc 1'),
-    h.slice(0, 200),
+    markup.includes('Cần bạn 1') && !markup.includes('Chưa đọc 1'),
+    markup.slice(0, 200),
   );
   check(
-    'nút đọc hết đổi tên theo loại đang xem',
-    el('notificationReadAll').textContent === VI['noti.read_all_cat'],
+    'nút đọc hết đổi chữ theo loại đang xem',
+    readAllButton.textContent === viStrings['noti.read_all_cat'],
   );
-  el('notificationReadAll')._h.click.forEach((f) => f());
-  await cho();
+  pressReadAll();
+  await settle();
   check(
-    'Đọc hết mục này chỉ gửi id của loại đó',
-    goi.some(([u, b]) => u === '/inbox/read' && String(b) === '{"ids":["q1"]}'),
-    JSON.stringify(goi.filter(([u]) => u === '/inbox/read')),
+    'đọc hết một loại chỉ gửi id của loại đó',
+    requestLog.some(([url, body]) => url === '/inbox/read' && String(body) === '{"ids":["q1"]}'),
+    JSON.stringify(readRequests()),
   );
-  pick('all');
-  await cho();
-  h = list.innerHTML;
+  chooseFilter('all');
+  await settle();
+  markup = listEl.innerHTML;
   check(
-    'về Tất cả: tin loại khác vẫn chưa đọc',
-    h.includes('Chưa đọc 1') && !h.includes('Cần bạn 1'),
-    h.slice(0, 200),
+    'quay về Tất cả: tin loại khác vẫn còn chưa đọc',
+    markup.includes('Chưa đọc 1') && !markup.includes('Cần bạn 1'),
+    markup.slice(0, 200),
   );
 
-  // "Đọc hết" with the filter on All (the real button handler)
-  el('notificationReadAll')._h.click.forEach((f) => f());
-  await cho();
-  h = list.innerHTML;
+  // Bấm Đọc hết khi đang lọc Tất cả, qua listener thật của nút.
+  pressReadAll();
+  await settle();
+  markup = listEl.innerHTML;
   check(
-    'bấm Đọc hết: danh sách trống, nói rõ không còn gì mới',
-    !h.includes('Chưa đọc 1') && !h.includes('Cần bạn 1') && h.includes(VI['noti.empty_title']),
-    h.slice(0, 300),
+    'Đọc hết: danh sách trống và nói rõ không còn tin mới',
+    !markup.includes('Chưa đọc 1') &&
+      !markup.includes('Cần bạn 1') &&
+      markup.includes(viStrings['noti.empty_title']),
+    markup.slice(0, 300),
   );
   check(
-    'Đọc hết đi qua server',
-    goi.some(([u, b]) => u === '/inbox/read' && String(b).includes('"all":true')),
+    'Đọc hết có gửi lên server',
+    requestLog.some(([url, body]) => url === '/inbox/read' && String(body).includes('"all":true')),
   );
   check(
-    'bấm xong có một dòng nói đã đọc bao nhiêu',
-    h.includes('class="noti-flash"') && h.includes(VI['noti.read_done'].replace('{count}', '1')),
-    h.slice(0, 200),
+    'sau khi bấm có một dòng báo đã đọc bao nhiêu tin',
+    markup.includes('class="noti-flash"') &&
+      markup.includes(viStrings['noti.read_done'].replace('{count}', '1')),
+    markup.slice(0, 200),
   );
-  check('vẫn còn đường xem lại các thông báo đã đọc', h.includes('data-noti-xemdadoc'));
-  check('tin chung cũng đã đọc, không còn hiện', !h.includes('Tin 1'), h.slice(0, 200));
+  check('vẫn xem lại được các tin đã đọc', markup.includes('data-noti-xemdadoc'));
+  check(
+    'tin chung cũng thành đã đọc và không hiện nữa',
+    !markup.includes('Tin 1'),
+    markup.slice(0, 200),
+  );
 
-  // ---- source contract for the click paths a fake page cannot click ----
+  // ----- Những đường bấm mà trang giả không bấm được: dò mã nguồn -----
   check(
     'Xoá trong menu ... gọi /inbox/delete',
-    /postJson\('\/inbox\/delete'/.test(JS) &&
-      /else if \(act === "delete"\) A\.xoaThu\(x\.it\);/.test(PANEL),
+    /postJson\('\/inbox\/delete'/.test(notificationsSrc) &&
+      /else if \(action === 'delete'\) api\.xoaThu\(it\);/.test(bellPanelSrc),
   );
   check(
-    'Ẩn tin tức trong menu ... ẩn hẳn tin đó trên máy này',
-    /function hideNews\(id\)/.test(JS) &&
-      /anTin: hideNews/.test(JS) &&
-      /S\.an\.has\(String\(x\.id\)\)/.test(PANEL) &&
-      /else if \(act === "hide"\) A\.anTin\(x\.it\.id\);/.test(PANEL),
+    'Ẩn tin tức trong menu ... giấu hẳn tin đó trên máy này',
+    /function hideNews\(id\)/.test(notificationsSrc) &&
+      /anTin: hideNews/.test(notificationsSrc) &&
+      /S\.an\.has\(String\(x\.id\)\)/.test(bellPanelSrc) &&
+      /else if \(action === 'hide'\) api\.anTin\(it\.id\);/.test(bellPanelSrc),
   );
   check(
-    'Enter chỉ mở tin khi chính dòng tin được chọn (không phải nút ... bên trong)',
-    /e\.target !== row/.test(PANEL),
+    'Enter chỉ mở tin khi đúng dòng tin đang được chọn, không phải nút ... bên trong',
+    /e\.target !== row/.test(bellPanelSrc),
   );
   check(
-    'Có ích / Không cần báo vẫn gửi cho Naota Core qua /inbox/react',
-    /A\.guiPhanHoi\(x\.it, act\)/.test(PANEL) &&
-      /'\/inbox\/react'/.test(JS) &&
-      /data-pa="' \+ act/.test(PANEL) &&
-      /b\("needed", "bell"/.test(PANEL) &&
-      /b\("not_needed", "bell-off"/.test(PANEL),
+    'Có ích / Không cần báo vẫn gửi về Naota Core qua /inbox/react',
+    /api\.guiPhanHoi\(it, action\)/.test(bellPanelSrc) &&
+      /'\/inbox\/react'/.test(notificationsSrc) &&
+      /data-pa="' \+\s+action/.test(bellPanelSrc) &&
+      /menuItem\('needed', 'bell'/.test(bellPanelSrc) &&
+      /menuItem\('not_needed', 'bell-off'/.test(bellPanelSrc),
   );
   check(
-    'Không cần báo cũng đánh dấu đã đọc, nên thẻ rời danh sách',
-    /if \(body\.axis === 'not_needed'\) \{[\s\S]{0,200}item\.read = true;/.test(JS),
+    'Không cần báo cũng đánh dấu đã đọc nên thẻ rời danh sách',
+    /if \(body\.axis === 'not_needed'\) \{[\s\S]{0,200}item\.read = true;/.test(notificationsSrc),
   );
 
-  for (const k of [
+  const requiredKeys = [
     'noti.dismiss',
     'noti.show_read',
     'noti.hide_read',
     'noti.empty_title',
     'noti.mk_useful',
     'noti.mk_mute',
-  ]) {
-    check('có chữ ' + k + ' cả tiếng Việt lẫn tiếng Anh', !!VI[k] && !!EN[k]);
+  ];
+  for (const key of requiredKeys) {
+    check('chữ ' + key + ' có ở cả tiếng Việt và tiếng Anh', !!viStrings[key] && !!enStrings[key]);
   }
 
   console.log('');
-  if (fails.length) {
-    console.log('FAIL - test_chuong_an_da_doc: ' + fails.length);
+  if (failures.length) {
+    console.log('FAIL - test_chuong_an_da_doc: ' + failures.length);
     process.exit(1);
   }
   console.log('OK - test_chuong_an_da_doc: all pass');

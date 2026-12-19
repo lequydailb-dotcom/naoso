@@ -1,36 +1,58 @@
-/* A page opened while the server is still restarting recovers by itself.
+/* After an update, a page that loaded too early heals on its own.
 
        node tests/js/test_hoi_suc_sau_cap_nhat.js
 
-   Reported: pressing update reloaded the page while the server (or the Cloudflare tunnel
-   in front of it) was still coming up. vi.json, /version and /settings all got an HTML error page, so the whole
-   screen showed raw keys (`nav.group.bo_nao`), the version stuck at the fallback, Safari printed "The string
-   did not match the expected pattern", and nothing ever retried. Pinned here:
-   - i18n/index.js retries the base dictionary and, once it arrives, reloads a freshly opened page with an empty chat
-     box, or only redraws the words when the owner is typing;
-   - the update flow reloads only after the server answers JSON twice in a row (freshness.js);
-   - the idle loops measured in the same audit stay light. */
+   The bug: the update button reloaded the tab while the server, or the tunnel in front of it,
+   was still starting. The dictionary, /version and /settings all came back as an HTML error
+   page, so menus showed bare keys like `nav.group.bo_nao`, the version label stayed on its
+   fallback, Safari complained that the string did not match the pattern, and no retry ever
+   happened. What this file holds in place:
+   - dashboard/i18n/index.js fetches the base dictionary again and, when it finally loads,
+     reloads a fresh tab whose chat box is empty, or just repaints the labels if the owner is
+     mid-sentence;
+   - the update flow in freshness.js reloads only once the server has answered JSON twice;
+   - the background loops checked during the same audit stay cheap. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const ROOT = path.join(__dirname, '../..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-}
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
-// Runs dashboard/i18n/index.js in a fake page whose server is down for the first `downCalls` dictionary requests.
-function page({ downCalls, typed }) {
-  let calls = 0;
-  const env = { reloads: 0, events: 0, session: {} };
-  const win = {
-    addEventListener() {},
-    dispatchEvent() {
-      env.events++;
-    },
+const REPO = path.join(__dirname, '../..');
+const KEY = 'nav.group.bo_nao';
+const failed = [];
+
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function source(relPath) {
+  return fs.readFileSync(path.join(REPO, relPath), 'utf8');
+}
+
+// A response whose body is not JSON, like the proxy error page the phone received.
+function brokenResponse() {
+  return {
+    ok: true,
+    json: () => Promise.reject(new SyntaxError('The string did not match the expected pattern.')),
+  };
+}
+
+function dictionaryResponse(url) {
+  const label = /vi\.json$/.test(url) ? 'Bộ não' : 'Brain';
+  return { ok: true, json: () => Promise.resolve({ [KEY]: label }) };
+}
+
+/* Boots dashboard/i18n/index.js inside a sandbox. The first `failingRequests` requests for
+   vi.json get a broken body; `draft` is whatever sits in the chat box. */
+function bootPage({ failingRequests, draft }) {
+  let requestCount = 0;
+  const probe = { reloads: 0, events: 0, session: {} };
+
+  const sandbox = {
     setTimeout,
     clearTimeout,
     Promise,
@@ -40,167 +62,163 @@ function page({ downCalls, typed }) {
     Date,
     String,
     Number,
-  };
-  win.window = win;
-  win.CustomEvent = function (n, o) {
-    this.type = n;
-    this.detail = o && o.detail;
-  };
-  win.fetch = (url) => {
-    calls++;
-    if (/\/i18n\/vi\.json$/.test(url) && calls <= downCalls) {
-      // What the customer's phone got: a proxy error page, not JSON.
-      return Promise.resolve({
-        ok: true,
-        json: () =>
-          Promise.reject(new SyntaxError('The string did not match the expected pattern.')),
-      });
-    }
-    return Promise.resolve({
-      ok: true,
-      json: () =>
-        Promise.resolve(
-          /vi\.json$/.test(url)
-            ? { 'nav.group.bo_nao': 'Bộ não' }
-            : { 'nav.group.bo_nao': 'Brain' },
-        ),
-    });
-  };
-  win.localStorage = { getItem: () => 'vi', setItem() {} };
-  win.sessionStorage = {
-    getItem: (k) => env.session[k] || null,
-    setItem: (k, v) => {
-      env.session[k] = v;
+    addEventListener() {},
+    dispatchEvent() {
+      probe.events++;
     },
   };
-  win.navigator = { languages: ['vi-VN'] };
-  win.location = {
+  sandbox.window = sandbox;
+  sandbox.CustomEvent = function (type, init) {
+    this.type = type;
+    this.detail = init && init.detail;
+  };
+  sandbox.fetch = (url) => {
+    requestCount++;
+    const serverStillDown = /\/i18n\/vi\.json$/.test(url) && requestCount <= failingRequests;
+    return Promise.resolve(serverStillDown ? brokenResponse() : dictionaryResponse(url));
+  };
+  sandbox.localStorage = { getItem: () => 'vi', setItem() {} };
+  sandbox.sessionStorage = {
+    getItem: (name) => probe.session[name] || null,
+    setItem: (name, value) => {
+      probe.session[name] = value;
+    },
+  };
+  sandbox.navigator = { languages: ['vi-VN'] };
+  sandbox.location = {
     reload() {
-      env.reloads++;
+      probe.reloads++;
     },
   };
-  win.document = {
+  const chatBox = { value: draft || '' };
+  sandbox.document = {
     documentElement: { setAttribute() {} },
     cookie: '',
     querySelectorAll: () => [],
-    getElementById: (id) => (id === 'chatInput' ? { value: typed || '' } : null),
+    getElementById: (id) => (id === 'chatInput' ? chatBox : null),
   };
-  vm.createContext(win);
-  vm.runInContext(read('dashboard/i18n/index.js'), win);
-  env.t = (k) => win.t(k);
-  env.calls = () => calls;
-  return env;
+
+  vm.createContext(sandbox);
+  vm.runInContext(source('dashboard/i18n/index.js'), sandbox);
+  probe.t = (name) => sandbox.t(name);
+  probe.calls = () => requestCount;
+  return probe;
 }
 
-(async () => {
-  // 1. Fresh page, server back after the first try: the page reloads once.
-  let p = page({ downCalls: 1 });
-  await wait(50);
-  check(
-    'server down at boot: the screen shows raw keys at first',
-    p.t('nav.group.bo_nao') === 'nav.group.bo_nao',
-  );
-  await wait(1300);
-  check('the dictionary is fetched again after a second', p.calls() >= 2);
-  check(
-    'a freshly opened page with an empty chat box reloads once the server is back',
-    p.reloads === 1,
-  );
+async function checkDictionaryRecovery() {
+  // Server comes back after one failed try, chat box empty: exactly one reload.
+  let tab = bootPage({ failingRequests: 1 });
+  await sleep(50);
+  check('server not ready at boot: labels start out as bare keys', tab.t(KEY) === KEY);
+  await sleep(1300);
+  check('a second dictionary request goes out after about a second', tab.calls() >= 2);
+  check('an untouched new tab reloads once the dictionary arrives', tab.reloads === 1);
 
-  // 2. Same, but the owner is typing: no reload, the words come back in place.
-  p = page({ downCalls: 1, typed: 'đang gõ dở' });
-  await wait(1400);
-  check("typing: the page is not reloaded under the owner's fingers", p.reloads === 0);
-  check(
-    'typing: the words are redrawn from the recovered dictionary',
-    p.t('nav.group.bo_nao') === 'Bộ não',
-  );
+  // The owner already typed something: keep the page, repaint the labels.
+  tab = bootPage({ failingRequests: 1, draft: 'đang gõ dở' });
+  await sleep(1400);
+  check('owner is typing: no reload pulls the text away', tab.reloads === 0);
+  check('owner is typing: labels refresh from the dictionary in place', tab.t(KEY) === 'Bộ não');
 
-  // 3. A reload just happened (sessionStorage mark): never a reload loop.
-  p = page({ downCalls: 1 });
-  p.session['naota.i18n_reload_at'] = String(Date.now());
-  await wait(1400);
-  check(
-    'a second automatic reload within 30 seconds is refused',
-    p.reloads === 0 && p.t('nav.group.bo_nao') === 'Bộ não',
-  );
+  // A reload was just done (marked in sessionStorage): do not loop.
+  tab = bootPage({ failingRequests: 1 });
+  tab.session['naota.i18n_reload_at'] = String(Date.now());
+  await sleep(1400);
+  check('no second self-reload inside 30 seconds', tab.reloads === 0 && tab.t(KEY) === 'Bộ não');
 
-  // 4. Healthy boot: no retry, no reload.
-  p = page({ downCalls: 0 });
-  await wait(1200);
+  // Server fine from the start: nothing extra happens.
+  tab = bootPage({ failingRequests: 0 });
+  await sleep(1200);
   check(
-    'healthy boot: one request, no reload',
-    p.calls() === 1 && p.reloads === 0 && p.t('nav.group.bo_nao') === 'Bộ não',
+    'normal boot: a single request and no reload',
+    tab.calls() === 1 && tab.reloads === 0 && tab.t(KEY) === 'Bộ não',
   );
+}
 
-  // ───────── the update flow waits for a ready server ─────────
-  const fresh = read('dashboard/freshness.js');
+function countMatches(text, pattern) {
+  return (text.match(pattern) || []).length;
+}
+
+function checkUpdateFlow(freshness, consoleJs) {
   check(
-    'freshness.js offers NaotaReloadWhenReady',
-    /window\.NaotaReloadWhenReady = reloadWhenServerReady;/.test(fresh),
+    'freshness.js exposes NaotaReloadWhenReady',
+    /window\.NaotaReloadWhenReady = reloadWhenServerReady;/.test(freshness),
   );
   check(
-    'it needs /app-version and vi.json as JSON twice in a row, 90 seconds at most',
-    /softJson\('\/app-version'\), softJson\('\/static\/i18n\/vi\.json'\)/.test(fresh) &&
-      /const READY_GIVE_UP_MS = 90000;/.test(fresh) &&
-      /const giveUp = Date\.now\(\) - waitingSince > READY_GIVE_UP_MS;/.test(fresh) &&
-      /if \(goodRounds >= 2 \|\| giveUp\) reloadPage\(\);/.test(fresh),
+    'ready means /app-version and vi.json parse as JSON two times running, give up after 90 s',
+    /softJson\('\/app-version'\), softJson\('\/static\/i18n\/vi\.json'\)/.test(freshness) &&
+      /const READY_GIVE_UP_MS = 90000;/.test(freshness) &&
+      /const giveUp = Date\.now\(\) - waitingSince > READY_GIVE_UP_MS;/.test(freshness) &&
+      /if \(goodRounds >= 2 \|\| giveUp\) reloadPage\(\);/.test(freshness),
   );
   check(
-    'a version change seen while updating goes through it',
-    /if \(window\.__naotaUpdating\) reloadWhenServerReady\(\);\s*else offerNewVersion\(/.test(fresh),
+    'a new version noticed mid-update is routed through the ready check',
+    /if \(window\.__naotaUpdating\) reloadWhenServerReady\(\);\s*else offerNewVersion\(/.test(freshness),
   );
-  const consoleJs = read('dashboard/console.js');
   check(
-    'every update success in console.js reloads through it',
-    (consoleJs.match(/setTimeout\(_taiLaiKhiSan, 1500\)/g) || []).length === 4 &&
+    'all update success paths in console.js reload through the ready check',
+    countMatches(consoleJs, /setTimeout\(_taiLaiKhiSan, 1500\)/g) === 4 &&
       !/setTimeout\(\(\) => location\.reload\(\), 1500\)/.test(consoleJs),
   );
   check(
-    'the rail version falls back to the always fresh naota-fresh block, not the fallback',
+    'the version label falls back to the naota-fresh block before the built-in constant',
     /JSON\.parse\(document\.getElementById\(['"]naota-fresh['"]\)\.textContent\)\.version \|\| APP_VERSION/.test(
       consoleJs,
     ),
   );
+}
 
-  // ───────── lighter idle loops ─────────
+function checkIdleLoops(freshness, consoleJs) {
   check(
-    'freshness.js hashes each asset set once per device',
-    /if \(alreadyVerified\(\)\) return;/.test(fresh) &&
-      /const matched = stale\.length === 0;\s*rememberVerified\(matched\);/.test(fresh),
+    'freshness.js hashes each asset group only once on a device',
+    /if \(alreadyVerified\(\)\) return;/.test(freshness) &&
+      /const matched = stale\.length === 0;\s*rememberVerified\(matched\);/.test(freshness),
   );
-  const pet = read('dashboard/pet.js');
+
+  const petJs = source('dashboard/pet.js');
   check(
-    'pet draws 30 frames a second when idle, 15 asleep',
+    'the pet renders at 30 fps when idle and 15 fps when dozing',
     /if \(dozing\) return 66;\s*return state === 'idle' && now - pointerAt > 1600 && nodUntil <= now \? 33 : 0;/.test(
-      pet,
+      petJs,
     ),
   );
-  const app = read('dashboard/app.js');
-  // Behind a management page (or in a hidden tab) the starfield does not even ask for frames. It used to
-  // ask for a frame on every frame only to return at once. 2026-12-13: it no longer looks again on a timer either; the
-  // tab coming back or `in-console` leaving <body> wakes it (the full shape is in test_idle_and_page_leaks.js).
+
+  const appJs = source('dashboard/app.js');
+  // Hidden tab or a management page in front: the starfield requests no frames at all and has
+  // no polling timer; it waits until the tab returns or `in-console` leaves <body>. Earlier it
+  // asked for every frame just to bail out. Full picture lives in test_idle_and_page_leaks.js.
   check(
-    'the starfield draws nothing behind a management page and waits there to be woken',
+    'starfield stays parked behind management pages until something wakes it',
     /const parkedNow = \(\) => document\.hidden \|\| document\.body\.classList\.contains\('in-console'\);/.test(
-      app,
+      appJs,
     ) &&
       /if \(parkWatch\) sleeping = true;\n\s*else setTimeout\(wakeFn, STARS_PARKED_MS\);/.test(
-        app,
+        appJs,
       ) &&
-      /else if \(isAway\) wakeFn\(\);/.test(app) &&
-      /if \(isAway \|\| delayLeft > 0\) return;/.test(app),
+      /else if \(isAway\) wakeFn\(\);/.test(appJs) &&
+      /if \(isAway \|\| delayLeft > 0\) return;/.test(appJs),
   );
   check(
-    'the brain graph is paused right after it is built when the app opens on another page',
-    /await rebuildGraph\(\);\n[\s\S]{0,300}window\.NaotaRecomputeGraph\(\)/.test(app) &&
+    'opening the app on another page pauses the brain graph as soon as it is built',
+    /await rebuildGraph\(\);\n[\s\S]{0,300}window\.NaotaRecomputeGraph\(\)/.test(appJs) &&
       /window\.NaotaRecomputeGraph = recomputeGraph;/.test(consoleJs),
   );
+}
 
-  if (fails.length) {
-    console.log('\nFAIL - test_hoi_suc_sau_cap_nhat: ' + fails.length);
+async function main() {
+  await checkDictionaryRecovery();
+
+  const freshness = source('dashboard/freshness.js');
+  const consoleJs = source('dashboard/console.js');
+  checkUpdateFlow(freshness, consoleJs);
+  checkIdleLoops(freshness, consoleJs);
+
+  if (failed.length) {
+    console.log('\nFAIL - test_hoi_suc_sau_cap_nhat: ' + failed.length);
     process.exit(1);
   }
   console.log('\nOK - test_hoi_suc_sau_cap_nhat: all pass');
   process.exit(0);
-})();
+}
+
+main();

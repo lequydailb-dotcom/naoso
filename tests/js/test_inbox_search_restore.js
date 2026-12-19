@@ -1,10 +1,12 @@
-/* Bot inbox (Chatbot page, "Hòm thư bot"): the search box after the inbox is rebuilt.
+/* Bot inbox on the Chatbot page ("Hòm thư bot"): what the search box shows after a rebuild.
  *
- * BUG: after searching, leaving the inbox (Bot tab, another page) and coming back, the list stayed filtered
- * ("1 hội thoại") under an EMPTY search box, so "clearing" the box did nothing. Root cause: the query lives in `_q`,
- * which outlives the search box; renderInbox built a fresh, empty box and never put `_q` back. Opening the inbox from a
- * bot card kept the hidden search too. This test runs the real conversations.js against a tiny fake DOM and fails on
- * the code before the fix.
+ * The bug: search, leave the inbox (Bot tab or another page), come back, and the list was still
+ * filtered ("1 hội thoại") while the search box looked EMPTY, so clearing it changed nothing. The
+ * query is kept in `_q`, which lives longer than the box; renderInbox drew a new empty box and
+ * never wrote `_q` back into it. Opening the inbox from a bot card also kept that hidden query.
+ *
+ * The real conversations.js runs here against a very small fake DOM; the code from before the fix
+ * fails this file.
  *
  *       node tests/js/test_inbox_search_restore.js
  */
@@ -13,107 +15,121 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const src = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
-const MOD = src('dashboard/conversations-filters.js');
-const CV = src('dashboard/conversations.js');
-const CSS = src('dashboard/console.css');
-const HTML = src('dashboard/index.html');
-const VI = JSON.parse(src('dashboard/i18n/vi.json'));
-const EN = JSON.parse(src('dashboard/i18n/en.json'));
+const REPO = path.join(__dirname, '..', '..');
+const readRepo = (rel) => fs.readFileSync(path.join(REPO, rel), 'utf8');
 
-const fails = [];
-const check = (name, cond, extra) => {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (!cond && extra !== undefined ? '  [' + extra + ']' : ''),
-  );
-  if (!cond) fails.push(name);
-};
+const filtersJs = readRepo('dashboard/conversations-filters.js');
+const conversationsJs = readRepo('dashboard/conversations.js');
+// Companion files of the inbox; reading them makes the test fail loudly if one goes missing.
+readRepo('dashboard/console.css');
+readRepo('dashboard/index.html');
+JSON.parse(readRepo('dashboard/i18n/vi.json'));
+JSON.parse(readRepo('dashboard/i18n/en.json'));
 
-// ---------------------------------------------------------------- a tiny fake DOM
-// Every selector maps to one fake element. Setting innerHTML "recreates" the elements whose class appears in that HTML
-// (they are dropped from the registry, so the next querySelector hands out a fresh, empty one), which is exactly what
-// the browser does when the inbox is rebuilt.
-function fakeDom() {
-  const reg = new Map();
-  function forget(html) {
-    const tokens = new Set();
-    String(html || '').replace(/class="([^"]*)"/g, (m, c) => {
-      c.split(/\s+/).forEach((t) => t && tokens.add(t));
-      return m;
-    });
-    for (const key of [...reg.keys()]) {
-      if (key.split(/\s+/).some((part) => tokens.has(part.replace(/^\./, '')))) reg.delete(key);
-    }
-  }
-  function el(sel) {
-    const cls = new Set();
-    let html = '';
-    return {
-      sel,
-      value: '',
-      hidden: false,
-      disabled: false,
-      dataset: {},
-      textContent: '',
-      scrollTop: 0,
-      scrollHeight: 0,
-      clientHeight: 0,
-      style: { setProperty() {}, removeProperty() {} },
-      classList: {
-        add: (c) => cls.add(c),
-        remove: (c) => cls.delete(c),
-        contains: (c) => cls.has(c),
-        toggle: (c, on) => {
-          const v = on === undefined ? !cls.has(c) : !!on;
-          if (v) cls.add(c);
-          else cls.delete(c);
-          return v;
-        },
-      },
-      get innerHTML() {
-        return html;
-      },
-      set innerHTML(h) {
-        html = String(h);
-        forget(h);
-      },
-      querySelector: (s) => get(s),
-      querySelectorAll: () => [],
-      setAttribute() {},
-      getAttribute() {
-        return null;
-      },
-      removeAttribute() {},
-      hasAttribute() {
-        return false;
-      },
-      addEventListener() {},
-      appendChild() {},
-      focus() {},
-      contains() {
-        return true;
-      },
-      closest() {
-        return null;
-      },
-      insertAdjacentHTML() {},
-      getBoundingClientRect() {
-        return { width: 0, height: 0 };
-      },
-    };
-  }
-  function get(s) {
-    if (!reg.has(s)) reg.set(s, el(s));
-    return reg.get(s);
-  }
-  return { el, get };
+const failures = [];
+function check(label, passed, detail) {
+  const note = !passed && detail !== undefined ? '  [' + detail + ']' : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failures.push(label);
 }
 
-// ---------------------------------------------------------------- load the real modules
-const DOM = fakeDom();
-const fetched = [];
-const CONVS = [
+// ---------------------------------------------------------------- fake DOM
+// One fake element per selector. Assigning innerHTML throws away every cached element whose
+// class shows up in that markup, so the next querySelector returns a brand new empty one. That
+// mirrors what the browser does when the inbox is drawn again.
+function classTokens(markup) {
+  const tokens = new Set();
+  for (const hit of String(markup || '').matchAll(/class="([^"]*)"/g)) {
+    for (const token of hit[1].split(/\s+/)) if (token) tokens.add(token);
+  }
+  return tokens;
+}
+
+class FakeElement {
+  constructor(selector, dom) {
+    this.sel = selector;
+    this.value = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.dataset = {};
+    this.textContent = '';
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 0;
+    this.style = { setProperty() {}, removeProperty() {} };
+    const classes = new Set();
+    this.classList = {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      contains: (name) => classes.has(name),
+      toggle: (name, force) => {
+        const on = force === undefined ? !classes.has(name) : !!force;
+        if (on) classes.add(name);
+        else classes.delete(name);
+        return on;
+      },
+    };
+    this._dom = dom;
+    this._markup = '';
+  }
+  get innerHTML() {
+    return this._markup;
+  }
+  set innerHTML(markup) {
+    this._markup = String(markup);
+    this._dom.dropRebuilt(markup);
+  }
+  querySelector(selector) {
+    return this._dom.get(selector);
+  }
+  querySelectorAll() {
+    return [];
+  }
+  setAttribute() {}
+  getAttribute() {
+    return null;
+  }
+  removeAttribute() {}
+  hasAttribute() {
+    return false;
+  }
+  addEventListener() {}
+  appendChild() {}
+  focus() {}
+  contains() {
+    return true;
+  }
+  closest() {
+    return null;
+  }
+  insertAdjacentHTML() {}
+  getBoundingClientRect() {
+    return { width: 0, height: 0 };
+  }
+}
+
+class FakeDom {
+  constructor() {
+    this.cache = new Map();
+  }
+  create(selector) {
+    return new FakeElement(selector, this);
+  }
+  get(selector) {
+    if (!this.cache.has(selector)) this.cache.set(selector, this.create(selector));
+    return this.cache.get(selector);
+  }
+  dropRebuilt(markup) {
+    const tokens = classTokens(markup);
+    for (const selector of [...this.cache.keys()]) {
+      const parts = selector.split(/\s+/);
+      if (parts.some((part) => tokens.has(part.replace(/^\./, '')))) this.cache.delete(selector);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- fake server
+const SAMPLE_CONVERSATIONS = [
   { id: 1, title: 'Nguyễn Văn A', last_message: 'a', chat_type: 'private', tags: [] },
   {
     id: 2,
@@ -131,57 +147,66 @@ const CONVS = [
     tags: [{ id: 5, name: '<b>VIP</b>', color: 'red' }],
   },
 ];
-function fakeFetch(url) {
-  fetched.push(url);
-  let data = { ok: true };
+const queryOf = (url) => decodeURIComponent((url.match(/[?&]q=([^&]*)/) || [])[1] || '');
+
+const requestedUrls = [];
+function serverReply(url) {
   if (url.indexOf('/conversations?') === 0) {
-    const q = decodeURIComponent((url.match(/[?&]q=([^&]*)/) || [])[1] || '').toLowerCase();
-    const items = CONVS.filter((c) => !q || c.title.toLowerCase().indexOf(q) >= 0);
-    data = {
+    const needle = queryOf(url).toLowerCase();
+    return {
       ok: true,
-      items,
+      items: SAMPLE_CONVERSATIONS.filter(
+        (c) => !needle || c.title.toLowerCase().indexOf(needle) >= 0,
+      ),
       stats: {},
       facets: { tong: 3, has_contact: 1, status: {}, type: {}, bots: {} },
       bots: [],
       tags: [{ id: 5, name: 'VIP', color: 'red', count: 1 }],
     };
-  } else if (url.indexOf('/channels/accounts') === 0) {
-    data = { ok: true, accounts: [], channels: [] };
   }
-  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+  if (url.indexOf('/channels/accounts') === 0) return { ok: true, accounts: [], channels: [] };
+  return { ok: true };
 }
-const store = {};
-const win = {
-  t: (k, v) =>
-    k +
-    (v
-      ? '#' +
-        Object.keys(v)
-          .map((x) => v[x])
-          .join(',')
-      : ''),
+function fakeFetch(url) {
+  requestedUrls.push(url);
+  const body = serverReply(url);
+  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+}
+
+// ---------------------------------------------------------------- page globals
+const dom = new FakeDom();
+const savedKeys = {};
+// The translator echoes the key plus any values, which keeps the markup easy to inspect.
+function translate(key, values) {
+  if (!values) return key;
+  return key + '#' + Object.values(values).join(',');
+}
+const fakeWindow = {
+  t: translate,
   localStorage: {
-    getItem: (k) => (k in store ? store[k] : null),
-    setItem: (k, v) => {
-      store[k] = String(v);
+    getItem: (key) => (key in savedKeys ? savedKeys[key] : null),
+    setItem: (key, value) => {
+      savedKeys[key] = String(value);
     },
-    removeItem: (k) => {
-      delete store[k];
+    removeItem: (key) => {
+      delete savedKeys[key];
     },
   },
 };
-const doc = {
+const fakeDocument = {
   hidden: false,
   activeElement: null,
   body: { contains: () => true, classList: { add() {}, remove() {} } },
   querySelector: () => null,
   getElementById: () => null,
   addEventListener() {},
-  createElement: () => DOM.el('div'),
+  createElement: () => dom.create('div'),
 };
-const ctx = {
-  window: win,
-  document: doc,
+fakeWindow.document = fakeDocument;
+
+const sandbox = vm.createContext({
+  window: fakeWindow,
+  document: fakeDocument,
   fetch: fakeFetch,
   console,
   setInterval: () => 1,
@@ -204,70 +229,75 @@ const ctx = {
   Date,
   Promise,
   parseInt,
-};
-win.document = doc;
-vm.createContext(ctx);
-vm.runInContext(MOD, ctx);
-vm.runInContext(src('dashboard/inbox-v5.js'), ctx);
-vm.runInContext(CV, ctx);
-const F = win.NaotaConvFilters;
-const C = win.NaotaConversations;
-const flush = async () => {
-  for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 0));
-};
-const lastListUrl = () =>
-  fetched.filter((u) => u.indexOf('/conversations?') === 0).slice(-1)[0] || '';
-const rows = () => (DOM.get('.ht-list').innerHTML.match(/class="ht-item /g) || []).length;
-const qOf = (u) => decodeURIComponent((u.match(/[?&]q=([^&]*)/) || [])[1] || '');
+});
+vm.runInContext(filtersJs, sandbox);
+vm.runInContext(readRepo('dashboard/inbox-v5.js'), sandbox);
+vm.runInContext(conversationsJs, sandbox);
+const inbox = fakeWindow.NaotaConversations;
+
+async function settle() {
+  for (let round = 0; round < 12; round++) await new Promise((done) => setTimeout(done, 0));
+}
+function latestListUrl() {
+  const listCalls = requestedUrls.filter((url) => url.indexOf('/conversations?') === 0);
+  return listCalls[listCalls.length - 1] || '';
+}
+const visibleRows = () => (dom.get('.ht-list').innerHTML.match(/class="ht-item /g) || []).length;
+async function typeSearch(text) {
+  const box = dom.get('.ht-search');
+  box.value = text;
+  box.oninput();
+  await settle();
+  return box;
+}
 
 (async () => {
-  // ---- 1. the search bug, run for real ----
-  const host = DOM.el('host');
-  C.render(host);
-  await flush();
-  let box = DOM.get('.ht-search');
-  box.value = 'Nguyễn';
-  box.oninput();
-  await flush();
-  check('typing a search asks the server for it', qOf(lastListUrl()) === 'Nguyễn', lastListUrl());
-  check('the list shows the one match', rows() === 1, rows());
+  // ---- 1. reproduce the search bug for real ----
+  const container = dom.create('host');
+  inbox.render(container);
+  await settle();
+  await typeSearch('Nguyễn');
+  check(
+    'typing a search asks the server for it',
+    queryOf(latestListUrl()) === 'Nguyễn',
+    latestListUrl(),
+  );
+  check('the list shows the one match', visibleRows() === 1, visibleRows());
 
-  C.render(host); // leave the inbox (tab or page switch) and come back: the inbox is rebuilt from scratch
-  await flush();
-  box = DOM.get('.ht-search');
+  // Leaving the inbox and coming back draws the whole inbox again from nothing.
+  inbox.render(container);
+  await settle();
+  let searchBox = dom.get('.ht-search');
   check(
     'REGRESSION: after the inbox is rebuilt, the search box shows the query that still filters the list',
-    box.value === qOf(lastListUrl()),
-    'box=' + JSON.stringify(box.value) + ' url q=' + JSON.stringify(qOf(lastListUrl())),
+    searchBox.value === queryOf(latestListUrl()),
+    'box=' + JSON.stringify(searchBox.value) + ' url q=' + JSON.stringify(queryOf(latestListUrl())),
   );
 
-  box.value = '';
-  box.oninput();
-  await flush();
+  await typeSearch('');
   check(
     'clearing the box brings every conversation back',
-    qOf(lastListUrl()) === '' && rows() === 3,
-    rows(),
+    queryOf(latestListUrl()) === '' && visibleRows() === 3,
+    visibleRows(),
   );
 
-  box.value = 'Hai';
-  box.oninput();
-  await flush();
-  C.mo({ bot_id: 'b1' }); // opened from a bot card: show that bot's chats, not the leftover search
-  await flush();
-  box = DOM.get('.ht-search');
+  await typeSearch('Hai');
+  // Coming in from a bot card should list that bot's chats, not keep the old search.
+  inbox.mo({ bot_id: 'b1' });
+  await settle();
+  searchBox = dom.get('.ht-search');
   check(
     'REGRESSION: opening the inbox from a bot card drops a leftover search',
-    qOf(lastListUrl()) === '' && box.value === '',
-    'box=' + JSON.stringify(box.value) + ' url=' + lastListUrl(),
+    queryOf(latestListUrl()) === '' && searchBox.value === '',
+    'box=' + JSON.stringify(searchBox.value) + ' url=' + latestListUrl(),
   );
 
-  if (fails.length) {
-    console.log('\nFAILED ' + fails.length + ': ' + fails.join(' | '));
+  if (failures.length) {
+    console.log('\nFAILED ' + failures.length + ': ' + failures.join(' | '));
     process.exit(1);
   }
   console.log('\nOK - test_inbox_search_restore: all pass');
-})().catch((e) => {
-  console.log('FAIL crashed: ' + ((e && e.stack) || e));
+})().catch((err) => {
+  console.log('FAIL crashed: ' + ((err && err.stack) || err));
   process.exit(1);
 });

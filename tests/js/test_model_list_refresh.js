@@ -1,131 +1,153 @@
-/* NaotaModelList.refresh: ask the server again even when a list is in hand.
+/* NaotaModelList.refresh must go back to the server even if a cached list exists.
 
        node tests/js/test_model_list_refresh.js
 
-   Bug: the Models page showed only 3 GPT models: the Models page picker opened on `peek` and
-   asked the server only when it had nothing, so a list kept from earlier (3 models of a switched-off account) stayed on
-   screen while the account in use had 10. The picker now draws what `peek` has and redraws with `refresh`.
+   What went wrong: the Models page offered just 3 GPT models. Its picker opened from `peek` and
+   only fetched when the cache was empty, so a list saved earlier from an account that was since
+   turned off (3 models) kept showing while the active account had 10. Now the picker paints the
+   cached list first and then repaints from `refresh`.
 
-   Runs the real model-list.js with a fake fetch and a fake clock. */
+   model-list.js runs for real here, against a stubbed fetch and a controllable clock. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const repoRoot = path.join(__dirname, '..', '..');
+const failed = [];
+function check(label, passed, detail) {
+  const extra = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + extra);
+  if (!passed) failed.push(label);
 }
 
-let clock = 1000000;
-const asked = [];
-let answer = { models: ['gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna'], live: true };
-let hold = null; // when set, fetch waits for this promise before answering
-const sandbox = {
-  window: { t: (k) => 'T:' + k, ic: () => '' },
-  Date: { now: () => clock },
-  fetch: async (url) => {
-    asked.push(url);
-    const a = answer;
-    if (hold) await hold;
-    return { json: async () => a };
+const PROVIDER = 'openai-oauth';
+const OLD_THREE = ['gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna'];
+const CURRENT_TEN = [
+  'gpt-6.2-sol',
+  'gpt-6.2-astra',
+  'gpt-6.1-terra',
+  'gpt-6.1-sol',
+  'gpt-6-astra',
+  'gpt-6-sol',
+  'gpt-6-luna',
+  'gpt-5.6-sol',
+  'gpt-5.6-terra',
+  'gpt-5.6-luna',
+];
+
+// Stand-in for the backend. The reply is picked when the request arrives; if a gate is set, the
+// response is held back until the test opens it.
+const server = {
+  now: 1000000,
+  requests: [],
+  reply: { models: OLD_THREE, live: true },
+  gate: null,
+  openGate: null,
+  closeGate() {
+    this.gate = new Promise((resolve) => (this.openGate = resolve));
   },
-  console,
 };
-sandbox.globalThis = sandbox;
-vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(ROOT, 'dashboard', 'model-list.js'), 'utf8'), sandbox);
-const ML = sandbox.window.NaotaModelList;
-const PID = 'openai-oauth';
 
-(async () => {
-  check('refresh is exported', typeof ML.refresh === 'function');
-
-  // ---- the old list is in hand and still "fresh" (well inside the 5-minute window) ----
-  await ML.models(PID);
-  check('first open loads the old 3-model list', (ML.peek(PID) || []).length === 3);
-  clock += 10 * 1000;
-  answer = {
-    models: [
-      'gpt-6.2-sol',
-      'gpt-6.2-astra',
-      'gpt-6.1-terra',
-      'gpt-6.1-sol',
-      'gpt-6-astra',
-      'gpt-6-sol',
-      'gpt-6-luna',
-      'gpt-5.6-sol',
-      'gpt-5.6-terra',
-      'gpt-5.6-luna',
-    ],
-    live: true,
+function loadModelList() {
+  const sandbox = {
+    window: { t: (key) => 'T:' + key, ic: () => '' },
+    Date: { now: () => server.now },
+    fetch: async (url) => {
+      server.requests.push(url);
+      const body = server.reply;
+      if (server.gate) await server.gate;
+      return { json: async () => body };
+    },
+    console,
   };
-  const before = asked.length;
-  const viaModels = await ML.models(PID);
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  const source = fs.readFileSync(path.join(repoRoot, 'dashboard', 'model-list.js'), 'utf8');
+  vm.runInContext(source, sandbox);
+  return sandbox.window.NaotaModelList;
+}
+
+const modelList = loadModelList();
+const cachedCount = () => (modelList.peek(PROVIDER) || []).length;
+
+// A cached list well inside the 5-minute freshness window must not stop refresh from asking.
+async function refreshIgnoresFreshCache() {
+  await modelList.models(PROVIDER);
+  check('the first load caches the old 3-model list', cachedCount() === 3);
+
+  server.now += 10 * 1000;
+  server.reply = { models: CURRENT_TEN, live: true };
+  const sentBefore = server.requests.length;
+
+  const fromModels = await modelList.models(PROVIDER);
   check(
-    'CANARY: models() inside the window still hands out the kept list without asking',
-    viaModels.length === 3 && asked.length === before,
+    'CANARY: models() within the window returns the cache and sends nothing',
+    fromModels.length === 3 && server.requests.length === sentBefore,
   );
 
-  const fresh = await ML.refresh(PID);
+  const refreshed = await modelList.refresh(PROVIDER);
+  check('refresh sends a request despite a fresh cache', server.requests.length === sentBefore + 1);
   check(
-    'refresh asks the server even though a fresh-looking list is in hand',
-    asked.length === before + 1,
+    'refresh resolves with what the server has now (10)',
+    refreshed.length === 10,
+    refreshed.length,
   );
-  check('...and resolves with the list the server has now (10)', fresh.length === 10, fresh.length);
+  check('the new list replaces the cache for later readers', cachedCount() === 10);
   check(
-    '...which replaces the kept one for every later reader',
-    (ML.peek(PID) || []).length === 10,
+    'the request carries refresh=1 so the server bypasses its cache as well',
+    /refresh=1/.test(server.requests[server.requests.length - 1]),
   );
-  check(
-    'Codex is asked with refresh=1 so the server skips its own cache too',
-    /refresh=1/.test(asked[asked.length - 1]),
-  );
+}
 
-  // ---- two opens at once share one request ----
-  let release;
-  hold = new Promise((r) => {
-    release = r;
-  });
-  const n = asked.length;
-  const a = ML.refresh(PID),
-    b = ML.refresh(PID);
-  check('two refreshes at once send one request', asked.length === n + 1, asked.length - n);
-  release();
-  hold = null;
-  const [ra, rb] = await Promise.all([a, b]);
-  check('...and both get the answer', ra.length === 10 && rb.length === 10);
+// Two pickers opening together should share a single request.
+async function concurrentRefreshesShareRequest() {
+  server.closeGate();
+  const sentBefore = server.requests.length;
+  const first = modelList.refresh(PROVIDER);
+  const second = modelList.refresh(PROVIDER);
+  check(
+    'two simultaneous refreshes send one request',
+    server.requests.length === sentBefore + 1,
+    server.requests.length - sentBefore,
+  );
+  server.openGate();
+  server.gate = null;
+  const [firstList, secondList] = await Promise.all([first, second]);
+  check('both callers receive the answer', firstList.length === 10 && secondList.length === 10);
+}
 
-  // ---- an account switch on the Models page (clearCache) drops an answer asked before it ----
-  release = null;
-  hold = new Promise((r) => {
-    release = r;
-  });
-  answer = { models: ['old-account-model'], live: true };
-  const stale = ML.refresh(PID);
-  ML.clearCache();
-  hold = null;
-  answer = { models: ['new-account-model'], live: true };
-  release();
-  await stale;
+// Switching account on the Models page calls clearCache; a reply requested before that is stale.
+async function clearCacheDropsInFlightReply() {
+  server.openGate = null;
+  server.closeGate();
+  server.reply = { models: ['old-account-model'], live: true };
+  const inFlight = modelList.refresh(PROVIDER);
+  modelList.clearCache();
+  server.gate = null;
+  server.reply = { models: ['new-account-model'], live: true };
+  server.openGate();
+  await inFlight;
   check(
-    'an answer asked before clearCache is not kept',
-    ML.peek(PID) === null,
-    String(ML.peek(PID)),
+    'a reply requested before clearCache is thrown away',
+    modelList.peek(PROVIDER) === null,
+    String(modelList.peek(PROVIDER)),
   );
-  const after = await ML.refresh(PID);
-  check(
-    "the next refresh asks again and keeps the new account's list",
-    after[0] === 'new-account-model',
-  );
+  const next = await modelList.refresh(PROVIDER);
+  check('the following refresh fetches the new account list', next[0] === 'new-account-model');
+}
+
+async function main() {
+  check('refresh is exported', typeof modelList.refresh === 'function');
+  await refreshIgnoresFreshCache();
+  await concurrentRefreshesShareRequest();
+  await clearCacheDropsInFlightReply();
 
   console.log();
-  if (fails.length) {
-    console.log(fails.length + ' FAIL');
+  if (failed.length) {
+    console.log(failed.length + ' FAIL');
     process.exit(1);
   }
   console.log('All model-list refresh tests passed.');
-})();
+}
+
+main();

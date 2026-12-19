@@ -1,70 +1,76 @@
-/* chat-zoom.js - nút "phóng to" khung chat.
- *
- * TRƯỚC ĐÂY: dựng một lớp nổi .chat-stage đè lên cockpit, MƯỢN chính các node
- * #chatArea/#attachBar/#modelBar/#hudVoice của HUD rồi trả về khi Esc. Nó tồn tại song song
- * với trang "Trò chuyện" (console.js renderChat) - vốn mượn ĐÚNG BỐN node đó và có sẵn
- * sidebar lịch sử. Hai chỗ giành cùng một bộ node nên phải rải các nhát "đang mở thì thu
- * lại" khắp navigateTo/openFilesAt/renderChat, và người dùng thì có hai khung chat trông
- * gần giống nhau mà hành xử khác nhau (một cái Esc thoát, một cái là một trang thật).
- *
- * NAY: bỏ hẳn lớp nổi. Phóng to = CHUYỂN sang trang Trò chuyện; ở đó có nút thu nhỏ để về
- * lại màn Naota. Một khung chat, một đường vào, không còn tranh node.
- *
- * Giữ nguyên tên window.NaotaChatStage vì console.js/sessions-ui.js đang gọi: isOpen() nay
- * luôn false nên các nhát "thu lại" ở nơi khác thành vô hại, khỏi phải sửa lan man.
- */
-(function () {
-  "use strict";
+// chat-zoom.js: nút "phóng to" khung chat.
+//
+// Ngày trước: nút dựng một lớp nổi đè lên cockpit, MƯỢN đúng các node #chatArea/#attachBar/#modelBar/
+// #hudVoice của HUD rồi trả lại khi bấm Esc. Lớp đó sống song song với trang "Trò chuyện" (renderChat
+// trong console.js), trang vốn mượn ĐÚNG bốn node ấy và có sẵn cột lịch sử. Hai chỗ tranh nhau một bộ
+// node nên phải rải các đoạn "đang mở thì thu lại" khắp navigateTo/openFilesAt/renderChat, còn người
+// dùng thì có hai khung chat trông na ná mà cư xử khác nhau (một cái Esc là thoát, một cái là trang
+// thật).
+//
+// Bây giờ: bỏ hẳn lớp nổi. Phóng to nghĩa là CHUYỂN sang trang Trò chuyện; ở đó có nút thu nhỏ để về
+// màn Naota. Một khung chat, một lối vào, hết tranh node.
+//
+// Vẫn giữ tên window.NaotaChatStage vì console.js và sessions-ui.js còn gọi: isOpen() giờ luôn trả
+// false nên các đoạn "thu lại" ở nơi khác tự thành vô hại, khỏi phải sửa lan ra.
+(() => {
+	'use strict';
 
-  function nav() {
-    try {
-      if (window.Alpine && window.Alpine.store) return window.Alpine.store("nav") || null;
-    } catch (e) {}
-    return null;
-  }
+	const NARROW_PX = 860;
 
-  function goTo(id) {
-    var s = nav();
-    if (!s) return false;
-    if (s.active === id) return true;
-    try { s.go(id); } catch (e) { return false; }
-    return true;
-  }
+	function navStore() {
+		try {
+			const alpine = window.Alpine;
+			return (alpine && alpine.store && alpine.store('nav')) || null;
+		} catch (_notReady) {
+			return null;
+		}
+	}
 
-  function expand() { return goTo("chat"); }
-  function collapse() { return goTo("home"); }
+	function goTo(id) {
+		const nav = navStore();
+		if (!nav) return false;
+		if (nav.active === id) return true;
+		try {
+			nav.go(id);
+		} catch (_failed) {
+			return false;
+		}
+		return true;
+	}
 
-  function isOnChat() {
-    var s = nav();
-    return !!(s && s.active === "chat");
-  }
+	const expand = () => goTo('chat');
+	const goHome = () => goTo('home');
+	const onChatPage = () => {
+		const nav = navStore();
+		return Boolean(nav && nav.active === 'chat');
+	};
 
-  function toggle() { return isOnChat() ? collapse() : expand(); }
+	function wireButton() {
+		const button = document.getElementById('chatZoomBtn');
+		if (button) button.addEventListener('click', () => expand());
+	}
 
-  function bind() {
-    var btn = document.getElementById("chatZoomBtn");
-    if (btn) btn.addEventListener("click", function () { expand(); });
-  }
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bind);
-  else bind();
+	if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wireButton);
+	else wireButton();
 
-  window.NaotaChatStage = {
-    expand: expand,
-    collapse: function () { /* không còn lớp nổi để thu; xem isOpen() */ },
-    toggle: toggle,
-    // Luôn false: không còn lớp nổi nào đang mượn node của HUD. Các chỗ gọi
-    // "isOpen() thì collapse()" nhờ vậy tự thành no-op thay vì đá người dùng về trang chủ.
-    isOpen: function () { return false; },
-    // Nút "Lịch sử" ở header: sang trang Trò chuyện, nơi sidebar lịch sử là cột trái cố định
-    // (màn hẹp thì mở drawer).
-    showSide: function () {
-      var ok = expand();
-      setTimeout(function () {
-        var page = document.getElementById("chatPage");
-        if (page && window.innerWidth < 860) page.classList.add("side-open");
-      }, 60);
-      return ok;
-    },
-    goHome: collapse,
-  };
+	window.NaotaChatStage = {
+		expand,
+		// Không còn lớp nổi để thu; xem isOpen().
+		collapse: () => {},
+		toggle: () => (onChatPage() ? goHome() : expand()),
+		// Luôn false: không còn lớp nổi nào mượn node của HUD. Các chỗ gọi "isOpen() thì collapse()"
+		// nhờ vậy thành không làm gì, thay vì đá người dùng về trang chủ.
+		isOpen: () => false,
+		// Nút "Lịch sử" trên đầu: sang trang Trò chuyện, nơi cột lịch sử nằm cố định bên trái (màn hẹp
+		// thì mở ngăn kéo).
+		showSide() {
+			const moved = expand();
+			setTimeout(() => {
+				const page = document.getElementById('chatPage');
+				if (page && window.innerWidth < NARROW_PX) page.classList.add('side-open');
+			}, 60);
+			return moved;
+		},
+		goHome,
+	};
 })();

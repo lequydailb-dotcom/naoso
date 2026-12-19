@@ -1,118 +1,126 @@
-/* copy-path.js - MỘT chỗ duy nhất lo việc chép một chuỗi vào bảng nhớ tạm.
+/* copy-path.js: the one clipboard helper of the dashboard, exposed as window.NaotaCopy.
 
-   Trước file này mỗi màn tự viết lại đoạn navigator.clipboard.writeText của riêng nó (khung
-   artifact, trang tên miền, trang Ollama, trang tài khoản...), và mỗi bản lại thiếu một thứ
-   khác nhau: chỗ thì không có đường lui khi trình duyệt chặn, chỗ thì báo "đã chép" bằng
-   btn.textContent nên nút nào có icon SVG là mất luôn icon sau một giây.
+   Screens used to carry their own navigator.clipboard.writeText code (artifact frame, domain page,
+   Ollama page, account page...) and each copy missed something: one had no fallback when the
+   browser refused, another wrote "copied" into btn.textContent and wiped the SVG icon of the button.
 
-   Hai đường chép, thử lần lượt:
-   1. navigator.clipboard - chỉ sống trong ngữ cảnh bảo mật (https hoặc localhost).
-   2. một <textarea> ẩn + document.execCommand("copy") - đường DUY NHẤT còn chạy khi Naota
-      phục vụ qua http trần trên mạng nội bộ hay trên VPS chưa gắn tên miền, tức là đúng
-      cảnh dùng thật của phần lớn người dùng.
-   Hỏng cả hai thì bày chuỗi ra trong prompt() để người dùng tự bôi đen - thà xấu còn hơn
-   bấm xong không có gì xảy ra và không ai hiểu vì sao.
-
-   Ghi chú: KHÔNG dùng ký tự em dash. */
+   Two ways to copy, tried in order:
+   1. navigator.clipboard, which only exists in a secure context (https or localhost);
+   2. a hidden <textarea> plus document.execCommand("copy"), the only way left when Naota is served
+      over plain http on a LAN or on a VPS without a domain, which is how most people really use it.
+   If both fail the text is shown in a prompt() for the user to select by hand: ugly, but better
+   than a click that silently does nothing. */
 (function () {
 	'use strict';
 
-	function icon(ten) {
+	var FLASH_MS = 1200;
+	var OK_CLASS = 'da-chep';
+	var FAIL_CLASS = 'chep-loi';
+	var OFFSCREEN_STYLE =
+		'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;padding:0;border:0';
+
+	function iconHtml(name) {
 		try {
-			return window.ic ? window.ic(ten) : '';
-		} catch (e) {
+			return window.ic ? window.ic(name) : '';
+		} catch (err) {
 			return '';
 		}
 	}
 
-	function chu(khoa, roiVe) {
+	function label(key, fallback) {
 		try {
-			var s = window.t && window.t(khoa);
-			return s && s !== khoa ? s : roiVe;
-		} catch (e) {
-			return roiVe;
+			var text = window.t && window.t(key);
+			return text && text !== key ? text : fallback;
+		} catch (err) {
+			return fallback;
 		}
 	}
 
-	function quaApi(text) {
-		if (!navigator.clipboard || !window.isSecureContext) return Promise.reject();
+	function apiAvailable() {
+		return !!navigator.clipboard && !!window.isSecureContext;
+	}
+
+	function copyWithApi(text) {
+		if (!apiAvailable()) return Promise.reject();
 		try {
 			return Promise.resolve(navigator.clipboard.writeText(text));
-		} catch (e) {
-			return Promise.reject(e);
+		} catch (err) {
+			return Promise.reject(err);
 		}
 	}
 
-	/** Đường lui cho http trần. Phải nằm TRONG luồng của cú bấm (đừng await gì trước nó) vì
-	 *  execCommand chỉ được phép chạy khi trình duyệt còn coi là "người dùng vừa thao tác". */
-	function quaTextarea(text) {
-		var ta = document.createElement('textarea');
-		ta.value = text;
-		ta.setAttribute('readonly', '');
-		// Ngoài màn hình nhưng KHÔNG display:none: thẻ ẩn hẳn thì không select() được.
-		ta.style.cssText =
-			'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;padding:0;border:0';
-		document.body.appendChild(ta);
-		var ok = false;
+	/** Fallback for plain http. It must run inside the click itself (nothing awaited before it),
+	 *  because execCommand is only allowed while the browser still counts it as a user gesture. */
+	function copyWithTextarea(text) {
+		var area = document.createElement('textarea');
+		area.value = text;
+		area.setAttribute('readonly', '');
+		// Kept off screen rather than display:none, which would make select() impossible.
+		area.style.cssText = OFFSCREEN_STYLE;
+		document.body.appendChild(area);
+		var copied;
 		try {
-			ta.select();
-			ta.setSelectionRange(0, ta.value.length); // Safari iOS bỏ qua select() trơ
-			ok = document.execCommand('copy');
-		} catch (e) {
-			ok = false;
+			area.select();
+			area.setSelectionRange(0, area.value.length); // iOS Safari ignores a bare select()
+			copied = document.execCommand('copy');
+		} catch (err) {
+			copied = false;
 		}
-		ta.remove();
-		return ok;
+		area.remove();
+		return copied;
 	}
 
-	/** Nháy dấu tích ngay trên nút vừa bấm rồi trả nút về nguyên trạng.
-	 *  Nhớ innerHTML chứ không nhớ textContent: nút ở đây gần như luôn là một icon SVG. */
-	function nhay(btn, ok) {
-		if (!btn) return;
-		if (btn.dataset.saoCu == null) btn.dataset.saoCu = btn.innerHTML;
-		var cu = btn.dataset.saoCu;
-		var moi = ok ? icon('check') : icon('triangle-alert');
-		if (moi) btn.innerHTML = moi;
-		btn.classList.add(ok ? 'da-chep' : 'chep-loi');
-		btn.title = ok ? chu('common.copied', 'Copied') : chu('common.copy_fail', 'Could not copy');
-		clearTimeout(btn._saoTimer);
-		btn._saoTimer = setTimeout(function () {
-			btn.innerHTML = cu;
-			delete btn.dataset.saoCu;
-			btn.classList.remove('da-chep', 'chep-loi');
-			if (btn.dataset.saoTitle) btn.title = btn.dataset.saoTitle;
-		}, 1200);
+	/** Briefly show a tick (or a warning) on the clicked button, then put it back as it was.
+	 *  innerHTML is saved, not textContent, since these buttons are nearly always an SVG icon. */
+	function flash(button, copied) {
+		if (!button) return;
+		var data = button.dataset;
+		if (data.copyOriginal === undefined) data.copyOriginal = button.innerHTML;
+		var original = data.copyOriginal;
+		var mark = iconHtml(copied ? 'check' : 'triangle-alert');
+		if (mark) button.innerHTML = mark;
+		button.classList.add(copied ? OK_CLASS : FAIL_CLASS);
+		button.title = copied
+			? label('common.copied', 'Copied')
+			: label('common.copy_fail', 'Could not copy');
+		clearTimeout(button._copyFlashTimer);
+		button._copyFlashTimer = setTimeout(function () {
+			button.innerHTML = original;
+			delete data.copyOriginal;
+			button.classList.remove(OK_CLASS, FAIL_CLASS);
+			if (data.copyTitle) button.title = data.copyTitle;
+		}, FLASH_MS);
 	}
 
-	/** Chép `text`. `btn` (tuỳ chọn) là nút vừa bấm, dùng để nháy dấu tích.
-	 *  Trả về Promise<boolean> cho chỗ gọi nào muốn biết kết quả. */
-	function chep(text, btn) {
-		var s = String(text == null ? '' : text);
-		if (!s) return Promise.resolve(false);
-		// Giữ lại title gốc TRƯỚC khi nháy đè lên, kẻo nút mất chú thích sau lần bấm đầu.
-		if (btn && btn.dataset.saoTitle == null && btn.title) btn.dataset.saoTitle = btn.title;
-		var lui = function () {
-			// execCommand chỉ chạy khi trình duyệt còn coi là "người dùng vừa thao tác", nên đường
-			// lui phải nằm càng gần cú bấm càng tốt.
-			var ok = quaTextarea(s);
-			nhay(btn, ok);
-			if (!ok) {
+	/** Copy `text`; `button` (optional) is the button that was clicked and gets the tick.
+	 *  Resolves to true or false for callers that care about the outcome. */
+	function copyText(text, button) {
+		var value = text === null || text === undefined ? '' : String(text);
+		if (value === '') return Promise.resolve(false);
+		// Remember the real tooltip before the first flash overwrites it.
+		if (button && button.dataset.copyTitle === undefined && button.title) {
+			button.dataset.copyTitle = button.title;
+		}
+		function fallback() {
+			var copied = copyWithTextarea(value);
+			flash(button, copied);
+			if (!copied) {
 				try {
-					window.prompt(chu('common.copy_manual', 'Copy this by hand:'), s);
-				} catch (e) {}
+					window.prompt(label('common.copy_manual', 'Copy this by hand:'), value);
+				} catch (err) {}
 			}
-			return ok;
-		};
-		// Không có clipboard API (http trần) thì đi thẳng đường lui NGAY trong luồng bấm, đừng
-		// vòng qua một Promise bị từ chối rồi mới thử - vòng đó có thể đã ăn mất quyền thao tác.
-		if (!navigator.clipboard || !window.isSecureContext) return Promise.resolve(lui());
-		return quaApi(s)
+			return copied;
+		}
+		// Without the API (plain http) go straight to the fallback while still inside the click:
+		// detouring through a rejected promise first can cost the user-gesture permission.
+		if (!apiAvailable()) return Promise.resolve(fallback());
+		return copyWithApi(value)
 			.then(function () {
-				nhay(btn, true);
+				flash(button, true);
 				return true;
 			})
-			.catch(lui);
+			.catch(fallback);
 	}
 
-	window.NaotaCopy = chep;
+	window.NaotaCopy = copyText;
 })();

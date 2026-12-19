@@ -1,20 +1,27 @@
-"""Giá trị và kiểm tra đầu vào của sáu reaction, dùng chung cho chat riêng và chat nhóm (T2).
+"""The six reactions' values and input checks, shared by private chat and team chat (T2).
 
-Hợp đồng: team-chat-t2-contract mục 1-3. Mã emoji giữ đúng mã đã dùng ở chat nhóm (`love`, không
-phải `heart`) để dữ liệu cũ còn đọc được. Không import gì ngoài thư viện chuẩn: `sessions.py` (stdlib-only) dùng được.
-"""
-
-from __future__ import annotations
-
-from typing import Any, Optional
+Contract: team-chat-t2-contract sections 1-3. Emoji codes keep the ones team chat already used
+(`love`, not `heart`) so older data still reads. Standard library only, so the stdlib-only
+`sessions.py` can import it."""
 
 REACTIONS = ('like', 'love', 'haha', 'wow', 'sad', 'angry')
-REACTION_EMOJI = {'like': '👍', 'love': '❤️', 'haha': '😂', 'wow': '😮', 'sad': '😢', 'angry': '😡'}
-REASONS = ('on_point', 'wrong_facts', 'missing', 'too_long', 'unclear', 'off_topic')
-AXES = ('', 'should_speak', 'should_silent')
+REACTION_EMOJI = dict(zip(REACTIONS, ('👍', '❤️', '😂', '😮', '😢', '😡')))
+# Feedback labels for the agent's prompt (sent to the model, so not translated).
+REASON_LABEL = {
+    'on_point': 'Đúng ý',
+    'wrong_facts': 'Sai dữ kiện',
+    'missing': 'Thiếu ý',
+    'too_long': 'Quá dài',
+    'unclear': 'Khó hiểu',
+    'off_topic': 'Lạc đề',
+}
+REASONS = tuple(REASON_LABEL)
+AXIS_LABEL = {'should_speak': 'Đáng lẽ nên nói', 'should_silent': 'Nên im (chen ngang)'}
+AXES = ('', *AXIS_LABEL)
 SOURCE_KINDS = ('owner', 'leader', 'member')
+_FIRST_STATUS = 'received'
 STATUSES = (
-    'received',
+    _FIRST_STATUS,
     'pending_review',
     'reviewing',
     'adjusted',
@@ -24,86 +31,85 @@ STATUSES = (
 )
 COMMENT_MAX = 500
 NONCE_MAX = 100
-# Nhãn cho khối phản hồi trong lời nhắc của agent (gửi model, không dịch).
-REASON_LABEL = {
-    'on_point': 'Đúng ý',
-    'wrong_facts': 'Sai dữ kiện',
-    'missing': 'Thiếu ý',
-    'too_long': 'Quá dài',
-    'unclear': 'Khó hiểu',
-    'off_topic': 'Lạc đề',
+
+# Fallbacks for the `R` shape returned to the UI (contract section 3). A field missing here is
+# passed through as stored.
+_PUBLIC_DEFAULTS = {
+    'reasons': lambda raw: list(raw or []),
+    'axis': lambda raw: raw or '',
+    'comment': lambda raw: raw or '',
+    'stale': bool,
+    'status': lambda raw: raw or _FIRST_STATUS,
+    'status_reason': lambda raw: raw or '',
+    'source_kind': lambda raw: raw or 'owner',
+    'revision': lambda raw: int(raw or 0),
 }
-AXIS_LABEL = {'should_speak': 'Đáng lẽ nên nói', 'should_silent': 'Nên im (chen ngang)'}
-# Trường của khuôn reaction `R` trả cho giao diện (hợp đồng mục 3).
-PUBLIC_FIELDS = (
-    'value',
-    'reasons',
-    'axis',
-    'comment',
-    'stale',
-    'status',
-    'status_reason',
-    'source_kind',
-    'revision',
-    'updated_at',
-)
+PUBLIC_FIELDS = ('value', *_PUBLIC_DEFAULTS, 'updated_at')
 
 
 class ReactionInputError(ValueError):
-    """Thân request sai (giá trị lạ, quá dài, nonce rỗng hay quá dài): route trả 400. `en`: bản tiếng Anh của câu lỗi
-    (route hiện theo ngôn ngữ giao diện qua localefmt)."""
+    """A malformed request body (unknown value, too long, empty or oversized nonce): the route
+    answers 400. `en` is the English wording of the message, which the route shows according to
+    the UI language (through localefmt)."""
 
     def __init__(self, vi: str, en: str = ''):
         super().__init__(vi)
         self.vi = vi
-        self.en = en or vi
+        self.en = en if en else vi
 
 
-def normalize(value: Any, reasons: Any, axis: Any, comment: Any, nonce: Any) -> dict:
-    """Kiểm và chuẩn hoá một thao tác reaction. Ném `ReactionInputError` khi sai. `value` None/""/"none" là bỏ emoji."""
-    val = None if value in (None, '', 'none') else str(value)
-    if val is not None and val not in REACTIONS:
+def _clean(raw) -> str:
+    return str(raw or '').strip()
+
+
+def _pick_value(value):
+    if value in (None, '', 'none'):
+        return None  # clearing the emoji
+    picked = str(value)
+    if picked not in REACTIONS:
         raise ReactionInputError('reaction không hợp lệ', 'invalid reaction')
-    if reasons is not None and not isinstance(reasons, (list, tuple)):
+    return picked
+
+
+def _pick_reasons(reasons) -> list:
+    if not (reasons is None or isinstance(reasons, (list, tuple))):
         raise ReactionInputError('lý do phải là danh sách', 'reasons must be a list')
-    rs = list(dict.fromkeys(str(x) for x in (reasons or [])))
-    if any(x not in REASONS for x in rs):
+    unique = list(dict.fromkeys(map(str, reasons or [])))
+    if not set(unique) <= set(REASONS):
         raise ReactionInputError('lý do không hợp lệ', 'invalid reason')
-    ax = str(axis or '').strip()
-    if ax not in AXES:
+    return unique
+
+
+def normalize(value, reasons, axis, comment, nonce) -> dict:
+    """Check and normalize one reaction action, raising `ReactionInputError` on bad input. A
+    `value` of None, "" or "none" removes the emoji."""
+    picked = _pick_value(value)
+    unique = _pick_reasons(reasons)
+    side = _clean(axis)
+    if side not in AXES:
         raise ReactionInputError('trục nói/im không hợp lệ', 'invalid speak/silent axis')
-    cm = str(comment or '').strip()
-    if len(cm) > COMMENT_MAX:
-        raise ReactionInputError(
-            f'góp ý tối đa {COMMENT_MAX} ký tự', f'comment is at most {COMMENT_MAX} characters'
-        )
-    nc = str(nonce or '').strip()
-    if not nc or len(nc) > NONCE_MAX:
+    note = _clean(comment)
+    if len(note) > COMMENT_MAX:
+        vi = f'góp ý tối đa {COMMENT_MAX} ký tự'
+        raise ReactionInputError(vi, f'comment is at most {COMMENT_MAX} characters')
+    token = _clean(nonce)
+    if not 0 < len(token) <= NONCE_MAX:
         raise ReactionInputError('nonce không hợp lệ', 'invalid nonce')
-    return {'value': val, 'reasons': rs, 'axis': ax, 'comment': cm, 'nonce': nc}
+    return {'value': picked, 'reasons': unique, 'axis': side, 'comment': note, 'nonce': token}
 
 
 def is_empty(state: dict) -> bool:
-    """Chủ đã bỏ hết (không emoji, không lý do, không trục, không góp ý): reaction là `null`."""
-    return (
-        not state.get('value')
-        and not state.get('reasons')
-        and not state.get('axis')
-        and not state.get('comment')
-    )
+    """The owner cleared everything (no emoji, reason, axis or comment): the reaction is `null`."""
+    return not any(state.get(key) for key in ('value', 'reasons', 'axis', 'comment'))
 
 
-def public(state: Optional[dict]) -> Optional[dict]:
-    """Khuôn `R` của hợp đồng (mục 3) từ một dòng reaction đã đọc; None khi không có."""
+def public(state):
+    """The contract's `R` shape (section 3) for a stored reaction row; None when there is none."""
     if not state:
         return None
-    out = {k: state.get(k) for k in PUBLIC_FIELDS}
-    out['reasons'] = list(out.get('reasons') or [])
-    out['axis'] = out.get('axis') or ''
-    out['comment'] = out.get('comment') or ''
-    out['stale'] = bool(out.get('stale'))
-    out['status'] = out.get('status') or 'received'
-    out['status_reason'] = out.get('status_reason') or ''
-    out['source_kind'] = out.get('source_kind') or 'owner'
-    out['revision'] = int(out.get('revision') or 0)
-    return out
+    shaped = {}
+    for field in PUBLIC_FIELDS:
+        raw = state.get(field)
+        fill = _PUBLIC_DEFAULTS.get(field)
+        shaped[field] = fill(raw) if fill else raw
+    return shaped

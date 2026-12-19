@@ -160,7 +160,7 @@ check(
 )
 check(
     'logo: a real file, mapped',
-    '"muse": "muse"' in LOGOS_JS and (ROOT / 'dashboard' / 'logos' / 'muse.png').is_file(),
+    "'muse': 'muse'" in LOGOS_JS and (ROOT / 'dashboard' / 'logos' / 'muse.png').is_file(),
 )
 _keys = [k for k in VI if k.startswith('models.muse_')] + ['models.tag_muse']
 check(

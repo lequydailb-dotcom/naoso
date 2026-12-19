@@ -1,179 +1,193 @@
-/* Đồ thị bộ não trên điện thoại: hiện ra, kéo tự do, buông tay vài giây thì tự về giữa.
+/* The brain graph on a phone: it shows up, can be dragged freely, and drifts back to centre a few
+   seconds after the finger lifts.
 
        node tests/js/test_do_thi_dien_thoai.js
 
-   Lỗi đã gặp: trên điện thoại khoang não không thấy đồ thị, chỉ còn tên các cụm. Nguyên nhân: console.js coi
-   màn hẹp là "lite" và dừng đồ thị; lệnh dừng chạy ngay sau khi đồ thị dựng xong, tức là TRƯỚC khung vẽ đầu
-   tiên, nên khung vẽ trống trơn (đo bằng Playwright: 0 điểm ảnh). Cùng lần đó yêu cầu: kéo tự do, vài giây sau tự về
-   giữa.
+   The bug: on a phone the brain panel showed no graph, only the cluster names. console.js treated a
+   narrow screen as "lite" and paused the graph, and that pause ran right after the graph was built,
+   BEFORE its first frame, so the canvas stayed blank (Playwright measured 0 painted pixels). The same
+   report asked for free dragging with an automatic return to centre a few seconds later.
 
-   Phần đầu khoá hợp đồng đọc từ mã nguồn. Phần sau chạy THẬT lớp NaotaGraph với đồng hồ giả: kéo, buông, đợi. */
+   The first part pins the contract by reading the source. The second part really runs the NaotaGraph
+   class on a fake clock: drag, release, wait. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepo = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
 
-// ── 1. Màn hẹp không còn tự tắt đồ thị ──
-const con = read('dashboard/console.js');
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
+
+// ---------- 1. a narrow screen no longer switches the graph off ----------
+const consoleJs = readRepo('dashboard/console.js');
 check(
-  'CANARY: liteMode chỉ còn theo công tắc Đồ thị, không theo bề ngang màn hình',
-  /const liteMode = \(\) => !graphEnabled;/.test(con) &&
-    !/const liteMode = \(\) => !graphEnabled \|\| isNarrow\(\)/.test(con),
+  'CANARY: liteMode follows only the Graph switch, not the screen width',
+  /const liteMode = \(\) => !graphEnabled;/.test(consoleJs) &&
+    !/const liteMode = \(\) => !graphEnabled \|\| isNarrow\(\)/.test(consoleJs),
 );
 check(
-  'CANARY: không còn lệnh dừng đồ thị sớm cho màn hẹp',
+  'CANARY: the early pause for narrow screens is gone',
   !/if \(isNarrow\(\) && window\.__naotaGraph\) \{ try \{ window\.__naotaGraph\.pause\(\)/.test(
-    con,
+    consoleJs,
   ),
 );
-check("thẻ Đồ thị trong Cài đặt thôi báo 'màn hẹp đang ép lite-mode'", !/cs\.ov_lite/.test(con));
+check(
+  "the Graph card in Settings no longer says 'narrow screen forces lite-mode'",
+  !/cs\.ov_lite/.test(consoleJs),
+);
 for (const lang of ['vi', 'en']) {
-  check(
-    `khoá cs.ov_lite đã gỡ khỏi ${lang}.json`,
-    !('cs.ov_lite' in JSON.parse(read(`dashboard/i18n/${lang}.json`))),
-  );
+  const dictionary = JSON.parse(readRepo(`dashboard/i18n/${lang}.json`));
+  check(`key cs.ov_lite removed from ${lang}.json`, !('cs.ov_lite' in dictionary));
 }
 
-// ── 2. Kéo tự do, tự về giữa: chạy thật với đồng hồ giả ──
-let gio = 0,
-  hen = [];
-const setT = (fn, ms) => {
-  const h = { fn, luc: gio + ms, id: hen.length + 1 };
-  hen.push(h);
-  return h.id;
+// ---------- 2. free drag and auto return, on a fake clock ----------
+// Timers are kept in a list and fired in due order as the test moves time forward by hand.
+const clock = {
+  now: 0,
+  timers: [],
+  nextId: 1,
+  setTimeout(fn, ms) {
+    const timer = { fn, due: clock.now + ms, id: clock.nextId++ };
+    clock.timers.push(timer);
+    return timer.id;
+  },
+  clearTimeout(id) {
+    clock.timers = clock.timers.filter((timer) => timer.id !== id);
+  },
+  advance(ms) {
+    const until = clock.now + ms;
+    while (clock.timers.length) {
+      clock.timers.sort((a, b) => a.due - b.due);
+      if (clock.timers[0].due > until) break;
+      const timer = clock.timers.shift();
+      clock.now = timer.due;
+      timer.fn();
+    }
+    clock.now = until;
+  },
 };
-const clearT = (id) => {
-  hen = hen.filter((h) => h.id !== id);
-};
-const troiToi = (ms) => {
-  const het = gio + ms;
-  for (;;) {
-    hen.sort((a, b) => a.luc - b.luc);
-    const h = hen[0];
-    if (!h || h.luc > het) break;
-    hen.shift();
-    gio = h.luc;
-    h.fn();
-  }
-  gio = het;
-};
-function phanTu() {
-  const nghe = {};
+
+// A bare element that records listeners and can fire events at them.
+function fakeElement() {
+  const listeners = {};
   return {
-    nghe,
-    clientWidth: 390,
-    clientHeight: 210,
+    nghe: listeners,
     style: {},
     parentElement: null,
-    addEventListener: (ten, fn) => {
-      (nghe[ten] = nghe[ten] || []).push(fn);
+    clientWidth: 390,
+    clientHeight: 210,
+    addEventListener(type, handler) {
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(handler);
     },
-    phat: (ten, e) => (nghe[ten] || []).forEach((fn) => fn(e || {})),
+    phat(type, event) {
+      for (const handler of listeners[type] || []) handler(event || {});
+    },
   };
 }
-const win = phanTu();
-win.dispatchEvent = () => {};
-const ctx = vm.createContext({
-  window: win,
+
+const fakeWindow = fakeElement();
+fakeWindow.dispatchEvent = () => {};
+const sandbox = vm.createContext({
+  window: fakeWindow,
   document: { createElement: () => ({ getContext: () => ({}) }) },
-  performance: { now: () => gio },
-  setTimeout: setT,
-  clearTimeout: clearT,
+  performance: { now: () => clock.now },
+  setTimeout: clock.setTimeout,
+  clearTimeout: clock.clearTimeout,
   Event: function () {},
   Math,
   Set,
   Date,
   console,
 });
-vm.runInContext(read('dashboard/graph.js') + '\n;window.__JG = NaotaGraph;', ctx);
-const JG = win.__JG;
-const el = phanTu();
-const g = new JG(el);
-let lanFit = 0;
-g.graph = {
-  autoPauseRedraw() {
-    return this;
-  },
-  minZoom() {
-    return this;
-  },
+vm.runInContext(readRepo('dashboard/graph.js') + '\n;window.__JG = NaotaGraph;', sandbox);
+const NaotaGraph = fakeWindow.__JG;
+
+const sphere = fakeElement();
+const view = new NaotaGraph(sphere);
+let recentres = 0;
+const chainable = function () {
+  return this;
+};
+view.graph = {
+  autoPauseRedraw: chainable,
+  minZoom: chainable,
+  width: chainable,
+  height: chainable,
   zoom: () => 1,
   zoomToFit: () => {
-    lanFit++;
-  },
-  width() {
-    return this;
-  },
-  height() {
-    return this;
+    recentres++;
   },
 };
-g._ngheChuot();
+view._ngheChuot();
 
-check('thời gian chờ về giữa là 3 giây', JG.VE_GIUA_MS === 3000);
+const touch = (type, x, y) => sphere.phat(type, { pointerType: 'touch', clientX: x, clientY: y });
+const mouse = (type, x, y) => sphere.phat(type, { pointerType: 'mouse', clientX: x, clientY: y });
+const release = () => fakeWindow.phat('pointerup', {});
 
-// Ngón tay kéo 60px rồi nhấc ra
-el.phat('pointerdown', { pointerType: 'touch', clientX: 100, clientY: 100 });
-el.phat('pointermove', { pointerType: 'touch', clientX: 160, clientY: 120 });
-win.phat('pointerup', {});
-troiToi(2900);
-check('buông tay chưa tới 3 giây: camera vẫn ở chỗ người dùng kéo tới', lanFit === 0);
-troiToi(200);
-check('CANARY: buông tay 3 giây: tự canh về giữa', lanFit === 1);
+check('the wait before recentring is 3 seconds', NaotaGraph.VE_GIUA_MS === 3000);
 
-// Kéo, rồi chạm lại trước khi hết giờ: huỷ hẹn, chỉ về giữa sau lần thả CUỐI
-lanFit = 0;
-el.phat('pointerdown', { pointerType: 'touch', clientX: 100, clientY: 100 });
-el.phat('pointermove', { pointerType: 'touch', clientX: 200, clientY: 100 });
-win.phat('pointerup', {});
-troiToi(2000);
-el.phat('pointerdown', { pointerType: 'touch', clientX: 200, clientY: 100 });
-troiToi(2000);
-check('đang giữ tay thì không giật camera về giữa', lanFit === 0);
-win.phat('pointerup', {});
-troiToi(3100);
-check('thả lần cuối 3 giây thì mới về giữa, một lần', lanFit === 1);
+// A finger drags 60px and lifts.
+touch('pointerdown', 100, 100);
+touch('pointermove', 160, 120);
+release();
+clock.advance(2900);
+check('under 3 seconds after release: the camera stays where the user left it', recentres === 0);
+clock.advance(200);
+check('CANARY: 3 seconds after release: it recentres by itself', recentres === 1);
 
-// Chạm một chấm (không di chuyển) không làm camera chạy
-lanFit = 0;
-el.phat('pointerdown', { pointerType: 'touch', clientX: 50, clientY: 50 });
-el.phat('pointermove', { pointerType: 'touch', clientX: 52, clientY: 51 });
-win.phat('pointerup', {});
-troiToi(5000);
-check('CANARY: chạm một chấm để mở note thì không tự về giữa', lanFit === 0);
+// Drag, then touch again before time is up: the pending return is cancelled and only the LAST
+// release counts.
+recentres = 0;
+touch('pointerdown', 100, 100);
+touch('pointermove', 200, 100);
+release();
+clock.advance(2000);
+touch('pointerdown', 200, 100);
+clock.advance(2000);
+check('while the finger is still down the camera is not yanked back', recentres === 0);
+release();
+clock.advance(3100);
+check('3 seconds after the final release: one recentre', recentres === 1);
 
-// Không ai đụng vào thì không bao giờ tự canh
-troiToi(60000);
-check('không ai đụng vào thì camera đứng yên', lanFit === 0);
+// A tap (no real movement) does not move the camera.
+recentres = 0;
+touch('pointerdown', 50, 50);
+touch('pointermove', 52, 51);
+release();
+clock.advance(5000);
+check('CANARY: tapping a dot to open a note does not trigger a recentre', recentres === 0);
 
-// Máy tính: chuột kéo xong còn nằm trên quả cầu thì chờ nó rời đi
-lanFit = 0;
-el.phat('pointerenter', { pointerType: 'mouse' });
-el.phat('pointerdown', { pointerType: 'mouse', clientX: 100, clientY: 100 });
-el.phat('pointermove', { pointerType: 'mouse', clientX: 180, clientY: 140 });
-win.phat('pointerup', {});
-troiToi(5000);
-check('chuột còn trên quả cầu (đang soi một vùng): chưa về giữa', lanFit === 0);
-el.phat('pointerleave', { pointerType: 'mouse' });
-troiToi(3100);
-check('chuột rời quả cầu 3 giây: về giữa', lanFit === 1);
+// Untouched, it never recentres on its own.
+clock.advance(60000);
+check('left alone, the camera stays still', recentres === 0);
 
-// Lăn chuột để phóng cũng tính là một lần kéo
-lanFit = 0;
-el.phat('wheel', {});
-troiToi(3100);
-check('lăn chuột phóng to rồi để yên 3 giây: về giữa', lanFit === 1);
+// Desktop: after a mouse drag, wait while the pointer is still over the sphere.
+recentres = 0;
+sphere.phat('pointerenter', { pointerType: 'mouse' });
+mouse('pointerdown', 100, 100);
+mouse('pointermove', 180, 140);
+release();
+clock.advance(5000);
+check('mouse still over the sphere (inspecting an area): no recentre yet', recentres === 0);
+sphere.phat('pointerleave', { pointerType: 'mouse' });
+clock.advance(3100);
+check('3 seconds after the mouse leaves the sphere: recentre', recentres === 1);
+
+// Zooming with the wheel counts as a drag as well.
+recentres = 0;
+sphere.phat('wheel', {});
+clock.advance(3100);
+check('wheel zoom then 3 idle seconds: recentre', recentres === 1);
 
 console.log('');
-if (fails.length) {
-  console.log('THẤT BẠI ' + fails.length + ': ' + fails.join(', '));
+if (failed.length) {
+  console.log('THẤT BẠI ' + failed.length + ': ' + failed.join(', '));
   process.exit(1);
 }
 console.log('OK - test_do_thi_dien_thoai: tất cả pass');

@@ -106,7 +106,7 @@ async function groupLoader() {
 
   check(
     'the Tasks page is among the first groups of the background load',
-    /UU_TIEN = \["congviec", "teams", "nhiemvu"/.test(read('dashboard/nap-cham.js')),
+    /UU_TIEN = \['congviec', 'teams', 'nhiemvu'/.test(read('dashboard/nap-cham.js')),
   );
   check(
     "pointing at a rail item starts loading that page's code",

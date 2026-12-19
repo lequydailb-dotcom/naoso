@@ -1,77 +1,106 @@
-"""Offline Whisper worker. Run by `server/local_stt.py` as a separate process, never imported by the server.
+"""Tiến trình Whisper chạy không cần mạng. `server/local_stt.py` chạy nó thành tiến trình riêng; server
+không bao giờ import file này.
 
-Lives in its own folder on purpose: Python puts the script's folder first on `sys.path`, and `server/` holds modules
-whose names could shadow a library faster-whisper needs. Here the only neighbour is this file.
+Cố ý nằm ở thư mục riêng: Python đặt thư mục của script lên đầu `sys.path`, mà `server/` có những
+module trùng tên với thư viện faster-whisper cần. Ở đây hàng xóm duy nhất là chính file này.
 
-Two modes; the LAST stdout line is the JSON result (install also prints plain progress lines):
-  --install   pip-install faster-whisper into --lib, then download --model into --model-dir
-  <audio>     transcribe one audio file with the downloaded model
-"""
+Hai chế độ; dòng stdout CUỐI CÙNG là kết quả JSON (lúc cài còn in thêm vài dòng tiến độ chữ thường):
+  --install   cài faster-whisper bằng pip vào --lib, rồi tải --model về --model-dir
+  <audio>     chép lời một file âm thanh bằng model đã tải"""
+
 import argparse
 import json
 import os
 import subprocess
 import sys
 
-PACKAGE = "faster-whisper>=1.1,<2"
+PACKAGE = 'faster-whisper>=1.1,<2'
 
 
-def say(**kw):
-    print(json.dumps(kw, ensure_ascii=False), flush=True)
+def say(**fields):
+    """In một dòng JSON, thứ nơi gọi đọc làm kết quả."""
+    print(json.dumps(fields, ensure_ascii=False), flush=True)
+
+
+def _progress(line: str) -> None:
+    print(line, flush=True)
 
 
 def load(lib, model, model_dir, threads=0):
     sys.path.insert(0, lib)
     from faster_whisper import WhisperModel
-    return WhisperModel(model, device="cpu", compute_type="int8", download_root=model_dir, cpu_threads=threads or 0)
+
+    return WhisperModel(
+        model,
+        device='cpu',
+        compute_type='int8',
+        download_root=model_dir,
+        cpu_threads=threads or 0,
+    )
+
+
+def _pip_install(lib: str) -> int:
+    command = [sys.executable, '-m', 'pip', 'install', '--no-cache-dir']
+    command += ['--disable-pip-version-check', '--upgrade', '--target', lib, PACKAGE]
+    return subprocess.call(command)
 
 
 def install(lib, model, model_dir):
-    os.makedirs(lib, exist_ok=True)
-    os.makedirs(model_dir, exist_ok=True)
-    print("Installing " + PACKAGE + " ...", flush=True)
-    code = subprocess.call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check",
-                            "--upgrade", "--target", lib, PACKAGE])
-    if code != 0:
-        say(ok=False, error=f"pip exited with code {code}")
+    for folder in (lib, model_dir):
+        os.makedirs(folder, exist_ok=True)
+    _progress(f'Installing {PACKAGE} ...')
+    exit_code = _pip_install(lib)
+    if exit_code != 0:
+        say(ok=False, error=f'pip exited with code {exit_code}')
         return 1
-    print("Downloading the Whisper model " + model + " ...", flush=True)
+    _progress(f'Downloading the Whisper model {model} ...')
     load(lib, model, model_dir)
     say(ok=True)
     return 0
 
 
-def transcribe(lib, model, model_dir, path, lang, threads):
-    # Lower priority than the Naota server, so a long clip never makes the dashboard or /health wait.
+def _lower_priority() -> None:
+    """Nhường server Naota, để đoạn ghi âm dài không bắt dashboard hay /health phải chờ."""
     try:
         os.nice(10)
     except (AttributeError, OSError):
         pass
-    m = load(lib, model, model_dir, threads)
-    segments, info = m.transcribe(path, language=lang or None, vad_filter=True, beam_size=5)
-    text = " ".join(s.text.strip() for s in segments if s.text and s.text.strip())
-    say(ok=True, text=text, language=getattr(info, "language", "") or "")
+
+
+def transcribe(lib, model, model_dir, path, lang, threads):
+    _lower_priority()
+    whisper = load(lib, model, model_dir, threads)
+    segments, info = whisper.transcribe(path, language=lang or None, vad_filter=True, beam_size=5)
+    pieces = [segment.text.strip() for segment in segments if segment.text]
+    say(
+        ok=True,
+        text=' '.join(piece for piece in pieces if piece),
+        language=getattr(info, 'language', '') or '',
+    )
     return 0
 
 
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser()
+    for flag in ('--lib', '--model', '--model-dir'):
+        parser.add_argument(flag, required=True)
+    parser.add_argument('--install', action='store_true')
+    parser.add_argument('--lang', default='')
+    parser.add_argument('--threads', type=int, default=0)
+    parser.add_argument('audio', nargs='?')
+    return parser
+
+
 def main(argv=None):
-    p = argparse.ArgumentParser()
-    p.add_argument("--lib", required=True)
-    p.add_argument("--model", required=True)
-    p.add_argument("--model-dir", required=True)
-    p.add_argument("--install", action="store_true")
-    p.add_argument("--lang", default="")
-    p.add_argument("--threads", type=int, default=0)
-    p.add_argument("audio", nargs="?")
-    a = p.parse_args(argv)
+    opts = _parser().parse_args(argv)
     try:
-        if a.install:
-            return install(a.lib, a.model, a.model_dir)
-        return transcribe(a.lib, a.model, a.model_dir, a.audio, a.lang, a.threads)
-    except Exception as e:      # noqa: BLE001 - the caller reads the JSON line, not a traceback
-        say(ok=False, error=f"{type(e).__name__}: {e}"[:300])
+        if opts.install:
+            return install(opts.lib, opts.model, opts.model_dir)
+        return transcribe(opts.lib, opts.model, opts.model_dir, opts.audio, opts.lang, opts.threads)
+    except Exception as error:  # noqa: BLE001 - nơi gọi đọc dòng JSON, không đọc traceback
+        say(ok=False, error=f'{type(error).__name__}: {error}'[:300])
         return 1
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     sys.exit(main())

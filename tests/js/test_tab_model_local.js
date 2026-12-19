@@ -1,275 +1,293 @@
-/* Trang Models tách hai tab, và tab "chạy trên máy" không lặp lại giả định sai của bản demo.
+/* The Models page has two tabs, and the Local Model tab must not repeat the demo's mistake.
 
        node tests/js/test_tab_model_local.js
 
-   Bản demo HTML ban đầu có nút "Cài Ollama" tự chạy script và ba trạng thái (chưa cài / đang
-   cài / đã cài). Nó chỉ đúng khi Naota và Ollama là CÙNG MỘT máy vật lý. Phần đông người dùng
-   chạy Naota trong Docker/VPS, nơi Naota không có quyền - và cũng không có đường - chạy lệnh
-   cài trên máy vật lý của người ta. Đây đúng là lý do provider ollama local bị chặn cố ý từ
-   đầu (server/config.py), nên file này canh để bản thật không lặp lại nó. */
+   The first HTML demo offered an "Install Ollama" button that ran a script, with three states
+   (not installed, installing, installed). That only works when Naota and Ollama share one
+   physical machine. Most people run Naota inside Docker or on a VPS, where Naota has neither
+   the right nor any route to install software on the owner's own computer. That is exactly why
+   the local ollama provider was blocked on purpose from day one (server/config.py), and this
+   file keeps the real tab from sliding back into that assumption. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const JS = D('console.js');
-const CSS = D('console.css');
-const VI = JSON.parse(D(path.join('i18n', 'vi.json')));
-const EN = JSON.parse(D(path.join('i18n', 'en.json')));
+const REPO = path.join(__dirname, '..', '..');
+const readDashboard = (rel) => fs.readFileSync(path.join(REPO, 'dashboard', rel), 'utf8');
+const consoleJs = readDashboard('console.js');
+const consoleCss = readDashboard('console.css');
+const vi = JSON.parse(readDashboard(path.join('i18n', 'vi.json')));
+const en = JSON.parse(readDashboard(path.join('i18n', 'en.json')));
+const viText = (key) => vi[key] || '';
 
-const fails = [];
-const check = (name, cond, them) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (!cond && them ? '  [' + them + ']' : ''));
-  if (!cond) fails.push(name);
-};
+const failed = [];
+function check(label, passed, detail) {
+  const suffix = !passed && detail ? '  [' + detail + ']' : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failed.push(label);
+}
 
-// Chỉ soi phần tab Local, không soi cả file.
-const i = JS.indexOf('// ===== Trang Models: hai tab =====');
-const j = JS.indexOf('\tasync function renderModelsCloudTab(el) {');
-check('tìm được khối tab Local', i > 0 && j > i);
-const OL = JS.slice(i, j);
+// Look only at the Local tab code, from its marker up to the Cloud tab renderer.
+const tabStart = consoleJs.indexOf('// ===== Trang Models: hai tab =====');
+const cloudStart = consoleJs.indexOf('\tasync function renderModelsCloudTab(el) {');
+check('the Local tab block can be located', tabStart > 0 && cloudStart > tabStart);
+const localTab = consoleJs.slice(tabStart, cloudStart);
+const cloudAndAfter = consoleJs.slice(cloudStart);
 
-// ============================================================
-// 1. Tách tab mà KHÔNG đẻ ra tab lồng tab
-// ============================================================
+/* ---------- 1. Two tabs, never a tab bar nested inside a tab ---------- */
 check(
-  'có thanh hai tab',
-  /class="mtabs"/.test(OL) &&
-    /data-mtab="\$\{key\}"/.test(OL) &&
-    /tab\('cloud',/.test(OL) &&
-    /tab\('local',/.test(OL),
-);
-check('khung Cloud cũ thành một hàm riêng', /async function renderModelsCloudTab\(el\)/.test(JS));
-// renderModels giờ vẽ CẢ thanh tab. Để nguyên các lời tự vẽ lại bên trong khung Cloud gọi
-// renderModels(el) là mỗi lần đổi model lại mọc thêm một thanh tab bên trong khung.
-check(
-  'khung Cloud tự vẽ lại bằng chính nó, không gọi ngược renderModels',
-  !/renderModels\(el\)/.test(JS.slice(j)),
-  'còn lời gọi ngược trong khung Cloud',
+  'a two-tab bar exists',
+  /class="mtabs"/.test(localTab) &&
+    /data-mtab="\$\{key\}"/.test(localTab) &&
+    /tab\('cloud',/.test(localTab) &&
+    /tab\('local',/.test(localTab),
 );
 check(
-  'tab đang chọn giữ ở biến module, không đẩy lên server',
-  /let _modelTab = 'cloud';/.test(OL) && !/fetch\([^)]*modelTab/.test(OL),
+  'the old Cloud panel now lives in its own function',
+  /async function renderModelsCloudTab\(el\)/.test(consoleJs),
 );
-
-// ============================================================
-// 2. KHÔNG lặp lại giả định "Naota cài hộ trên máy bạn"
-// ============================================================
-// Lệnh cài CÓ mặt (dạng chữ để người dùng tự chép), nhưng KHÔNG được có đường nào để bấm
-// một nút rồi Naota chạy nó hộ - đó mới là giả định sai.
+// renderModels draws the tab bar too. If the Cloud panel still redrew itself through
+// renderModels(el), every model change would grow one more tab bar inside the panel.
 check(
-  'CANARY: không có nút tự cài Ollama nào',
-  !/\/ollama-local\/install(?![a-z])/.test(OL) &&
-    !/btnInstallOllama/.test(JS) &&
-    !/ol-cai\b|installOllama/.test(OL),
+  'the Cloud panel redraws itself, never by calling renderModels back',
+  !/renderModels\(el\)/.test(cloudAndAfter),
+  'a call back into renderModels remains in the Cloud panel',
 );
 check(
-  'chỉ HIỆN lệnh cài để người dùng tự chạy, kèm nút chép',
-  /OL_LENH/.test(OL) && /ol-copy/.test(OL) && /clipboard\.writeText/.test(OL),
-);
-check('có lệnh cho cả ba nền tảng', /linux:/.test(OL) && /mac:/.test(OL) && /windows:/.test(OL));
-// Bản demo có ba trạng thái vì có bước "đang cài". Bỏ nút cài thì bước đó cũng không còn.
-check(
-  "chỉ còn HAI trạng thái, không còn 'đang cài'",
-  /olVeChuaNoi/.test(OL) && /olVeDaNoi/.test(OL) && !/installing|dangCai/.test(OL),
-);
-// Đây là câu quan trọng nhất cả tab: trong Docker, "máy này" là container chứ không phải máy
-// người dùng. Nói sai câu này là người dùng cài Ollama vào đúng chỗ vô dụng.
-check(
-  'Docker được nói RIÊNG, không dùng chung câu với native',
-  /info\.deploy_mode === 'docker'/.test(OL) && VI['ol.note_docker'] !== VI['ol.note_native'],
-);
-check(
-  'và câu đó nói rõ container không phải máy bạn',
-  /container/.test(VI['ol.note_docker'] || '') && /container/i.test(EN['ol.note_docker'] || ''),
+  'the selected tab is a module variable, not sent to the server',
+  /let _modelTab = 'cloud';/.test(localTab) && !/fetch\([^)]*modelTab/.test(localTab),
 );
 
-// Có người dán thẳng lệnh cài vào TERMINAL CỦA NAOTA và ăn "requires superuser". Dễ
-// hiểu - nút copy nằm ngay cạnh mà app thì có sẵn một terminal. Nhưng kể cả cài đúng máy vẫn
-// còn hai bức tường nữa, và thiếu một trong hai là "không nối được" mà không hiểu vì sao.
+/* ---------- 2. No "Naota installs it on your machine" assumption ---------- */
+// The install command is shown as text for the owner to copy. What must not exist is a button
+// that makes Naota run it for them; that was the wrong assumption.
 check(
-  'bản Docker nói THẲNG là đừng dùng terminal của Naota',
-  /terminal/i.test(VI['ol.dk_b1'] || '') && /root/i.test(VI['ol.dk_b1'] || ''),
+  'CANARY: no button installs Ollama automatically',
+  !/\/ollama-local\/install(?![a-z])/.test(localTab) &&
+    !/btnInstallOllama/.test(consoleJs) &&
+    !/ol-cai\b|installOllama/.test(localTab),
 );
 check(
-  'và nói rõ cài vào container thì mất sạch khi cập nhật',
-  /cập nhật/i.test(VI['ol.dk_b1'] || ''),
-);
-// Ollama mặc định chỉ nghe 127.0.0.1 - container không bao giờ với tới. Vụ thật: Ollama
-// trên VPS đã chạy sẵn, thiếu đúng bước này. Bản cũ bảo mở 0.0.0.0 rồi bật ufw - mà VPS
-// đó ufw đang tắt, bật mù là tự khoá SSH. Gắn vào đúng địa chỉ cầu nối thì chỉ container
-// trên máy này gọi được, khỏi cần tường lửa; 0.0.0.0 chỉ còn là đường lui khi dò không ra.
-check(
-  'có bước cho Ollama nghe ra ngoài loopback',
-  /function olLenhNghe\(info\)/.test(OL) && /OLLAMA_HOST=/.test(OL) && !!VI['ol.dk_b3'],
+  'the install command is only displayed, with a copy button',
+  /OL_LENH/.test(localTab) && /ol-copy/.test(localTab) && /clipboard\.writeText/.test(localTab),
 );
 check(
-  'CANARY: lệnh nghe gắn vào địa chỉ cầu nối dò được, 0.0.0.0 chỉ là đường lui',
-  /info\.docker_gateway \? info\.docker_gateway : '0\.0\.0\.0'/.test(OL),
+  'commands exist for all three platforms',
+  /linux:/.test(localTab) && /mac:/.test(localTab) && /windows:/.test(localTab),
+);
+// Without an install button there is no "installing" step, so only two states remain.
+check(
+  'exactly two states remain, no installing state',
+  /olVeChuaNoi/.test(localTab) &&
+    /olVeDaNoi/.test(localTab) &&
+    !/installing|dangCai/.test(localTab),
+);
+// The single most important sentence of the tab: under Docker, "this machine" is the
+// container. Get it wrong and people install Ollama in the one place it cannot help.
+check(
+  'Docker gets its own note, separate from the native one',
+  /info\.deploy_mode === 'docker'/.test(localTab) && vi['ol.note_docker'] !== vi['ol.note_native'],
 );
 check(
-  'và không còn bảo dùng systemctl edit (mở trình soạn thảo, không dán lệnh được)',
-  !/systemctl edit/.test(OL) && /override\.conf/.test(OL),
+  'that note says the container is not your computer',
+  /container/.test(viText('ol.note_docker')) && /container/i.test(en['ol.note_docker'] || ''),
 );
-// Lưu địa chỉ rồi mà vẫn không nối được: từ trong container không phân biệt nổi "chưa cài"
-// với "đã chạy nhưng chỉ nghe 127.0.0.1". Đưa đúng một lệnh chẩn đoán và cách đọc kết quả.
+
+// Someone pasted the install command straight into Naota's own terminal and hit
+// "requires superuser". Understandable, the copy button sits next to an app with a terminal.
+// Even on the right machine two more walls remain, and missing either one fails silently.
 check(
-  'nối hỏng thì có dòng chẩn đoán kèm lệnh ss',
-  /ol\.dk_chan_doan/.test(OL) &&
-    /ss -ltnp/.test(VI['ol.dk_chan_doan'] || '') &&
-    /127\.0\.0\.1/.test(VI['ol.dk_chan_doan'] || ''),
+  'the Docker steps say plainly not to use the Naota terminal',
+  /terminal/i.test(viText('ol.dk_b1')) && /root/i.test(viText('ol.dk_b1')),
 );
 check(
-  'và nối hỏng thì vẽ lại tab để dòng đó hiện ra, không chỉ alert',
+  'and that anything installed in the container is wiped on update',
+  /cập nhật/i.test(viText('ol.dk_b1')),
+);
+// By default Ollama listens on 127.0.0.1 only, which a container never reaches. A real VPS had
+// Ollama running and lacked exactly this step. The old advice was 0.0.0.0 plus enabling ufw,
+// and on that VPS ufw was off, so turning it on blindly would have locked out SSH. Binding to
+// the bridge address lets only local containers in, no firewall needed; 0.0.0.0 is a fallback.
+check(
+  'a step makes Ollama listen beyond loopback',
+  /function olLenhNghe\(info\)/.test(localTab) && /OLLAMA_HOST=/.test(localTab) && !!vi['ol.dk_b3'],
+);
+check(
+  'CANARY: the listen command binds to the detected bridge, 0.0.0.0 only as fallback',
+  /info\.docker_gateway \? info\.docker_gateway : '0\.0\.0\.0'/.test(localTab),
+);
+check(
+  'no more systemctl edit (it opens an editor, nothing can be pasted)',
+  !/systemctl edit/.test(localTab) && /override\.conf/.test(localTab),
+);
+// Saved the address and still cannot connect: from inside a container "not installed" and
+// "running but only on 127.0.0.1" look the same. Give one diagnostic command and how to read it.
+check(
+  'a failed connection shows a diagnostic line with the ss command',
+  /ol\.dk_chan_doan/.test(localTab) &&
+    /ss -ltnp/.test(viText('ol.dk_chan_doan')) &&
+    /127\.0\.0\.1/.test(viText('ol.dk_chan_doan')),
+);
+check(
+  'a failed connection redraws the tab so that line appears, not just an alert',
   /alert\(\(?resp\.error \|\| t\('ol\.err_connect'\)\)?\);[\s\S]{0,240}renderModelsLocalTab\(el\);/.test(
-    OL,
+    localTab,
   ),
 );
-// Không ai đoán được địa chỉ cầu nối Docker, mà bản cũ lại ĐOÁN HỘ SAI: hằng
-// OL_DIA_CHI_DOCKER viết cứng 172.17.0.1, tức cổng của mạng bridge MẶC ĐỊNH (docker0). Naota
-// cài bằng docker-compose thì nằm trên mạng riêng của project, dải cấp từ 172.18.0.0/16 trở
-// đi, nên người dùng điền y như hướng dẫn vẫn không nối được. Server phải DÒ cổng thật.
-// Soi phần MÃ THẬT: dòng chú thích vẫn được nhắc lại con số cũ để giải thích vì sao nó sai,
-// nhưng nhắc trong chú thích thì không ai điền nhầm được.
-const OL_MA = OL.replace(/^\s*\/\/.*$/gm, '');
+// Nobody can guess the Docker bridge address, and the old code guessed wrong for them: the
+// OL_DIA_CHI_DOCKER constant hard coded 172.17.0.1, the gateway of the DEFAULT bridge (docker0).
+// A docker-compose install sits on its own project network, 172.18.0.0/16 and up, so following
+// the guide still failed. The server has to detect the real gateway. Comments may still quote
+// the old number to explain the mistake, so strip them and inspect only the live code.
+const localTabCode = localTab.replace(/^\s*\/\/.*$/gm, '');
 check(
-  'không còn đoán bừa địa chỉ cầu nối bằng số viết cứng',
-  !/OL_DIA_CHI_DOCKER\s*=/.test(OL_MA) && !/172\.17\.0\.1/.test(OL_MA),
+  'no hard coded guess of the bridge address',
+  !/OL_DIA_CHI_DOCKER\s*=/.test(localTabCode) && !/172\.17\.0\.1/.test(localTabCode),
 );
 check(
-  'địa chỉ lấy từ server (goi_y_endpoint) chứ không tự chế ở giao diện',
-  /info\.goi_y_endpoint/.test(OL),
+  'the address comes from the server (goi_y_endpoint), not made up in the UI',
+  /info\.goi_y_endpoint/.test(localTab),
 );
-// Có người thấy câu "điền địa chỉ này" mà không biết địa chỉ nào - vì nó nằm trong chữ
-// xám placeholder, trông như gợi ý chứ không như giá trị, lại bị ô hẹp cắt cụt giữa chừng.
+// One owner read "fill in this address" and could not tell which one: it sat in grey
+// placeholder text, looked like a hint rather than a value, and the narrow box cut it off.
 check(
-  'và điền THẲNG vào ô nhập, không để trong chữ xám',
-  /info\.goi_y_endpoint \? ' value="' \+ esc\(info\.goi_y_endpoint\)/.test(OL),
+  'the address goes into the input value, not the grey placeholder',
+  /info\.goi_y_endpoint \? ' value="' \+ esc\(info\.goi_y_endpoint\)/.test(localTab),
 );
+check('the guide says the box is already filled in', /điền sẵn/.test(viText('ol.dk_b4')));
+// Detection can miss (unusual Docker network, --network=host). An empty silent box is a dead end.
 check(
-  'câu hướng dẫn nói là đã điền sẵn, không bắt người dùng tự tìm',
-  /điền sẵn/.test(VI['ol.dk_b4'] || ''),
+  'when detection fails it says so and gives one command to find it',
+  /ol\.dk_khong_do_duoc/.test(localTab) && /ip route/.test(localTab) && !!vi['ol.dk_khong_do_duoc'],
 );
-// Dò hụt (mạng Docker lạ, --network=host) mà để ô trống và im lặng là ngõ cụt.
+// Telling people to open 0.0.0.0 without saying it is reachable from the Internet with no
+// password pushes them into running a public model server.
 check(
-  'dò không ra thì nói thẳng và đưa đúng một lệnh tự tìm',
-  /ol\.dk_khong_do_duoc/.test(OL) && /ip route/.test(OL) && !!VI['ol.dk_khong_do_duoc'],
-);
-// Bảo người ta mở 0.0.0.0 mà không nói nó nghe cả từ Internet, và KHÔNG có mật khẩu, là đẩy
-// họ vào chỗ hở một máy chủ model công khai.
-check(
-  'cảnh báo bảo mật khi mở 0.0.0.0, kèm lệnh tường lửa cụ thể',
-  /mật khẩu/.test(VI['ol.dk_canh_bao'] || '') && /ufw/.test(VI['ol.dk_canh_bao'] || ''),
+  'opening 0.0.0.0 carries a security warning with a concrete firewall command',
+  /mật khẩu/.test(viText('ol.dk_canh_bao')) && /ufw/.test(viText('ol.dk_canh_bao')),
 );
 check(
-  'nhưng nói rõ đường mặc định (cầu nối) KHÔNG cần tường lửa',
-  /không cần tường lửa/.test(VI['ol.dk_canh_bao'] || ''),
+  'and the default bridge route is said to need no firewall',
+  /không cần tường lửa/.test(viText('ol.dk_canh_bao')),
 );
-// Tải model về xong mà phải mò sang tab Cloud, bấm Đặt Main Model rồi tìm nhà Ollama trong
-// danh sách dài mới chọn được - là tính năng nửa vời. Đặt ngay tại danh sách đã cài.
+// Having to go to the Cloud tab, press Set Main Model and hunt Ollama in a long list after a
+// download is half a feature. Setting it happens right in the installed list.
 check(
-  'danh sách đã cài có nút đặt làm model chính',
-  /ol-main/.test(OL) &&
-    /provider: 'ollama-local', model: btn\.dataset\.model/.test(OL) &&
-    !!VI['ol.use_main'] &&
-    !!EN['ol.use_main'],
+  'the installed list has a set-as-main-model button',
+  /ol-main/.test(localTab) &&
+    /provider: 'ollama-local', model: btn\.dataset\.model/.test(localTab) &&
+    !!vi['ol.use_main'] &&
+    !!en['ol.use_main'],
 );
-check('model embedding không có nút đó (không chat được)', /\/embed\/i\.test/.test(OL));
-check('và đánh dấu model nào đang là chính', /ol\.is_main/.test(OL) && /laChinh\(/.test(OL));
 check(
-  "tab gọi là Local Model, không còn 'máy nhà' / 'chạy trên máy'",
-  VI['models.tab_local'] === 'Local Model' && EN['models.tab_local'] === 'Local Model',
+  'embedding models do not get that button (they cannot chat)',
+  /\/embed\/i\.test/.test(localTab),
 );
-// VPS phổ thông không GPU, ít RAM. Không nói trước là để người ta tải 5GB rồi mới thất vọng.
 check(
-  'nói thẳng VPS chạy model local sẽ chậm',
-  /chậm/.test(VI['ol.dk_cham'] || '') && /GPU/.test(VI['ol.dk_cham'] || ''),
+  'the current main model is marked',
+  /ol\.is_main/.test(localTab) && /laChinh\(/.test(localTab),
+);
+check(
+  'the tab is named Local Model in both languages',
+  vi['models.tab_local'] === 'Local Model' && en['models.tab_local'] === 'Local Model',
+);
+// An ordinary VPS has no GPU and little RAM. Say so before someone downloads 5GB for nothing.
+check(
+  'it states plainly that a VPS runs local models slowly',
+  /chậm/.test(viText('ol.dk_cham')) && /GPU/.test(viText('ol.dk_cham')),
 );
 
-// Có người cài 2 model, một cái là embeddinggemma, rồi hỏi "sao chỉ 1 model dùng
-// được". Lọc thì đúng, nhưng màn hình chỉ LẶNG LẼ bỏ nút đi nên không có cách nào biết vì
-// sao ngoài việc đi hỏi. Một tính năng bắt người dùng đi hỏi mới hiểu là chưa xong.
+// Someone installed two models, one of them embeddinggemma, and asked why only one worked.
+// The filter was right, but quietly dropping the button left no way to know why short of
+// asking. A feature that needs a support question to understand is not finished.
 check(
-  'model không chat được thì NÓI RÕ lý do, không lặng lẽ bỏ nút',
-  /ol-row-note/.test(OL) && /ol\.embed_note/.test(OL) && !!VI['ol.embed_note'],
+  'a model that cannot chat says why instead of silently losing the button',
+  /ol-row-note/.test(localTab) && /ol\.embed_note/.test(localTab) && !!vi['ol.embed_note'],
 );
 check(
-  'và câu đó nói cả việc Naota chưa dùng tới loại này',
-  /Naota chưa dùng/.test(VI['ol.embed_note'] || ''),
+  'and that note says Naota does not use this kind yet',
+  /Naota chưa dùng/.test(viText('ol.embed_note')),
 );
-// Quyết định "chat được hay không" phải do SERVER chốt: chỉ nó mới hỏi được Ollama qua
-// /api/show. Đoán qua tên ở giao diện trượt đúng những cái phổ biến nhất (all-minilm, bge-m3).
-check('giao diện đọc cờ của server chứ không tự đoán', /model\.chat_duoc === 'boolean'/.test(OL));
-check('CANARY: vẫn còn lưới đỡ theo tên cho server cũ', /\/embed\/i\.test/.test(OL));
+// Whether a model can chat is the server's call, since only it can ask Ollama via /api/show.
+// Guessing from the name in the UI misses the most common ones (all-minilm, bge-m3).
+check(
+  'the UI reads the server flag instead of guessing',
+  /model\.chat_duoc === 'boolean'/.test(localTab),
+);
+check(
+  'CANARY: the name based fallback for old servers is still there',
+  /\/embed\/i\.test/.test(localTab),
+);
 
-// ============================================================
-// 3. Nối đúng endpoint backend
-// ============================================================
-for (const ep of [
-  '/ollama-local/status',
-  '/ollama-local/endpoint',
-  '/ollama-local/specs',
-  '/ollama-local/installed',
-  '/ollama-local/recommended',
-  '/ollama-local/search',
-  '/ollama-local/pull',
-  '/ollama-local/delete',
-]) {
-  check('gọi ' + ep, OL.includes(ep));
+/* ---------- 3. The right backend endpoints are called ---------- */
+const endpointNames = ['status', 'endpoint', 'specs', 'installed'].concat([
+  'recommended',
+  'search',
+  'pull',
+  'delete',
+]);
+for (const name of endpointNames) {
+  const url = '/ollama-local/' + name;
+  check('gọi ' + url, localTab.includes(url));
 }
-// Ollama không có API huỷ; huỷ = đóng luồng, và lần tải sau tự tiếp tục từ chỗ dở.
+// Ollama has no cancel API: cancelling means closing the stream, and the next pull resumes.
 check(
-  'huỷ tải bằng cách đóng luồng, không gọi endpoint huỷ',
-  /AbortController/.test(OL) && !OL.includes('/pull/cancel'),
+  'cancel closes the stream rather than calling a cancel endpoint',
+  /AbortController/.test(localTab) && !localTab.includes('/pull/cancel'),
 );
-check('huỷ xong trả thẻ về nút Tải để bấm lại được', /olNoiNutTai\(box, onDone\)/.test(OL));
 check(
-  'tiến độ đọc từ SSE và bỏ qua mốc đóng luồng',
-  /startsWith\('data: '\)/.test(OL) && /'__done__'/.test(OL),
+  'after cancel the card gets its Download button back',
+  /olNoiNutTai\(box, onDone\)/.test(localTab),
+);
+check(
+  'progress is read from SSE and the end marker is skipped',
+  /startsWith\('data: '\)/.test(localTab) && /'__done__'/.test(localTab),
 );
 
-// ============================================================
-// 4. Đổi cấu hình máy thì gợi ý phải đổi theo
-// ============================================================
-// Gợi ý ăn theo specs. Lưu specs xong mà không vẽ lại gợi ý thì màn hình đang nói dối.
+/* ---------- 4. Changing the machine specs refreshes the suggestions ---------- */
+// Suggestions depend on the specs; saving specs without redrawing them leaves the screen lying.
 check(
-  'lưu cấu hình xong vẽ lại CẢ phần gợi ý',
-  /await olVeSpecs\(node\);\s*\n\s*await olVeGoiY\(node\);/.test(OL),
+  'saving specs redraws the suggestions too',
+  /await olVeSpecs\(node\);\s*\n\s*await olVeGoiY\(node\);/.test(localTab),
 );
-check('khai tay được nói rõ là thắng số tự đọc', /ưu tiên hơn/.test(VI['ol.specs_hint'] || ''));
 check(
-  'chưa biết cấu hình thì nói thẳng, không đoán bừa',
-  /ol\.specs_unknown/.test(OL) && /mức an toàn/.test(VI['ol.specs_unknown'] || ''),
+  'manual specs are said to win over detected ones',
+  /ưu tiên hơn/.test(viText('ol.specs_hint')),
 );
-check('mỗi thẻ model hiện lý do nó được gợi ý', /ol-card-note/.test(OL) && /model\.note/.test(OL));
+check(
+  'unknown specs are stated plainly, not guessed',
+  /ol\.specs_unknown/.test(localTab) && /mức an toàn/.test(viText('ol.specs_unknown')),
+);
+check(
+  'each model card shows why it is suggested',
+  /ol-card-note/.test(localTab) && /model\.note/.test(localTab),
+);
 
-// ============================================================
-// 5. i18n + icon
-// ============================================================
-const khoa = [...new Set((OL.match(/t\(['"]([\w.]+)['"]/g) || []).map((s) => s.slice(3, -1)))];
-check('chuỗi đi qua t()', khoa.length > 30, String(khoa.length));
-const thieuVi = khoa.filter((k) => !(k in VI));
-const thieuEn = khoa.filter((k) => !(k in EN));
-check('mọi khoá có trong vi.json', thieuVi.length === 0, thieuVi.join(', '));
-check('và trong en.json', thieuEn.length === 0, thieuEn.join(', '));
-// Icon thiếu là icon VÔ HÌNH - lỗi rất khó thấy bằng mắt.
-const MAN = JSON.parse(
-  fs.readFileSync(path.join(ROOT, 'dashboard', 'icons.manifest.json'), 'utf8'),
+/* ---------- 5. Translations and icons ---------- */
+function distinctCaptures(pattern, cut) {
+  const hits = localTab.match(pattern) || [];
+  return [...new Set(hits.map((hit) => hit.slice(cut, -1)))];
+}
+const i18nKeys = distinctCaptures(/t\(['"]([\w.]+)['"]/g, 3);
+check('strings go through t()', i18nKeys.length > 30, String(i18nKeys.length));
+const missingVi = i18nKeys.filter((key) => !(key in vi));
+const missingEn = i18nKeys.filter((key) => !(key in en));
+check('every key exists in vi.json', missingVi.length === 0, missingVi.join(', '));
+check('and in en.json', missingEn.length === 0, missingEn.join(', '));
+// A missing icon is an invisible icon, a bug the eye rarely catches.
+const manifest = JSON.parse(readDashboard('icons.manifest.json'));
+const knownIcons = new Set(Object.values(manifest.groups).flat());
+const unknownIcons = distinctCaptures(/ic\(['"]([a-z0-9-]+)['"]/g, 4).filter(
+  (name) => !knownIcons.has(name),
 );
-const co = new Set(Object.values(MAN.groups).flat());
-const icDung = [
-  ...new Set((OL.match(/ic\(['"]([a-z0-9-]+)['"]/g) || []).map((s) => s.slice(4, -1))),
-];
+check('every icon used here exists', unknownIcons.length === 0, unknownIcons.join(', '));
 check(
-  'mọi icon dùng ở đây đều có thật',
-  icDung.every((n) => co.has(n)),
-  icDung.filter((n) => !co.has(n)).join(', '),
+  'CSS exists for the tab bar and the local cards',
+  /\.mtabs \{/.test(consoleCss) && /\.ol-card \{/.test(consoleCss),
 );
-check('có CSS cho thanh tab và tab local', /\.mtabs \{/.test(CSS) && /\.ol-card \{/.test(CSS));
 
 console.log('');
-if (fails.length) {
-  console.log('ĐỎ ' + fails.length + ' mục');
+if (failed.length) {
+  console.log('ĐỎ ' + failed.length + ' mục');
   process.exit(1);
 }
 console.log('Tất cả xanh.');

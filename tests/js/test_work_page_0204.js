@@ -73,7 +73,7 @@ check(
 const panel = read('dashboard/bell-panel.js');
 check(
   'Read all is disabled when the filter has nothing unread',
-  /ra\.disabled = here === 0;/.test(panel),
+  /readAll\.disabled = unreadHere === 0;/.test(panel),
 );
 check(
   'Read all is a 14px button, dimmed when disabled',

@@ -1,269 +1,292 @@
-/* Nói chen vào lúc Naota ĐANG NGHĨ, và khúc audio treo im không được làm câm cả câu.
+/* Talking over Naota while it is THINKING, and a stalled audio chunk must not mute the reply.
 
        node tests/js/test_noi_chen_khi_dang_nghi.js
 
-   Lỗi đã gặp, hai chuyện:
+   Two problems were reported:
      1. "khi đang suy nghĩ để phản hồi thì không nói cắt ngang cũng như nói thêm ngữ cảnh được"
      2. "đôi khi trả lời xong hết nhưng mà không phát voice luôn"
 
-   Chuyện 1: vòng giữ mic trong app.js đòi `!isProcessing` nên mic ĐÓNG suốt thời gian xử lý
-   (có khi vài chục giây). Người dùng nói vào chỗ trống, không ai nghe. Bỏ chốt ấy đi thì tin
-   nói lúc đang nghĩ đi qua sendMessage: dừng lượt cũ rồi gửi lại. Nhưng phải HOÃN cái gửi lại
-   tới khi `turn_done` về, vì server từ chối tin mới khi phiên còn job ("Phiên này đang trả
-   lời") mà lệnh Dừng chỉ huỷ job chứ không kết thúc nó tức thì.
+   Problem 1: the mic keepalive loop in app.js required `!isProcessing`, so the mic stayed shut
+   for the whole processing time, sometimes tens of seconds, and whatever the owner said went
+   nowhere. With that guard removed, a message spoken mid-thought goes through sendMessage,
+   which stops the old turn and sends again. The resend has to WAIT for `turn_done`, because the
+   server refuses a new message while the session still has a job ("Phiên này đang trả lời")
+   and Stop only cancels the job, it does not end it on the spot.
 
-   Chuyện 2: thẻ <audio> có thể tắc mà KHÔNG bắn 'error' lẫn 'ended' (stream Edge TTS đứt nửa
-   chừng). Chuỗi đọc dừng tại đó, `isPlaying` kẹt true nên enqueueSpeak chỉ xếp hàng chứ không
-   mở đọc lại: cả phần còn lại của câu trả lời câm, không có lỗi nào hiện ra. */
+   Problem 2: an <audio> element can stall without firing 'error' or 'ended' (an Edge TTS stream
+   cut halfway). Reading stops there, `isPlaying` stays true, enqueueSpeak only queues and never
+   restarts, so the rest of the reply goes silent with no error shown. */
 const fs = require('fs');
 const path = require('path');
-const root = path.join(__dirname, '..', '..');
-const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
-const app = read('dashboard/app.js');
-const voiceSrc = read('dashboard/voice.js');
 
-let fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const REPO = path.join(__dirname, '..', '..');
+const readSource = (rel) => fs.readFileSync(path.join(REPO, rel), 'utf8');
+const appSource = readSource('dashboard/app.js');
+const voiceSource = readSource('dashboard/voice.js');
+
+const failed = [];
+function check(label, passed, detail) {
+  let line = (passed ? 'ok   ' : 'FAIL ') + label;
+  if (!passed && detail !== undefined) line += '  [' + detail + ']';
+  console.log(line);
+  if (!passed) failed.push(label);
 }
+const firstMatch = (source, pattern) => (source.match(pattern) || [''])[0];
 
-// ---- 1. Mic mở cả khi đang xử lý ----
-const vongGiu = (app.match(/if \(\s*talkMode &&\s*callMode !== 'live'[\s\S]*?\}, 500\);/) || [''])[0];
-check('tìm được vòng giữ mic', !!vongGiu);
-check('CANARY: vòng giữ mic KHÔNG còn đòi !isProcessing', !/!isBusyTurn/.test(vongGiu));
+/* ---- 1. The mic stays open during processing ---- */
+const keepaliveLoop = firstMatch(
+  appSource,
+  /if \(\s*talkMode &&\s*callMode !== 'live'[\s\S]*?\}, 500\);/,
+);
+check('the mic keepalive loop can be found', !!keepaliveLoop);
 check(
-  'vẫn không mở mic trong lúc Naota đang ĐỌC (ngắt lời lo phần đó)',
-  /!voice\.isSpeaking\(\)/.test(vongGiu),
+  'CANARY: the keepalive loop no longer requires !isProcessing',
+  !/!isBusyTurn/.test(keepaliveLoop),
 );
 check(
-  'vẫn chỉ mở khi đang rảnh tay và không phải bậc Live',
-  /talkMode &&\s*callMode !== 'live'/.test(vongGiu),
+  'the mic still stays shut while Naota is READING (barge-in handles that)',
+  /!voice\.isSpeaking\(\)/.test(keepaliveLoop),
 );
-check('vẫn giữ chốt mic hỏng (không mở lại vô hạn khi mic chết)', /micHong/.test(vongGiu));
+check(
+  'it still only opens hands-free and outside the Live tier',
+  /talkMode &&\s*callMode !== 'live'/.test(keepaliveLoop),
+);
+check(
+  'the broken-mic latch is kept (no endless reopen on a dead mic)',
+  /micHong/.test(keepaliveLoop),
+);
 
-// Execute the production keepalive body with capture closed before first audio.
-const keepaliveBody = vongGiu.slice(0, vongGiu.lastIndexOf('}, 500);'));
-const keepalive = new Function('talkMode', 'callMode', 'voice', 'adaptUi', keepaliveBody);
-const starts = [];
-const pendingVoice = {
+// Run the real keepalive body, with capture closed before the first audio arrives.
+const runKeepalive = new Function(
+  'talkMode',
+  'callMode',
+  'voice',
+  'adaptUi',
+  keepaliveLoop.slice(0, keepaliveLoop.lastIndexOf('}, 500);')),
+);
+const listenCalls = [];
+const voiceStub = {
   isListening: false,
   isTranscribing: false,
   _awaitingFirstAudio: true,
   isSpeaking: () => true,
   micHong: () => false,
-  startListening: (...args) => starts.push(args),
+  startListening: (...args) => listenCalls.push(args),
 };
-keepalive(true, 'standard', pendingVoice, { canListen: () => true });
+const adaptiveAllowing = (allowed) => ({ canListen: () => allowed });
+runKeepalive(true, 'standard', voiceStub, adaptiveAllowing(true));
 check(
-  'closed mic reopens while audio loads without cancelling queued audio',
-  starts.length === 1 && starts[0][0] === true && starts[0][1] === true,
+  'a closed mic reopens while audio loads, without cancelling the queue',
+  listenCalls.length === 1 && listenCalls[0][0] === true && listenCalls[0][1] === true,
 );
-pendingVoice._awaitingFirstAudio = false;
-keepalive(true, 'standard', pendingVoice, { canListen: () => true });
-check('actual playback leaves capture to the barge-in controller', starts.length === 1);
-pendingVoice._awaitingFirstAudio = true;
-keepalive(true, 'standard', pendingVoice, { canListen: () => false });
-check('hidden/suspended adaptive session cannot reopen capture', starts.length === 1);
+voiceStub._awaitingFirstAudio = false;
+runKeepalive(true, 'standard', voiceStub, adaptiveAllowing(true));
+check('once audio really plays, capture is left to barge-in', listenCalls.length === 1);
+voiceStub._awaitingFirstAudio = true;
+runKeepalive(true, 'standard', voiceStub, adaptiveAllowing(false));
+check('a hidden or suspended adaptive session cannot reopen capture', listenCalls.length === 1);
 
-// ---- 2. Tin chen ngang được HOÃN tới khi lượt cũ dừng hẳn ----
+/* ---- 2. A barge-in message WAITS until the old turn has really stopped ---- */
 check(
-  'sendMessage: đang chạy + tin từ mic -> stopCurrent rồi ĐẶT TIN CHỜ, không gửi ngay',
-  /stopTurn\(\);\s*\n\s*queueFiller\(note, options\);[\s\S]{0,80}return;/.test(app),
+  'sendMessage: busy plus mic message -> stopCurrent, then QUEUE it, no immediate send',
+  /stopTurn\(\);\s*\n\s*queueFiller\(note, options\);[\s\S]{0,80}return;/.test(appSource),
 );
 check(
-  'turn_done tới thì mới gửi tin đang chờ',
-  /if \(isViewed && queuedFiller\) flushFiller\(\);/.test(app),
+  'the queued message is sent only when turn_done arrives',
+  /if \(isViewed && queuedFiller\) flushFiller\(\);/.test(appSource),
 );
 check(
-  'có lưới thời gian phòng khi lượt cũ chết mà không báo turn_done',
-  /fillerTimer = setTimeout\(flushFiller, 5000\);/.test(app),
+  'a timer backs it up in case the old turn dies without turn_done',
+  /fillerTimer = setTimeout\(flushFiller, 5000\);/.test(appSource),
 );
-// lưới 1,5 giây nổ TRƯỚC turn_done là tin gửi đúng lúc server còn job (bị từ chối),
-// hoặc turn_done cũ về sau và xoá sạch lượt mới. Lưới phải rộng hơn thời gian giết engine.
-check('lưới không còn là 1,5 giây', !/setTimeout\(flushFiller, 1500\)/.test(app));
+// A 1.5 second net fired BEFORE turn_done, so the message hit a session that still had a job
+// and was refused, or a late turn_done arrived and wiped the new turn. The net has to be wider
+// than the time it takes to kill the engine.
+check('the net is no longer 1.5 seconds', !/setTimeout\(flushFiller, 1500\)/.test(appSource));
 check(
-  'trong lúc chờ, câu vừa nói vẫn ở lại màn hình (bong bóng nháp)',
-  /function queueFiller\(txt, options\) \{[\s\S]{0,550}nhapGiong\(queuedFiller\)/.test(app),
-);
-check(
-  'lượt bị dừng được ghi nhớ theo id, và turn_done muộn của nó không đụng lượt mới',
-  /stoppedTurns\[chatId\] = turns\[chatId\]\.id/.test(app) &&
-    /if \(run && run\.id && run\.id !== stoppedTurnId\) return;/.test(app),
+  'while waiting, the spoken sentence stays on screen as a draft bubble',
+  /function queueFiller\(txt, options\) \{[\s\S]{0,550}nhapGiong\(queuedFiller\)/.test(appSource),
 );
 check(
-  'khung của lượt mới về thì thôi chờ turn_done cũ (không kẹt cờ running)',
-  /run\.id !== stoppedTurns\[chatId\]\s*\)\s*delete stoppedTurns\[chatId\];/.test(app),
+  'the stopped turn is remembered by id, and its late turn_done leaves the new turn alone',
+  /stoppedTurns\[chatId\] = turns\[chatId\]\.id/.test(appSource) &&
+    /if \(run && run\.id && run\.id !== stoppedTurnId\) return;/.test(appSource),
 );
 check(
-  'socket nối lại thì xoá sạch danh sách chờ',
-  /stoppedTurns = \{\};\s*\/\/ new socket/.test(app),
+  'a frame from the new turn ends the wait for the old turn_done (no stuck running flag)',
+  /run\.id !== stoppedTurns\[chatId\]\s*\)\s*delete stoppedTurns\[chatId\];/.test(appSource),
+);
+check(
+  'a reconnected socket clears the waiting list',
+  /stoppedTurns = \{\};\s*\/\/ new socket/.test(appSource),
 );
 
-// Chạy THẬT cặp datTinCho/guiTinCho lấy từ nguồn, để chắc nó không gửi hai lần.
-const src =
-  (app.match(/let queuedFiller = null,\s*fillerTimer = null;[\s\S]*?\n\}\n/) || [''])[0] +
-  (app.match(/function flushFiller\(\) \{[\s\S]*?\n\}/) || [''])[0];
-check('nhấc được cặp hàm tin chờ', src.indexOf('function flushFiller') > 0);
-const daGui = [];
-const moPhong = new Function(
+// Run the real datTinCho/guiTinCho pair taken from the source, to be sure it never sends twice.
+const queueSource =
+  firstMatch(appSource, /let queuedFiller = null,\s*fillerTimer = null;[\s\S]*?\n\}\n/) +
+  firstMatch(appSource, /function flushFiller\(\) \{[\s\S]*?\n\}/);
+check('the queued-message pair can be lifted out', queueSource.indexOf('function flushFiller') > 0);
+const sentMessages = [];
+const buildQueue = new Function(
   'sendMessage',
   'setTimeout',
   'clearTimeout',
-  src + '\nreturn { datTinCho: queueFiller, guiTinCho: flushFiller, xem: () => queuedFiller };',
+  queueSource + '\nreturn { datTinCho: queueFiller, guiTinCho: flushFiller, xem: () => queuedFiller };',
 );
-const api = moPhong(
-  (t) => daGui.push(t),
+const queue = buildQueue(
+  (text) => sentMessages.push(text),
   () => 1,
   () => {},
 );
-api.datTinCho('nói thêm cái này nữa');
+const extraWords = 'nói thêm cái này nữa';
+queue.datTinCho(extraWords);
 check(
-  'đặt xong thì tin nằm chờ, chưa gửi',
-  api.xem() === 'nói thêm cái này nữa' && daGui.length === 0,
+  'once queued, the message waits and is not sent',
+  queue.xem() === extraWords && sentMessages.length === 0,
 );
-api.guiTinCho();
+queue.guiTinCho();
 check(
-  'turn_done về thì gửi đúng một lần',
-  daGui.length === 1 && daGui[0] === 'nói thêm cái này nữa',
+  'turn_done sends it exactly once',
+  sentMessages.length === 1 && sentMessages[0] === extraWords,
 );
-api.guiTinCho();
-check('gọi lần hai (lưới thời gian nổ muộn) KHÔNG gửi lặp', daGui.length === 1);
+queue.guiTinCho();
+check('a second call (late timer) does NOT send it again', sentMessages.length === 1);
 
-// ---- 3. Khúc audio treo im thì đi tiếp, không làm câm cả câu ----
-check('có bộ canh treo cho khúc audio', /_canhTreo\(audio, failed\);/.test(voiceSrc));
-check('đường iOS cũng được canh', /this\._canhTreo\(player, failed\);/.test(voiceSrc));
+/* ---- 3. A stalled audio chunk is skipped instead of muting the reply ---- */
+check('a stall watchdog guards each audio chunk', /_canhTreo\(audio, failed\);/.test(voiceSource));
+check('the iOS path is guarded too', /this\._canhTreo\(player, failed\);/.test(voiceSource));
 check(
-  'hai ngưỡng: chưa phát chờ rộng tay, đang phát cắt sớm',
-  /TREO_CHUA_PHAT = 12/.test(voiceSrc) &&
-    /TREO_DANG_PHAT = 6/.test(voiceSrc) &&
-    /position > 0 \? NaotaVoice\.TREO_DANG_PHAT : NaotaVoice\.TREO_CHUA_PHAT/.test(voiceSrc),
+  'two limits: patient before playback starts, quick once playing',
+  /TREO_CHUA_PHAT = 12/.test(voiceSource) &&
+    /TREO_DANG_PHAT = 6/.test(voiceSource) &&
+    /position > 0 \? NaotaVoice\.TREO_DANG_PHAT : NaotaVoice\.TREO_CHUA_PHAT/.test(voiceSource),
 );
 check(
-  'tạm dừng có chủ ý KHÔNG bị tính là treo',
-  /if \(this\._paused\) \{\s*stillTicks = 0;[^\n]*\n\s*return;\s*\}/.test(voiceSrc),
+  'a deliberate pause does NOT count as a stall',
+  /if \(this\._paused\) \{\s*stillTicks = 0;[^\n]*\n\s*return;\s*\}/.test(voiceSource),
 );
 check(
-  'audio đã đổi hoặc đã hết thì thôi canh',
+  'the watchdog stops once the audio changed or ended',
   /if \(this\.currentAudio !== audio \|\| audio\.ended\) \{\s*this\._huyCanhTreo\(\);\s*return;\s*\}/.test(
-    voiceSrc,
+    voiceSource,
   ),
 );
 check(
-  'huỷ canh ở onended và ở stopSpeaking',
-  (voiceSrc.match(/this\._huyCanhTreo\(\);/g) || []).length >= 4,
+  'the watchdog is cancelled in onended and in stopSpeaking',
+  (voiceSource.match(/this\._huyCanhTreo\(\);/g) || []).length >= 4,
 );
 check(
-  'giọng lỗi phải báo lên giao diện',
-  /this\.onPlaybackError\('tts-unavailable'\)/.test(voiceSrc),
+  'a broken voice is reported to the UI',
+  /this\.onPlaybackError\('tts-unavailable'\)/.test(voiceSource),
 );
 
-// Chạy thật vòng canh treo bằng đồng hồ giả: audio đứng im -> phải gọi onFail.
-const classSrc = voiceSrc.slice(
-  voiceSrc.indexOf('class NaotaVoice'),
-  voiceSrc.lastIndexOf('window.NaotaVoice'),
-);
-function dungDongHo() {
-  let now = 0,
-    id = 0;
-  const timers = new Map();
-  return {
-    setInterval: (fn, ms) => {
-      timers.set(++id, { fn, ms, next: now + ms, rep: true });
-      return id;
-    },
-    setTimeout: (fn, ms) => {
-      timers.set(++id, { fn, ms, next: now + ms, rep: false });
-      return id;
-    },
-    clearInterval: (i) => timers.delete(i),
-    clearTimeout: (i) => timers.delete(i),
-    chay: (ms) => {
-      const het = now + ms;
-      while (true) {
-        let som = null,
-          somId = 0;
-        for (const [k, t] of timers)
-          if (t.next <= het && (som === null || t.next < som.next)) {
-            som = t;
-            somId = k;
-          }
-        if (!som) break;
-        now = som.next;
-        if (som.rep) som.next = now + som.ms;
-        else timers.delete(somId);
-        som.fn();
+// Drive the real watchdog with a fake clock: audio that never moves must trigger onFail.
+function createFakeClock() {
+  let now = 0;
+  let lastId = 0;
+  const pending = new Map();
+  const schedule = (repeat) => (fn, ms) => {
+    lastId++;
+    pending.set(lastId, { fn, ms, due: now + ms, repeat });
+    return lastId;
+  };
+  const cancel = (id) => pending.delete(id);
+  // Fire every timer due within the next `ms`, earliest first, then land on the end time.
+  function advance(ms) {
+    const until = now + ms;
+    for (;;) {
+      let nextId = null;
+      for (const [id, timer] of pending) {
+        if (timer.due > until) continue;
+        if (nextId === null || timer.due < pending.get(nextId).due) nextId = id;
       }
-      now = het;
-    },
+      if (nextId === null) break;
+      const timer = pending.get(nextId);
+      now = timer.due;
+      if (timer.repeat) timer.due = now + timer.ms;
+      else pending.delete(nextId);
+      timer.fn();
+    }
+    now = until;
+  }
+  return {
+    setInterval: schedule(true),
+    setTimeout: schedule(false),
+    clearInterval: cancel,
+    clearTimeout: cancel,
+    advance,
   };
 }
-const dh = dungDongHo();
-const Lop = new Function(
+const clock = createFakeClock();
+const voiceClassSource = voiceSource.slice(
+  voiceSource.indexOf('class NaotaVoice'),
+  voiceSource.lastIndexOf('window.NaotaVoice'),
+);
+const windowStub = {
+  speechSynthesis: { getVoices: () => [], speak() {}, cancel() {} },
+  SpeechRecognition: function () {
+    this.start = function () {};
+    this.stop = function () {};
+    this.abort = function () {};
+  },
+};
+const NaotaVoice = new Function(
   'window',
   'localStorage',
   'setInterval',
   'clearInterval',
   'setTimeout',
   'clearTimeout',
-  classSrc + '\nreturn NaotaVoice;',
+  voiceClassSource + '\nreturn NaotaVoice;',
 )(
-  {
-    speechSynthesis: { getVoices: () => [], speak() {}, cancel() {} },
-    SpeechRecognition: function () {
-      this.start = function () {};
-      this.stop = function () {};
-      this.abort = function () {};
-    },
-  },
+  windowStub,
   { getItem: () => null, setItem: () => {} },
-  dh.setInterval,
-  dh.clearInterval,
-  dh.setTimeout,
-  dh.clearTimeout,
+  clock.setInterval,
+  clock.clearInterval,
+  clock.setTimeout,
+  clock.clearTimeout,
 );
 
-// Khúc chưa bao giờ ra tiếng (Edge tổng hợp mãi không xong).
-let hong = 0;
-let v = new Lop({ lang: 'vi-VN' });
-let au = { currentTime: 0, ended: false };
-v.currentAudio = au;
-v._canhTreo(au, () => hong++);
-dh.chay(11000);
-check('chưa ra tiếng: 11 giây vẫn kiên nhẫn chờ', hong === 0);
-dh.chay(2000);
-check('chưa ra tiếng: quá 12 giây thì coi là hỏng, đi tiếp', hong === 1);
-
-// Khúc đang phát bình thường: không được đụng vào.
-hong = 0;
-v = new Lop({ lang: 'vi-VN' });
-au = { currentTime: 0, ended: false };
-v.currentAudio = au;
-v._canhTreo(au, () => hong++);
-for (let s = 0; s < 20; s++) {
-  au.currentTime += 1;
-  dh.chay(1000);
+// A new voice with a watched audio chunk; returns the chunk and a counter of onFail calls.
+function watchChunk(startTime, paused) {
+  const voice = new NaotaVoice({ lang: 'vi-VN' });
+  const chunk = { currentTime: startTime, ended: false };
+  const failures = { count: 0 };
+  voice.currentAudio = chunk;
+  if (paused) voice._paused = true;
+  voice._canhTreo(chunk, () => failures.count++);
+  return { chunk, failures };
 }
-check('đang phát đều: không bao giờ bị cắt oan', hong === 0);
 
-// Đang phát rồi đứng im giữa chừng (stream đứt).
-au.currentTime = 20;
-dh.chay(5000);
-check('đang phát mà đứng im 5 giây: chưa cắt', hong === 0);
-dh.chay(2000);
-check('đứng im quá 6 giây: cắt, cho cả câu đi tiếp', hong === 1);
+// A chunk that never makes a sound (Edge never finishes synthesising).
+const silent = watchChunk(0, false);
+clock.advance(11000);
+check('no sound yet: still patient at 11 seconds', silent.failures.count === 0);
+clock.advance(2000);
+check(
+  'no sound yet: past 12 seconds it is treated as broken and skipped',
+  silent.failures.count === 1,
+);
 
-// Tạm dừng có chủ ý (nghi chen ngang) thì không tính là treo.
-hong = 0;
-v = new Lop({ lang: 'vi-VN' });
-au = { currentTime: 3, ended: false };
-v.currentAudio = au;
-v._paused = true;
-v._canhTreo(au, () => hong++);
-dh.chay(30000);
-check('đang TẠM DỪNG thì không bị coi là treo', hong === 0);
+// A chunk that plays normally must be left alone.
+const playing = watchChunk(0, false);
+for (let second = 0; second < 20; second++) {
+  playing.chunk.currentTime += 1;
+  clock.advance(1000);
+}
+check('steady playback is never cut by mistake', playing.failures.count === 0);
 
-console.log(fails.length ? '\n' + fails.length + ' FAIL' : '\nTat ca OK');
-process.exit(fails.length ? 1 : 0);
+// Playing, then frozen midway (the stream broke).
+playing.chunk.currentTime = 20;
+clock.advance(5000);
+check('frozen for 5 seconds while playing: not cut yet', playing.failures.count === 0);
+clock.advance(2000);
+check('frozen past 6 seconds: cut, so the reply moves on', playing.failures.count === 1);
+
+// A deliberate pause (suspected barge-in) is not a stall.
+const paused = watchChunk(3, true);
+clock.advance(30000);
+check('a PAUSED chunk is not treated as stalled', paused.failures.count === 0);
+
+console.log(failed.length ? '\n' + failed.length + ' FAIL' : '\nTat ca OK');
+process.exit(failed.length ? 1 : 0);

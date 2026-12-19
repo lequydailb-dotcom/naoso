@@ -1,12 +1,11 @@
-"""An MCP server with no tools (stdio, one JSON-RPC message per line).
+"""Một MCP server không có tool nào (stdio, mỗi dòng một tin JSON-RPC).
 
-A customer bot's turn on Antigravity CLI (agy_acp.py) passes this server under the name of every MCP
-server in agy's shared HOME config. A server passed on the session is the one agy uses when HOME names the same one
-(measured for "naota" on agy 1.5.15), so the owner's own servers answer with an empty tool list in that turn. A
-Read-only bot also gets it as its "naota": that level has no tools at all.
+Lượt của bot khách trên Antigravity CLI (agy_acp.py) truyền server này dưới tên của mọi MCP server có
+trong cấu hình HOME dùng chung của agy. Server truyền theo phiên là cái agy dùng khi HOME có server
+cùng tên (đo với "naota" trên agy 1.5.15), nên các server riêng của chủ trả về danh sách tool rỗng
+trong lượt đó. Bot chỉ đọc cũng nhận nó làm "naota" của mình: mức đó không có tool nào cả.
 
-Standard library only, so it starts with `python -I` and imports nothing of Naota.
-"""
+Chỉ dùng thư viện chuẩn, nên chạy được bằng `python -I` và không import gì của Naota."""
 
 from __future__ import annotations
 
@@ -15,59 +14,74 @@ import sys
 
 PROTOCOL = '2025-06-18'
 
+# Các lệnh liệt kê trả danh sách rỗng, kèm khoá chứa danh sách trong kết quả.
+_EMPTY_LISTS = {
+    'tools/list': 'tools',
+    'resources/list': 'resources',
+    'prompts/list': 'prompts',
+    'resources/templates/list': 'resourceTemplates',
+}
+_NO_TOOL = {'isError': True, 'content': [{'type': 'text', 'text': 'No tools here.'}]}
+_NOT_FOUND = {'code': -32601, 'message': 'Method not found'}
+
+
+def _initialize(msg: dict) -> dict:
+    params = msg.get('params')
+    asked = params.get('protocolVersion') if isinstance(params, dict) else None
+    return {
+        'protocolVersion': str(asked or PROTOCOL),
+        'capabilities': {'tools': {'listChanged': False}},
+        'serverInfo': {'name': 'naota-none', 'version': '1'},
+    }
+
+
+def _result_for(method, msg: dict):
+    """Phần `result` cho lệnh này, hoặc None khi không biết lệnh."""
+    if method == 'initialize':
+        return _initialize(msg)
+    if method in _EMPTY_LISTS:
+        return {_EMPTY_LISTS[method]: []}
+    if method == 'ping':
+        return {}
+    if method == 'tools/call':
+        return _NO_TOOL
+    return None
+
 
 def answer(msg: dict):
-    """The reply to one message, None for a notification."""
+    """Câu trả lời cho một tin; None với thông báo (tin không có id)."""
     if not isinstance(msg, dict) or 'id' not in msg:
         return None
-    method = msg.get('method')
-    rid = msg.get('id')
-    if method == 'initialize':
-        params = msg.get('params') if isinstance(msg.get('params'), dict) else {}
-        return {
-            'jsonrpc': '2.0',
-            'id': rid,
-            'result': {
-                'protocolVersion': str(params.get('protocolVersion') or PROTOCOL),
-                'capabilities': {'tools': {'listChanged': False}},
-                'serverInfo': {'name': 'naota-none', 'version': '1'},
-            },
-        }
-    if method == 'tools/list':
-        return {'jsonrpc': '2.0', 'id': rid, 'result': {'tools': []}}
-    if method in ('resources/list', 'prompts/list', 'resources/templates/list'):
-        key = {
-            'resources/list': 'resources',
-            'prompts/list': 'prompts',
-            'resources/templates/list': 'resourceTemplates',
-        }[method]
-        return {'jsonrpc': '2.0', 'id': rid, 'result': {key: []}}
-    if method == 'ping':
-        return {'jsonrpc': '2.0', 'id': rid, 'result': {}}
-    if method == 'tools/call':
-        return {
-            'jsonrpc': '2.0',
-            'id': rid,
-            'result': {'isError': True, 'content': [{'type': 'text', 'text': 'No tools here.'}]},
-        }
-    return {'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'Method not found'}}
+    reply = {'jsonrpc': '2.0', 'id': msg.get('id')}
+    result = _result_for(msg.get('method'), msg)
+    if result is None:
+        reply['error'] = _NOT_FOUND
+    else:
+        reply['result'] = result
+    return reply
+
+
+def _respond(msg):
+    """Thứ cần in ra cho một tin hay một lô tin; None khi không có gì để trả lời."""
+    if isinstance(msg, list):
+        replies = [reply for reply in map(answer, msg) if reply is not None]
+        return replies or None
+    return answer(msg)
 
 
 def main() -> None:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
+    for raw in sys.stdin:
+        text = raw.strip()
+        if not text:
             continue
         try:
-            msg = json.loads(line)
+            msg = json.loads(text)
         except ValueError:
             continue
-        out = [answer(m) for m in msg] if isinstance(msg, list) else [answer(msg)]
-        out = [o for o in out if o is not None]
-        if not out:
-            continue
-        sys.stdout.write(json.dumps(out if isinstance(msg, list) else out[0]) + '\n')
-        sys.stdout.flush()
+        reply = _respond(msg)
+        if reply is not None:
+            sys.stdout.write(json.dumps(reply) + '\n')
+            sys.stdout.flush()
 
 
 if __name__ == '__main__':

@@ -1,109 +1,132 @@
-// Timezone picker shared by the first-run setup and Settings (dashboard/tz-picker.js).
+// dashboard/tz-picker.js: the timezone dropdown used both by first-run setup and by Settings.
 //   node tests/js/test_tz_picker.js
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-let fails = 0;
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails++;
+const dashboardDir = path.resolve(__dirname, '..', '..', 'dashboard');
+const pickerSource = fs.readFileSync(path.join(dashboardDir, 'tz-picker.js'), 'utf8');
+
+let failureCount = 0;
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failureCount++;
 }
 
-const ctx = { window: {}, Intl, Date, String, Math, isNaN, console };
-ctx.window.t = (k) => k; // no dictionary: the module must fall back to its English labels
-vm.createContext(ctx);
-vm.runInContext(fs.readFileSync(path.join(ROOT, 'dashboard', 'tz-picker.js'), 'utf8'), ctx);
-const Tz = ctx.window.NaotaTz;
-
-check('exposes NaotaTz', Tz && typeof Tz.options === 'function');
-check('detect returns the browser timezone', typeof Tz.detect() === 'string');
-check(
-  'Ho Chi Minh is UTC+07:00 (no daylight saving)',
-  Tz.offsetLabel('Asia/Ho_Chi_Minh') === 'UTC+07:00',
-);
-check('Kolkata keeps its half hour', Tz.offsetLabel('Asia/Kolkata') === 'UTC+05:30');
-check('UTC is UTC+00:00', Tz.offsetLabel('UTC') === 'UTC+00:00');
-check('an unknown name has no label', Tz.offsetLabel('Mars/Olympus') === '');
-
-const html = Tz.options('Asia/Tokyo');
-const selected = html.match(/<option value="[^"]+" selected>/g) || [];
-check(
-  'exactly one option is selected',
-  selected.length === 1 && selected[0].includes('Asia/Tokyo'),
-);
-check('starts with a suggested group', html.indexOf('<optgroup label="Suggested">') === 0);
-check('then the full list', html.includes('<optgroup label="All timezones">'));
-check(
-  'no option appears twice',
-  (() => {
-    const vals = html.match(/<option value="([^"]+)"/g) || [];
-    return vals.length > 20 && new Set(vals).size === vals.length;
-  })(),
-);
-check(
-  'old browser spellings become the current IANA names',
-  html.includes('value="Asia/Ho_Chi_Minh"') &&
-    !html.includes('value="Asia/Saigon"') &&
-    html.includes('value="Asia/Kolkata"') &&
-    !html.includes('value="Asia/Calcutta"'),
-);
-check('detect never returns an old spelling', !/Saigon|Calcutta|Kiev$/.test(Tz.detect()));
-check('labels carry the offset', html.includes('(UTC+07:00) Asia/Ho Chi Minh'));
-
-const odd = Tz.options('Mars/Olympus');
-check(
-  'a saved name the browser does not know still shows as selected',
-  /<option value="Mars\/Olympus" selected>Mars\/Olympus<\/option>/.test(odd),
-);
-check('labels are escaped', !Tz.options('x"><script>').includes('<script>'));
-check('nowIn gives HH:MM', /^\d{2}:\d{2}$/.test(Tz.nowIn('Asia/Ho_Chi_Minh')));
-
-// 2026-11-12: drawing the list again asks the browser for nothing it already knows. Each label used to build a new
-// Intl.DateTimeFormat for its zone on every draw (about 420 of them, 50 ms on a desktop, several times that on a phone).
-{
-  let built = 0;
-  const RealIntl = Intl;
-  const counting = Object.create(RealIntl);
-  counting.DateTimeFormat = function (...a) {
-    built++;
-    return new RealIntl.DateTimeFormat(...a);
+// Load the picker in a fresh sandbox. `t` returns the key unchanged, i.e. no dictionary is
+// loaded, so the module has to fall back to its own English labels.
+function loadPicker(intlImpl) {
+  const sandbox = {
+    window: { t: (key) => key },
+    Intl: intlImpl,
+    Date,
+    String,
+    Math,
+    isNaN,
+    console,
   };
-  counting.DateTimeFormat.prototype = RealIntl.DateTimeFormat.prototype;
-  const ctx2 = { window: { t: (k) => k }, Intl: counting, Date, String, Math, isNaN, console };
-  vm.createContext(ctx2);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'dashboard', 'tz-picker.js'), 'utf8'), ctx2);
-  const first = ctx2.window.NaotaTz.options('Asia/Tokyo');
-  const afterFirst = built;
-  const again = ctx2.window.NaotaTz.options('Asia/Tokyo');
-  check(
-    'the first draw asks once per zone (plus a few for old spellings and the detected zone)',
-    afterFirst > 100 && afterFirst < (first.match(/<option /g) || []).length + 40,
-  );
-  check(
-    'a second draw builds almost nothing and gives the same list',
-    built - afterFirst <= 5 && again === first,
-  );
+  vm.createContext(sandbox);
+  vm.runInContext(pickerSource, sandbox);
+  return sandbox.window.NaotaTz;
 }
+
+const picker = loadPicker(Intl);
+
+// --- API and offset labels ---
+check('NaotaTz is exported', picker && typeof picker.options === 'function');
+check('detect gives back the browser zone as a string', typeof picker.detect() === 'string');
+const offsetCases = [
+  ['Ho Chi Minh is UTC+07:00 (no daylight saving)', 'Asia/Ho_Chi_Minh', 'UTC+07:00'],
+  ['Kolkata keeps its extra half hour', 'Asia/Kolkata', 'UTC+05:30'],
+  ['UTC is UTC+00:00', 'UTC', 'UTC+00:00'],
+  ['an unknown zone gets an empty label', 'Mars/Olympus', ''],
+];
+for (const [label, zone, expected] of offsetCases) {
+  check(label, picker.offsetLabel(zone) === expected);
+}
+
+// --- The rendered <option> list ---
+const tokyoHtml = picker.options('Asia/Tokyo');
+const selectedOptions = tokyoHtml.match(/<option value="[^"]+" selected>/g) || [];
+check(
+  'one option and only one is selected',
+  selectedOptions.length === 1 && selectedOptions[0].includes('Asia/Tokyo'),
+);
+check(
+  'the list opens with a suggestions group',
+  tokyoHtml.indexOf('<optgroup label="Suggested">') === 0,
+);
+check('the complete list follows', tokyoHtml.includes('<optgroup label="All timezones">'));
+
+const optionValues = tokyoHtml.match(/<option value="([^"]+)"/g) || [];
+check(
+  'no zone is listed twice',
+  optionValues.length > 20 && new Set(optionValues).size === optionValues.length,
+);
+check(
+  'legacy browser names are mapped to current IANA ones',
+  tokyoHtml.includes('value="Asia/Ho_Chi_Minh"') &&
+    !tokyoHtml.includes('value="Asia/Saigon"') &&
+    tokyoHtml.includes('value="Asia/Kolkata"') &&
+    !tokyoHtml.includes('value="Asia/Calcutta"'),
+);
+check('detect never hands back a legacy name', !/Saigon|Calcutta|Kiev$/.test(picker.detect()));
+check('each label shows its offset', tokyoHtml.includes('(UTC+07:00) Asia/Ho Chi Minh'));
+
+const unknownHtml = picker.options('Mars/Olympus');
+check(
+  'a stored zone the browser does not know still appears selected',
+  /<option value="Mars\/Olympus" selected>Mars\/Olympus<\/option>/.test(unknownHtml),
+);
+check('labels are HTML-escaped', !picker.options('x"><script>').includes('<script>'));
+check('nowIn formats as HH:MM', /^\d{2}:\d{2}$/.test(picker.nowIn('Asia/Ho_Chi_Minh')));
+
+// --- Formatter reuse (2026-11-12) ---
+// Every label once built its own Intl.DateTimeFormat on every render: roughly 420 of them,
+// 50 ms on a desktop and several times that on a phone. A redraw should reuse what it has.
 {
-  const app = fs.readFileSync(path.join(ROOT, 'dashboard', 'app.js'), 'utf8');
-  const i = app.indexOf("const selection = document.getElementById('wzTz');");
-  const blk = app.slice(i, app.indexOf('})();', i));
+  let formattersBuilt = 0;
+  const countingIntl = Object.create(Intl);
+  countingIntl.DateTimeFormat = function (...args) {
+    formattersBuilt++;
+    return new Intl.DateTimeFormat(...args);
+  };
+  countingIntl.DateTimeFormat.prototype = Intl.DateTimeFormat.prototype;
+
+  const countedPicker = loadPicker(countingIntl);
+  const firstRender = countedPicker.options('Asia/Tokyo');
+  const builtByFirst = formattersBuilt;
+  const secondRender = countedPicker.options('Asia/Tokyo');
+  const optionCount = (firstRender.match(/<option /g) || []).length;
   check(
-    'the first-run wizard builds its timezone list only when the wizard is on screen, not on every start',
-    i > 0 &&
-      /function fillWhenShown\(\) \{\s*if \(isShown\(\)\) \{\s*wasFilled = true;\s*fillFields\(\);\s*\}\s*\}/.test(
-        blk,
-      ) &&
-      !/\n\tfillFields\(\);\n/.test(blk) &&
-      /addEventListener\('naota:i18n', \(\) => \{\s*if \(wasFilled\) fillFields\(\);\s*\}\)/.test(blk),
+    'first render builds about one formatter per zone (a few extra for legacy names and detect)',
+    builtByFirst > 100 && builtByFirst < optionCount + 40,
+  );
+  check(
+    'second render builds next to nothing and returns the same markup',
+    formattersBuilt - builtByFirst <= 5 && secondRender === firstRender,
   );
 }
 
-if (fails) {
-  console.log(`\nFAILED ${fails}`);
+// --- First-run wizard fills its list lazily ---
+{
+  const appJs = fs.readFileSync(path.join(dashboardDir, 'app.js'), 'utf8');
+  const blockStart = appJs.indexOf("const selection = document.getElementById('wzTz');");
+  const wizardBlock = appJs.slice(blockStart, appJs.indexOf('})();', blockStart));
+  check(
+    'the wizard builds its zone list only once it is visible, not on every start-up',
+    blockStart > 0 &&
+      /function fillWhenShown\(\) \{\s*if \(isShown\(\)\) \{\s*wasFilled = true;\s*fillFields\(\);\s*\}\s*\}/.test(
+        wizardBlock,
+      ) &&
+      !/\n\tfillFields\(\);\n/.test(wizardBlock) &&
+      /addEventListener\('naota:i18n', \(\) => \{\s*if \(wasFilled\) fillFields\(\);\s*\}\)/.test(wizardBlock),
+  );
+}
+
+if (failureCount) {
+  console.log(`\nFAILED ${failureCount}`);
   process.exit(1);
 }
-console.log('\nOK - test_tz_picker: all pass');
+console.log('\nOK - test_tz_picker: everything holds');

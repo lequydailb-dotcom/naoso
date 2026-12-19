@@ -1,20 +1,16 @@
-"""The inbox's 5-second refresh does not download the channel list
-again (#1999 follow-up).
+"""The inbox's 5-second poll stops re-downloading the channel list (follow-up to #1999).
 
     python tests/run.py inbox_tick_channels
 
-No network. The first page of GET /conversations carries the
-channel list (labels, forms, and since #1999 the logos of the
-networks each Store pack channel reaches). It only changes when
-a pack is installed, yet the inbox asked for it on every
-5-second tick. Now:
-1. without the parameter the first page still carries `channels`
-   (page load, other callers unchanged),
-2. `channels=0` leaves it out and keeps everything else of the
-   first page,
-3. later pages never carried it,
-4. conversations.js asks with `channels=0` only on a tick (`quiet`)
-   and only once it holds a channel list."""
+Offline. Page one of GET /conversations includes the channel list: labels, forms and, since
+#1999, the logos of the networks every Store pack channel reaches. That list only changes when
+a pack is installed, yet the inbox fetched it again on every 5-second tick. Contract now:
+1. with no extra parameter page one still includes `channels`, so page load and other callers
+   see no change;
+2. `channels=0` drops just that key and keeps the rest of page one;
+3. later pages never included it;
+4. conversations.js sends `channels=0` only on a tick (`im`) and only once it has a list.
+"""
 
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: F401
 import os
@@ -30,56 +26,65 @@ from fastapi.testclient import TestClient  # noqa: E402
 fails = []
 
 
-def verify(label, predicate, additional=''):
-    print(
-        ('ok   ' if predicate else 'FAIL ')
-        + label
-        + (('  [' + str(additional)[:300] + ']') if additional and not predicate else '')
-    )
-    if not predicate:
+def check(label, passed, extra=''):
+    """Print a result line, with a short dump of `extra` when it fails."""
+    detail = f'  [{str(extra)[:300]}]' if extra and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + detail)
+    if not passed:
         fails.append(label)
 
 
-for idx in range(3):
-    conversations.ghi_su_kien(
-        {
-            'channel': 'telegram',
-            'account_id': 'acc-1',
-            'external_chat_id': f'c{idx}',
-            'sender_type': 'customer',
-            'sender_id': f'u{idx}',
-            'text': f'hi {idx}',
-        }
-    )
+def seed_customer_messages(count):
+    """Log `count` customer messages on one Telegram account, one chat each."""
+    for n in range(count):
+        conversations.ghi_su_kien(
+            {
+                'account_id': 'acc-1',
+                'channel': 'telegram',
+                'external_chat_id': f'c{n}',
+                'sender_id': f'u{n}',
+                'sender_type': 'customer',
+                'text': f'hi {n}',
+            }
+        )
 
-c = TestClient(main.app, base_url='http://127.0.0.1:8080')
-r = c.get('/conversations', params={'limit': 2})
-jdx = r.json()
-verify(
+
+def fetch_page(**params):
+    response = client.get('/conversations', params={'limit': 2, **params})
+    return response.status_code, response.json()
+
+
+seed_customer_messages(3)
+client = TestClient(main.app, base_url='http://127.0.0.1:8080')
+
+status, full_page = fetch_page()
+check(
     '1. the first page still carries the channel list by default',
-    r.status_code == 200 and isinstance(jdx.get('channels'), list) and jdx['channels'],
-    sorted(jdx),
-)
-r0 = c.get('/conversations', params={'limit': 2, 'channels': 0})
-j0 = r0.json()
-verify(
-    '2. channels=0 leaves the list out', r0.status_code == 200 and 'channels' not in j0, sorted(j0)
-)
-verify(
-    '2. ...and keeps the rest of the first page',
-    all(k in j0 for k in ('items', 'stats', 'facets', 'tags', 'who_counts'))
-    and [it['id'] for it in j0['items']] == [it['id'] for it in jdx['items']],
-    sorted(j0),
-)
-r2 = c.get('/conversations', params={'limit': 2, 'offset': 2})
-verify(
-    '3. later pages carry no channel list', r2.status_code == 200 and 'channels' not in r2.json()
+    status == 200 and isinstance(full_page.get('channels'), list) and full_page['channels'],
+    sorted(full_page),
 )
 
-src = (DASHBOARD / 'conversations.js').read_text(encoding='utf-8')
-verify(
+status, slim_page = fetch_page(channels=0)
+check(
+    '2. channels=0 leaves the list out',
+    status == 200 and 'channels' not in slim_page,
+    sorted(slim_page),
+)
+PAGE_KEYS = ('items', 'stats', 'facets', 'tags', 'who_counts')
+same_rows = [row['id'] for row in slim_page['items']] == [row['id'] for row in full_page['items']]
+check(
+    '2. ...and keeps the rest of the first page',
+    all(key in slim_page for key in PAGE_KEYS) and same_rows,
+    sorted(slim_page),
+)
+
+status, second_page = fetch_page(offset=2)
+check('3. later pages carry no channel list', status == 200 and 'channels' not in second_page)
+
+inbox_script = (DASHBOARD / 'conversations.js').read_text(encoding='utf-8')
+check(
     '4. the inbox tick asks without the channel list once it has one',
-    "listUrl(rowCount, 0) + (quiet && _channels.length ? '&channels=0' : '')" in src,
+    "listUrl(rowCount, 0) + (quiet && _channels.length ? '&channels=0' : '')" in inbox_script,
 )
 
 print()

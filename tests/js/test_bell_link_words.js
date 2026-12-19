@@ -61,7 +61,7 @@ assert.strictEqual(
 // The title of an inbox notice goes through plainLinks before it is printed (bell-panel.js draws the list ).
 const panel = fs.readFileSync(path.join(D, 'bell-panel.js'), 'utf8');
 assert.ok(
-  /A\.plainLinks\(it\.title\)/.test(panel) && /esc\(title\)/.test(panel),
+  /api\.plainLinks\(it\.title\)/.test(panel) && /esc\(title\)/.test(panel),
   'an inbox notice prints its title without the raw link',
 );
 

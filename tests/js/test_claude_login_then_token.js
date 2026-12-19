@@ -1,373 +1,400 @@
-// Claude Code card: Connect Claude signs in fully first, then adds the long-lived token as the backup
-// (both kept, the full sign-in first and the token after).
+// The Claude Code card chains two sign-ins: Connect Claude runs the full sign-in first, then asks
+// for the long-lived token as a backup, and keeps both.
 //
 //     node tests/js/test_claude_login_then_token.js
 //
-// One sign-in cannot give both (a setup-token carries `user:inference` only, the claude.ai connectors need the full
-// login), so the card chains the two: step 1 `claude auth login`, step 2 `claude setup-token` right after it, with a
-// Later button. A login with no token behind it shows an amber row and one button for the token.
+// Why two steps: a setup-token only carries `user:inference`, while the claude.ai connectors need
+// the full login, so no single sign-in covers both. Step 1 is `claude auth login`, step 2 is
+// `claude setup-token` straight after it, with a Later button. Someone already signed in without
+// a token sees an amber row with one button that fetches the token.
 //
-// Test style: load the REAL card functions out of console.js into a vm with a stub DOM, then press the buttons.
+// How: the real card functions are cut out of console.js, run in a vm against a small fake DOM,
+// and driven by pressing their buttons.
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
-const EN = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'en.json'), 'utf8'));
+const REPO = path.resolve(__dirname, '..', '..');
+const readRepoFile = (...parts) => fs.readFileSync(path.join(REPO, ...parts), 'utf8');
+const CONSOLE_JS = readRepoFile('dashboard', 'console.js');
+const DICTIONARIES = {
+  vi: JSON.parse(readRepoFile('dashboard', 'i18n', 'vi.json')),
+  en: JSON.parse(readRepoFile('dashboard', 'i18n', 'en.json')),
+};
 
-const fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (!cond && extra ? '  [' + extra + ']' : ''));
-  if (!cond) fails.push(name);
+const failed = [];
+function check(label, passed, detail) {
+  const status = passed ? 'ok   ' : 'FAIL ';
+  const suffix = !passed && detail ? '  [' + detail + ']' : '';
+  console.log(status + label + suffix);
+  if (!passed) failed.push(label);
 }
 
-function grab(head) {
-  const i = SRC.indexOf(head);
-  if (i === -1) return '';
-  return SRC.slice(i, SRC.indexOf('\n\t}\n', i) + 3);
+// A card function in console.js is indented one tab, so its body ends at the first "\n\t}\n".
+const FUNCTION_END = '\n\t}\n';
+function sliceUntilClose(start, searchFrom = start) {
+  return CONSOLE_JS.slice(start, CONSOLE_JS.indexOf(FUNCTION_END, searchFrom) + 3);
 }
-const fnCard = grab('async function refreshClaudeCard(');
-const fnUpd = grab('function veCapNhatClaude(');
-const fnBox = grab('function claudeTokenBox(');
-const fnBind = grab('function bindClaudeToken(');
-const iFlows = SRC.indexOf('\tconst CLAUDE_FLOWS');
-const fnFlows =
-  iFlows < 0
-    ? ''
-    : SRC.slice(
-        iFlows,
-        SRC.indexOf('\n\t}\n', SRC.indexOf('async function startClaudeToken', iFlows)) + 3,
-      );
-check("the card's functions are in console.js", !!(fnCard && fnUpd && fnBox && fnBind && fnFlows));
+function cutFunction(signature) {
+  const start = CONSOLE_JS.indexOf(signature);
+  return start === -1 ? '' : sliceUntilClose(start);
+}
+// The flow table and the helpers after it run up to the end of startClaudeToken.
+function cutFlowBlock() {
+  const start = CONSOLE_JS.indexOf('\tconst CLAUDE_FLOWS');
+  if (start < 0) return '';
+  return sliceUntilClose(start, CONSOLE_JS.indexOf('async function startClaudeToken', start));
+}
 
-// ---- stub DOM: one node per id and per data- attribute, made again on every render ----
-// Redrawing a node drops what was inside it, like the browser: everything a render made after the node's own id (the
-// card's markup nests that way) or made by the node's earlier render.
-function makeDom() {
-  const byId = {},
-    byAttr = {},
-    made = new Map(); // node -> [render html, position]
-  function drop(self) {
-    for (const map of [byId, byAttr]) {
-      for (const [k, n] of Object.entries(map)) {
-        if (!made.has(n)) continue; // the page's own nodes, drawn before the card
-        const [html, at] = made.get(n);
-        const own = html.indexOf('id="' + self.id + '"');
-        if (html === self._html || (own >= 0 && at > own)) delete map[k];
+const cardSources = {
+  updateLine: cutFunction('function veCapNhatClaude('),
+  tokenBox: cutFunction('function claudeTokenBox('),
+  tokenBind: cutFunction('function bindClaudeToken('),
+  flows: cutFlowBlock(),
+  refresh: cutFunction('async function refreshClaudeCard('),
+};
+check("the card's functions are in console.js", Object.values(cardSources).every(Boolean));
+
+/* ---------- fake DOM ----------
+ * Every id="..." and every data-... attribute in rendered markup becomes a node that
+ * querySelector can find. As in a browser, setting innerHTML again throws away what the old
+ * markup created inside the node: nodes from the node's previous render, and nodes that a render
+ * placed after the node's own id (the card nests its markup that way). */
+function createPage() {
+  const byId = {};
+  const byAttr = {};
+  const birthplace = new Map(); // node -> { html, offset } of the render that created it
+
+  function forgetDescendants(parent) {
+    for (const registry of [byId, byAttr]) {
+      for (const [key, child] of Object.entries(registry)) {
+        const origin = birthplace.get(child);
+        if (!origin) continue; // nodes the page had before the card drew anything
+        const parentMark = origin.html.indexOf('id="' + parent.id + '"');
+        const fromLastRender = origin.html === parent._html;
+        const placedInside = parentMark >= 0 && origin.offset > parentMark;
+        if (fromLastRender || placedInside) delete registry[key];
       }
     }
   }
-  function node(id) {
+
+  function adopt(registry, key, html, offset) {
+    const child = createNode(key);
+    registry[key] = child;
+    birthplace.set(child, { html, offset });
+  }
+
+  function createNode(id) {
     return {
       id,
+      _html: '',
       className: '',
       textContent: '',
       value: '',
+      style: {},
       disabled: false,
       hidden: false,
-      onclick: null,
-      style: {},
       isConnected: true,
-      _html: '',
-      set innerHTML(v) {
-        drop(this);
-        this._html = v = String(v);
-        for (const m of v.matchAll(/id="([^"]+)"/g)) {
-          byId[m[1]] = node(m[1]);
-          made.set(byId[m[1]], [v, m.index]);
-        }
-        for (const m of v.matchAll(/(data-[a-z-]+)="/g)) {
-          byAttr[m[1]] = node(m[1]);
-          made.set(byAttr[m[1]], [v, m.index]);
-        }
-      },
+      onclick: null,
       get innerHTML() {
         return this._html;
       },
-      querySelector(sel) {
-        if (sel.startsWith('#')) return byId[sel.slice(1)] || null;
-        const m = /^\[(data-[a-z-]+)\]$/.exec(sel);
-        return m ? byAttr[m[1]] || null : null;
+      set innerHTML(markup) {
+        forgetDescendants(this);
+        const html = String(markup);
+        this._html = html;
+        for (const found of html.matchAll(/id="([^"]+)"/g))
+          adopt(byId, found[1], html, found.index);
+        for (const found of html.matchAll(/(data-[a-z-]+)="/g)) {
+          adopt(byAttr, found[1], html, found.index);
+        }
+      },
+      insertAdjacentHTML(_where, markup) {
+        this.innerHTML = this._html + markup;
+      },
+      querySelector(selector) {
+        if (selector.startsWith('#')) return byId[selector.slice(1)] || null;
+        const attrMatch = /^\[(data-[a-z-]+)\]$/.exec(selector);
+        if (!attrMatch) return null;
+        return byAttr[attrMatch[1]] || null;
       },
       closest() {
         return null;
       },
       addEventListener() {},
       focus() {},
-      insertAdjacentHTML(where, v) {
-        this.innerHTML = this._html + v;
-      },
     };
   }
-  const el = node('page');
-  for (const id of ['cliStatus', 'cliAction', 'cliUpd']) byId[id] = node(id);
-  return { el, byId, byAttr };
+
+  // The models tab already holds these three slots when the card first draws.
+  for (const id of ['cliStatus', 'cliAction', 'cliUpd']) byId[id] = createNode(id);
+  return { root: createNode('page'), byId, byAttr };
 }
 
-function load(answers) {
-  const calls = { fetch: [], render: 0 };
-  const ctx = {
-    t: (k, v) => k + (v ? JSON.stringify(v) : ''),
-    esc: (s) => String(s == null ? '' : s),
-    SECRET_ATTRS: (SRC.match(/const SECRET_ATTRS =\s*'([^']+)'/) || [])[1], // key boxes are masked text
-    safeHref: (u) => u,
-    Icons: { warn: (s) => 'WARN:' + s },
+/* ---------- running the card ----------
+ * `routes` maps a path (query string ignored) to a JSON answer or a function giving one; any
+ * other path answers { ok: true }. Every fetched URL and every full card redraw is recorded. */
+function bootCard(routes) {
+  const seen = { urls: [], redraws: 0 };
+  const listeners = { addEventListener() {}, removeEventListener() {} };
+  const globals = {
+    // t() echoes the key, so assertions can look for dictionary keys in the markup.
+    t: (key, vars) => key + (vars ? JSON.stringify(vars) : ''),
+    esc: (value) => String(value == null ? '' : value),
+    // Key boxes are masked text inputs; reuse the real attribute string.
+    SECRET_ATTRS: (CONSOLE_JS.match(/const SECRET_ATTRS =\s*'([^']+)'/) || [])[1],
+    safeHref: (url) => url,
+    Icons: { warn: (text) => 'WARN:' + text },
     CHECK_ICON: '',
     LOC: () => 'en-US',
+    ic: (name) => '<svg data-ic="' + name + '"></svg>',
     infoBtn: () => '<button class="info-i"></button>',
-    infoBody: (h) => '<div class="info-body">' + h + '</div>',
+    infoBody: (html) => '<div class="info-body">' + html + '</div>',
     renderModelsCloudTab: () => {
-      calls.render++;
+      seen.redraws++;
     },
-    takeAcctName: () => '',
-    savePlanName: async () => {},
-    ic: (n) => '<svg data-ic="' + n + '"></svg>',
     acctNameTag: () => '',
     acctLine: () => '',
     acctNameField: () => '',
+    takeAcctName: () => '',
+    savePlanName: async () => {},
     saveSetting: async () => ({ ok: true }),
     setTimeout: () => 0,
     clearTimeout: () => {},
-    window: { addEventListener() {}, removeEventListener() {} },
-    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    window: { ...listeners },
+    document: { hidden: false, ...listeners },
     FormData: class {
-      append(k, v) {
-        this[k] = v;
+      append(name, value) {
+        this[name] = value;
       }
     },
-    fetch: async (url, init) => {
-      calls.fetch.push(url);
-      const a = answers[url.split('?')[0]];
-      return { json: async () => (typeof a === 'function' ? a() : a || { ok: true }) };
+    fetch: async (url, _init) => {
+      seen.urls.push(url);
+      const answer = routes[url.split('?')[0]];
+      // A function answer is called only when the card reads the body, as with a real response.
+      const readBody = () => (typeof answer === 'function' ? answer() : answer || { ok: true });
+      return { json: async () => readBody() };
     },
   };
-  vm.createContext(ctx);
-  vm.runInContext(
-    [fnUpd, fnBox, fnBind, fnFlows, fnCard].join('\n') +
-      '\nthis.refreshClaudeCard = refreshClaudeCard; this.CLAUDE_FLOWS = CLAUDE_FLOWS;',
-    ctx,
-  );
-  return { ctx, calls };
+  vm.createContext(globals);
+  const program = [
+    cardSources.updateLine,
+    cardSources.tokenBox,
+    cardSources.tokenBind,
+    cardSources.flows,
+    cardSources.refresh,
+    'this.refreshClaudeCard = refreshClaudeCard;',
+    'this.CLAUDE_FLOWS = CLAUDE_FLOWS;',
+  ].join('\n');
+  vm.runInContext(program, globals);
+  return { card: globals, seen };
 }
 
-const LINK = { ok: true, url: 'https://claude.ai/oauth/authorize?x=1' };
-const tick = () => new Promise((r) => setImmediate(r));
-async function press(btn) {
-  await btn.onclick();
-  for (let i = 0; i < 5; i++) await tick();
+// Draw the card into a fresh page and hand back everything a scenario needs.
+async function openCard(routes) {
+  const { card, seen } = bootCard(routes);
+  const page = createPage();
+  await card.refreshClaudeCard(page.root);
+  return { seen, ...page };
 }
+
+const AUTH_LINK = { ok: true, url: 'https://claude.ai/oauth/authorize?x=1' };
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+async function press(button) {
+  await button.onclick();
+  for (let turn = 0; turn < 5; turn++) await nextTurn();
+}
+async function submitCode(byId, code) {
+  byId.cliTokCode.value = code;
+  await press(byId.cliTokCodeBtn);
+}
+
+// What /claude/status reports. Every case here is a subscription sign-in with nothing to update.
+function claudeStatus({ connected, tokenAuto = true, loginFirst }) {
+  return {
+    connected,
+    auth_mode: 'subscription',
+    auth_token_auto: tokenAuto,
+    auth_login_first: loginFirst,
+    cap_nhat: {},
+  };
+}
+// Not connected yet: the gate that shows the Connect Claude button.
+const notConnected = (loginFirst) => claudeStatus({ connected: false, loginFirst });
 
 (async () => {
-  const gate = (first) => ({
-    connected: false,
-    auth_mode: 'subscription',
-    auth_token_auto: true,
-    auth_login_first: first,
-    cap_nhat: {},
-  });
-
-  // ---- 1. Connect Claude on a machine that can: step 1 is the full sign-in, step 2 the token, right after ----
+  /* 1. A machine that can do both: sign-in is step 1, the token is step 2 right after. */
   {
-    const { ctx, calls } = load({
-      '/claude/status': gate(true),
-      '/claude/login-start': LINK,
-      '/claude/token/start': LINK,
+    const { seen, byId, byAttr } = await openCard({
+      '/claude/status': notConnected(true),
+      '/claude/login-start': AUTH_LINK,
+      '/claude/token/start': AUTH_LINK,
       '/claude/login-code': { ok: true },
       '/claude/token/code': { ok: true },
     });
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
     check(
       "the gate's (i) explains the two steps",
       byId.cliAction.innerHTML.includes('models.tok_first_info'),
     );
+
     await press(byAttr['data-tok-get']);
     check(
-      'CANARY: Connect Claude starts the FULL sign-in first, not the token',
-      calls.fetch.includes('/claude/login-start') && !calls.fetch.includes('/claude/token/start'),
-      calls.fetch.join(','),
+      'CANARY: Connect Claude opens the FULL sign-in first, not the token',
+      seen.urls.includes('/claude/login-start') && !seen.urls.includes('/claude/token/start'),
+      seen.urls.join(','),
     );
-    const s1 = byId.cliTok.innerHTML;
+    const stepOne = byId.cliTok.innerHTML;
     check(
-      'step 1 says it is step 1 of 2 and carries the connectors',
-      s1.includes('models.tok_step1') && s1.includes('models.conn_s1_first'),
-    );
-    check(
-      'step 1 has no Later button (the sign-in is the step turns run on)',
-      !s1.includes('id="cliTokLater"'),
-    );
-    byId.cliTokCode.value = 'code-1';
-    await press(byId.cliTokCodeBtn);
-    check(
-      'the step 1 code goes to the sign-in, not the token',
-      calls.fetch.includes('/claude/login-code') && !calls.fetch.includes('/claude/token/code'),
+      'step 1 is labelled 1 of 2 and mentions the connectors',
+      stepOne.includes('models.tok_step1') && stepOne.includes('models.conn_s1_first'),
     );
     check(
-      'CANARY: step 1 done: step 2 (the token) starts on its own, the card is not redrawn yet',
-      calls.fetch.includes('/claude/token/start') && calls.render === 0,
-      calls.fetch.join(','),
+      'step 1 offers no Later (turns run on this sign-in)',
+      !stepOne.includes('id="cliTokLater"'),
     );
-    const s2 = byId.cliTok.innerHTML;
+
+    await submitCode(byId, 'code-1');
     check(
-      'step 2 says it is step 2 of 2 and that claude.ai is already signed in',
-      s2.includes('models.tok_step2') && s2.includes('models.tok_s1_backup'),
+      'the step 1 code is sent to the sign-in, not to the token',
+      seen.urls.includes('/claude/login-code') && !seen.urls.includes('/claude/token/code'),
     );
-    check('step 2 has a Later button', s2.includes('id="cliTokLater"'));
-    byId.cliTokCode.value = 'code-2';
-    await press(byId.cliTokCodeBtn);
     check(
-      "step 2's code makes the token, then the card is redrawn",
-      calls.fetch.includes('/claude/token/code') && calls.render === 1,
+      'CANARY: once step 1 is done, step 2 (the token) starts by itself before any redraw',
+      seen.urls.includes('/claude/token/start') && seen.redraws === 0,
+      seen.urls.join(','),
+    );
+    const stepTwo = byId.cliTok.innerHTML;
+    check(
+      'step 2 is labelled 2 of 2 and says claude.ai is already signed in',
+      stepTwo.includes('models.tok_step2') && stepTwo.includes('models.tok_s1_backup'),
+    );
+    check('step 2 offers Later', stepTwo.includes('id="cliTokLater"'));
+
+    await submitCode(byId, 'code-2');
+    check(
+      'the step 2 code creates the token, then the card redraws',
+      seen.urls.includes('/claude/token/code') && seen.redraws === 1,
     );
   }
 
-  // ---- 2. Later on step 2: the card is redrawn, no token is asked for ----
+  /* 2. Later on step 2 redraws the card and never asks for the token. */
   {
-    const { ctx, calls } = load({
-      '/claude/status': gate(true),
-      '/claude/login-start': LINK,
-      '/claude/token/start': LINK,
+    const { seen, byId, byAttr } = await openCard({
+      '/claude/status': notConnected(true),
+      '/claude/login-start': AUTH_LINK,
+      '/claude/token/start': AUTH_LINK,
       '/claude/login-code': { ok: true },
     });
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
     await press(byAttr['data-tok-get']);
-    byId.cliTokCode.value = 'code-1';
-    await press(byId.cliTokCodeBtn);
+    await submitCode(byId, 'code-1');
     await press(byId.cliTokLater);
     check(
-      'Later redraws the card and sends no token code',
-      calls.render === 1 && !calls.fetch.includes('/claude/token/code'),
+      'Later redraws the card without sending a token code',
+      seen.redraws === 1 && !seen.urls.includes('/claude/token/code'),
     );
   }
 
-  // ---- 3. Step 2 cannot start: the reason shows in step 1's message line ----
+  /* 3. Step 2 fails to start: step 1's message line explains, and offers retry and Later. */
   {
-    const { ctx } = load({
-      '/claude/status': gate(true),
-      '/claude/login-start': LINK,
+    const { byId, byAttr } = await openCard({
+      '/claude/status': notConnected(true),
+      '/claude/login-start': AUTH_LINK,
       '/claude/token/start': { ok: false, error: 'no-pty' },
       '/claude/login-code': { ok: true },
     });
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
     await press(byAttr['data-tok-get']);
-    byId.cliTokCode.value = 'code-1';
-    await press(byId.cliTokCodeBtn);
-    // It also says step 1 signed in, with a retry and Later (which draws the card).
-    const msg2 = byId.cliTokMsg2.innerHTML || '';
+    await submitCode(byId, 'code-1');
+    // "Later" here is data-tok-done, which draws the card.
+    const notice = byId.cliTokMsg2.innerHTML || '';
     check(
-      'a step 2 that cannot start says why, on the card, and that step 1 is done',
-      /WARN:models\.tok_backup_fail.*no-pty/.test(msg2) &&
-        /data-tok-retry/.test(msg2) &&
-        /data-tok-done/.test(msg2),
+      'when step 2 cannot start the card says why, and that step 1 succeeded',
+      /WARN:models\.tok_backup_fail.*no-pty/.test(notice) &&
+        /data-tok-retry/.test(notice) &&
+        /data-tok-done/.test(notice),
     );
   }
 
-  // ---- 4. A Mac or Windows (auth_login_first false): the token stays the one way in, as before ----
+  /* 4. Mac or Windows (auth_login_first false): the token alone is still the way in. */
   {
-    const { ctx, calls } = load({ '/claude/status': gate(false), '/claude/token/start': LINK });
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
+    const { seen, byId, byAttr } = await openCard({
+      '/claude/status': notConnected(false),
+      '/claude/token/start': AUTH_LINK,
+    });
+    const gate = byId.cliAction.innerHTML;
     check(
       "the gate's (i) is the token one",
-      byId.cliAction.innerHTML.includes('models.tok_info') &&
-        !byId.cliAction.innerHTML.includes('models.tok_first_info'),
+      gate.includes('models.tok_info') && !gate.includes('models.tok_first_info'),
     );
     await press(byAttr['data-tok-get']);
     check(
-      'Connect Claude runs the token there',
-      calls.fetch.includes('/claude/token/start') && !calls.fetch.includes('/claude/login-start'),
+      'Connect Claude goes straight to the token there',
+      seen.urls.includes('/claude/token/start') && !seen.urls.includes('/claude/login-start'),
     );
-    check('with no step header', !byId.cliTok.innerHTML.includes('models.tok_step1'));
+    check('and shows no step header', !byId.cliTok.innerHTML.includes('models.tok_step1'));
   }
 
-  // ---- 5. Signed in, no token behind it: an amber row and one button that gets the token (not a new sign-in) ----
+  /* 5. Signed in with no token behind it: amber row, one button for the token only. */
   {
-    const { ctx, calls } = load({
-      '/claude/status': {
-        connected: true,
-        auth_mode: 'subscription',
-        auth_token_auto: true,
-        auth_login_first: true,
-        cap_nhat: {},
-      },
-      '/claude/token/start': LINK,
+    const { seen, byId, byAttr } = await openCard({
+      '/claude/status': claudeStatus({ connected: true, loginFirst: true }),
+      '/claude/token/start': AUTH_LINK,
     });
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
-    const h = byId.cliAction.innerHTML;
+    const action = byId.cliAction.innerHTML;
     check(
-      'CANARY: a login with no backup token shows the amber row',
-      /prov-tok-row warn[\s\S]*models\.tok_backup_off/.test(h),
+      'CANARY: a sign-in without a backup token shows the amber row',
+      /prov-tok-row warn[\s\S]*models\.tok_backup_off/.test(action),
     );
     check(
-      'its button is Get the backup token, its (i) says why',
-      h.includes('models.tok_backup_btn') &&
-        h.includes('models.tok_backup_info') &&
-        !h.includes('models.tok_switch"'),
+      'the button reads Get the backup token and its (i) explains why',
+      action.includes('models.tok_backup_btn') &&
+        action.includes('models.tok_backup_info') &&
+        !action.includes('models.tok_switch"'),
     );
-    check('Disconnect stays on the card', h.includes('id="cliLogout"'));
+    check('Disconnect is still on the card', action.includes('id="cliLogout"'));
     await press(byAttr['data-tok-get']);
     check(
-      'the button runs the token only',
-      calls.fetch.includes('/claude/token/start') && !calls.fetch.includes('/claude/login-start'),
+      'the button fetches the token and nothing else',
+      seen.urls.includes('/claude/token/start') && !seen.urls.includes('/claude/login-start'),
     );
     check(
-      'as step 2 alone (no step header, no chain)',
+      'shown as a lone step 2 (no step header, no chain)',
       !byId.cliTok.innerHTML.includes('models.tok_step'),
     );
   }
   {
-    const { ctx } = load({
-      '/claude/status': {
-        connected: true,
-        auth_mode: 'subscription',
-        auth_token_auto: true,
-        auth_login_first: false,
-        cap_nhat: {},
-      },
+    // Where the token is the only way in, the older switch button is kept.
+    const { byId } = await openCard({
+      '/claude/status': claudeStatus({ connected: true, loginFirst: false }),
     });
-    const { el, byId } = makeDom();
-    await ctx.refreshClaudeCard(el);
+    const action = byId.cliAction.innerHTML;
     check(
-      'where the token is the one way in, the old Switch to a long-lived token stays',
-      byId.cliAction.innerHTML.includes('models.tok_switch') &&
-        !byId.cliAction.innerHTML.includes('models.tok_backup_off'),
+      'token-only machines keep Switch to a long-lived token',
+      action.includes('models.tok_switch') && !action.includes('models.tok_backup_off'),
     );
   }
-
   {
-    // Windows (no pseudo-terminal, the token is pasted) signed in with no token: the amber row says the
-    // one-year backup is missing, next to Paste token. It used to show Paste token alone.
-    const { ctx } = load({
-      '/claude/status': {
-        connected: true,
-        auth_mode: 'subscription',
-        auth_token_auto: false,
-        auth_login_first: false,
-        cap_nhat: {},
-      },
+    // Windows has no pseudo-terminal, so the token is pasted. Signed in without one, the amber
+    // row must say the one-year backup is missing beside Paste token (it once showed the button
+    // alone).
+    const { byId } = await openCard({
+      '/claude/status': claudeStatus({ connected: true, tokenAuto: false, loginFirst: false }),
     });
-    const { el, byId } = makeDom();
-    await ctx.refreshClaudeCard(el);
-    const h = byId.cliAction.innerHTML;
+    const action = byId.cliAction.innerHTML;
     check(
-      'Windows, signed in, no token: the amber no-backup row shows',
-      /prov-tok-row warn[\s\S]*models\.tok_backup_off/.test(h),
+      'Windows, signed in, no token: the amber no-backup row is there',
+      /prov-tok-row warn[\s\S]*models\.tok_backup_off/.test(action),
     );
+    const infoButtons = (action.match(/class="info-i/g) || []).length;
     check(
-      'with Paste token and the manual (i), one (i) only',
-      h.includes('data-tok-paste') &&
-        h.includes('models.tok_info_manual_on') &&
-        (h.match(/class="info-i/g) || []).length <= 1,
+      'next to Paste token and the manual (i), with a single (i)',
+      action.includes('data-tok-paste') &&
+        action.includes('models.tok_info_manual_on') &&
+        infoButtons <= 1,
     );
   }
 
-  // ---- 6. Strings ----
-  const KEYS = [
+  /* 6. The new dictionary lines. */
+  const NEW_KEYS = [
     'models.tok_step1',
     'models.conn_s1_first',
     'models.tok_step2',
@@ -378,29 +405,26 @@ async function press(btn) {
     'models.tok_backup_info',
     'models.tok_first_info',
   ];
-  for (const [lang, tr] of [
-    ['vi', VI],
-    ['en', EN],
-  ]) {
+  // Lines shown on the card itself, outside an (i) panel, must fit in 110 characters.
+  const ON_CARD_KEYS = ['models.tok_backup_off', 'models.conn_s1_first', 'models.tok_s1_backup'];
+  for (const [lang, dict] of Object.entries(DICTIONARIES)) {
     check(
-      lang + ': the new lines are translated',
-      KEYS.every((k) => tr[k]),
+      `${lang}: every new line is translated`,
+      NEW_KEYS.every((key) => dict[key]),
     );
     check(
-      lang + ': no em or en dash in them',
-      KEYS.every((k) => !/[\u2013\u2014]/.test(tr[k] || '')),
+      `${lang}: none of them uses an en or em dash`,
+      NEW_KEYS.every((key) => !/[\u2013\u2014]/.test(dict[key] || '')),
     );
     check(
-      lang + ': the lines outside (i) stay short',
-      ['models.tok_backup_off', 'models.conn_s1_first', 'models.tok_s1_backup'].every(
-        (k) => (tr[k] || '').length <= 110,
-      ),
+      `${lang}: the on-card lines stay short`,
+      ON_CARD_KEYS.every((key) => (dict[key] || '').length <= 110),
     );
   }
 
   console.log();
-  if (fails.length) {
-    console.log('FAILED ' + fails.length + ': ' + fails.join(' | '));
+  if (failed.length > 0) {
+    console.log('FAILED ' + failed.length + ': ' + failed.join(' | '));
     process.exit(1);
   }
   console.log('All passed');

@@ -1,90 +1,84 @@
-/* Mở hội thoại cũ phải rơi vào CUỐI hội thoại, không phải câu hỏi đầu tiên.
-
-       node tests/js/test_giu_cho_cuon_khi_doi_trang.js
-
-   Lỗi đã gặp: "những hội thoại cũ khi truy cập vào thì luôn bắt đầu từ phần câu
-   hỏi đầu tiên. Anh muốn khi vào thì màn hình load đến cuối của hội thoại".
-
-   Gốc KHÔNG nằm ở chỗ nạp tin. app.js đã gọi scrollBottom(true) đàng hoàng sau khi dựng xong
-   bong bóng. Thứ xoá công của nó là cú DỜI NODE ngay sau đó: trang Trò chuyện mượn #chatArea
-   (console.js _borrowChatNodes) rồi appendChild sang khung mới, mà dời một node đang cuộn thì
-   TRÌNH DUYỆT tự đặt lại scrollTop về 0.
-
-   Đã đo trong Chromium thật trước khi sửa: scrollTop 4059 -> 0 ngay sau appendChild. Không lỗi
-   nào hiện ra, chỉ là mỗi lần mở đều rơi về đầu một hội thoại có khi hàng trăm tin.
-
-   Sửa xong đo lại, hai ca:
-     - đang ở đáy  -> dời xong vẫn ở đáy (cách đáy 0px)
-     - đọc giữa chừng + khung mới RỘNG KHÁC (820 -> 560) -> vẫn đúng tin đang đọc
-
-   Ca thứ hai là lý do không được nhớ theo pixel: cột chat ở màn chính hẹp hơn khung ở trang
-   Trò chuyện, cùng nội dung mà xuống dòng khác đi nên scrollHeight đổi hẳn. Phải neo vào MỘT
-   TIN cụ thể. CI chỉ có node nên file này khoá phần hợp đồng đọc được từ mã nguồn. */
+/*
+ * Reopening an old conversation must land at its LAST message, not at the first question.
+ *
+ *   node tests/js/test_giu_cho_cuon_khi_doi_trang.js
+ *
+ * Reported: every old conversation opened at the top, while the owner wanted to arrive at the end.
+ *
+ * Loading the messages was never the problem: app.js calls scrollBottom(true) once the bubbles are
+ * built. What undid that was moving the node right afterwards. The Chat page borrows #chatArea
+ * (console.js _borrowChatNodes) and appendChild()s it into its own frame, and a browser resets
+ * scrollTop to 0 whenever a scrolled node is moved. Measured in real Chromium before the fix:
+ * 4059 -> 0, silently, on every open.
+ *
+ * After the fix two cases were measured: sitting at the bottom stays at the bottom (0px away),
+ * and reading mid-way while the frame width changes (820 -> 560) keeps the same message in view.
+ * That second case rules out remembering pixels: the same text wraps differently in a narrower
+ * column, so scrollHeight changes. The anchor has to be one specific message. CI only has node,
+ * so this file pins the contract that can be read from the source.
+ */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const CON = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
-
-check('có hàm neo chỗ đọc', /function _neoCuon\(\)/.test(CON));
-check('có hàm thả lại chỗ đọc', /function _thaCuon\(neo\)/.test(CON));
-
-// ============================================================
-// Cả HAI chiều đều dời node, nên cả hai đều phải neo
-// ============================================================
-// Chỉ vá chiều đi là mở hội thoại thì đúng, nhưng quay về màn chính lại nhảy về đầu - nửa vời
-// mà rất dễ tưởng là xong.
-const iBorrow = CON.indexOf('function _borrowChatNodes');
-const diBorrow = iBorrow < 0 ? '' : CON.slice(iBorrow, CON.indexOf('\n\t}\n', iBorrow));
-check('bóc được _borrowChatNodes', diBorrow.length > 100);
-check(
-  'CANARY: chiều ĐI (mượn node) có neo chỗ đọc',
-  /const (\w+) = _neoCuon\(\);[\s\S]*_thaCuon\(\1\)/.test(diBorrow),
+const consoleSource = fs.readFileSync(
+  path.join(__dirname, '..', '..', 'dashboard', 'console.js'),
+  'utf8',
 );
 
-// Cắt bằng ĐỘ DÀI cố định chứ không cắt tới "function renderChat": chuỗi đó còn khớp một hàm
-// khác nằm trước trong file (renderChatbots), nên cắt theo nó ra chuỗi rỗng và test "xanh" mà
-// chưa soi dòng nào - đúng kiểu hỏng im lặng mà bộ test này sinh ra để chặn.
-const iRet = CON.indexOf('function _returnChatNodes');
-const veReturn = CON.slice(iRet, iRet + 1200);
-check('bóc được _returnChatNodes', veReturn.length > 100);
+const failures = [];
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failures.push(label);
+}
+
+// True when a block of code both takes an anchor and puts it back.
+const anchorsAndRestores = (code) => /const (\w+) = _neoCuon\(\);[\s\S]*_thaCuon\(\1\)/.test(code);
+
+check('an anchor-taking helper exists', /function _neoCuon\(\)/.test(consoleSource));
+check('an anchor-restoring helper exists', /function _thaCuon\(neo\)/.test(consoleSource));
+
+// Both directions move the node, so both need the anchor. Fixing only the trip into the Chat page
+// looks finished, yet going back to the main screen would still jump to the top.
+const borrowStart = consoleSource.indexOf('function _borrowChatNodes');
+const borrowBody =
+  borrowStart < 0 ? '' : consoleSource.slice(borrowStart, consoleSource.indexOf('\n\t}\n', borrowStart));
+check('_borrowChatNodes was extracted', borrowBody.length > 100);
+check('CANARY: borrowing the nodes keeps the reading position', anchorsAndRestores(borrowBody));
+
+// A fixed length on purpose. Cutting up to "function renderChat" would stop at renderChatbots,
+// which comes earlier in the file, yielding an empty slice and a green test that checked nothing.
+const returnStart = consoleSource.indexOf('function _returnChatNodes');
+const returnBody = consoleSource.slice(returnStart, returnStart + 1200);
+check('_returnChatNodes was extracted', returnBody.length > 100);
 check(
-  'CANARY: chiều VỀ (trả node) cũng có neo chỗ đọc',
-  /const (\w+) = _neoCuon\(\);[\s\S]*_thaCuon\(\1\)/.test(veReturn),
+  'CANARY: handing the nodes back keeps the reading position too',
+  anchorsAndRestores(returnBody),
 );
 
-// ============================================================
-// Neo phải theo TIN NHẮN, không theo pixel
-// ============================================================
-// Nhớ theo pixel là sai ngay khi bề rộng khung đổi - mà đổi bề rộng chính là chuyện xảy ra mỗi
-// lần chuyển giữa màn chính và trang Trò chuyện.
+// The anchor follows a message, not a pixel offset, because the width changes on every switch.
 check(
-  'CANARY: neo vào một tin cụ thể, không nhớ scrollTop thô',
-  /neo\.node\.getBoundingClientRect\(\)\.top/.test(CON),
+  'CANARY: the anchor is a specific message rather than a raw scrollTop',
+  /neo\.node\.getBoundingClientRect\(\)\.top/.test(consoleSource),
 );
 check(
-  "đang ở đáy thì neo là 'đáy', không phải một tin",
-  /return \{ day: true \}/.test(CON) &&
-    /neo\.day[\s\S]{0,120}(\w+)\.scrollTop = \1\.scrollHeight/.test(CON),
+  'at the bottom the anchor means "bottom", not a message',
+  /return \{ day: true \}/.test(consoleSource) &&
+    /neo\.day[\s\S]{0,120}(\w+)\.scrollTop = \1\.scrollHeight/.test(consoleSource),
 );
-// Tin được neo có thể biến mất giữa chừng (đổi phiên, xoá chat) - rơi về đáy chứ đừng nổ.
-check('tin neo biến mất thì rơi về đáy, không nổ', /!neo\.node\.isConnected/.test(CON));
-
-// Đo một lần rồi đặt là hụt: lúc gọi lần đầu, trang mới vừa dựng DOM nhưng bề rộng chưa chốt.
+// The anchored message may vanish meanwhile (session switch, chat cleared): fall to the bottom.
 check(
-  'CANARY: đặt lại LẦN HAI ở khung hình sau (bề rộng chốt xong mới đúng)',
-  /requestAnimationFrame\(dat\)/.test(CON),
+  'a vanished anchor falls back to the bottom instead of throwing',
+  /!neo\.node\.isConnected/.test(consoleSource),
+);
+// One measurement is too early: the new page has its DOM but its width is not final yet.
+check(
+  'CANARY: the position is set again on the next frame, once the width is final',
+  /requestAnimationFrame\(dat\)/.test(consoleSource),
 );
 
 console.log('');
-if (fails.length) {
-  console.log('THẤT BẠI ' + fails.length + ': ' + fails.join(', '));
+if (failures.length) {
+  console.log(`THẤT BẠI ${failures.length}: ${failures.join(', ')}`);
   process.exit(1);
 }
 console.log('OK - test_giu_cho_cuon_khi_doi_trang: tất cả pass');

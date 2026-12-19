@@ -1,90 +1,89 @@
-"""SQL-only comparison format selection; no grant, source or native readiness."""
+"""Chọn định dạng liên kết comparison chỉ bằng SQL; không đụng quyền, nguồn hay độ sẵn sàng native."""
 
 from improvement_experiment_protocol import _id
 import improvement_store as IM
 
+_LEGACY_LINKS = 'improvement_experiment_trial_links'
+_VIEW_LINKS = 'improvement_view_trial_links'
+_PREPARATION_LINKS = 'improvement_preparation_trial_links'
+
 
 def _installed(connection, table):
-    return (
-        connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
-        ).fetchone()
-        is not None
-    )
+    """Bảng `table` đã có trong cơ sở dữ liệu chưa."""
+    found = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
+    return found is not None
+
+
+def _has_row(connection, sql, params) -> bool:
+    return connection.execute(sql, params).fetchone() is not None
+
+
+def _links_comparison(connection, table, brain, comparison_id) -> bool:
+    """Bảng liên kết `table` đã có hàng nào thuộc comparison này chưa."""
+    sql = f'SELECT 1 FROM {table} WHERE comparison_id=? AND brain_id=? LIMIT 1'
+    return _has_row(connection, sql, (comparison_id, brain))
 
 
 def comparison_tables(connection):
-    """Literal installed formats, sharing one comparison-cell bound."""
-    return tuple(
-        table
-        for table in ('improvement_experiment_trial_links', 'improvement_view_trial_links')
-        if _installed(connection, table)
-    )
+    """Các định dạng liên kết đang được cài, dùng chung một giới hạn ô comparison."""
+    return tuple(name for name in (_LEGACY_LINKS, _VIEW_LINKS) if _installed(connection, name))
 
 
 def experiment_trial_scope(connection, brain, experiment_id):
-    """SQL-scoped union before attempts; never a large unbounded ID list."""
-    tables = comparison_tables(connection)
-    if _installed(connection, 'improvement_preparation_trial_links'):
-        tables += ('improvement_preparation_trial_links',)
-    if not tables:
+    """Câu UNION có phạm vi SQL, chạy trước khi tính lượt thử; không bao giờ là danh sách id dài vô hạn."""
+    sources = comparison_tables(connection)
+    if _installed(connection, _PREPARATION_LINKS):
+        sources += (_PREPARATION_LINKS,)
+    if not sources:
         raise PermissionError('experiment_trial_scope_unavailable')
-    return (
-        ' UNION ALL '.join(
-            'SELECT trial_id,brain_id FROM ' + table + ' WHERE brain_id=? AND experiment_id=?'
-            for table in tables
-        ),
-        tuple(value for _ in tables for value in (brain, experiment_id)),
-    )
+    selects = [
+        f'SELECT trial_id,brain_id FROM {name} WHERE brain_id=? AND experiment_id=?'
+        for name in sources
+    ]
+    params = (brain, experiment_id) * len(sources)
+    return ' UNION ALL '.join(selects), params
 
 
 def comparison_table(connection, brain, comparison_id):
-    """Select one frozen format, never fall back to legacy after view binding."""
-    if has_view_binding(connection, brain, comparison_id):
-        if not _installed(connection, 'improvement_view_trial_links'):
-            raise IM.ConflictError('view_trial_links_unavailable')
-        if connection.execute(
-            'SELECT 1 FROM improvement_experiment_trial_links WHERE comparison_id=? AND brain_id=? LIMIT 1',
-            (comparison_id, brain),
-        ).fetchone():
+    """Chọn đúng một định dạng đã đóng băng; đã gắn view thì không bao giờ lùi về kiểu cũ."""
+    views_installed = _installed(connection, _VIEW_LINKS)
+    if not has_view_binding(connection, brain, comparison_id):
+        if views_installed and _links_comparison(connection, _VIEW_LINKS, brain, comparison_id):
             raise IM.ConflictError('comparison_runtime_changed')
-        return 'improvement_view_trial_links'
-    if (
-        _installed(connection, 'improvement_view_trial_links')
-        and connection.execute(
-            'SELECT 1 FROM improvement_view_trial_links WHERE comparison_id=? AND brain_id=? LIMIT 1',
-            (comparison_id, brain),
-        ).fetchone()
-    ):
+        return _LEGACY_LINKS
+    if not views_installed:
+        raise IM.ConflictError('view_trial_links_unavailable')
+    if _links_comparison(connection, _LEGACY_LINKS, brain, comparison_id):
         raise IM.ConflictError('comparison_runtime_changed')
-    return 'improvement_experiment_trial_links'
+    return _VIEW_LINKS
 
 
 def has_view_binding(connection, brain, comparison_id):
     _id(comparison_id)
-    installed = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='improvement_comparison_views'"
-    ).fetchone()
-    return bool(
-        installed
-        and connection.execute(
-            'SELECT 1 FROM improvement_comparison_views WHERE comparison_id=? AND brain_id=?',
-            (comparison_id, brain),
-        ).fetchone()
+    if not _installed(connection, 'improvement_comparison_views'):
+        return False
+    return _has_row(
+        connection,
+        'SELECT 1 FROM improvement_comparison_views WHERE comparison_id=? AND brain_id=?',
+        (comparison_id, brain),
     )
 
 
 def require_legacy_comparison(connection, brain, comparison_id):
-    if has_view_binding(connection, brain, comparison_id):
-        raise PermissionError('view_trial_version_required')
-    # A composed arm always needs its own reviewed view, including its baseline
-    # counterpart before any view has been published. Legacy baseline admission
-    # must not turn missing independent checks into a native probe or call.
-    if (
-        _installed(connection, 'improvement_comparisons')
-        and connection.execute(
+    bound = has_view_binding(connection, brain, comparison_id)
+    # Nhánh ghép (ordinal 3) luôn cần view riêng đã duyệt, kể cả bản baseline đối ứng khi chưa có
+    # view nào được công bố. Đường nhận baseline kiểu cũ không được biến việc thiếu kiểm tra độc
+    # lập thành một lần dò hay gọi native.
+    composed = (
+        not bound
+        and _installed(connection, 'improvement_comparisons')
+        and _has_row(
+            connection,
             'SELECT 1 FROM improvement_comparisons WHERE id=? AND brain_id=? AND ordinal=3',
             (comparison_id, brain),
-        ).fetchone()
-    ):
+        )
+    )
+    if bound or composed:
         raise PermissionError('view_trial_version_required')

@@ -1,111 +1,173 @@
-/* incoming-call.js - Naota calls you at a set time.
+/* incoming-call.js: Naota phones you at a set time (window.NaotaIncomingCall).
 
-   Idea borrowed from OpenMausBot's calendar calls: a reminder created with the "call" option rings the open
-   dashboard like an incoming phone call. The server marks the pushed message's NAOTA_VIEC block with
-   "call": "1" (server/reminders.py). Answering starts the ordinary voice call (the mic button, so Live when
-   it is set up, the basic voice path otherwise) and its first line asks Naota to read the reminder or report
-   aloud, then keep talking. Declining or not answering in 45 seconds leaves the message in the chat as usual.
+   The idea comes from OpenMausBot's calendar calls: a reminder made with the "call" option rings the
+   open dashboard like an incoming phone call. The server tags the pushed message's NAOTA_VIEC block
+   with "call": "1" (server/reminders.py). Answering starts the normal voice call (the mic button, so
+   Live when it is set up and the basic voice path otherwise), whose first line asks Naota to read the
+   reminder or report aloud and then keep talking. Declining, or 45 seconds without an answer, leaves
+   the message in the chat as usual.
 
-   Nothing rings when no Naota tab is open: Telegram still gets the text (and the voice note when "read it
-   aloud" is on). The ringtone is a short synthesized double beep, so no audio file ships with it.
+   With no Naota tab open nothing rings: Telegram still gets the text (plus the voice note when "read
+   it aloud" is on). The ringtone is a short synthesized double beep, so no audio file ships.
 
    `parse` and `script` are pure (tested under node); `show` draws the card. */
-(function () {
-  "use strict";
+(() => {
+	'use strict';
 
-  var RE = /<!--\s*NAOTA_VIEC:\s*(\{[\s\S]*?\})\s*-->/;
-  var RING_MS = 45000, TEXT_MAX = 1500;
+	const TASK_BLOCK_RE = /<!--\s*NAOTA_VIEC:\s*(\{[\s\S]*?\})\s*-->/;
+	const HIDDEN_BLOCK_RE = /<!--[\s\S]*?-->/g;
+	const VOICE_LINK_RE = /\[[^\]]*\]\([^)]*\.(?:mp3|ogg|wav|m4a)\)/gi;
+	const RING_MS = 45000;
+	const TEXT_MAX = 1500;
+	const TITLE_MAX = 160;
+	const RING_EVERY_MS = 2500;
+	const HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
-  function tr(t, key, vars) {
-    var s = typeof t === "function" ? t(key, vars) : key;
-    if (vars) {
-      s = String(s).replace(/\{(\w+)\}/g, function (m, name) {
-        return Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : m;
-      });
-    }
-    return s;
-  }
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
+	// Translate `key`, then fill any {name} placeholders the translator left from `vars`.
+	function say(translate, key, vars) {
+		const text = typeof translate === 'function' ? translate(key, vars) : key;
+		if (!vars) return text;
+		return String(text).replace(/\{(\w+)\}/g, (whole, name) =>
+			Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : whole,
+		);
+	}
 
-  /* {title, text} when `raw` is a reminder push marked as a call, else null. `text` is what Naota reads:
-     hidden blocks and the voice-note link removed, capped. */
-  function parse(raw) {
-    var m = RE.exec(String(raw || ""));
-    if (!m) return null;
-    var v;
-    try { v = JSON.parse(m[1]); } catch (e) { return null; }
-    if (!v || v.kind !== "reminder" || !v.call || v.status === "failed") return null;
-    var text = String(raw).replace(/<!--[\s\S]*?-->/g, "").replace(/\[[^\]]*\]\([^)]*\.(?:mp3|ogg|wav|m4a)\)/gi, "")
-      .replace(/\n{3,}/g, "\n\n").trim();
-    if (text.length > TEXT_MAX) text = text.slice(0, TEXT_MAX - 1) + "…";
-    return { title: String(v.title || "").slice(0, 160), text: text };
-  }
+	const escapeHtml = (value) =>
+		String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => HTML_ENTITIES[ch]);
 
-  /* The call's first line: what Naota is asked to read. */
-  function script(c, t) {
-    return tr(t, "call.in_script", { title: c.title || tr(t, "call.in_title_none"), text: c.text });
-  }
+	function readTask(raw) {
+		const found = TASK_BLOCK_RE.exec(String(raw || ''));
+		if (!found) return null;
+		try {
+			return JSON.parse(found[1]);
+		} catch (err) {
+			return null;
+		}
+	}
 
-  var ringCtx = null, ringTimer = null;
-  function beep() {
-    try {
-      var AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      ringCtx = ringCtx || new AC();
-      if (ringCtx.state === "suspended" && ringCtx.resume) ringCtx.resume();
-      [0, 0.45].forEach(function (at) {
-        var o = ringCtx.createOscillator(), g = ringCtx.createGain(), t0 = ringCtx.currentTime + at;
-        o.frequency.value = 440; o.connect(g); g.connect(ringCtx.destination);
-        g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.2, t0 + 0.03);
-        g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.35);
-        o.start(t0); o.stop(t0 + 0.4);
-      });
-    } catch (e) { /* autoplay blocked: the card still shows */ }
-    try { if (navigator.vibrate) navigator.vibrate([300, 150, 300]); } catch (e) {}
-  }
-  function stopRing() { clearInterval(ringTimer); ringTimer = null; }
+	// {title, text} for a reminder push marked as a call, otherwise null. `text` is what Naota will
+	// read: hidden blocks and the voice-note link stripped, length capped.
+	function parse(raw) {
+		const task = readTask(raw);
+		const ringable = task && task.kind === 'reminder' && task.call && task.status !== 'failed';
+		if (!ringable) return null;
+		let text = String(raw)
+			.replace(HIDDEN_BLOCK_RE, '')
+			.replace(VOICE_LINK_RE, '')
+			.replace(/\n{3,}/g, '\n\n')
+			.trim();
+		if (text.length > TEXT_MAX) text = text.slice(0, TEXT_MAX - 1) + '…';
+		return { title: String(task.title || '').slice(0, TITLE_MAX), text };
+	}
 
-  var current = null;
-  /* Draws the incoming-call card. opts: {title, t, onAnswer, onDecline, onMissed, timeoutMs}. One call at a time:
-     a new one replaces an unanswered one. Returns {close}. */
-  function show(opts) {
-    opts = opts || {};
-    if (current) current.close();
-    var t = opts.t, doc = document;
-    var box = doc.createElement("div");
-    box.className = "nt-incoming";
-    box.setAttribute("role", "alertdialog");
-    box.style.cssText = "position:fixed;left:50%;top:16px;transform:translateX(-50%);z-index:9999;width:min(92vw,380px);"
-      + "padding:16px;border-radius:14px;background:var(--panel,#1e1e24);color:var(--text,#fff);font-size:16px;"
-      + "box-shadow:0 10px 30px rgba(0,0,0,.35);border:1px solid var(--hairline,#444)";
-    box.innerHTML = '<div style="font-size:14px;color:var(--text3,#aaa)">' + esc(tr(t, "call.in_label")) + "</div>"
-      + '<div style="font-size:18px;font-weight:600;margin:4px 0 14px">' + esc(opts.title || tr(t, "call.in_title_none")) + "</div>"
-      + '<div style="display:flex;gap:10px">'
-      + '<button type="button" class="nt-in-no" style="flex:1;min-height:44px;font-size:16px;border-radius:10px;border:0;background:var(--red,#d33);color:#fff">'
-      + esc(tr(t, "call.in_decline")) + "</button>"
-      + '<button type="button" class="nt-in-yes" style="flex:1;min-height:44px;font-size:16px;border-radius:10px;border:0;background:var(--green,#2a8);color:#fff">'
-      + esc(tr(t, "call.in_answer")) + "</button></div>";
-    doc.body.appendChild(box);
-    var done = false, timer = 0;
-    function close() {
-      if (done) return;
-      done = true; stopRing(); clearTimeout(timer);
-      if (box.parentNode) box.parentNode.removeChild(box);
-      if (current && current.box === box) current = null;
-    }
-    box.querySelector(".nt-in-yes").onclick = function () { close(); if (opts.onAnswer) opts.onAnswer(); };
-    box.querySelector(".nt-in-no").onclick = function () { close(); if (opts.onDecline) opts.onDecline(); };
-    timer = setTimeout(function () { close(); if (opts.onMissed) opts.onMissed(); }, opts.timeoutMs || RING_MS);
-    beep(); ringTimer = setInterval(beep, 2500);
-    current = { box: box, close: close };
-    return current;
-  }
+	// The call's opening line: what Naota is asked to read out.
+	const script = (c, t) =>
+		say(t, 'call.in_script', { title: c.title || say(t, 'call.in_title_none'), text: c.text });
 
-  var API = { parse: parse, script: script, show: show, RING_MS: RING_MS };
-  if (typeof window !== "undefined") window.NaotaIncomingCall = API;
-  if (typeof module !== "undefined" && module.exports) module.exports = API;
+	let audio = null;
+	let ringLoop = null;
+
+	function tone(at) {
+		const osc = audio.createOscillator();
+		const gain = audio.createGain();
+		const start = audio.currentTime + at;
+		osc.frequency.value = 440;
+		osc.connect(gain);
+		gain.connect(audio.destination);
+		gain.gain.setValueAtTime(0.0001, start);
+		gain.gain.exponentialRampToValueAtTime(0.2, start + 0.03);
+		gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.35);
+		osc.start(start);
+		osc.stop(start + 0.4);
+	}
+
+	function ring() {
+		try {
+			const Ctor = window.AudioContext || window.webkitAudioContext;
+			if (Ctor) {
+				audio = audio || new Ctor();
+				if (audio.state === 'suspended' && audio.resume) audio.resume();
+				tone(0);
+				tone(0.45);
+			}
+		} catch (err) {
+			// Autoplay was blocked: the card still shows.
+		}
+		try {
+			if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
+		} catch (err) {
+			// No vibration on this device.
+		}
+	}
+
+	function stopRinging() {
+		clearInterval(ringLoop);
+		ringLoop = null;
+	}
+
+	const CARD_STYLE = [
+		'position:fixed;left:50%;top:16px;transform:translateX(-50%);z-index:9999;width:min(92vw,380px);',
+		'padding:16px;border-radius:14px;background:var(--panel,#1e1e24);color:var(--text,#fff);font-size:16px;',
+		'box-shadow:0 10px 30px rgba(0,0,0,.35);border:1px solid var(--hairline,#444)',
+	].join('');
+	const BUTTON_STYLE = 'flex:1;min-height:44px;font-size:16px;border-radius:10px;border:0;';
+
+	function cardHtml(translate, title) {
+		const button = (cls, colour, key) =>
+			`<button type="button" class="${cls}" style="${BUTTON_STYLE}background:${colour};color:#fff">` +
+			escapeHtml(say(translate, key)) +
+			'</button>';
+		const label = escapeHtml(say(translate, 'call.in_label'));
+		const heading = escapeHtml(title || say(translate, 'call.in_title_none'));
+		return (
+			`<div style="font-size:14px;color:var(--text3,#aaa)">${label}</div>` +
+			`<div style="font-size:18px;font-weight:600;margin:4px 0 14px">${heading}</div>` +
+			'<div style="display:flex;gap:10px">' +
+			button('nt-in-no', 'var(--red,#d33)', 'call.in_decline') +
+			button('nt-in-yes', 'var(--green,#2a8)', 'call.in_answer') +
+			'</div>'
+		);
+	}
+
+	let active = null;
+
+	// Draws the incoming-call card. opts: {title, t, onAnswer, onDecline, onMissed, timeoutMs}. One
+	// call at a time: a new one replaces one still ringing. Returns {close}.
+	function show(options) {
+		const opts = options || {};
+		if (active) active.close();
+		const card = document.createElement('div');
+		card.className = 'nt-incoming';
+		card.setAttribute('role', 'alertdialog');
+		card.style.cssText = CARD_STYLE;
+		card.innerHTML = cardHtml(opts.t, opts.title);
+		document.body.appendChild(card);
+
+		let closed = false;
+		let missTimer = 0;
+		const close = () => {
+			if (closed) return;
+			closed = true;
+			stopRinging();
+			clearTimeout(missTimer);
+			if (card.parentNode) card.parentNode.removeChild(card);
+			if (active && active.box === card) active = null;
+		};
+		// Close the card, then run the caller's handler named `hook`, if it gave one.
+		const closeThen = (hook) => () => {
+			close();
+			if (opts[hook]) opts[hook]();
+		};
+		card.querySelector('.nt-in-yes').onclick = closeThen('onAnswer');
+		card.querySelector('.nt-in-no').onclick = closeThen('onDecline');
+		missTimer = setTimeout(closeThen('onMissed'), opts.timeoutMs || RING_MS);
+		ring();
+		ringLoop = setInterval(ring, RING_EVERY_MS);
+		active = { box: card, close };
+		return active;
+	}
+
+	const API = { parse, script, show, RING_MS };
+	if (typeof window !== 'undefined') window.NaotaIncomingCall = API;
+	if (typeof module !== 'undefined' && module.exports) module.exports = API;
 })();

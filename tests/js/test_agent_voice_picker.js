@@ -1,29 +1,36 @@
-// Regression contract: the shared agent editor exposes and persists ChatGPT Live voice.
-// Run with node tests/js/test_agent_voice_picker.js. No browser/network required.
+// The shared agent editor offers a ChatGPT Live voice per agent and saves the choice.
+// Run: node tests/js/test_agent_voice_picker.js (no browser or network needed).
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const root = path.resolve(__dirname, '../..');
-const studio = fs.readFileSync(path.join(root, 'dashboard/studio.js'), 'utf8');
-const en = JSON.parse(fs.readFileSync(path.join(root, 'dashboard/i18n/en.json'), 'utf8'));
-const vi = JSON.parse(fs.readFileSync(path.join(root, 'dashboard/i18n/vi.json'), 'utf8'));
-assert.ok(studio.includes('id="agCallVoice"'), 'per-agent voice selector exists');
-assert.ok(
-  studio.includes("const current = (agent && agent.chatgpt_voice) || '';"),
-  'saved agent voice is read',
-);
-assert.ok(
-  studio.includes("fields.chatgpt_voice = (box.querySelector('#agCallVoice') || {}).value"),
-  'selected voice is saved',
-);
-assert.ok(
-  studio.includes("if (agent && agent.system) return '';") &&
-    studio.includes('if (!(agent && agent.system)) {'),
-  'core does not get a misleading partner selector',
-);
-for (const lang of [en, vi]) {
-  for (const key of ['studio.call_voice', 'studio.call_voice_default', 'studio.call_voice_hint']) {
-    assert.ok(lang[key] && lang[key].trim(), 'missing translation: ' + key);
+
+const DASHBOARD = path.resolve(__dirname, '../..', 'dashboard');
+const studioSource = fs.readFileSync(path.join(DASHBOARD, 'studio.js'), 'utf8');
+const readDictionary = (lang) =>
+  JSON.parse(fs.readFileSync(path.join(DASHBOARD, 'i18n', `${lang}.json`), 'utf8'));
+
+// Snippets studio.js must carry, each with the reason it matters (all snippets of a row must be present).
+const requiredSnippets = [
+  [['id="agCallVoice"'], 'per-agent voice selector exists'],
+  [["const current = (agent && agent.chatgpt_voice) || '';"], 'saved agent voice is read'],
+  [["fields.chatgpt_voice = (box.querySelector('#agCallVoice') || {}).value"], 'selected voice is saved'],
+  [
+    ["if (agent && agent.system) return '';", 'if (!(agent && agent.system)) {'],
+    'core does not get a misleading partner selector',
+  ],
+];
+for (const [snippets, reason] of requiredSnippets) {
+  assert.ok(
+    snippets.every((snippet) => studioSource.includes(snippet)),
+    reason,
+  );
+}
+
+const voiceKeys = ['studio.call_voice', 'studio.call_voice_default', 'studio.call_voice_hint'];
+for (const words of ['en', 'vi'].map(readDictionary)) {
+  for (const key of voiceKeys) {
+    assert.ok(words[key] && words[key].trim(), `missing translation: ${key}`);
   }
 }
+
 console.log('PASS: per-agent ChatGPT Live voice picker contract');

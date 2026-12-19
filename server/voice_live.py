@@ -46,7 +46,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterable
 
 import localefmt
 
@@ -156,7 +156,11 @@ TURN_PRESETS = tuple(_VAD_SILENCE_MS)
 _GEMINI_ACTIVITY = {'fast': ('HIGH', 500), 'slow': ('LOW', 1500)}
 
 
-def turn_preset(value) -> str:
+# How often wait_quiet() looks for a pause in the conversation.
+_QUIET_POLL_S = 0.1
+
+
+def turn_preset(value: object) -> str:
     """A known pace preset name, 'normal' for anything else."""
     name = str(value or '').strip().lower()
     return name if name in TURN_PRESETS else 'normal'
@@ -309,13 +313,13 @@ class LiveProvider:
     def url(self) -> str:
         raise NotImplementedError(self.name)
 
-    def setup_message(self) -> dict:
+    def setup_message(self) -> dict[str, Any]:
         raise NotImplementedError(self.name)
 
-    def audio_message(self, pcm16_16k: bytes) -> dict:
+    def audio_message(self, pcm16_16k: bytes) -> dict[str, Any]:
         raise NotImplementedError(self.name)
 
-    def text_message(self, text: str) -> dict:
+    def text_message(self, text: str) -> dict[str, Any]:
         raise NotImplementedError(self.name)
 
     def tool_result_messages(self, call_id: str, name: str, result: str) -> list[dict]:
@@ -380,14 +384,15 @@ class LiveProvider:
         """Wait up to `max_s` seconds for a pause; True once one arrives."""
         clock = asyncio.get_running_loop().time
         give_up_at = clock() + max(0.0, float(max_s))
-        while not self.is_quiet():
+        while True:
+            if self.is_quiet():
+                return True
             if clock() >= give_up_at:
                 return False
-            await asyncio.sleep(0.1)
-        return True
+            await asyncio.sleep(_QUIET_POLL_S)
 
     # -- network --
-    async def connect(self):
+    async def connect(self) -> None:
         import websockets
 
         self.wants_reconnect = False
@@ -396,64 +401,64 @@ class LiveProvider:
         )
         await self._send(self.setup_message())
 
-    async def reconnect(self):
+    async def reconnect(self) -> None:
         await self.close()
         await self.connect()
 
-    async def _send(self, obj: dict):
+    async def _send(self, frame: dict) -> None:
         socket = self.ws
         if socket is not None:
-            await socket.send(json.dumps(obj))
+            await socket.send(json.dumps(frame))
 
-    async def _send_all(self, frames: list[dict]):
+    async def _send_all(self, frames: list[dict]) -> None:
         for frame in frames:
             await self._send(frame)
 
     # Every outgoing action is "build the frames, then send them".
-    async def send_audio(self, pcm16_16k: bytes):
+    async def send_audio(self, pcm16_16k: bytes) -> None:
         await self._send_all([self.audio_message(pcm16_16k)])
 
-    async def send_text(self, text: str):
+    async def send_text(self, text: str) -> None:
         await self._send_all([self.text_message(text)])
 
-    async def send_late_result(self, text: str):
+    async def send_late_result(self, text: str) -> None:
         frames = self.late_result_messages(text)
         await self._send_all(frames)
 
-    async def read_result(self, text: str):
+    async def read_result(self, text: str) -> None:
         """Have the model read a brain answer it never asked for (a file pasted into the chat).
         A tagged text turn does it for Gemini and OpenAI Realtime; GPT-Live and ChatGPT Live
         override this."""
         await self.send_text(readback_text(text))
 
-    async def restore_history(self, messages: list[dict]):
+    async def restore_history(self, messages: list[dict]) -> None:
         """Give back a bounded transcript after focus sleep. Context only, never a prompt to speak."""
         turns = _recent_turns(messages, 'content')
         if turns:
             await self._send_all(self.history_messages(turns))
 
-    async def send_tool_running(self, call_id: str, name: str):
+    async def send_tool_running(self, call_id: str, name: str) -> None:
         frames = self.tool_running_messages(call_id, name)
         await self._send_all(frames)
 
-    async def send_tool_result(self, call_id: str, name: str, result: str):
+    async def send_tool_result(self, call_id: str, name: str, result: str) -> None:
         frames = self.tool_result_messages(call_id, name, result)
         await self._send_all(frames)
 
-    async def send_tool_ack(self, call_id: str, name: str, text: str):
+    async def send_tool_ack(self, call_id: str, name: str, text: str) -> None:
         """Close a delegation that brings nothing new (a remark made while waiting). The API Live
         providers expect exactly one result per tool call and would otherwise wait forever."""
         await self.send_tool_result(call_id, name, text)
 
-    async def send_context(self, text: str):
+    async def send_context(self, text: str) -> None:
         frames = self.context_messages(text)
         await self._send_all(frames)
 
-    async def truncate_played(self, played_ms: int):
+    async def truncate_played(self, played_ms: int) -> None:
         frames = self.truncate_messages(int(played_ms))
         await self._send_all(frames)
 
-    async def interrupt(self):
+    async def interrupt(self) -> None:
         frames = self.interrupt_messages()
         await self._send_all(frames)
 
@@ -484,7 +489,7 @@ class LiveProvider:
             if pending:
                 await self._send_all(pending)
 
-    async def close(self):
+    async def close(self) -> None:
         socket, self.ws = self.ws, None
         if socket is None:
             return
@@ -523,7 +528,7 @@ class GeminiLive(LiveProvider):
             return False
         return self.proactive or self.turn != 'normal'
 
-    async def connect(self):
+    async def connect(self) -> None:
         try:
             await self._connect_once()
         except Exception as exc:
@@ -539,7 +544,7 @@ class GeminiLive(LiveProvider):
             self.optional_fields = False
             await self._connect_once()
 
-    async def _connect_once(self):
+    async def _connect_once(self) -> None:
         self._setup_done.clear()
         self._early_events = []
         try:
@@ -551,7 +556,7 @@ class GeminiLive(LiveProvider):
             raise
         self._setup_done.set()
 
-    async def _wait_for_setup(self):
+    async def _wait_for_setup(self) -> None:
         while self.ws is not None:
             reply = self._decode(await self.ws.recv())
             if not isinstance(reply, dict):
@@ -563,15 +568,15 @@ class GeminiLive(LiveProvider):
                 return
         raise RuntimeError('Gemini Live closed before session setup completed.')
 
-    async def _send(self, obj: dict):
+    async def _send(self, frame: dict) -> None:
         socket = self.ws
         if socket is None:
             return
-        if 'setup' not in obj:
+        if 'setup' not in frame:
             await self._setup_done.wait()
             if socket is not self.ws:
                 return  # the connection changed while this frame waited
-        await super()._send(obj)
+        await super()._send(frame)
 
     async def events(self) -> AsyncIterator[dict]:
         early, self._early_events = self._early_events, []
@@ -580,7 +585,7 @@ class GeminiLive(LiveProvider):
         async for item in super().events():
             yield item
 
-    async def close(self):
+    async def close(self) -> None:
         try:
             await super().close()
         finally:
@@ -605,14 +610,14 @@ class GeminiLive(LiveProvider):
         return not self.supports_async_tools()
 
     def is_quiet(self) -> bool:
-        now = time.monotonic()
-        since_model = now - self._model_at
+        moment = time.monotonic()
+        since_model = moment - self._model_at
         # Ten silent seconds mid-turn means turnComplete got lost, not a very long sentence.
         if self._model_talking and since_model < 10.0:
             return False
         if since_model < self.QUIET_AFTER_MODEL_S:
             return False
-        return now - self._heard_user_at >= self.QUIET_AFTER_USER_S
+        return moment - self._heard_user_at >= self.QUIET_AFTER_USER_S
 
     @staticmethod
     def _user_turn(text: str, complete: bool = True) -> dict:
@@ -661,7 +666,7 @@ class GeminiLive(LiveProvider):
             fields['realtimeInputConfig'] = {'automaticActivityDetection': detection}
         return fields
 
-    def setup_message(self) -> dict:
+    def setup_message(self) -> dict[str, Any]:
         model = self.model
         if not model.startswith('models/'):
             model = 'models/' + model
@@ -682,20 +687,18 @@ class GeminiLive(LiveProvider):
             setup['tools'] = [{'functionDeclarations': self._function_declarations()}]
         return {'setup': setup}
 
-    def audio_message(self, pcm16_16k: bytes) -> dict:
+    def audio_message(self, pcm16_16k: bytes) -> dict[str, Any]:
         chunk = {'mimeType': 'audio/pcm;rate=16000', 'data': _to_b64(pcm16_16k)}
         return {'realtimeInput': {'audio': chunk}}
 
-    def text_message(self, text: str) -> dict:
+    def text_message(self, text: str) -> dict[str, Any]:
         return self._user_turn(text)
 
     def tool_result_messages(self, call_id: str, name: str, result: str) -> list[dict]:
-        payload: dict[str, Any] = {'output': result}
-        if self.supports_async_tools():
-            # Let the model finish its current sentence before it reports, instead of cutting
-            # itself off.
-            payload['scheduling'] = 'WHEN_IDLE'
-        answer = {'id': call_id, 'name': name, 'response': payload}
+        # On the async models, let the model finish its current sentence before it reports,
+        # instead of cutting itself off.
+        when = {'scheduling': 'WHEN_IDLE'} if self.supports_async_tools() else {}
+        answer = {'id': call_id, 'name': name, 'response': {'output': result, **when}}
         return [{'toolResponse': {'functionResponses': [answer]}}]
 
     def _note_activity(self, content: dict, now: float) -> None:
@@ -800,7 +803,7 @@ class OpenAIRealtime(LiveProvider):
             return []
         return [{'type': 'response.create'}]
 
-    async def send_text(self, text: str):
+    async def send_text(self, text: str) -> None:
         await super().send_text(text)
         # Server VAD does not react to text input, so ask for the answer explicitly.
         follow_up = self._request_response()
@@ -829,7 +832,7 @@ class OpenAIRealtime(LiveProvider):
             for tool in self.tools
         ]
 
-    def setup_message(self) -> dict:
+    def setup_message(self) -> dict[str, Any]:
         audio_format = {'type': 'audio/pcm', 'rate': 24000}
         transcription = {'model': 'gpt-4o-mini-transcribe'}
         if self.recognition_lang != 'auto':
@@ -858,11 +861,11 @@ class OpenAIRealtime(LiveProvider):
         }
         return {'type': 'session.update', 'session': session}
 
-    def audio_message(self, pcm16_16k: bytes) -> dict:
+    def audio_message(self, pcm16_16k: bytes) -> dict[str, Any]:
         upsampled = resample_16k_to_24k(pcm16_16k)
         return {'type': 'input_audio_buffer.append', 'audio': _to_b64(upsampled)}
 
-    def text_message(self, text: str) -> dict:
+    def text_message(self, text: str) -> dict[str, Any]:
         return self._message_item('user', text)
 
     def tool_result_messages(self, call_id: str, name: str, result: str) -> list[dict]:
@@ -925,11 +928,11 @@ class OpenAIRealtime(LiveProvider):
 
     def _on_function_call(self, msg: dict) -> list[dict]:
         try:
-            args = json.loads(msg.get('arguments') or '{}')
+            arguments = json.loads(msg.get('arguments') or '{}')
         except Exception:
-            args = {}
+            arguments = {}
         call_id, name = str(msg.get('call_id') or ''), str(msg.get('name') or '')
-        return [_event('tool_call', id=call_id, name=name, args=args)]
+        return [_event('tool_call', id=call_id, name=name, args=arguments)]
 
     def _on_error(self, msg: dict) -> list[dict]:
         return [_event('error', message=_error_text(msg))]
@@ -962,7 +965,7 @@ class _Hearing:
         self.last = ''
         self.last_at = 0.0
 
-    def remember(self, line: str):
+    def remember(self, line: str) -> None:
         self.last = line
         self.last_at = time.monotonic()
 
@@ -1043,7 +1046,7 @@ class GPTLive(LiveProvider):
     def _append(kind: str, content: str, delegation=None) -> dict:
         return {'type': kind, 'delegation_id': delegation, 'content': content}
 
-    def setup_message(self) -> dict:
+    def setup_message(self) -> dict[str, Any]:
         audio = {'format': {'type': 'audio/pcm', 'rate': 24000}, 'output': {'voice': self.voice}}
         session = {
             'model': self.model,
@@ -1053,11 +1056,11 @@ class GPTLive(LiveProvider):
         }
         return {'type': 'session.start', 'session': session}
 
-    def audio_message(self, pcm16_16k: bytes) -> dict:
+    def audio_message(self, pcm16_16k: bytes) -> dict[str, Any]:
         upsampled = resample_16k_to_24k(pcm16_16k)
         return {'type': 'session.input_audio.append', 'audio': _to_b64(upsampled)}
 
-    def text_message(self, text: str) -> dict:
+    def text_message(self, text: str) -> dict[str, Any]:
         # Typed text: the voice model has no text input, so steer it to answer the line aloud.
         steer = (
             'Người dùng vừa GÕ chữ (không nói): "'
@@ -1079,12 +1082,12 @@ class GPTLive(LiveProvider):
             return []
         return [self._append('session.thinking.append', text[:GPT_LIVE_APPEND_MAX])]
 
-    async def read_result(self, text: str):
+    async def read_result(self, text: str) -> None:
         # send_text would present this as typed by the person, which a readback is not.
         clipped = readback_text(text)[:GPT_LIVE_APPEND_MAX]
         await self._send(self._append('session.instructions.append', clipped))
 
-    async def send_text(self, text: str):
+    async def send_text(self, text: str) -> None:
         # A wake handoff from the browser has no input_transcript event. Keep the line for the
         # next delegation (whose payload has no request text) without echoing a user bubble.
         self._hearing.partial = ''
@@ -1239,7 +1242,7 @@ _FILE_WORDS = (
 _ATTACHMENT_RE = re.compile(r'\b(?:' + '|'.join(_FILE_WORDS) + r')\b', re.IGNORECASE)
 
 
-def is_about_attachment(request: str, names=()) -> bool:
+def is_about_attachment(request: str, names: Iterable[str] = ()) -> bool:
     """Whether an ask_naota request is about the file just sent: it uses an image/file word or
     mentions one of the file names."""
     text = str(request or '')
@@ -1495,12 +1498,12 @@ class _SpeechQueue:
         self.quiet_since = 0.0  # when the last spoken turn ended
         self.pushed_at = 0.0  # a line went out and the model has not started on it yet
 
-    def model_spoke(self):
+    def model_spoke(self) -> None:
         self.talking = True
         self.pushed_at = 0.0
         self.last_word_at = time.monotonic()
 
-    def model_finished(self):
+    def model_finished(self) -> None:
         self.talking = False
         self.pushed_at = 0.0
         self.quiet_since = time.monotonic()
@@ -1513,23 +1516,23 @@ class _SpeechQueue:
             return True
         return bool(self.quiet_since) and now - self.quiet_since < live.SPEECH_GAP
 
-    def add(self, line: str):
+    def add(self, line: str) -> None:
         self.lines.append(line)
         if self.task is None or self.task.done():
             self.task = self._live._spawn(self._drain())
 
-    def drop_progress(self):
+    def drop_progress(self) -> None:
         # A progress line still waiting is stale once the real answer is here: "still working"
         # spoken AFTER "done" sounds confused.
         self.lines[:] = [line for line in self.lines if not isinstance(line, _Status)]
 
-    async def _wait_for_silence(self):
+    async def _wait_for_silence(self) -> None:
         live = self._live
         give_up_at = time.monotonic() + live.SPEECH_WAIT_MAX
         while not live._hanging_up and self.busy() and time.monotonic() < give_up_at:
             await asyncio.sleep(0.05)
 
-    async def _drain(self):
+    async def _drain(self) -> None:
         live = self._live
         while self.lines and not live._hanging_up:
             await self._wait_for_silence()
@@ -1621,7 +1624,7 @@ class ChatGPTLive(LiveProvider):
         self._tasks: set = set()
         self._speech = _SpeechQueue(self)
 
-    async def connect(self):
+    async def connect(self) -> None:
         self._hanging_up = False
         factory = self._server_factory
         self.srv = await (factory(self.codex_home) if self.codex_home else factory())
@@ -1645,7 +1648,7 @@ class ChatGPTLive(LiveProvider):
             )
         self.queue = self.srv.subscribe(self.thread_id)
 
-    async def reconnect(self):
+    async def reconnect(self) -> None:
         # No transparent resume here: the browser has to redo the WebRTC handshake.
         await self.close()
         raise RuntimeError(
@@ -1655,10 +1658,10 @@ class ChatGPTLive(LiveProvider):
             )
         )
 
-    async def restore_history(self, messages: list[dict]):
+    async def restore_history(self, messages: list[dict]) -> None:
         self.initial_items = _recent_turns(messages, 'text')
 
-    def start_params(self, sdp: str) -> dict:
+    def start_params(self, sdp: str) -> dict[str, Any]:
         memory = self.memory_index.strip()
         params = {
             'threadId': self.thread_id,
@@ -1697,8 +1700,8 @@ class ChatGPTLive(LiveProvider):
         # A line still being heard (handoffs often beat `done`) is fuller than the last one.
         return self._hearing.recent(_HANDOFF_MERGE_WINDOW_S)
 
-    def _handoff_request(self, req: str) -> str:
-        asked = str(req or '').strip()
+    def _handoff_request(self, request: str) -> str:
+        asked = str(request or '').strip()
         recent = self._recent_speech()
         if recent and asked:
             # The request is a FRAGMENT of what the person is saying ("là bao nhiêu em" out of
@@ -1840,7 +1843,7 @@ class ChatGPTLive(LiveProvider):
             return []
         return handler(self, msg.get('params') or {})
 
-    async def _stop_codex_turn(self, turn_id: str):
+    async def _stop_codex_turn(self, turn_id: str) -> None:
         with contextlib.suppress(Exception):
             await self.srv.request(
                 'turn/interrupt', {'threadId': self.thread_id, 'turnId': turn_id}, timeout=10
@@ -1881,21 +1884,21 @@ class ChatGPTLive(LiveProvider):
             if method == '_exit' or (method == 'thread/realtime/closed' and self._hanging_up):
                 return
 
-    async def send_text(self, text: str):
+    async def send_text(self, text: str) -> None:
         self._hearing.remember(str(text))
         await self.srv.request(
             'thread/realtime/appendText', {'threadId': self.thread_id, 'text': str(text)}
         )
 
-    def _enqueue_speech(self, text: str):
+    def _enqueue_speech(self, text: str) -> None:
         self._speech.add(text)
 
-    async def send_tool_result(self, call_id: str, name: str, result: str):
+    async def send_tool_result(self, call_id: str, name: str, result: str) -> None:
         """Queue the answer for speech and return at once; the route never waits for the read."""
         self._speech.drop_progress()
         self._enqueue_speech(speakable(result) or 'Em chưa có kết quả.')
 
-    async def read_result(self, text: str):
+    async def read_result(self, text: str) -> None:
         # Same queue as an ask_naota answer.
         await self.send_tool_result('', 'ask_naota', text)
 
@@ -1925,7 +1928,7 @@ class ChatGPTLive(LiveProvider):
     truncate_played = _not_needed
     interrupt = _not_needed
 
-    async def close(self):
+    async def close(self) -> None:
         self._hanging_up = True
         self._speech.lines.clear()  # hanging up means nothing more is read
         server, thread = self.srv, self.thread_id
@@ -1959,7 +1962,7 @@ CHATGPT_UNAVAILABLE = {
 }
 
 
-def _chatgpt_account(cfg: dict) -> dict:
+def _chatgpt_account(cfg: dict[str, Any]) -> dict[str, Any]:
     """{'account', 'codex_home'} for the ChatGPT account the call should use: the first one that
     is on, signed in and not out of quota (plan_accounts), so a call moves on to account 2 once
     account 1 is spent. {} means account 1."""
@@ -2054,7 +2057,7 @@ def _make_provider(
     return _CLASSES[kind](api_key, **options)
 
 
-def catalog() -> dict:
+def catalog() -> dict[str, dict[str, Any]]:
     """Settings page data: providers, suggested model, voices, audio transport."""
     fields = ('label', 'default_model', 'voices', 'key_field', 'transport', 'default_voice')
     return {kind: {field: entry[field] for field in fields} for kind, entry in PROVIDERS.items()}

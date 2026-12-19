@@ -164,7 +164,7 @@ TIMING_ANCHORS = [
     ),
     (
         'test_dua_token_claude.py',
-        ['loop_baseline'],
+        ['loop_overhead'],
         [r'time\.time\(\) *- *t0 *< *0\.05'],
         'so với phép đo nền trên chính máy đó',
     ),

@@ -1,38 +1,45 @@
-/* The dictation mic opens INSIDE the tap on an iPhone.
+/* On an iPhone the dictation mic has to open while the tap is still in progress.
 
        node tests/js/test_dictate_inside_tap.js
 
-   Reported:, iPhone 15 Pro Max: press the dictation mic, the bar flashes and closes, no stop square.
-   Safari only lets a page open the mic or start its speech recognizer during the brief moment after a tap, and
-   dictate.js asked GET /voice/ear over the network first on nearly every press (the answer was cached for a minute
-   only). These cases pin the fix: with any known answer the capture call happens synchronously in start(), the
-   refresh runs in the background, and a failed refresh keeps the last known answer. */
+   Report from an iPhone 15 Pro Max: pressing the dictation mic made the bar flash and close, with no
+   stop square. Safari lets a page open the mic, or start its speech recognizer, only in the short
+   window right after a tap, yet dictate.js first asked GET /voice/ear over the network on almost
+   every press (the answer was cached for just one minute). The cases below pin the fix: whenever
+   some answer is known, capture starts synchronously inside start(), the refresh happens in the
+   background, and a failed refresh keeps the previous answer. */
+const fs = require('fs');
 const path = require('path');
-const ROOT = path.join(__dirname, '../..');
-const fails = [];
-function check(name, cond, them) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (!cond && them !== undefined ? '  [' + them + ']' : ''),
-  );
-  if (!cond) fails.push(name);
-}
-const tick = () => new Promise((r) => setTimeout(r, 0));
 
-const IPHONE = {
+const repoRoot = path.join(__dirname, '../..');
+const readDashboard = (rel) => fs.readFileSync(path.join(repoRoot, 'dashboard', rel), 'utf8');
+
+const failures = [];
+function check(label, passed, detail) {
+  const note = !passed && detail !== undefined ? '  [' + detail + ']' : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failures.push(label);
+}
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+async function settle(rounds = 4) {
+  for (let round = 0; round < rounds; round++) await tick();
+}
+
+const iphoneIdentity = {
   userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
   platform: 'iPhone',
   maxTouchPoints: 5,
 };
 
-let runs = [],
-  mics = 0,
-  recorders = [],
-  ear = 'upload',
-  fetches = 0,
-  failFetch = false;
-class FakeSR {
+// What the fakes record, and the knobs the cases turn.
+const recognizers = [];
+const recorders = [];
+const state = { micOpens: 0, earFetches: 0, earKind: 'upload', offline: false };
+const lastRecognizer = () => recognizers[recognizers.length - 1];
+
+class FakeSpeechRecognition {
   constructor() {
-    runs.push(this);
+    recognizers.push(this);
   }
   start() {
     this.started = true;
@@ -44,7 +51,7 @@ class FakeSR {
     Promise.resolve().then(() => this.onend && this.onend());
   }
 }
-class FakeRecorder {
+class FakeMediaRecorder {
   constructor() {
     this.state = 'inactive';
     this.mimeType = 'audio/mp4';
@@ -58,166 +65,177 @@ class FakeRecorder {
     Promise.resolve().then(() => this.onstop && this.onstop());
   }
 }
+
+const fakeMediaDevices = {
+  getUserMedia: () => {
+    state.micOpens++;
+    return Promise.resolve({ getTracks: () => [{ stop() {} }] });
+  },
+};
 Object.defineProperty(globalThis, 'navigator', {
-  value: Object.assign({}, IPHONE, {
-    mediaDevices: {
-      getUserMedia: () => {
-        mics++;
-        return Promise.resolve({ getTracks: () => [{ stop() {} }] });
-      },
-    },
-  }),
+  value: { ...iphoneIdentity, mediaDevices: fakeMediaDevices },
   configurable: true,
   writable: true,
 });
-global.window = { SpeechRecognition: FakeSR };
-global.MediaRecorder = FakeRecorder;
+global.window = { SpeechRecognition: FakeSpeechRecognition };
+global.MediaRecorder = FakeMediaRecorder;
 global.fetch = (url) => {
-  if (String(url).indexOf('/voice/ear') !== -1) fetches++;
-  if (failFetch) return Promise.reject(new Error('offline'));
-  return Promise.resolve({
-    json: () =>
-      Promise.resolve(
-        String(url).indexOf('/voice/ear') !== -1 ? { kind: ear } : { ok: true, text: '' },
-      ),
-  });
+  const asksEar = String(url).indexOf('/voice/ear') !== -1;
+  if (asksEar) state.earFetches++;
+  if (state.offline) return Promise.reject(new Error('offline'));
+  const body = asksEar ? { kind: state.earKind } : { ok: true, text: '' };
+  return Promise.resolve({ json: () => Promise.resolve(body) });
 };
-let now = Date.now();
-const realNow = Date.now;
-Date.now = () => now;
 
-function fresh() {
-  delete require.cache[require.resolve(path.join(ROOT, 'dashboard/dictate.js'))];
-  return require(path.join(ROOT, 'dashboard/dictate.js'));
+// Freeze the clock so the cases can jump past the ear cache on purpose.
+let fakeNow = Date.now();
+const realDateNow = Date.now;
+Date.now = () => fakeNow;
+const TWO_MINUTES = 120000;
+
+const dictatePath = path.join(repoRoot, 'dashboard/dictate.js');
+function loadDictate() {
+  delete require.cache[require.resolve(dictatePath)];
+  return require(dictatePath);
 }
 
-(async () => {
-  // ── iPhone with an upload ear: the recorder path ──
-  // Ordinary users never set Groq up. A press made before ANY answer still starts at once, with the
-  // browser's own recognizer, instead of waiting for the network.
-  let D = fresh();
-  let d = D.create({});
-  d.start();
+async function main() {
+  // ----- iPhone with an upload ear: the recorder path -----
+  // Ordinary users never set up Groq. A press made before any answer has arrived still starts at
+  // once, with the browser's own recognizer, rather than waiting on the network.
+  let dictate = loadDictate();
+  let session = dictate.create({});
+  session.start();
   check(
-    'very first press, no answer yet: the recognizer starts synchronously, inside the tap',
-    runs.length === 1 && runs[0].started === true && mics === 0,
+    'very first press, no answer yet: the recognizer starts synchronously inside the tap',
+    recognizers.length === 1 && recognizers[0].started === true && state.micOpens === 0,
   );
-  for (let i = 0; i < 4; i++) await tick();
-  d.cancel();
+  await settle();
+  session.cancel();
   await tick();
-  check('and that press asked the ear in the background', D.ear() === 'upload', D.ear());
+  check('that press fetched the ear in the background', dictate.ear() === 'upload', dictate.ear());
 
-  now += 120000; // well past the old one-minute cache: the press that used to go to the network first
-  const before = fetches,
-    micsBefore = mics;
-  d = D.create({});
-  d.start(); // no await: whatever happens here happens inside the tap
+  // Far beyond the old one-minute cache: exactly the press that used to hit the network first.
+  fakeNow += TWO_MINUTES;
+  const fetchesBefore = state.earFetches;
+  const micsBefore = state.micOpens;
+  session = dictate.create({});
+  session.start(); // not awaited: anything that happens here happens inside the tap
   check(
-    'a later press opens the mic synchronously, inside the tap',
-    mics === micsBefore + 1,
-    mics - micsBefore,
+    'a later press opens the mic synchronously inside the tap',
+    state.micOpens === micsBefore + 1,
+    state.micOpens - micsBefore,
   );
-  check('and refreshes the ear in the background', fetches === before + 1, fetches - before);
-  for (let i = 0; i < 4; i++) await tick();
-  check('the recorder then runs', recorders[recorders.length - 1].state === 'recording');
-  d.cancel();
-  await tick();
-
-  // ── a refresh that fails keeps the last known answer ──
-  failFetch = true;
-  now += 120000;
-  d = D.create({});
-  d.start();
-  check('offline refresh: still opens the mic inside the tap', mics === micsBefore + 2);
-  for (let i = 0; i < 4; i++) await tick();
   check(
-    "offline refresh: the ear is still 'upload', not dropped to none",
-    D.ear() === 'upload',
-    D.ear(),
+    'and refreshes the ear in the background',
+    state.earFetches === fetchesBefore + 1,
+    state.earFetches - fetchesBefore,
   );
-  d.cancel();
+  await settle();
+  check('then the recorder is running', recorders[recorders.length - 1].state === 'recording');
+  session.cancel();
   await tick();
-  failFetch = false;
 
-  // ── iPhone without an ear: Web Speech starts inside the tap too ──
-  ear = '';
-  D = fresh();
-  await D.warm();
-  const runs0 = runs.length;
-  d = D.create({});
-  d.start();
-  for (let i = 0; i < 4; i++) await tick();
+  // ----- A refresh that fails keeps the last known answer -----
+  state.offline = true;
+  fakeNow += TWO_MINUTES;
+  session = dictate.create({});
+  session.start();
+  check('offline refresh: the mic still opens inside the tap', state.micOpens === micsBefore + 2);
+  await settle();
+  check(
+    "offline refresh: the ear stays 'upload' instead of falling to none",
+    dictate.ear() === 'upload',
+    dictate.ear(),
+  );
+  session.cancel();
+  await tick();
+  state.offline = false;
+
+  // ----- iPhone without an ear: Web Speech also starts inside the tap -----
+  state.earKind = '';
+  dictate = loadDictate();
+  await dictate.warm();
+  const recognizersBeforeWarm = recognizers.length;
+  session = dictate.create({});
+  session.start();
+  await settle();
   check(
     'no ear: Web Speech runs',
-    runs.length === runs0 + 1 && runs[runs.length - 1].started === true,
+    recognizers.length === recognizersBeforeWarm + 1 && lastRecognizer().started === true,
   );
-  d.cancel();
+  session.cancel();
   await tick();
-  now += 120000;
-  const runsBefore = runs.length;
-  d = D.create({});
-  d.start();
+  fakeNow += TWO_MINUTES;
+  const recognizersBefore = recognizers.length;
+  session = dictate.create({});
+  session.start();
   check(
-    'no ear, later press: the recognizer starts synchronously, inside the tap',
-    runs.length === runsBefore + 1 && runs[runs.length - 1].started === true,
-    runs.length - runsBefore,
+    'no ear, later press: the recognizer starts synchronously inside the tap',
+    recognizers.length === recognizersBefore + 1 && lastRecognizer().started === true,
+    recognizers.length - recognizersBefore,
   );
-  check('no ear: no getUserMedia next to it (one capture per phone)', mics === micsBefore + 2);
-  d.cancel();
+  check(
+    'no ear: no getUserMedia alongside it (one capture per phone)',
+    state.micOpens === micsBefore + 2,
+  );
+  session.cancel();
   await tick();
 
-  // ── the "mic blocked" note on an iPhone points at Safari's real switch (aA > Website Settings), not a padlock ──
-  const fs = require('fs');
-  const CD = fs.readFileSync(path.join(ROOT, 'dashboard/composer-dictate.js'), 'utf8');
-  const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/vi.json'), 'utf8'));
-  const EN = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/en.json'), 'utf8'));
+  // ----- The "mic blocked" note on iPhone points at Safari's real switch (aA > Website Settings) -----
+  const composerDictateSrc = readDashboard('composer-dictate.js');
+  const viStrings = JSON.parse(readDashboard('i18n/vi.json'));
+  const enStrings = JSON.parse(readDashboard('i18n/en.json'));
   check(
-    'iPhone gets its own mic-blocked note',
-    /ios \? 'dict\.denied_ios' : 'dict\.denied'/.test(CD),
+    'iPhone has a mic-blocked note of its own',
+    /ios \? 'dict\.denied_ios' : 'dict\.denied'/.test(composerDictateSrc),
   );
   check(
-    "that note names Safari's aA menu in both languages",
-    /aA/.test(VI['dict.denied_ios'] || '') && /aA/.test(EN['dict.denied_ios'] || ''),
+    "the note names Safari's aA menu in both languages",
+    /aA/.test(viStrings['dict.denied_ios'] || '') && /aA/.test(enStrings['dict.denied_ios'] || ''),
   );
 
-  // ── Dictation switched off on the iPhone (service-not-allowed) is its own note, pointing at Settings > Keyboard ──
-  ear = '';
-  D = fresh();
-  await D.warm();
-  const errs = [];
-  d = D.create({ onError: (c) => errs.push(c) });
-  d.start();
-  runs[runs.length - 1].onerror({ error: 'service-not-allowed' });
-  runs[runs.length - 1].onend();
+  // ----- Dictation turned off on the iPhone (service-not-allowed) gets its own note -----
+  // That note points at Settings > Keyboard rather than at mic permission.
+  state.earKind = '';
+  dictate = loadDictate();
+  await dictate.warm();
+  const reportedErrors = [];
+  session = dictate.create({ onError: (code) => reportedErrors.push(code) });
+  session.start();
+  lastRecognizer().onerror({ error: 'service-not-allowed' });
+  lastRecognizer().onend();
   await tick();
   check(
     "service-not-allowed is reported as 'service', not as a blocked mic",
-    errs.join(',') === 'service',
-    errs.join(','),
+    reportedErrors.join(',') === 'service',
+    reportedErrors.join(','),
+  );
+  const composerServiceMapping = /case 'service':\s*return ios \? 'dict\.service_ios'/;
+  const teamServiceMapping = /codeVal === 'service'\s*\?\s*isIOS\s*\?\s*'dict\.service_ios'/;
+  check(
+    "both the composer and the team chat map 'service' to the Dictation note",
+    composerServiceMapping.test(composerDictateSrc) &&
+      teamServiceMapping.test(readDashboard('teams.js')),
   );
   check(
-    "the composer and the team chat both map 'service' to the Dictation note",
-    /case 'service':\s*return ios \? 'dict\.service_ios'/.test(CD) &&
-      /codeVal === 'service'\s*\?\s*isIOS\s*\?\s*'dict\.service_ios'/.test(
-        fs.readFileSync(path.join(ROOT, 'dashboard/teams.js'), 'utf8'),
-      ),
+    'the note says where to turn Dictation on, in both languages',
+    /Đọc chính tả/.test(viStrings['dict.service_ios'] || '') &&
+      /Dictation/.test(enStrings['dict.service_ios'] || ''),
   );
   check(
-    'that note says where Dictation is turned on, in both languages',
-    /Đọc chính tả/.test(VI['dict.service_ios'] || '') &&
-      /Dictation/.test(EN['dict.service_ios'] || ''),
-  );
-  check(
-    'no dictation note sends an ordinary user to a Groq key any more',
+    'no dictation note sends an ordinary user off to get a Groq key',
     ['dict.nothing', 'dict.unsupported', 'teams.mic_unsupported'].every(
-      (k) => !/Groq/.test(VI[k] + EN[k]),
+      (key) => !/Groq/.test(viStrings[key] + enStrings[key]),
     ),
   );
 
-  Date.now = realNow;
-  if (fails.length) {
-    console.log('\nFAIL - test_dictate_inside_tap: ' + fails.length);
+  Date.now = realDateNow;
+  if (failures.length) {
+    console.log('\nFAIL - test_dictate_inside_tap: ' + failures.length);
     process.exit(1);
   }
   console.log('\nOK - test_dictate_inside_tap: all pass');
-})();
+}
+
+main();

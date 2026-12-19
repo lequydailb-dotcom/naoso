@@ -1,177 +1,250 @@
-"""share_stats.py - view counter for public share links (/s/<token>).
+"""share_stats.py - how often each public share link (/s/<token>) is viewed.
 
-"làm cho anh bộ đếm thống kê view của các link". What it counts, and why each rule exists:
+The owner asked: "làm cho anh bộ đếm thống kê view của các link". What is counted, and the reason
+behind each rule:
 
-1. ONE VIEW PER VISIT, not per request. A reader who reloads, or whose .html app fetches its data, is still one view:
-   the same visitor inside VISIT_WINDOW seconds is not counted again. Assets, sibling files and /raw never count.
-2. NO BOTS. Link previews (Facebook, Telegram, Zalo, Slack, Discord...) fetch the page the moment a link is pasted
-   into a chat; counting them would make every link look read. Browser prefetches are skipped for the same reason.
-3. NOT THE OWNER. A request carrying a valid dashboard session is the owner checking their own link.
-4. NO RAW IP STORED. A visitor is a salted hash of address + browser, used only to tell "the same person again" from
-   "someone new". The salt is random per install, so the hash means nothing outside this machine.
+1. A VISIT counts once, not every request. Reloading the page, or an .html app pulling its data,
+   is still one view: the same visitor within VISIT_WINDOW seconds is not counted again. Assets,
+   neighbouring files and /raw are never counted.
+2. BOTS are left out. Link previews (Facebook, Telegram, Zalo, Slack, Discord...) load the page
+   as soon as a link is pasted in a chat, which would make every link look read. Browser
+   prefetches are skipped for the same reason.
+3. The OWNER is left out: a request with a valid dashboard session is the owner checking a link.
+4. No IP address is kept. A visitor is a salted hash of address and browser, good only for telling
+   "the same person again" from "someone new". The salt is random per install, so the hash means
+   nothing anywhere else.
 
-Stored apart from share_links.json on purpose: that file sits on the path of every public request and is rewritten
-whole, so a counter there would rewrite it on every view. Here counts live in memory and are written at most once
-every FLUSH_DELAY seconds (plus at exit); a crash loses a few seconds of counts, never a link.
-"""
+Kept away from share_links.json on purpose: that file is read on every public request and
+rewritten whole, so a counter inside it would rewrite it on each view. Here the counts sit in
+memory and go to disk at most once every FLUSH_DELAY seconds (and at exit); a crash costs a few
+seconds of counts, never a link."""
 
-import atexit
-import hashlib
-import json
-import os
-import re
-import secrets
-import threading
-import time
+from atexit import register as at_exit
+from contextlib import suppress
+from functools import wraps
+from hashlib import sha256
+from json import dumps, loads
+from os import replace as replace_file
+from re import IGNORECASE
+from re import compile as compile_pattern
+from secrets import token_hex
+from threading import RLock, Timer
+from time import localtime, strftime
+from time import time as current_time
 
-from config import STATE_DIR
+import config
 
-STORE = STATE_DIR / 'share_stats.json'
-VISIT_WINDOW = 30 * 60  # same visitor within 30 minutes = same visit
-KEEP_DAYS = 60  # per-day counts kept for the chart
-MAX_SEEN = (
-    500  # visitor hashes remembered per link (oldest dropped): unique count is approximate past it
-)
+STORE = config.STATE_DIR / 'share_stats.json'
+# The same visitor again within 30 minutes is the same visit.
+VISIT_WINDOW = 30 * 60
+# Days of per-day counts kept for the chart.
+KEEP_DAYS = 60
+# Visitor hashes remembered per link, oldest dropped first; past it the unique count is approximate.
+MAX_SEEN = 500
 FLUSH_DELAY = 3.0
 CHART_DAYS = 14
+_DAY_S = 86400
 
-_LOCK = threading.RLock()
-_data = None  # {"salt": str, "links": {token: {...}}}
-_dirty = False
-_timer = None
+_guard = RLock()
+# {"salt": str, "links": {token: {...}}}, loaded on first use.
+_data = None
 
-_BOT_RE = re.compile(
-    r'bot\b|bot/|crawl|spider|slurp|preview|facebookexternalhit|facebot|whatsapp|embedly|vkshare|pinterest'
-    r'|headless|lighthouse|pagespeed|curl/|wget|python-|httpx|go-http|okhttp|java/|libwww|scrapy|uptime|monitor',
-    re.I,
+
+class _Pending:
+    """Unsaved changes and the timer that will save them."""
+
+    unsaved = False
+    timer: Timer | None = None
+
+
+_pending = _Pending()
+
+_BOT_WORDS = (
+    r'bot\b',
+    'bot/',
+    'crawl',
+    'spider',
+    'slurp',
+    'preview',
+    'facebookexternalhit',
+    'facebot',
+    'whatsapp',
+    'embedly',
+    'vkshare',
+    'pinterest',
+    'headless',
+    'lighthouse',
+    'pagespeed',
+    'curl/',
+    'wget',
+    'python-',
+    'httpx',
+    'go-http',
+    'okhttp',
+    'java/',
+    'libwww',
+    'scrapy',
+    'uptime',
+    'monitor',
 )
+_BOT_RE = compile_pattern('|'.join(_BOT_WORDS), IGNORECASE)
 
 
 def is_bot(user_agent: str) -> bool:
-    ua = str(user_agent or '').strip()
-    return not ua or bool(_BOT_RE.search(ua))
+    agent = str(user_agent or '').strip()
+    return not agent or _BOT_RE.search(agent) is not None
+
+
+def _read_store() -> dict:
+    stored = None
+    with suppress(Exception):
+        stored = loads(STORE.read_text(encoding='utf-8'))
+    return stored if isinstance(stored, dict) else {}
 
 
 def _load() -> dict:
     global _data
     if _data is None:
-        try:
-            d = json.loads(STORE.read_text(encoding='utf-8'))
-        except Exception:
-            d = {}
-        if not isinstance(d, dict):
-            d = {}
-        if not isinstance(d.get('links'), dict):
-            d['links'] = {}
-        if not d.get('salt'):
-            d['salt'] = secrets.token_hex(16)
-        _data = d
+        state = _read_store()
+        if not isinstance(state.get('links'), dict):
+            state['links'] = {}
+        state['salt'] = state.get('salt') or token_hex(16)
+        _data = state
     return _data
 
 
 def _flush() -> None:
-    global _dirty, _timer
-    with _LOCK:
-        _timer = None
-        if not _dirty or _data is None:
-            return
-        body = json.dumps(_data, ensure_ascii=False, separators=(',', ':'))
-        _dirty = False
+    """Write the counts if anything changed; on a disk error they stay marked unsaved."""
+    payload = None
+    with _guard:
+        _pending.timer = None
+        if _data is not None and _pending.unsaved:
+            payload = dumps(_data, ensure_ascii=False, separators=(',', ':'))
+            _pending.unsaved = False
+    if payload is not None:
+        _write(payload)
+
+
+def _write(payload: str) -> None:
+    staging = STORE.with_suffix('.json.tmp')
     try:
-        STORE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = STORE.with_suffix('.json.tmp')
-        tmp.write_text(body, encoding='utf-8')
-        os.replace(tmp, STORE)
+        STORE.parent.mkdir(exist_ok=True, parents=True)
+        staging.write_text(payload, encoding='utf-8')
+        replace_file(staging, STORE)
     except OSError:
-        with _LOCK:
-            _dirty = True
+        with _guard:
+            _pending.unsaved = True
 
 
 def _mark_dirty() -> None:
-    global _dirty, _timer
-    _dirty = True
-    if _timer is None:
-        _timer = threading.Timer(FLUSH_DELAY, _flush)
-        _timer.daemon = True
-        _timer.start()
+    _pending.unsaved = True
+    if _pending.timer is not None:
+        return
+    saver = Timer(FLUSH_DELAY, _flush)
+    saver.daemon = True
+    _pending.timer = saver
+    saver.start()
 
 
-atexit.register(_flush)
+at_exit(_flush)
+
+
+def _locked(function):
+    """Run `function` holding the module lock."""
+
+    @wraps(function)
+    def holding(*args, **kwargs):
+        with _guard:
+            return function(*args, **kwargs)
+
+    return holding
 
 
 def _day(ts: float) -> str:
-    return time.strftime('%Y-%m-%d', time.localtime(ts))
+    return strftime('%Y-%m-%d', localtime(ts))
 
 
 def visitor_key(ip: str, user_agent: str) -> str:
-    """Salted hash of who is reading. Never stored raw."""
-    with _LOCK:
-        salt = _load()['salt']
-    return hashlib.sha256(
-        (salt + '|' + str(ip or '') + '|' + str(user_agent or '')).encode()
-    ).hexdigest()[:16]
+    """A salted hash standing for the reader; the raw values are never kept."""
+    salt = _locked(_load)()['salt']
+    material = '|'.join((salt, str(ip or ''), str(user_agent or '')))
+    return sha256(material.encode()).hexdigest()[:16]
 
 
+def _new_link(first_seen: float) -> dict:
+    return dict(views=0, visitors=0, first=first_seen, last=0, days={}, seen={})
+
+
+def _bump(counts: dict, key: str) -> None:
+    counts[key] = int(counts.get(key) or 0) + 1
+
+
+def _trim(stats: dict, seen: dict, when: float) -> None:
+    """Drop per-day counts older than KEEP_DAYS and the oldest visitors past MAX_SEEN."""
+    days = stats['days']
+    oldest_kept = _day(when - KEEP_DAYS * _DAY_S)
+    for expired in [day for day in days if day < oldest_kept]:
+        days.pop(expired, None)
+    surplus = len(seen) - MAX_SEEN
+    if surplus > 0:
+        for stale in sorted(seen, key=seen.get)[:surplus]:
+            seen.pop(stale, None)
+
+
+@_locked
 def record_view(token: str, visitor: str, now: float = None) -> bool:
-    """Count one view of `token` by `visitor` (from visitor_key). False when it was the same visit again."""
-    tok = str(token or '').strip()
-    if not tok:
-        return False
-    now = time.time() if now is None else now
-    with _LOCK:
-        links = _load()['links']
-        st = links.get(tok)
-        if not isinstance(st, dict):
-            st = links[tok] = {
-                'views': 0,
-                'visitors': 0,
-                'first': now,
-                'last': 0,
-                'days': {},
-                'seen': {},
-            }
-        seen = st.setdefault('seen', {})
-        prev = seen.get(visitor)
-        seen[visitor] = now
-        if prev is not None and now - prev < VISIT_WINDOW:
-            _mark_dirty()
-            return False
-        if prev is None:
-            st['visitors'] = int(st.get('visitors') or 0) + 1
-        st['views'] = int(st.get('views') or 0) + 1
-        st['last'] = now
-        days = st.setdefault('days', {})
-        k = _day(now)
-        days[k] = int(days.get(k) or 0) + 1
-        cut = _day(now - KEEP_DAYS * 86400)
-        for old in [x for x in days if x < cut]:
-            days.pop(old, None)
-        if len(seen) > MAX_SEEN:
-            for old in sorted(seen, key=seen.get)[: len(seen) - MAX_SEEN]:
-                seen.pop(old, None)
-        _mark_dirty()
-        return True
+    """Count a view of `token` by `visitor` (a visitor_key); False when it is the same visit."""
+    link = str(token or '').strip()
+    when = current_time() if now is None else now
+    return _count(_link_stats(link, when), visitor, when) if link else False
+
+
+def _count(stats: dict, visitor: str, when: float) -> bool:
+    seen = stats.setdefault('seen', {})
+    previous = seen.get(visitor)
+    seen[visitor] = when
+    counted = previous is None or when - previous >= VISIT_WINDOW
+    if counted:
+        if previous is None:
+            _bump(stats, 'visitors')
+        _bump(stats, 'views')
+        stats['last'] = when
+        _bump(stats.setdefault('days', {}), _day(when))
+        _trim(stats, seen, when)
+    _mark_dirty()
+    return counted
+
+
+def _link_stats(link: str, when: float) -> dict:
+    """The counts of one link, created on its first view."""
+    links = _load()['links']
+    if not isinstance(links.get(link), dict):
+        links[link] = _new_link(when)
+    return links[link]
 
 
 def summary(token: str, now: float = None) -> dict:
-    """What the Share links page shows for one link. `days` is CHART_DAYS counts, oldest first, ending today."""
-    now = time.time() if now is None else now
-    with _LOCK:
-        st = _load()['links'].get(str(token or ''))
-        st = st if isinstance(st, dict) else {}
-        days = dict(st.get('days') or {})
-    chart = [int(days.get(_day(now - i * 86400)) or 0) for i in range(CHART_DAYS - 1, -1, -1)]
-    return {
-        'views': int(st.get('views') or 0),
-        'visitors': int(st.get('visitors') or 0),
-        'last': st.get('last') or 0,
-        'week': sum(chart[-7:]),
-        'days': chart,
-    }
+    """What the Share links page shows for a link; `days` holds CHART_DAYS counts, oldest first,
+    the last one being today."""
+    when = current_time() if now is None else now
+    with _guard:
+        found = _load()['links'].get(str(token or ''))
+        stats = found if isinstance(found, dict) else {}
+        per_day = dict(stats.get('days') or {})
+    chart = [
+        int(per_day.get(_day(when - back * _DAY_S)) or 0) for back in reversed(range(CHART_DAYS))
+    ]
+    return dict(
+        views=int(stats.get('views') or 0),
+        visitors=int(stats.get('visitors') or 0),
+        last=stats.get('last') or 0,
+        week=sum(chart[-7:]),
+        days=chart,
+    )
 
 
+@_locked
 def forget(token: str) -> None:
-    """Drop the counts of a revoked link."""
-    with _LOCK:
-        if _load()['links'].pop(str(token or ''), None) is not None:
-            _mark_dirty()
+    """Remove the counts of a link that was revoked."""
+    if _load()['links'].pop(str(token or ''), None) is not None:
+        _mark_dirty()

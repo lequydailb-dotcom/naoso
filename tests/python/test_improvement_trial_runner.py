@@ -1,9 +1,13 @@
-"""Host trial runner against real trial storage, driven by a scripted async adapter.
+"""Drive the host TrialRunner with a fake async adapter over real trial storage.
 
-Nothing here reaches a native engine or a model: the adapter below replays a fixed
-packet stream, and every hook the runner calls is a plain test method. Several other
-test modules borrow this case (setUp, guard, factory, recorder, runner, run_trial,
-call and the state flags), so those names are part of its contract.
+No native binary and no model is ever called. The fake adapter streams the same
+packet protocol a real worker would, and the fixture records every step in
+``self.log`` so the tests can check the ordering.
+
+Several other test files reuse ``TrialRunnerTests`` as a fixture (some bind its
+methods one by one onto their own class), so its helper methods and attribute
+names are a shared contract: helpers they need live at module level instead of
+as new methods.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -25,56 +29,87 @@ if importlib.util.find_spec('improvement_trial_runner'):
 else:
     runner_module = None
 
+CAPABILITY = 'd' * 64
 ARTIFACT_TEXT = '{"value":"synthetic"}\r\n'
+RECEIPT = {'label': 'synthetic'}
 GUARDED_REQUEST_KEYS = ('baseline_context_hash', 'target_generations')
 GUARDED_PIN_KEYS = ('scope_hash', 'grant_hash', 'engine_config_hash')
-HOST_CALLBACKS = ('context_loader', 'live_guard', 'adapter_factory', 'recorder_factory')
+PACKET_IDENTITY_KEYS = ('trial_id', 'attempt', 'input_hash')
+SYNTHETIC_USAGE = {
+    'label': 'synthetic',
+    'coverage': {'status': 'partial'},
+    'requests': None,
+}
 
 
-def scripted_engine_events(model):
-    """The four engine events the adapter emits between start and completion."""
-    return [
-        {
-            'type': 'observation',
-            'model': model,
-            'message_id': 'synthetic-request',
-            'session_id': 'synthetic-session',
-            'usage': {'input_tokens': 3, 'output_tokens': 2},
-        },
-        {
-            'type': 'artifact',
-            'content': ARTIFACT_TEXT,
-            'hash': fixtures.fixtures.digest(ARTIFACT_TEXT),
-        },
-        {
-            'type': 'installation_receipt',
-            'receipt': {'label': 'synthetic'},
-            'hash': IM._hash({'label': 'synthetic'}),
-        },
-        {
-            'type': 'terminal',
-            'subtype': 'success',
-            'is_error': False,
-            'artifact_status': 'observed',
-        },
-    ]
+def engine_events(model):
+    """The four engine events one successful synthetic run reports, in order."""
+    observation = {
+        'type': 'observation',
+        'model': model,
+        'message_id': 'synthetic-request',
+        'session_id': 'synthetic-session',
+        'usage': {'input_tokens': 3, 'output_tokens': 2},
+    }
+    artifact = {
+        'type': 'artifact',
+        'content': ARTIFACT_TEXT,
+        'hash': fixtures.fixtures.digest(ARTIFACT_TEXT),
+    }
+    receipt = {'type': 'installation_receipt', 'receipt': RECEIPT, 'hash': IM._hash(RECEIPT)}
+    terminal = {
+        'type': 'terminal',
+        'subtype': 'success',
+        'is_error': False,
+        'artifact_status': 'observed',
+    }
+    return [observation, artifact, receipt, terminal]
 
 
-def gated(original, released, entered, *, timeout, label, call_first=False):
-    """Wrap a blocking callable so it signals entry, then waits to be released.
+def packet_maker(workspace):
+    """Return a builder for worker packets stamped with this workspace identity."""
+    identity = {key: workspace[key] for key in PACKET_IDENTITY_KEYS}
 
-    With call_first the real work happens before the wait, which models a thread
-    that has already committed its change when the caller gets cancelled.
+    def make(sequence, kind, **fields):
+        return {'version': 1, 'sequence': sequence, 'type': kind, **identity, **fields}
+
+    return make
+
+
+def gated(original, entered, release, timeout, message, *, call_first=False):
+    """Wrap ``original`` so it signals ``entered`` and parks until ``release``.
+
+    With ``call_first`` the real call runs before parking, so its effect is
+    already committed while the caller is blocked.
     """
 
     def wrapper(*args, **kwargs):
-        result = original(*args, **kwargs) if call_first else None
+        if call_first:
+            result = original(*args, **kwargs)
         entered.set()
-        if not released.wait(timeout):
-            raise RuntimeError(f'synthetic {label} barrier expired')
+        if not release.wait(timeout):
+            raise RuntimeError(message)
         return result if call_first else original(*args, **kwargs)
 
     return wrapper
+
+
+async def cancel_twice(task, pause=0.05):
+    """Cancel, let the runner react, then cancel again to prove it still holds on."""
+    for _ in range(2):
+        task.cancel()
+        await asyncio.sleep(pause)
+
+
+async def release_and_settle(task, release):
+    """Open the barrier and let the task finish however it ends."""
+    release.set()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+def fast_heartbeat():
+    """Shrink the runner heartbeat so guard and policy changes are noticed within the test."""
+    return patch.object(runner_module, 'HEARTBEAT_SECONDS', 0.01)
 
 
 class TrialRunnerTests(unittest.IsolatedAsyncioTestCase):
@@ -83,93 +118,82 @@ class TrialRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.f = fixtures.TrialStoreTests()
         self.f.setUp()
         self.trial = self.f.reserve()
+        # What the fake adapter did, plus every adapter and recorder created.
         self.log = []
         self.adapters = []
         self.recorders = []
-        # Switches the scripted adapter and guard read while a test runs.
+        # Switches the tests flip to steer the fake run.
         self.revoked = False
         self.supported = True
         self.hang = False
-        self.cleanup_raises = False
-        self.before_ack = None
+        self.cleanup_failure = False
+        self.before_callback = None
         self.after_ack = None
-        self.after_teardown = None
+        self.after_cleanup = None
         self.acked = asyncio.Event()
         self.closed = asyncio.Event()
-        self.usage_patch = patch(
-            'improvement_usage.trial_usage',
-            return_value={
-                'label': 'synthetic',
-                'coverage': {'status': 'partial'},
-                'requests': None,
-            },
-        )
+        self.usage_patch = patch('improvement_usage.trial_usage', return_value=SYNTHETIC_USAGE)
         self.usage_patch.start()
         self.addCleanup(self.usage_patch.stop)
 
-    # Host hooks handed to the runner ------------------------------------------
-
     def guard(self, principal, request):
+        """Host live guard: echo the pinned hashes, or a changed grant once revoked."""
         self.assertEqual(principal, self.f.owner)
         pins = request['pins']
-        fingerprint = {key: request[key] for key in GUARDED_REQUEST_KEYS}
-        fingerprint.update({key: pins[key] for key in GUARDED_PIN_KEYS})
+        snapshot = {key: request[key] for key in GUARDED_REQUEST_KEYS}
+        for key in GUARDED_PIN_KEYS:
+            snapshot[key] = pins[key]
         if self.revoked:
-            # A changed grant hash is how the host reports withdrawn authority.
-            return {**fingerprint, 'grant_hash': 'f' * 64}
-        return copy.deepcopy(fingerprint)
+            return {**snapshot, 'grant_hash': 'f' * 64}
+        return copy.deepcopy(snapshot)
 
     def factory(self, pin, *, workspace_root, before_engine_start):
-        case = self
+        owner_test = self
 
-        class ScriptedAdapter:
+        class FakeAdapter:
             def verify(self):
-                case.log.append('verify')
-                return {'supported': case.supported, 'capability_hash': 'd' * 64}
+                owner_test.log.append('verify')
+                return {'supported': owner_test.supported, 'capability_hash': CAPABILITY}
 
             async def execute(self, request, workspace):
-                case.log.append('execute')
-                identity = {key: workspace[key] for key in ('trial_id', 'attempt', 'input_hash')}
-
-                def packet(sequence, kind, **fields):
-                    return {'version': 1, 'sequence': sequence, 'type': kind, **identity, **fields}
-
+                owner_test.log.append('execute')
+                packet = packet_maker(workspace)
                 try:
-                    yield packet(1, 'worker_ready', capability_hash='d' * 64)
-                    if case.before_ack:
-                        case.before_ack()
+                    yield packet(1, 'worker_ready', capability_hash=CAPABILITY)
+                    if owner_test.before_callback:
+                        owner_test.before_callback()
                     await before_engine_start()
-                    case.log.append('ack')
-                    case.acked.set()
-                    if case.after_ack:
-                        await case.after_ack()
+                    owner_test.log.append('ack')
+                    owner_test.acked.set()
+                    if owner_test.after_ack:
+                        await owner_test.after_ack()
                     yield packet(2, 'engine_start_requested')
-                    for sequence, event in enumerate(scripted_engine_events(pin['model']), 3):
+                    for sequence, event in enumerate(engine_events(pin['model']), start=3):
                         yield packet(sequence, 'engine_event', event=event)
-                        if case.hang and sequence == 3:
-                            # Park forever after the first engine event.
+                        # Stall right after the first engine event when asked to.
+                        if owner_test.hang and sequence == 3:
                             await asyncio.Event().wait()
                     yield packet(7, 'worker_complete', fixture_events=[], tool_denials=[])
                 finally:
                     await asyncio.sleep(0)
-                    case.log.append('closed')
-                    case.closed.set()
-                    if case.after_teardown:
-                        case.after_teardown()
-                    if case.cleanup_raises:
+                    owner_test.log.append('closed')
+                    owner_test.closed.set()
+                    if owner_test.after_cleanup:
+                        owner_test.after_cleanup()
+                    if owner_test.cleanup_failure:
                         raise RuntimeError('synthetic cleanup failure')
 
+        adapter = FakeAdapter()
+        self.adapters.append(adapter)
         self.assertEqual(pin, self.f.request['engine_config'])
         self.assertEqual(workspace_root, self.f.trials.workspace.root)
-        adapter = ScriptedAdapter()
-        self.adapters.append(adapter)
         return adapter
 
     def recorder(self, ledger, call_id, execution, *, brain_id, provider, model):
-        case = self
-        invocation = ledger.get(call_id)
-        self.assertIsNotNone(invocation['engine_at'])
-        self.assertEqual(invocation['status'], 'running')
+        owner_test = self
+        ledger_call = ledger.get(call_id)
+        self.assertIsNotNone(ledger_call['engine_at'])
+        self.assertEqual(ledger_call['status'], 'running')
         self.assertEqual(
             (brain_id, provider, model), (self.f.owner.brain_id, 'anthropic-cli', 'claude-opus-5-5')
         )
@@ -181,181 +205,103 @@ class TrialRunnerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.log.append('recorder-created')
 
-        class CapturingRecorder:
+        class FakeRecorder:
             def __init__(self):
                 self.observed = []
                 self.finished = []
 
             def observe(self, event, *, sequence):
-                case.log.append('observe:' + str(sequence))
-                # Usage must only be counted after the evidence row is durable,
-                # unless the test deliberately breaks that write.
-                if not getattr(case, 'allow_unpersisted_usage', False):
-                    stored = case.f.trials.read_observation(
-                        case.f.owner, case.trial['trial_id'], 1, sequence
+                owner_test.log.append('observe:' + str(sequence))
+                # Usage must only be reported after the event is durably stored.
+                if not getattr(owner_test, 'allow_unpersisted_usage', False):
+                    stored = owner_test.f.trials.read_observation(
+                        owner_test.f.owner, owner_test.trial['trial_id'], 1, sequence
                     )
-                    case.assertEqual(stored['event'], event)
+                    owner_test.assertEqual(stored['event'], event)
                 self.observed.append((sequence, event))
 
             def finish(self, status):
-                case.log.append('usage-finish:' + status)
+                owner_test.log.append('usage-finish:' + status)
                 self.finished.append(status)
 
-        recorder = CapturingRecorder()
-        self.recorders.append(recorder)
-        return recorder
+        usage = FakeRecorder()
+        self.recorders.append(usage)
+        return usage
 
-    def runner(self, **overrides):
-        hooks = {
-            'context_loader': lambda principal, request: copy.deepcopy(self.f.context),
-            'live_guard': self.guard,
-            'adapter_factory': self.factory,
-            'recorder_factory': self.recorder,
-            'checker_registry': {},
-        }
-        hooks.update(overrides)
-        return runner_module.TrialRunner(self.f.trials, **hooks)
+    def runner(self, **changes):
+        dependencies = dict(
+            context_loader=lambda principal, request: copy.deepcopy(self.f.context),
+            live_guard=self.guard,
+            adapter_factory=self.factory,
+            recorder_factory=self.recorder,
+            checker_registry={},
+        )
+        dependencies.update(changes)
+        return runner_module.TrialRunner(self.f.trials, **dependencies)
 
-    async def run_trial(self, **overrides):
-        return await self.runner(**overrides).run(self.f.owner, self.trial['trial_id'])
+    async def run_trial(self, **changes):
+        return await self.runner(**changes).run(self.f.owner, self.trial['trial_id'])
 
     def call(self):
-        return self.f.ledger.get(self.trial['attempts'][0]['call_id'])
+        first_attempt = self.trial['attempts'][0]
+        return self.f.ledger.get(first_attempt['call_id'])
 
-    # Local helpers ------------------------------------------------------------
+    def call_status(self):
+        return self.call()['status']
 
     def trial_status(self):
         return self.f.trials.get(self.f.owner, self.trial['trial_id'])['status']
 
-    async def cancel_twice_while_blocked(self, job, entered, released, timeout, message=None):
-        """Cancel a run stuck in a worker thread twice and confirm it has not returned."""
-        try:
-            self.assertTrue(await asyncio.to_thread(entered.wait, timeout))
-            job.cancel()
-            await asyncio.sleep(0.05)
-            job.cancel()
-            await asyncio.sleep(0.05)
-            self.assertFalse(job.done(), message)
-        finally:
-            released.set()
-            await asyncio.gather(job, return_exceptions=True)
+    async def start_hanging_run(self):
+        """Start a run whose engine never finishes and return once the start is acknowledged."""
+        self.hang = True
+        running = asyncio.create_task(self.run_trial())
+        await asyncio.wait_for(self.acked.wait(), 5)
+        return running
 
-    # Cancellation while a thread is still working -----------------------------
-
-    async def test_cancelled_verification_retains_execution_until_thread_settles(self):
-        entered, released = threading.Event(), threading.Event()
+    async def test_verify_cancelled_twice_still_holds_the_brain_until_its_thread_ends(self):
+        entered = threading.Event()
+        release = threading.Event()
         build_adapter = self.factory
 
-        def factory_with_slow_verify(*args, **kwargs):
+        def slow_verify_factory(*args, **kwargs):
             adapter = build_adapter(*args, **kwargs)
             adapter.verify = gated(
-                adapter.verify, released, entered, timeout=15, label='verification'
+                adapter.verify, entered, release, 15, 'synthetic verification barrier expired'
             )
             return adapter
 
-        job = asyncio.create_task(self.run_trial(adapter_factory=factory_with_slow_verify))
+        task = asyncio.create_task(self.run_trial(adapter_factory=slow_verify_factory))
         try:
             self.assertTrue(await asyncio.to_thread(entered.wait, 15))
-            job.cancel()
+            task.cancel()
             await asyncio.sleep(0.05)
-            job.cancel()
-            await asyncio.wait((job,), timeout=1)
-            self.assertFalse(job.done(), 'verification escaped its owned execution')
-            competing = self.f.trials.workspace.acquire_brain_execution(self.f.owner.brain_id)
+            task.cancel()
+            await asyncio.wait((task,), timeout=1)
+            self.assertFalse(task.done(), 'verification escaped its owned execution')
+            competitor = self.f.trials.workspace.acquire_brain_execution(self.f.owner.brain_id)
             try:
-                self.assertIsNone(competing, 'verification released its brain lifetime early')
+                self.assertIsNone(competitor, 'verification released its brain lifetime early')
             finally:
-                if competing is not None:
-                    competing.close()
+                if competitor is not None:
+                    competitor.close()
         finally:
-            released.set()
-            await asyncio.gather(job, return_exceptions=True)
+            await release_and_settle(task, release)
         with self.assertRaises(asyncio.CancelledError):
-            await job
+            await task
         self.assertNotIn('execute', self.log)
         self.assertIsNone(self.call()['engine_at'])
-        self.assertEqual(self.call()['status'], 'refunded')
+        self.assertEqual(self.call_status(), 'refunded')
 
-    async def test_cancellation_waits_for_inflight_start_and_closes_its_committed_call(self):
-        entered, released = threading.Event(), threading.Event()
-        slow_start = gated(self.f.trials.start_engine, released, entered, timeout=5, label='start')
-        with patch.object(self.f.trials, 'start_engine', side_effect=slow_start):
-            job = asyncio.create_task(self.run_trial())
-            await self.cancel_twice_while_blocked(
-                job,
-                entered,
-                released,
-                5,
-                'Runner must settle its owned transition before returning',
-            )
-        with self.assertRaises(asyncio.CancelledError):
-            await job
-        self.assertNotIn('ack', self.log)
-        self.assertTrue(self.closed.is_set())
-        self.assertEqual(self.trial_status(), 'unknown')
-        self.assertEqual(self.call()['status'], 'interrupted')
+    async def test_happy_path_order_recorder_before_ack_and_close_before_stage(self):
+        real_stage = self.f.trials.stage_evaluation
 
-    async def test_cancellation_revokes_inflight_evaluation_before_waiting_for_its_thread(self):
-        entered, released = threading.Event(), threading.Event()
-        from improvement_trial_results import EVAL
-
-        slow_evaluation = gated(EVAL.evaluate_trial, released, entered, timeout=5, label='finish')
-        # The gate sits after finish has taken its leased snapshot and let go of
-        # the database lock, so revocation can land while evaluation is running.
-        with patch.object(EVAL, 'evaluate_trial', side_effect=slow_evaluation):
-            job = asyncio.create_task(self.run_trial())
-            try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
-                job.cancel()
-                for _ in range(100):
-                    status = self.trial_status()
-                    if status == 'unknown':
-                        break
-                    await asyncio.sleep(0.01)
-                self.assertEqual(status, 'unknown')
-                job.cancel()
-                await asyncio.sleep(0.05)
-                self.assertFalse(
-                    job.done(), 'Runner cannot return with its evaluation thread in flight'
-                )
-            finally:
-                released.set()
-                await asyncio.gather(job, return_exceptions=True)
-        with self.assertRaises(asyncio.CancelledError):
-            await job
-        self.assertEqual(self.trial_status(), 'unknown')
-        with self.assertRaises(PermissionError):
-            self.f.trials.read_result(self.f.owner, self.trial['trial_id'], 1)
-        self.assertEqual(self.call()['status'], 'interrupted')
-
-    async def test_cancellation_during_claim_refunds_the_committed_lease_without_an_adapter(self):
-        entered, released = threading.Event(), threading.Event()
-        slow_claim = gated(
-            self.f.trials.claim, released, entered, timeout=5, label='claim', call_first=True
-        )
-        with patch.object(self.f.trials, 'claim', side_effect=slow_claim):
-            job = asyncio.create_task(self.run_trial())
-            await self.cancel_twice_while_blocked(job, entered, released, 5)
-        with self.assertRaises(asyncio.CancelledError):
-            await job
-        self.assertEqual(self.adapters, [])
-        self.assertEqual(self.trial_status(), 'not_run')
-        self.assertIsNone(self.call()['engine_at'])
-        self.assertEqual(self.call()['status'], 'refunded')
-
-    # Normal completion and ordering -------------------------------------------
-
-    async def test_success_orders_marker_and_recorder_before_ack_and_cleanup_before_evaluation(
-        self,
-    ):
-        stage_evaluation = self.f.trials.stage_evaluation
-
-        def stage_after_cleanup(*args, **kwargs):
+        def stage_after_close(*args, **kwargs):
             self.assertTrue(self.closed.is_set())
             self.log.append('stage')
-            return stage_evaluation(*args, **kwargs)
+            return real_stage(*args, **kwargs)
 
-        with patch.object(self.f.trials, 'stage_evaluation', side_effect=stage_after_cleanup):
+        with patch.object(self.f.trials, 'stage_evaluation', side_effect=stage_after_close):
             outcome = await self.run_trial()
         self.assertEqual(outcome['status'], 'completed')
         self.assertIsInstance(outcome['result'], dict)
@@ -363,49 +309,14 @@ class TrialRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(self.log.index('recorder-created'), self.log.index('ack'))
         self.assertLess(self.log.index('closed'), self.log.index('stage'))
         self.assertEqual(self.recorders[0].finished, ['completed'])
-        self.assertEqual(self.call()['status'], 'ok')
-        with self.f.rs._conn() as conn:
-            self.assertEqual(
-                conn.execute('SELECT COUNT(*) FROM improvement_trial_observations').fetchone()[0],
-                7,
-            )
+        self.assertEqual(self.call_status(), 'ok')
+        with self.f.rs._conn() as connection:
+            stored_rows = connection.execute(
+                'SELECT COUNT(*) FROM improvement_trial_observations'
+            ).fetchone()[0]
+            self.assertEqual(stored_rows, 7)
 
-    async def test_repeated_terminal_run_returns_stored_result_without_another_adapter_or_call(
-        self,
-    ):
-        first = await self.run_trial()
-        again = await self.run_trial()
-        self.assertEqual(first, again)
-        self.assertEqual(len(self.adapters), 1)
-        self.assertEqual(len(self.f.ledger.rows()), 1)
-
-    async def test_real_usage_recorder_accepts_canonical_identity_and_preserves_unknown_telemetry(
-        self,
-    ):
-        recorded = []
-        with (
-            patch('improvement_telemetry.usage_index.improvement_events', return_value=([], [])),
-            patch(
-                'improvement_telemetry.usage_store.record',
-                side_effect=lambda *a, **kw: recorded.append((a, kw)),
-            ),
-            patch('improvement_telemetry.usage_store.improvement_telemetry_errors', return_value=0),
-        ):
-            outcome = await self.run_trial(recorder_factory=runner_module.NativeUsageRecorder)
-        self.assertEqual(outcome['status'], 'completed')
-        self.assertTrue(recorded)
-        for _, keywords in recorded:
-            self.assertEqual(
-                keywords['execution']['execution_id'], 'improvement_trial:' + self.trial['trial_id']
-            )
-            self.assertEqual(keywords['execution']['attempt'], 1)
-        last = recorded[-1][1]
-        self.assertEqual(last['event_kind'], 'execution')
-        self.assertFalse(last['usage_complete'])
-
-    # The on_claimed host callback ---------------------------------------------
-
-    async def test_host_claim_callback_observes_owned_lease_before_any_adapter(self):
+    async def test_on_claimed_sees_the_lease_before_an_adapter_exists(self):
         claimed_rows = []
 
         def on_claimed(row):
@@ -420,67 +331,180 @@ class TrialRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome['status'], 'completed')
         self.assertEqual(len(claimed_rows), 1)
 
-    async def test_failing_host_claim_callback_refunds_owned_claim_without_query(self):
-        def on_claimed(row):
+    async def test_raising_on_claimed_refunds_the_claim_and_builds_no_adapter(self):
+        def broken_observer(row):
             raise RuntimeError('synthetic claim observer failed')
 
         with self.assertRaises(RuntimeError):
-            await self.runner().run(self.f.owner, self.trial['trial_id'], on_claimed=on_claimed)
-        self.assertEqual(self.call()['status'], 'refunded')
+            await self.runner().run(
+                self.f.owner, self.trial['trial_id'], on_claimed=broken_observer
+            )
+        self.assertEqual(self.call_status(), 'refunded')
         self.assertEqual(self.adapters, [])
 
-    async def test_async_host_claim_callback_is_rejected_before_claim(self):
-        async def on_claimed(row):
+    async def test_coroutine_on_claimed_is_refused_before_claiming(self):
+        async def coroutine_observer(row):
             pass
 
         with self.assertRaises(ValueError):
-            await self.runner().run(self.f.owner, self.trial['trial_id'], on_claimed=on_claimed)
+            await self.runner().run(
+                self.f.owner, self.trial['trial_id'], on_claimed=coroutine_observer
+            )
         self.assertEqual(self.f.trials.get(self.f.owner, self.trial['trial_id'])['generation'], 1)
 
-    # Host dependencies and scope ----------------------------------------------
+    async def test_rerunning_a_finished_trial_replays_the_stored_result(self):
+        first_outcome = await self.run_trial()
+        replayed = await self.run_trial()
+        self.assertEqual(first_outcome, replayed)
+        self.assertEqual(len(self.adapters), 1)
+        self.assertEqual(len(self.f.ledger.rows()), 1)
 
-    async def test_unsupported_adapter_refunds_before_any_query_or_recorder(self):
+    async def test_native_usage_recorder_takes_host_identity_and_keeps_partial_coverage(self):
+        recorded = []
+        with (
+            patch('improvement_telemetry.usage_index.improvement_events', return_value=([], [])),
+            patch(
+                'improvement_telemetry.usage_store.record',
+                side_effect=lambda *a, **kw: recorded.append((a, kw)),
+            ),
+            patch('improvement_telemetry.usage_store.improvement_telemetry_errors', return_value=0),
+        ):
+            outcome = await self.run_trial(recorder_factory=runner_module.NativeUsageRecorder)
+        self.assertEqual(outcome['status'], 'completed')
+        self.assertTrue(recorded)
+        expected_execution_id = 'improvement_trial:' + self.trial['trial_id']
+        for _, keywords in recorded:
+            self.assertEqual(keywords['execution']['execution_id'], expected_execution_id)
+            self.assertEqual(keywords['execution']['attempt'], 1)
+        last_record = recorded[-1][1]
+        self.assertEqual(last_record['event_kind'], 'execution')
+        self.assertFalse(last_record['usage_complete'])
+
+    async def test_adapter_without_support_refunds_with_no_query_and_no_recorder(self):
         self.supported = False
         outcome = await self.run_trial()
         self.assertEqual(outcome['status'], 'not_run')
         self.assertNotIn('execute', self.log)
         self.assertEqual(self.recorders, [])
-        self.assertEqual(self.call()['status'], 'refunded')
+        self.assertEqual(self.call_status(), 'refunded')
 
-    async def test_host_callbacks_are_required_and_foreign_scope_cannot_query(self):
-        for hook in ('context_loader', 'live_guard'):
+    async def test_missing_host_callback_or_foreign_principal_is_refused(self):
+        for required in ('context_loader', 'live_guard'):
             with self.assertRaises(ValueError):
-                self.runner(**{hook: None})
+                self.runner(**{required: None})
         with self.assertRaises(PermissionError):
             await self.runner().run(self.f.other, self.trial['trial_id'])
         self.assertEqual(self.adapters, [])
 
-    async def test_async_host_dependencies_are_rejected_before_claim(self):
+    async def test_coroutine_dependencies_are_refused_at_construction(self):
         async def coroutine_function(*args, **kwargs):
             return None
 
-        class AwaitableCallable:
+        class CoroutineCallable:
             async def __call__(self, *args, **kwargs):
                 return None
 
-        for hook in HOST_CALLBACKS:
-            for async_dependency in (coroutine_function, AwaitableCallable()):
+        injected = ('context_loader', 'live_guard', 'adapter_factory', 'recorder_factory')
+        for name in injected:
+            for bad_dependency in (coroutine_function, CoroutineCallable()):
                 with self.assertRaises(ValueError):
-                    self.runner(**{hook: async_dependency})
+                    self.runner(**{name: bad_dependency})
         self.assertEqual(self.trial_status(), 'reserved')
 
-    # Authority withdrawn at different points ----------------------------------
+    async def test_cancel_during_engine_start_waits_then_interrupts_the_started_call(self):
+        entered = threading.Event()
+        release = threading.Event()
+        slow_start = gated(
+            self.f.trials.start_engine, entered, release, 5, 'synthetic start barrier expired'
+        )
+        with patch.object(self.f.trials, 'start_engine', side_effect=slow_start):
+            task = asyncio.create_task(self.run_trial())
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                await cancel_twice(task)
+                self.assertFalse(
+                    task.done(), 'Runner must settle its owned transition before returning'
+                )
+            finally:
+                await release_and_settle(task, release)
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertNotIn('ack', self.log)
+        self.assertTrue(self.closed.is_set())
+        self.assertEqual(self.trial_status(), 'unknown')
+        self.assertEqual(self.call_status(), 'interrupted')
 
-    async def test_guard_revoked_at_ack_boundary_does_not_mark_or_release_query(self):
-        self.before_ack = lambda: setattr(self, 'revoked', True)
+    async def test_cancel_during_evaluation_marks_unknown_before_the_thread_returns(self):
+        from improvement_trial_results import EVAL
+
+        entered = threading.Event()
+        release = threading.Event()
+        # Park inside evaluate_trial: by then finish has taken its leased
+        # snapshot and dropped the database lock.
+        slow_evaluate = gated(
+            EVAL.evaluate_trial, entered, release, 5, 'synthetic finish barrier expired'
+        )
+        with patch.object(EVAL, 'evaluate_trial', side_effect=slow_evaluate):
+            task = asyncio.create_task(self.run_trial())
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                task.cancel()
+                for _ in range(100):
+                    status = self.trial_status()
+                    if status == 'unknown':
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(status, 'unknown')
+                task.cancel()
+                await asyncio.sleep(0.05)
+                self.assertFalse(
+                    task.done(), 'Runner cannot return with its evaluation thread in flight'
+                )
+            finally:
+                await release_and_settle(task, release)
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.trial_status(), 'unknown')
+        with self.assertRaises(PermissionError):
+            self.f.trials.read_result(self.f.owner, self.trial['trial_id'], 1)
+        self.assertEqual(self.call_status(), 'interrupted')
+
+    async def test_cancel_right_after_claim_refunds_the_lease_and_builds_no_adapter(self):
+        entered = threading.Event()
+        release = threading.Event()
+        slow_claim = gated(
+            self.f.trials.claim,
+            entered,
+            release,
+            5,
+            'synthetic claim barrier expired',
+            call_first=True,
+        )
+        with patch.object(self.f.trials, 'claim', side_effect=slow_claim):
+            task = asyncio.create_task(self.run_trial())
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                await cancel_twice(task)
+                self.assertFalse(task.done())
+            finally:
+                await release_and_settle(task, release)
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.adapters, [])
+        self.assertEqual(self.trial_status(), 'not_run')
+        self.assertIsNone(self.call()['engine_at'])
+        self.assertEqual(self.call_status(), 'refunded')
+
+    async def test_guard_change_just_before_ack_never_marks_the_engine_start(self):
+        self.before_callback = lambda: setattr(self, 'revoked', True)
         outcome = await self.run_trial()
         self.assertEqual(outcome['status'], 'not_run')
         self.assertNotIn('ack', self.log)
         self.assertTrue(self.closed.is_set())
         self.assertIsNone(self.call()['engine_at'])
-        self.assertEqual(self.call()['status'], 'refunded')
+        self.assertEqual(self.call_status(), 'refunded')
 
-    async def test_policy_revoked_before_claim_refunds_unclaimed_reservation(self):
+    async def test_policy_off_before_claim_refunds_the_reserved_call(self):
         self.f.assets.set_policy(
             self.f.owner, 'off', expected_version=0, event_key='synthetic-before-claim-policy-off'
         )
@@ -489,24 +513,100 @@ class TrialRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome['attempts'][-1]['failure_reason'], 'authority_changed')
         self.assertEqual(self.adapters, [])
         self.assertIsNone(self.call()['engine_at'])
-        self.assertEqual(self.call()['status'], 'refunded')
+        self.assertEqual(self.call_status(), 'refunded')
 
-    async def test_postmarker_guard_revocation_cancels_closes_and_keeps_counted_usage(self):
+    async def test_guard_change_after_start_stops_the_run_and_keeps_its_usage(self):
         self.hang = True
 
-        async def revoke_guard():
+        async def flip_guard():
             self.revoked = True
 
-        self.after_ack = revoke_guard
-        with patch.object(runner_module, 'HEARTBEAT_SECONDS', 0.01):
+        self.after_ack = flip_guard
+        with fast_heartbeat():
             outcome = await asyncio.wait_for(self.run_trial(), 5)
         self.assertEqual(outcome['status'], 'unknown')
         self.assertTrue(self.closed.is_set())
         self.assertIsNotNone(self.call()['engine_at'])
-        self.assertEqual(self.call()['status'], 'interrupted')
+        self.assertEqual(self.call_status(), 'interrupted')
         self.assertEqual(self.recorders[0].finished[-1], 'unknown')
 
-    async def test_policy_revocation_is_detected_even_when_host_guard_hashes_match(self):
+    async def test_cancel_from_outside_ends_cancelled_and_stops_the_stream(self):
+        with fast_heartbeat():
+            running = await self.start_hanging_run()
+            live_row = self.f.trials.get(self.f.owner, self.trial['trial_id'])
+            self.f.trials.cancel(
+                self.f.owner,
+                self.trial['trial_id'],
+                expected_generation=live_row['generation'],
+                event_key='synthetic-external-cancel',
+            )
+            outcome = await asyncio.wait_for(running, 5)
+        self.assertEqual(outcome['status'], 'cancelled')
+        self.assertTrue(self.closed.is_set())
+        self.assertEqual(self.call_status(), 'interrupted')
+
+    async def test_cancelling_the_task_waits_for_the_generator_finally(self):
+        running = await self.start_hanging_run()
+        running.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await running
+        self.assertTrue(self.closed.is_set())
+        self.assertEqual(self.trial_status(), 'unknown')
+        self.assertEqual(self.call_status(), 'interrupted')
+
+    async def test_failed_evidence_write_still_reports_usage_and_is_not_rerun(self):
+        real_append = self.f.trials.append_observation
+        self.allow_unpersisted_usage = True
+
+        def failing_append(*args, **kwargs):
+            if args[2].get('event', {}).get('type') == 'observation':
+                raise OSError('synthetic evidence disk failure')
+            return real_append(*args, **kwargs)
+
+        with patch.object(self.f.trials, 'append_observation', side_effect=failing_append):
+            outcome = await self.run_trial()
+        self.assertEqual(outcome['status'], 'unknown')
+        self.assertEqual(self.recorders[0].observed[0][1]['usage']['input_tokens'], 3)
+        self.assertEqual(self.recorders[0].finished[-1], 'unknown')
+        await self.run_trial()
+        self.assertEqual(len(self.adapters), 1)
+
+    async def test_cleanup_error_after_worker_complete_publishes_no_result(self):
+        self.cleanup_failure = True
+        outcome = await self.run_trial()
+        self.assertEqual(outcome['status'], 'unknown')
+        self.assertIsNone(outcome['result'])
+        self.assertTrue(self.closed.is_set())
+        self.assertEqual(self.call_status(), 'interrupted')
+
+    async def test_guard_is_checked_again_between_cleanup_and_evaluation(self):
+        self.after_cleanup = lambda: setattr(self, 'revoked', True)
+        with patch.object(
+            self.f.trials, 'stage_evaluation', wraps=self.f.trials.stage_evaluation
+        ) as stage_spy:
+            outcome = await self.run_trial()
+        self.assertEqual(outcome['status'], 'unknown')
+        stage_spy.assert_not_called()
+        self.assertEqual(self.recorders[0].finished[-1], 'unknown')
+
+    async def test_recorder_of_the_wrong_type_blocks_the_ack_after_the_marker(self):
+        outcome = await self.run_trial(recorder_factory=lambda *args, **kwargs: object())
+        self.assertEqual(outcome['status'], 'unknown')
+        self.assertNotIn('ack', self.log)
+        self.assertIsNotNone(self.call()['engine_at'])
+        self.assertEqual(self.call_status(), 'interrupted')
+        self.assertTrue(self.closed.is_set())
+
+    async def test_second_run_while_live_reports_running_and_leaves_the_lease_alone(self):
+        running = await self.start_hanging_run()
+        concurrent = await self.run_trial()
+        self.assertEqual(concurrent['status'], 'running')
+        self.assertEqual(len(self.adapters), 1)
+        running.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await running
+
+    async def test_policy_off_is_caught_even_when_the_guard_hashes_still_match(self):
         self.hang = True
 
         async def switch_policy_off():
@@ -519,53 +619,13 @@ class TrialRunnerTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.after_ack = switch_policy_off
-        with patch.object(runner_module, 'HEARTBEAT_SECONDS', 0.01):
+        with fast_heartbeat():
             outcome = await asyncio.wait_for(self.run_trial(), 5)
         self.assertEqual(outcome['status'], 'unknown')
         self.assertTrue(self.closed.is_set())
-        self.assertEqual(self.call()['status'], 'interrupted')
+        self.assertEqual(self.call_status(), 'interrupted')
 
-    async def test_guard_rechecked_after_cleanup_before_evaluation(self):
-        self.after_teardown = lambda: setattr(self, 'revoked', True)
-        with patch.object(
-            self.f.trials, 'stage_evaluation', wraps=self.f.trials.stage_evaluation
-        ) as stage_evaluation:
-            outcome = await self.run_trial()
-        self.assertEqual(outcome['status'], 'unknown')
-        stage_evaluation.assert_not_called()
-        self.assertEqual(self.recorders[0].finished[-1], 'unknown')
-
-    # Stopping a running engine ------------------------------------------------
-
-    async def test_external_cancellation_remains_terminal_and_stops_the_query(self):
-        self.hang = True
-        with patch.object(runner_module, 'HEARTBEAT_SECONDS', 0.01):
-            job = asyncio.create_task(self.run_trial())
-            await asyncio.wait_for(self.acked.wait(), 5)
-            running = self.f.trials.get(self.f.owner, self.trial['trial_id'])
-            self.f.trials.cancel(
-                self.f.owner,
-                self.trial['trial_id'],
-                expected_generation=running['generation'],
-                event_key='synthetic-external-cancel',
-            )
-            outcome = await asyncio.wait_for(job, 5)
-        self.assertEqual(outcome['status'], 'cancelled')
-        self.assertTrue(self.closed.is_set())
-        self.assertEqual(self.call()['status'], 'interrupted')
-
-    async def test_task_cancellation_awaits_generator_cleanup_before_abort(self):
-        self.hang = True
-        job = asyncio.create_task(self.run_trial())
-        await asyncio.wait_for(self.acked.wait(), 5)
-        job.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await job
-        self.assertTrue(self.closed.is_set())
-        self.assertEqual(self.trial_status(), 'unknown')
-        self.assertEqual(self.call()['status'], 'interrupted')
-
-    async def test_deadline_closes_started_query_without_refund(self):
+    async def test_passing_the_deadline_closes_a_started_query_without_refund(self):
         self.hang = True
         self.f.request['repeat'] = 2
         self.f.request['deadline_at'] = time.time() + 1.5
@@ -573,53 +633,7 @@ class TrialRunnerTests(unittest.IsolatedAsyncioTestCase):
         outcome = await asyncio.wait_for(self.run_trial(), 5)
         self.assertEqual(outcome['status'], 'unknown')
         self.assertTrue(self.closed.is_set())
-        self.assertEqual(self.call()['status'], 'interrupted')
-
-    async def test_inflight_repeat_cannot_construct_a_second_adapter_or_steal_the_lease(self):
-        self.hang = True
-        job = asyncio.create_task(self.run_trial())
-        await asyncio.wait_for(self.acked.wait(), 5)
-        concurrent = await self.run_trial()
-        self.assertEqual(concurrent['status'], 'running')
-        self.assertEqual(len(self.adapters), 1)
-        job.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await job
-
-    # Failures inside the run --------------------------------------------------
-
-    async def test_append_failure_still_records_known_usage_and_never_requeries(self):
-        append_observation = self.f.trials.append_observation
-        self.allow_unpersisted_usage = True
-
-        def append_failing_on_usage(*args, **kwargs):
-            if args[2].get('event', {}).get('type') == 'observation':
-                raise OSError('synthetic evidence disk failure')
-            return append_observation(*args, **kwargs)
-
-        with patch.object(self.f.trials, 'append_observation', side_effect=append_failing_on_usage):
-            outcome = await self.run_trial()
-        self.assertEqual(outcome['status'], 'unknown')
-        self.assertEqual(self.recorders[0].observed[0][1]['usage']['input_tokens'], 3)
-        self.assertEqual(self.recorders[0].finished[-1], 'unknown')
-        await self.run_trial()
-        self.assertEqual(len(self.adapters), 1)
-
-    async def test_worker_cleanup_failure_after_complete_cannot_publish_a_result(self):
-        self.cleanup_raises = True
-        outcome = await self.run_trial()
-        self.assertEqual(outcome['status'], 'unknown')
-        self.assertIsNone(outcome['result'])
-        self.assertTrue(self.closed.is_set())
-        self.assertEqual(self.call()['status'], 'interrupted')
-
-    async def test_invalid_recorder_cannot_release_worker_ack_after_the_marker(self):
-        outcome = await self.run_trial(recorder_factory=lambda *args, **kwargs: object())
-        self.assertEqual(outcome['status'], 'unknown')
-        self.assertNotIn('ack', self.log)
-        self.assertIsNotNone(self.call()['engine_at'])
-        self.assertEqual(self.call()['status'], 'interrupted')
-        self.assertTrue(self.closed.is_set())
+        self.assertEqual(self.call_status(), 'interrupted')
 
 
 if __name__ == '__main__':

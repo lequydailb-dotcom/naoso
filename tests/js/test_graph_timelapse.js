@@ -1,123 +1,138 @@
-/* Test timelapse "cuộc đời brain" (graph.js). Chạy tay / CI:
-     node dashboard/test_graph_timelapse.js
-   KHÔNG cần trình duyệt: stub ForceGraph chỉ ghi lại các lần đổ graphData. */
-global.window = global; // graph.js gắn class vào window
+/* The "life of the brain" timelapse in graph.js.
+
+       node tests/js/test_graph_timelapse.js
+
+   No browser needed: ForceGraph is replaced by a stand-in that records every graphData()
+   write, so the test can replay the film frame by frame. */
+
+// graph.js attaches its class to `window`, and only asks `document` for a canvas context.
+global.window = global;
 global.document = { createElement: () => ({ getContext: () => null }) };
-const _events = [];
-global.window.dispatchEvent = (e) => {
-  _events.push(e && e.type);
+const dispatchedTypes = [];
+global.window.dispatchEvent = (event) => {
+  dispatchedTypes.push(event && event.type);
 };
 
 require('../../dashboard/graph.js');
 const NaotaGraph = window.NaotaGraph;
 
-let fails = 0;
-function check(name, cond) {
-  console.log((cond ? 'ok  ' : 'FAIL ') + name);
-  if (!cond) fails++;
+let failureCount = 0;
+function check(label, passed) {
+  console.log((passed ? 'ok  ' : 'FAIL ') + label);
+  if (!passed) failureCount++;
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Stub ForceGraph: nhớ MỌI lần graphData(set) để soi trình tự chiếu phim
-const frames = [];
-function stubGraph(initial) {
-  let cur = initial;
-  return {
-    graphData(d) {
-      if (d === undefined) return cur;
-      cur = d;
-      frames.push({ nodes: d.nodes.slice(), links: d.links.slice() });
-      return this;
+// Every graphData(value) call is copied here, in order.
+const recordedFrames = [];
+function makeRecordingGraph(startData) {
+  let current = startData;
+  const graph = {
+    graphData(next) {
+      if (next === undefined) return current;
+      current = next;
+      recordedFrames.push({ nodes: next.nodes.slice(), links: next.links.slice() });
+      return graph;
     },
     warmupTicks() {
-      return this;
+      return graph;
     },
   };
+  return graph;
 }
 
-// Vault giả: 6 note với mốc ra đời t xáo trộn + link chéo
-const N = (id, t) => ({ id, label: id, t, links: 0 });
-const nodes = [N('e', 50), N('a', 10), N('c', 30), N('f', 60), N('b', 20), N('d', 40)];
-const links = [
-  { source: 'a', target: 'b' },
-  { source: 'a', target: 'f' },
-  { source: 'c', target: 'd' },
-  { source: 'e', target: 'b' },
-];
+// A fake vault: six notes listed out of birth order, with a few cross links.
+const birthTimes = { e: 50, a: 10, c: 30, f: 60, b: 20, d: 40 };
+const vaultNodes = Object.entries(birthTimes).map(([id, t]) => ({ id, label: id, t, links: 0 }));
+const vaultLinks = [
+  ['a', 'b'],
+  ['a', 'f'],
+  ['c', 'd'],
+  ['e', 'b'],
+].map(([source, target]) => ({ source, target }));
+const birthOrder = ['a', 'b', 'c', 'd', 'e', 'f'];
 
-(async () => {
-  const g = new NaotaGraph({}, {});
-  g.graph = stubGraph({ nodes, links });
+const isFullNetwork = (data) => data.nodes.length === 6 && data.links.length === 4;
 
-  check('chưa chạy: timelapseRunning=false', g.timelapseRunning === false);
-  // Nhịp CỐ ĐỊNH mỗi note (test dùng 60ms cho nhanh) → 6 note = 6 nhịp, não dày phim dài
-  check('startTimelapse trả true', g.startTimelapse(60) === true);
-  check('đang chạy: timelapseRunning=true', g.timelapseRunning === true);
+async function playWholeFilm(graphView) {
+  check('trước khi chạy: timelapseRunning là false', graphView.timelapseRunning === false);
+  // One fixed beat per note (60ms here to stay quick), so six notes make six beats and a
+  // thicker brain makes a longer film.
+  check('startTimelapse trả về true', graphView.startTimelapse(60) === true);
+  check('trong lúc chạy: timelapseRunning là true', graphView.timelapseRunning === true);
   check(
-    'khung đầu tiên là não trống',
-    frames[0].nodes.length === 0 && frames[0].links.length === 0,
+    'khung đầu tiên là bộ não rỗng',
+    recordedFrames[0].nodes.length === 0 && recordedFrames[0].links.length === 0,
   );
-  check('gọi start lần 2 khi đang chạy → false', g.startTimelapse(60) === false);
+  check('bấm start lần nữa khi đang chạy thì trả false', graphView.startTimelapse(60) === false);
 
-  await sleep(800); // đợi hết phim (6 nhịp x 60ms + dư an toàn)
+  // Six beats of 60ms, plus generous slack.
+  await wait(800);
 
-  check('hết phim: timelapseRunning=false', g.timelapseRunning === false);
-  check('bắn sự kiện naota-timelapse-end', _events.includes('naota-timelapse-end'));
+  check('phim xong: timelapseRunning về false', graphView.timelapseRunning === false);
+  check('có phát sự kiện naota-timelapse-end', dispatchedTypes.includes('naota-timelapse-end'));
+}
 
-  // Trình tự thời gian: mỗi khung node phải là PREFIX của [a,b,c,d,e,f] (xếp theo t tăng)
-  const wantOrder = ['a', 'b', 'c', 'd', 'e', 'f'];
-  const growing = frames.slice(1, -1); // bỏ khung trống đầu + khung khôi phục cuối
-  check('mỗi nhịp đúng MỘT note (6 note = 6 khung)', growing.length === 6);
+function checkFrameSequence() {
+  // Drop the empty opening frame and the closing restore frame; what is left is the growth.
+  const growthFrames = recordedFrames.slice(1, -1);
+  check('mỗi nhịp thêm đúng một note, sáu note là sáu khung', growthFrames.length === 6);
   check(
-    'khung sau nhiều hơn khung trước đúng 1 node',
-    growing.every((f, i) => f.nodes.length === i + 1),
+    'mỗi khung hơn khung trước đúng một node',
+    growthFrames.every((frame, index) => frame.nodes.length === index + 1),
   );
   check(
-    'node hiện dần đúng thứ tự ra đời',
-    growing.every((f) => f.nodes.every((n, i) => n.id === wantOrder[i])),
+    'node xuất hiện theo đúng thứ tự ra đời',
+    growthFrames.every((frame) => frame.nodes.every((node, i) => node.id === birthOrder[i])),
   );
   check(
-    'link chỉ hiện khi CẢ HAI đầu đã ra đời',
-    growing.every((f) => {
-      const present = new Set(f.nodes.map((n) => n.id));
-      return f.links.every((l) => present.has(l.source) && present.has(l.target));
+    'một link chỉ hiện khi cả hai đầu đều đã có',
+    growthFrames.every((frame) => {
+      const shown = new Set(frame.nodes.map((node) => node.id));
+      return frame.links.every((link) => shown.has(link.source) && shown.has(link.target));
     }),
   );
-  // Nhịp cụ thể: sau nhịp 2 có a,b → link a-b phải xuất hiện, link a-f thì CHƯA
-  const step2 = growing.find((f) => f.nodes.length === 2);
+  // With only a and b born, the a-b link must be there and the a-f link must not.
+  const twoNoteFrame = growthFrames.find((frame) => frame.nodes.length === 2);
   check(
-    'nhịp 2 (a,b): có link a-b, chưa có a-f',
-    !!step2 &&
-      step2.links.some((l) => l.source === 'a' && l.target === 'b') &&
-      !step2.links.some((l) => l.target === 'f'),
+    'khung có a và b: đã có link a-b, chưa có link tới f',
+    !!twoNoteFrame &&
+      twoNoteFrame.links.some((link) => link.source === 'a' && link.target === 'b') &&
+      !twoNoteFrame.links.some((link) => link.target === 'f'),
   );
 
-  const last = frames[frames.length - 1];
   check(
-    'khung cuối khôi phục ĐỦ mạng (6 node, 4 link)',
-    last.nodes.length === 6 && last.links.length === 4,
+    'khung cuối trả lại đủ mạng: 6 node, 4 link',
+    isFullNetwork(recordedFrames[recordedFrames.length - 1]),
   );
   check(
-    'node được xoá toạ độ để d3 dựng lại từ đầu (fx/fy=null)',
-    nodes.every((n) => n.fx === null && n.fy === null),
+    'toạ độ node bị xoá (fx, fy là null) để d3 xếp lại từ đầu',
+    vaultNodes.every((node) => node.fx === null && node.fy === null),
   );
+}
 
-  // Bấm dừng giữa chừng: chạy lại (nhịp chậm để chưa kịp hết) rồi stop ngay → khôi phục đủ mạng
-  _events.length = 0;
-  g.startTimelapse(10000);
-  await sleep(200);
-  g.stopTimelapse();
-  const afterStop = g.graph.graphData();
-  check(
-    'dừng giữa chừng: trả lại đủ mạng ngay',
-    afterStop.nodes.length === 6 && afterStop.links.length === 4,
-  );
-  check('dừng giữa chừng: có sự kiện end', _events.includes('naota-timelapse-end'));
-  check('dừng xong: timelapseRunning=false', g.timelapseRunning === false);
+async function stopHalfway(graphView) {
+  // A slow beat keeps the film far from its end when stop is pressed.
+  dispatchedTypes.length = 0;
+  graphView.startTimelapse(10000);
+  await wait(200);
+  graphView.stopTimelapse();
+  check('dừng giữa phim: đủ mạng hiện lại ngay', isFullNetwork(graphView.graph.graphData()));
+  check('dừng giữa phim: vẫn phát sự kiện end', dispatchedTypes.includes('naota-timelapse-end'));
+  check('sau khi dừng: timelapseRunning là false', graphView.timelapseRunning === false);
+}
+
+(async () => {
+  const graphView = new NaotaGraph({}, {});
+  graphView.graph = makeRecordingGraph({ nodes: vaultNodes, links: vaultLinks });
+
+  await playWholeFilm(graphView);
+  checkFrameSequence();
+  await stopHalfway(graphView);
 
   console.log();
-  if (fails) {
-    console.log(`FAIL ${fails} test`);
+  if (failureCount) {
+    console.log(`FAIL ${failureCount} test`);
     process.exit(1);
   }
   console.log('TẤT CẢ PASS');

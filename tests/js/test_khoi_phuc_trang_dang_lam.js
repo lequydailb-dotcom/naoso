@@ -1,157 +1,162 @@
-/* Khoi phuc trang va phien cong su sau khi trinh duyet dung lai tab. */
+/* Sau khi trình duyệt tạm dừng tab rồi mở lại: Naota về đúng trang đang làm và đúng phiên của
+   cộng sự, còn hội thoại đang hiện thì không bị dựng lại vô cớ. */
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const root = path.join(__dirname, '..', '..');
-const consoleJs = fs.readFileSync(path.join(root, 'dashboard', 'console.js'), 'utf8');
-const workspaceJs = fs.readFileSync(path.join(root, 'dashboard', 'workspace.js'), 'utf8');
-const appJs = fs.readFileSync(path.join(root, 'dashboard', 'app.js'), 'utf8');
-function fn(src, name, indent = '  ') {
-  const start = src.indexOf(indent + 'function ' + name + '(');
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const readDashboard = (file) => fs.readFileSync(path.join(dashboardDir, file), 'utf8');
+const consoleJs = readDashboard('console.js');
+const workspaceJs = readDashboard('workspace.js');
+const appJs = readDashboard('app.js');
+
+// Cắt nguyên một hàm khai báo ở mức thụt `indent`: từ dòng "function tên(" tới dấu "}" đầu tiên
+// cùng mức thụt.
+function extractFunction(source, name, indent = '  ') {
+  const start = source.indexOf(indent + 'function ' + name + '(');
   assert.ok(start >= 0, 'missing ' + name);
-  const end = src.indexOf('\n' + indent + '}', start);
+  const end = source.indexOf('\n' + indent + '}', start);
   assert.ok(end > start, 'unterminated ' + name);
-  return src.slice(start, end + indent.length + 2);
+  return source.slice(start, end + indent.length + 2);
 }
-function storage(seed = {}) {
+const extractAll = (source, names, indent = '\t') =>
+  names.map((name) => extractFunction(source, name, indent)).join('\n');
+
+function memoryStorage(seed = {}) {
   const data = { ...seed };
   return {
-    getItem: (k) => (Object.hasOwn(data, k) ? data[k] : null),
-    setItem: (k, v) => {
-      data[k] = String(v);
+    getItem: (key) => (Object.hasOwn(data, key) ? data[key] : null),
+    setItem: (key, value) => {
+      data[key] = String(value);
     },
     data,
   };
 }
 
-// First launch opens the graph. Only chat/workspace can become the next launch target.
-function navCase(seed, expected) {
-  const localStorage = storage(seed);
-  const route = { active: 'home' };
-  const rendered = [];
-  const classes = new Set();
-  const ctx = {
+// ----- Trang mở lại sau khi khởi động -----
+// Lần đầu mở là trang đồ thị (home). Chỉ chat và workspace mới được nhớ làm trang mở lần sau.
+function checkRestoredPage(seed, expected) {
+  const localStorage = memoryStorage(seed);
+  const navStore = { active: 'home' };
+  const renderedPages = [];
+  const bodyClasses = new Set();
+  const sandbox = {
     localStorage,
-    Alpine: { store: () => route },
+    Alpine: { store: () => navStore },
     RAIL_BY_ID: { home: {}, chat: {}, workspace: {}, settings: {} },
     TRANG_GOP: { agents: 'workspace' },
     TRANG_CUOI_KEY: 'naota_last_page',
     document: {
       body: {
         classList: {
-          toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
+          toggle: (name, on) => (on ? bodyClasses.add(name) : bodyClasses.delete(name)),
         },
       },
     },
     window: {},
-    renderPage: (id) => rendered.push(id),
+    renderPage: (pageId) => renderedPages.push(pageId),
     refreshModelUi() {},
     parkQuickSet() {},
     recomputeGraph() {},
     _pageLeave: null,
   };
-  vm.createContext(ctx);
-  vm.runInContext(
-    fn(consoleJs, 'navigateTo', '\t') + '\n' + fn(consoleJs, 'khoiPhucTrang', '\t'),
-    ctx,
-  );
-  ctx.khoiPhucTrang();
-  assert.equal(route.active, expected);
-  assert.equal(rendered.at(-1), expected === 'home' ? undefined : expected);
-  assert.equal(classes.has('in-console'), expected !== 'home');
-  ctx.navigateTo('chat');
-  assert.equal(localStorage.data.naota_last_page, 'chat');
-  ctx.navigateTo('settings');
-  assert.equal(
-    localStorage.data.naota_last_page,
-    'chat',
-    'settings must not replace last conversation',
-  );
-  ctx.khoiPhucTrang();
-  assert.equal(route.active, 'chat');
-  ctx.navigateTo('workspace');
-  ctx.navigateTo('settings');
-  ctx.navigateTo('home');
-  assert.equal(localStorage.data.naota_last_page, 'workspace');
-  ctx.khoiPhucTrang();
-  assert.equal(route.active, 'workspace', 'graph/settings must not replace last assistant');
-}
-navCase({}, 'home');
-navCase({ naota_last_page: 'chat' }, 'chat');
-navCase({ naota_last_page: 'workspace' }, 'workspace');
-navCase({ naota_last_page: 'agents' }, 'workspace');
-navCase({ naota_last_page: 'settings' }, 'home');
-navCase({ naota_last_page: 'home' }, 'home');
-navCase({ naota_last_page: 'not-a-page' }, 'home');
+  vm.createContext(sandbox);
+  vm.runInContext(extractAll(consoleJs, ['navigateTo', 'khoiPhucTrang']), sandbox);
+  const lastPage = () => localStorage.data.naota_last_page;
 
-// An assistant's selected conversation can be older than the latest one. Reopening the
-// workspace must use its exact id, while keeping the main chat id for the return path.
+  sandbox.khoiPhucTrang();
+  assert.equal(navStore.active, expected);
+  assert.equal(renderedPages.at(-1), expected === 'home' ? undefined : expected);
+  assert.equal(bodyClasses.has('in-console'), expected !== 'home');
+
+  sandbox.navigateTo('chat');
+  assert.equal(lastPage(), 'chat');
+  sandbox.navigateTo('settings');
+  assert.equal(lastPage(), 'chat', 'mở Cài đặt không được thay chỗ hội thoại vừa xem');
+  sandbox.khoiPhucTrang();
+  assert.equal(navStore.active, 'chat');
+
+  for (const pageId of ['workspace', 'settings', 'home']) sandbox.navigateTo(pageId);
+  assert.equal(lastPage(), 'workspace');
+  sandbox.khoiPhucTrang();
+  assert.equal(
+    navStore.active,
+    'workspace',
+    'đồ thị hay Cài đặt không được thay chỗ trợ lý vừa xem',
+  );
+}
+
+const restoreCases = [
+  [{}, 'home'],
+  [{ naota_last_page: 'chat' }, 'chat'],
+  [{ naota_last_page: 'workspace' }, 'workspace'],
+  [{ naota_last_page: 'agents' }, 'workspace'],
+  [{ naota_last_page: 'settings' }, 'home'],
+  [{ naota_last_page: 'home' }, 'home'],
+  [{ naota_last_page: 'not-a-page' }, 'home'],
+];
+for (const [seed, expected] of restoreCases) checkRestoredPage(seed, expected);
+
+// ----- Phiên của trợ lý -----
+// Hội thoại đang chọn của một trợ lý có thể cũ hơn hội thoại mới nhất. Mở lại workspace phải
+// dùng đúng id đó, đồng thời nhớ id hội thoại chính để còn đường quay về.
 {
-  const localStorage = storage({
-    naota_workspace_view: JSON.stringify({
-      brain: 'brain-a',
-      kind: 'agent',
-      slug: 'writer',
-      sessionId: 'older-chat',
-      mainSessionId: 'main-chat',
-    }),
-  });
-  let opened = null;
-  const ctx = {
+  const savedView = {
+    brain: 'brain-a',
+    kind: 'agent',
+    slug: 'writer',
+    sessionId: 'older-chat',
+    mainSessionId: 'main-chat',
+  };
+  const localStorage = memoryStorage({ naota_workspace_view: JSON.stringify(savedView) });
+  let openedWith = null;
+  const sandbox = {
     localStorage,
     brainKey: () => 'brain-a',
     SPOT_STORE: 'naota_workspace_view',
     view: { loai: 'agent', chon: { agent: 'writer', workflow: 'review' }, sessionCuaPhien: {} },
     mainChatBefore: null,
     currentList: () => [{ slug: 'writer' }],
-    selectedItem: () => ctx.currentList().find((x) => x.slug === ctx.view.chon[ctx.view.loai]),
+    selectedItem: () =>
+      sandbox.currentList().find((item) => item.slug === sandbox.view.chon[sandbox.view.loai]),
     drawList() {},
     openChat: (...args) => {
-      opened = args;
+      openedWith = args;
     },
     window: { NaotaSessions: { current: () => 'older-chat' } },
   };
-  vm.createContext(ctx);
+  vm.createContext(sandbox);
   vm.runInContext(
-    fn(workspaceJs, 'readSpot', '\t') +
-      '\n' +
-      fn(workspaceJs, 'saveSpot', '\t') +
-      '\n' +
-      fn(workspaceJs, 'rememberMainChat', '\t') +
-      '\n' +
-      fn(workspaceJs, 'openDefault', '\t'),
-    ctx,
+    extractAll(workspaceJs, ['readSpot', 'saveSpot', 'rememberMainChat', 'openDefault']),
+    sandbox,
   );
-  ctx.rememberMainChat();
-  ctx.openDefault();
-  assert.equal(ctx.mainChatBefore, 'main-chat');
-  assert.equal(opened[2], 'older-chat');
-  ctx.saveSpot('selected-older');
+  sandbox.rememberMainChat();
+  sandbox.openDefault();
+  assert.equal(sandbox.mainChatBefore, 'main-chat');
+  assert.equal(openedWith[2], 'older-chat');
+
+  sandbox.saveSpot('selected-older');
   assert.deepEqual(JSON.parse(localStorage.data.naota_workspace_view), {
-    brain: 'brain-a',
-    kind: 'agent',
-    slug: 'writer',
+    ...savedView,
     sessionId: 'selected-older',
-    mainSessionId: 'main-chat',
   });
-  ctx.view.loai = 'workflow';
-  ctx.currentList = () => [{ slug: 'review' }];
-  ctx.openDefault();
-  assert.equal(opened[2], null, "another coworker must not open the assistant's conversation");
+
+  // Chuyển sang một cộng sự khác: không được mở nhầm hội thoại của trợ lý kia.
+  sandbox.view.loai = 'workflow';
+  sandbox.currentList = () => [{ slug: 'review' }];
+  sandbox.openDefault();
+  assert.equal(openedWith[2], null, 'cộng sự khác mở nhầm hội thoại của trợ lý');
 }
 
-// A live socket has already delivered chat events while the page is in memory. Returning
-// from another app must leave the existing transcript DOM intact.
+// ----- Quay lại app khi socket vẫn sống -----
+// Socket còn sống thì sự kiện chat đã tới trang trong lúc tab nằm trong bộ nhớ. Quay về từ app
+// khác không được dựng lại phần hội thoại đang có trên trang.
 {
-  let reloads = 0,
-    dongBo = 0,
-    pings = 0,
-    drops = 0,
-    overdue = false;
-  const ctx = {
+  const counts = { reloads: 0, syncChecks: 0, pings: 0, drops: 0 };
+  let unackedOverdue = false;
+  const sandbox = {
     pageHiddenAt: Date.now() - 30000,
     chatSocket: { readyState: 1 },
     WebSocket: { OPEN: 1 },
@@ -159,62 +164,64 @@ navCase({ naota_last_page: 'not-a-page' }, 'home');
     turns: {},
     dialSocket() {},
     loadSession() {
-      reloads++;
+      counts.reloads++;
     },
-    // socket "còn sống" vẫn hỏi server tin cuối (rẻ); chỉ tải lại khi lệch.
+    // Socket trông còn sống vẫn hỏi server tin cuối (rẻ), chỉ tải lại khi thấy lệch.
     syncIfDrifted() {
-      dongBo++;
+      counts.syncChecks++;
     },
-    // a live-looking socket is asked right away whether it is really alive.
+    // Socket trông còn sống thì hỏi ngay xem nó còn sống thật không.
     pingServer() {
-      pings++;
+      counts.pings++;
     },
-    unackedLate: () => overdue,
+    unackedLate: () => unackedOverdue,
     discardDeadSocket() {
-      drops++;
+      counts.drops++;
     },
   };
-  vm.createContext(ctx);
-  vm.runInContext(fn(appJs, 'resumeAfterSleep', ''), ctx);
-  ctx.resumeAfterSleep(false);
-  assert.equal(reloads, 0, 'live transcript was rebuilt on return');
-  assert.equal(dongBo, 1, 'a live-looking socket must still get the cheap last-message check');
-  assert.equal(pings, 1, 'a live-looking socket must be pinged at once, not after 30 s of silence');
-  ctx.chatSocket.readyState = 3;
-  ctx.pageHiddenAt = Date.now() - 30000;
-  ctx.resumeAfterSleep(false);
-  assert.equal(reloads, 1, 'missed events must still be recovered after disconnect');
-  assert.equal(pings, 1, 'a closed socket is reconnected, not pinged');
-  // a message sent before the swipe and never confirmed means the socket died under it. Back in
-  // the app, even after a short sleep, drop it at once so `hello` resends the message.
-  ctx.chatSocket.readyState = 1;
-  ctx.pageHiddenAt = Date.now() - 3000;
-  overdue = true;
-  ctx.resumeAfterSleep(false);
-  assert.equal(drops, 1, 'an unconfirmed message must make the page drop the socket on return');
-  assert.equal(reloads, 1, 'dropping the socket leaves the resync to hello');
-  // Customer report, 17/11/2026: locked the phone while Naota answered; back in the app the page still thought the
-  // turn was running, so the last-message check stood aside and the answer never came. Reconnect at once instead.
-  overdue = false;
-  ctx.turns['main-chat'] = { running: true };
-  ctx.pageHiddenAt = Date.now() - 60000;
-  const dongBoTruoc = dongBo;
-  ctx.resumeAfterSleep(false);
+  vm.createContext(sandbox);
+  vm.runInContext(extractFunction(appJs, 'resumeAfterSleep', ''), sandbox);
+  const resumeAfter = (awayMs) => {
+    sandbox.pageHiddenAt = Date.now() - awayMs;
+    sandbox.resumeAfterSleep(false);
+  };
+
+  resumeAfter(30000);
+  assert.equal(counts.reloads, 0, 'hội thoại đang sống bị dựng lại khi quay về');
+  assert.equal(counts.syncChecks, 1, 'socket trông còn sống vẫn phải được hỏi tin cuối');
+  assert.equal(counts.pings, 1, 'socket trông còn sống phải được ping ngay, không đợi 30 giây');
+
+  sandbox.chatSocket.readyState = 3;
+  resumeAfter(30000);
+  assert.equal(counts.reloads, 1, 'mất kết nối thì vẫn phải lấy lại các sự kiện bị lỡ');
+  assert.equal(counts.pings, 1, 'socket đã đóng thì nối lại, không ping');
+
+  // Một tin gửi trước khi vuốt ra ngoài mà chưa được xác nhận nghĩa là socket đã chết giữa
+  // chừng. Quay lại app, dù chỉ ngủ một lát, phải bỏ socket ngay để `hello` gửi lại tin.
+  sandbox.chatSocket.readyState = 1;
+  unackedOverdue = true;
+  resumeAfter(3000);
+  assert.equal(counts.drops, 1, 'tin chưa được xác nhận mà quay về không bỏ socket');
+  assert.equal(counts.reloads, 1, 'bỏ socket thì để hello lo việc đồng bộ lại');
+
+  // Khách báo 17/11/2026: khoá màn hình khi Naota đang trả lời; mở lại thì trang vẫn tưởng lượt
+  // đó đang chạy nên phép hỏi tin cuối đứng ngoài, và câu trả lời không bao giờ tới. Phải nối
+  // lại ngay.
+  unackedOverdue = false;
+  sandbox.turns['main-chat'] = { running: true };
+  const syncChecksBefore = counts.syncChecks;
+  resumeAfter(60000);
+  assert.equal(counts.drops, 2, 'lượt trang tưởng còn chạy thì quay về phải nối lại socket');
   assert.equal(
-    drops,
-    2,
-    'a turn this page still thinks is running must reconnect the socket on return',
+    counts.syncChecks,
+    syncChecksBefore,
+    'phép hỏi tin cuối để cho hello, vì hello biết lượt nào thật sự đang chạy',
   );
-  assert.equal(
-    dongBo,
-    dongBoTruoc,
-    'the check is left to hello, which knows the turns really running',
-  );
-  assert.equal(reloads, 1, 'the transcript is not rebuilt before hello');
-  // A short app switch still leaves everything alone.
-  ctx.pageHiddenAt = Date.now() - 3000;
-  ctx.resumeAfterSleep(false);
-  assert.equal(drops, 2, 'a few seconds away must not reconnect');
+  assert.equal(counts.reloads, 1, 'chưa có hello thì chưa dựng lại hội thoại');
+
+  // Chuyển app một chốc thì để yên mọi thứ.
+  resumeAfter(3000);
+  assert.equal(counts.drops, 2, 'đi vắng vài giây không được nối lại');
 }
 
 console.log('OK - khoi phuc trang dang lam va phien tro ly');

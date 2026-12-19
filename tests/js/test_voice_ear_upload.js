@@ -1,220 +1,255 @@
-// Tai nghe lại dạng tải lên: ba chỗ khiến câu không tới được tai.
-//   1. Lượt ĐẦU sau khi tải trang trên máy tính: bộ ghi bắt đầu sau Web Speech nên bị coi là
-//      thiếu tiếng. Nay chờ luồng mic rồi mới mở nhận dạng; lệnh dừng trong lúc chờ vẫn có hiệu lực.
-//   2. Rào chú ý chặn "Nau ta ơi..." trước khi tai kịp nghe lại "Naota ơi...".
-//   3. Chế độ tự nhiên chốt câu bằng cách huỷ phiên, huỷ luôn bản ghi (commitWithEar).
+// The upload ear (server-side transcription of the recorded clip) used to lose sentences in
+// three places, and each case below pins the fix:
+//   - On the first turn after a desktop page load the recorder started after Web Speech, so the
+//     clip was judged incomplete. Recognition now waits for the mic stream, and a stop issued
+//     during that wait must still take effect.
+//   - The focus gate threw away "Nau ta ơi..." before the ear could hear it as "Naota ơi...".
+//   - Natural mode commits a sentence by aborting the session, which also threw away the clip
+//     (commitWithEar now sends the clip first).
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const tests = [];
-const test = (name, fn) => tests.push([name, fn]);
-const deferred = () => {
-  let resolve;
-  const promise = new Promise((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-};
-const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-function setup(onTranscript = () => {}, opts = {}, ua = 'Chrome desktop') {
-  class Recorder {
-    static isTypeSupported() {
-      return true;
-    }
-    constructor() {
-      this.state = 'inactive';
-      this.mimeType = 'audio/webm';
-    }
-    start() {
-      this.state = 'recording';
-    }
-    stop() {
-      this.state = 'inactive';
-      queueMicrotask(() => {
-        this.ondataavailable({ data: new Blob(['x'.repeat(3000)]) });
-        this.onstop();
-      });
-    }
+const VOICE_SOURCE = fs.readFileSync('dashboard/voice.js', 'utf8');
+const DESKTOP_UA = 'Chrome desktop';
+const ANDROID_UA = 'Mozilla/5.0 (Linux; Android 14) Chrome Mobile';
+
+const cases = [];
+function check(title, body) {
+  cases.push({ title, body });
+}
+
+function waitForEventLoop() {
+  return new Promise((done) => setImmediate(done));
+}
+
+// A promise the test releases by hand, so it can act while voice.js is still waiting.
+function manualGate() {
+  let open;
+  const promise = new Promise((resolve) => {
+    open = resolve;
+  });
+  return { promise, open };
+}
+
+function fakeClip() {
+  return new Blob(['x'.repeat(3000)]);
+}
+
+function earReply(text) {
+  return { ok: true, json: async () => ({ ok: true, text }) };
+}
+
+class FakeMediaRecorder {
+  static isTypeSupported() {
+    return true;
   }
-  const calls = { start: 0, abort: 0 };
-  class Recognition {
+  constructor() {
+    this.mimeType = 'audio/webm';
+    this.state = 'inactive';
+  }
+  start() {
+    this.state = 'recording';
+  }
+  stop() {
+    this.state = 'inactive';
+    queueMicrotask(() => {
+      this.ondataavailable({ data: fakeClip() });
+      this.onstop();
+    });
+  }
+}
+
+// Loads voice.js into a sandbox and returns the voice object plus counters for how often the
+// fake recognition engine was started and aborted.
+function loadVoice({ onTranscript = () => {}, options = {}, userAgent = DESKTOP_UA } = {}) {
+  const counts = { start: 0, abort: 0 };
+  class FakeRecognition {
     start() {
-      calls.start++;
+      counts.start += 1;
     }
     stop() {}
     abort() {
-      calls.abort++;
+      counts.abort += 1;
     }
   }
-  const context = {
-    window: {
-      SpeechRecognition: Recognition,
-      speechSynthesis: { getVoices: () => [], cancel() {} },
-    },
-    navigator: { userAgent: ua },
-    localStorage: { getItem: () => null },
-    MediaRecorder: Recorder,
+  const noop = () => {};
+  const sandbox = {
+    console,
     Blob,
     FormData,
     AbortController,
-    console,
+    MediaRecorder: FakeMediaRecorder,
+    navigator: { userAgent },
+    localStorage: { getItem: () => null },
+    window: {
+      SpeechRecognition: FakeRecognition,
+      speechSynthesis: { getVoices: () => [], cancel: noop },
+    },
     setTimeout: () => 0,
-    clearTimeout() {},
+    clearTimeout: noop,
     setInterval: () => 0,
-    clearInterval() {},
+    clearInterval: noop,
   };
-  vm.runInNewContext(fs.readFileSync('dashboard/voice.js', 'utf8'), context);
-  const voice = new context.window.NaotaVoice({ onTranscript, ...opts });
+  vm.runInNewContext(VOICE_SOURCE, sandbox);
+  const voice = new sandbox.window.NaotaVoice({ onTranscript, ...options });
   voice.isSpeaking = () => false;
-  voice.stopSpeaking = () => {};
-  return { voice, context, calls };
+  voice.stopSpeaking = noop;
+  return { voice, sandbox, counts };
 }
 
-test('first desktop turn with an upload ear waits for the mic before recognition', async () => {
-  const { voice, calls } = setup();
+// Puts the voice into "ear on, recording covers the whole utterance" state.
+function armEar(voice) {
   voice.sttUpload = true;
-  const mic = deferred();
+  voice._recComplete = true;
+}
+
+check('desktop first turn: recognition waits until the mic is ready', async () => {
+  const { voice, counts } = loadVoice();
+  voice.sttUpload = true;
+  const micReady = manualGate();
   voice._startMicMeter = () =>
-    mic.promise.then(() => {
+    micReady.promise.then(() => {
       voice.micStream = {};
       voice._startRecorder();
     });
   voice.startListening();
-  assert.equal(calls.start, 0, 'recognition must not start before the recorder');
-  mic.resolve();
-  await tick();
-  assert.equal(calls.start, 1);
+  assert.equal(counts.start, 0, 'recognition must not start before the recorder');
+  micReady.open();
+  await waitForEventLoop();
+  assert.equal(counts.start, 1);
   assert.equal(voice._recComplete, true, 'audio covers the whole first utterance');
 });
 
-test('a stop during the mic wait still closes the session at onstart', async () => {
-  const started = [];
-  const { voice, calls } = setup(() => {}, { onStart: () => started.push(1) });
+check('stopping while the mic is still opening aborts at onstart', async () => {
+  const announced = [];
+  const { voice, counts } = loadVoice({ options: { onStart: () => announced.push(1) } });
   voice.sttUpload = true;
-  const mic = deferred();
-  voice._startMicMeter = () => mic.promise;
+  const micReady = manualGate();
+  voice._startMicMeter = () => micReady.promise;
   voice.startListening();
   voice.stopListening();
-  mic.resolve();
-  await tick();
+  micReady.open();
+  await waitForEventLoop();
   voice.recognition.onstart();
-  assert.equal(calls.abort, 1, 'pending stop must survive the deferred start');
-  assert.deepEqual(started, [], 'no listening session is announced');
+  assert.equal(counts.abort, 1, 'pending stop must survive the deferred start');
+  assert.deepEqual(announced, [], 'no listening session is announced');
 });
 
-test('without an ear or on a phone the start stays synchronous', () => {
-  const desk = setup();
-  desk.voice._startMicMeter = () => Promise.resolve();
-  desk.voice.startListening();
-  assert.equal(desk.calls.start, 1);
-  const phone = setup(() => {}, {}, 'Mozilla/5.0 (Linux; Android 14) Chrome Mobile');
+check('no ear, or a phone: startListening starts recognition at once', () => {
+  const desktop = loadVoice();
+  desktop.voice._startMicMeter = () => Promise.resolve();
+  desktop.voice.startListening();
+  assert.equal(desktop.counts.start, 1);
+
+  const phone = loadVoice({ userAgent: ANDROID_UA });
   phone.voice.sttUpload = true;
   phone.voice.startListening();
-  assert.equal(phone.calls.start, 1);
+  assert.equal(phone.counts.start, 1);
 });
 
-test('a near-wake draft rejected by focus is re-checked on the ear text', async () => {
-  const received = [];
-  const accepted = [];
-  const { voice, context } = setup((t) => received.push(t), {
-    acceptTranscript: (t) => {
-      accepted.push(t);
-      return /^naota/i.test(t);
+check('a draft that only sounds like the wake word gets a second look from the ear', async () => {
+  const delivered = [];
+  const gateSaw = [];
+  const { voice, sandbox } = loadVoice({
+    onTranscript: (text) => delivered.push(text),
+    options: {
+      acceptTranscript: (text) => {
+        gateSaw.push(text);
+        return /^naota/i.test(text);
+      },
+      wakeCandidate: (text) => /^nau ta/i.test(text),
     },
-    wakeCandidate: (t) => /^nau ta/i.test(t),
   });
-  voice.sttUpload = true;
-  voice._recComplete = true;
-  voice._stopRecorder = async () => new Blob(['x'.repeat(3000)]);
-  context.fetch = async () => ({
-    ok: true,
-    json: async () => ({ ok: true, text: 'Naota ơi mở trang kết nối' }),
-  });
+  armEar(voice);
+  voice._stopRecorder = async () => fakeClip();
+  sandbox.fetch = async () => earReply('Naota ơi mở trang kết nối');
   voice.onTranscript('Nau ta ơi mở trang kết nối');
   await voice._sttDelivery;
-  assert.deepEqual(received, ['Naota ơi mở trang kết nối']);
-  assert.deepEqual(accepted, ['Nau ta ơi mở trang kết nối', 'Naota ơi mở trang kết nối']);
+  assert.deepEqual(delivered, ['Naota ơi mở trang kết nối']);
+  assert.deepEqual(gateSaw, ['Nau ta ơi mở trang kết nối', 'Naota ơi mở trang kết nối']);
 });
 
-test('ordinary noise rejected by focus is never uploaded', async () => {
-  const received = [];
-  let fetched = 0;
-  const { voice, context } = setup((t) => received.push(t), {
-    acceptTranscript: () => false,
-    wakeCandidate: (t) => /^nau ta/i.test(t),
+check('plain background chatter is dropped without any upload', async () => {
+  const delivered = [];
+  let uploads = 0;
+  const { voice, sandbox } = loadVoice({
+    onTranscript: (text) => delivered.push(text),
+    options: {
+      acceptTranscript: () => false,
+      wakeCandidate: (text) => /^nau ta/i.test(text),
+    },
   });
-  voice.sttUpload = true;
-  voice._recComplete = true;
-  context.fetch = async () => {
-    fetched++;
-    return { ok: true, json: async () => ({ ok: true, text: 'x' }) };
+  armEar(voice);
+  sandbox.fetch = async () => {
+    uploads += 1;
+    return earReply('x');
   };
   voice.onTranscript('mua ngay hôm nay giảm giá');
-  await tick();
-  assert.equal(fetched, 0);
-  assert.deepEqual(received, []);
+  await waitForEventLoop();
+  assert.equal(uploads, 0);
+  assert.deepEqual(delivered, []);
 });
 
-test('the ear still rejects when it also hears no wake word', async () => {
-  const received = [];
-  const { voice, context } = setup((t) => received.push(t), {
-    acceptTranscript: (t) => /^naota/i.test(t),
-    wakeCandidate: () => true,
+check('if the ear also hears no wake word, the sentence stays rejected', async () => {
+  const delivered = [];
+  const { voice, sandbox } = loadVoice({
+    onTranscript: (text) => delivered.push(text),
+    options: {
+      acceptTranscript: (text) => /^naota/i.test(text),
+      wakeCandidate: () => true,
+    },
   });
-  voice.sttUpload = true;
-  voice._recComplete = true;
-  voice._stopRecorder = async () => new Blob(['x'.repeat(3000)]);
-  context.fetch = async () => ({
-    ok: true,
-    json: async () => ({ ok: true, text: 'Nota Bene ghi chú' }),
-  });
+  armEar(voice);
+  voice._stopRecorder = async () => fakeClip();
+  sandbox.fetch = async () => earReply('Nota Bene ghi chú');
   voice.onTranscript('Nota Bene ghi chú');
   await voice._sttDelivery;
-  assert.deepEqual(received, []);
+  assert.deepEqual(delivered, []);
 });
 
-test('natural mode commit sends the recording to the ear before cancelling', async () => {
-  const { voice, context } = setup();
-  voice.sttUpload = true;
-  voice._recComplete = true;
+check('natural mode: commitWithEar uploads the clip, then cancels capture', async () => {
+  const { voice, sandbox } = loadVoice();
+  armEar(voice);
   voice.micStream = {};
   voice.isListening = true;
   voice._startRecorder();
-  let body;
-  context.fetch = async (url, init) => {
-    body = init.body;
-    return { ok: true, json: async () => ({ ok: true, text: 'Mở dashboard Facebook Ads' }) };
+  let sentForm;
+  sandbox.fetch = async (_url, request) => {
+    sentForm = request.body;
+    return earReply('Mở dashboard Facebook Ads');
   };
-  const pending = voice.commitWithEar('Mở double Facebook add');
+  const result = voice.commitWithEar('Mở double Facebook add');
   assert.equal(voice._discardRecognition, true, 'capture is cancelled right away');
   assert.equal(voice.isTranscribing, true, 'orb shows the ear is working');
-  assert.equal(await pending, 'Mở dashboard Facebook Ads');
-  assert.equal(body.get('draft'), 'Mở double Facebook add');
+  assert.equal(await result, 'Mở dashboard Facebook Ads');
+  assert.equal(sentForm.get('draft'), 'Mở double Facebook add');
   assert.equal(voice.isTranscribing, false);
 });
 
-test('natural mode commit without an ear returns the draft and uploads nothing', async () => {
-  let fetched = 0;
-  const { voice, context } = setup();
-  context.fetch = async () => {
-    fetched++;
+check('natural mode with the ear off: the draft comes back untouched, nothing sent', async () => {
+  let uploads = 0;
+  const { voice, sandbox } = loadVoice();
+  sandbox.fetch = async () => {
+    uploads += 1;
     return {};
   };
   assert.equal(await voice.commitWithEar('Mở Telegram'), 'Mở Telegram');
-  assert.equal(fetched, 0);
+  assert.equal(uploads, 0);
 });
 
-(async () => {
-  let failures = 0;
-  for (const [name, fn] of tests) {
+async function runAll() {
+  let failed = 0;
+  for (const { title, body } of cases) {
     try {
-      await fn();
-      console.log('ok', name);
-    } catch (error) {
-      failures++;
-      console.error('FAIL', name, error.message);
+      await body();
+      console.log('ok', title);
+    } catch (err) {
+      failed += 1;
+      console.error('FAIL', title, err.message);
     }
   }
-  if (failures) process.exitCode = 1;
-})();
+  if (failed) process.exitCode = 1;
+}
+
+runAll();

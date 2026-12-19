@@ -99,7 +99,7 @@ class QualificationProductRaceTests(unittest.TestCase):
         )
 
     def test_domain_change_before_selection_transaction_stops_keep_base_publication(self):
-        plans = self.fixture.h.h.plans()
+        plans = self.fixture.harness.plans()
         real_tx = self.store._Tx
         marked = []
 
@@ -118,7 +118,7 @@ class QualificationProductRaceTests(unittest.TestCase):
                     'association-experiment',
                     'keep_base',
                     ordinal=None,
-                    expected_generation=self.fixture.h.frozen['generation'],
+                    expected_generation=self.fixture.lineage.frozen['generation'],
                     event_key='late-domain-selection',
                 )
         self.assertEqual(marked, [True])
@@ -126,7 +126,7 @@ class QualificationProductRaceTests(unittest.TestCase):
 
     def test_domain_change_while_owned_role_resolves_stops_result_return(self):
         async def run_role_that_marks_late():
-            plans = self.fixture.h.h.plans()
+            plans = self.fixture.harness.plans()
             execution = OperationExecution(plans, OwnerTrialService(plans.host))
             tasks = OperationTasks(execution, OperationRunner(execution))
             workflow = RoleWorkflow(execution, tasks)

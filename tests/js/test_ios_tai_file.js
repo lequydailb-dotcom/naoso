@@ -1,45 +1,53 @@
-/* iPhone: bấm tải file KHÔNG được thay cả app bằng trang xem file.
+/* Trên iPhone, bấm tải một file không được biến cả app thành trang xem file của iOS.
 
        node tests/js/test_ios_tai_file.js
 
-   Lỗi đã gặp: app cài ra màn hình chính iPhone, bấm "Tải ảnh PNG" trong chat thì
-   cả app biến thành trang "Open in Preview / More..." của iOS, không có nút Back, không còn
-   đường về Naota. Nguyên nhân: link tải (<a download>, /files/raw, /files/zip) đi trong CÙNG
-   cửa sổ; máy tính và Android thì tải xuống, iOS thì mở trang xem file thay cho app.
+   Đã gặp: app được thêm ra màn hình chính iPhone, trong chat bấm "Tải ảnh PNG" thì toàn bộ app
+   bị thay bằng trang "Open in Preview / More..." của iOS, không có nút Back, không quay lại
+   Naota được. Lý do: link tải (<a download>, /files/raw, /files/zip) mở ngay trong cửa sổ hiện
+   tại; máy tính và Android sẽ tải xuống, còn iOS lại mở trang xem file đè lên app.
 
-   Test này khoá: (1) nhận diện đúng mọi kiểu link tải và không nhận nhầm link thường, (2) nhận
-   diện iPhone/iPad (kể cả iPad khai mình là Mac), (3) bộ chặn thật sự được gắn ở pha capture
-   và không bao giờ để link tải đi trong cùng cửa sổ trên iOS. Phần chạy thật trên trình duyệt
-   đã kiểm tay bằng Chromium giả lập iPhone (xem mô tả PR).
+   File này giữ chặt ba điều:
+     1. nhận ra đúng mọi kiểu link tải, không nhận lầm link bình thường;
+     2. nhận ra iPhone và iPad, kể cả iPad tự khai là Mac;
+     3. bộ chặn được gắn ở pha capture và trên iOS không bao giờ để link tải mở trong cùng cửa sổ.
+   Phần chạy trên trình duyệt thật đã kiểm bằng tay với Chromium giả lập iPhone (ghi trong PR).
 
-   KHÔNG dùng ký tự em dash. */
+   Không dùng ký tự gạch dài trong file. */
 const fs = require('fs');
 const path = require('path');
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+
+const repoRoot = path.resolve(__dirname, '..', '..');
+const chatRenderPath = path.join(repoRoot, 'dashboard', 'chat-render.js');
+
+const failures = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failures.push(label);
 }
 
+// Node 22 đã có sẵn `navigator` ở chế độ chỉ đọc, gán thường không có tác dụng nên phải
+// định nghĩa lại thuộc tính.
+function setNavigator(value) {
+  Object.defineProperty(globalThis, 'navigator', { value, configurable: true, writable: true });
+}
 global.window = { location: { href: 'https://naota.example/', origin: 'https://naota.example' } };
-// Node 22 có sẵn `navigator` CHỈ ĐỌC: gán thẳng không ăn, phải định nghĩa lại.
-const datNav = (v) =>
-  Object.defineProperty(globalThis, 'navigator', { value: v, configurable: true, writable: true });
-datNav({ userAgent: '', platform: '', maxTouchPoints: 0 });
-const CR = require(path.join(ROOT, 'dashboard', 'chat-render.js'));
-const src = fs.readFileSync(path.join(ROOT, 'dashboard', 'chat-render.js'), 'utf8');
+setNavigator({ userAgent: '', platform: '', maxTouchPoints: 0 });
+const chatRender = require(chatRenderPath);
+const chatRenderSource = fs.readFileSync(chatRenderPath, 'utf8');
 
-const a = (href, download) => ({
-  getAttribute: (k) =>
-    k === 'href' ? href : k === 'download' ? (download == null ? null : download) : null,
-  hasAttribute: (k) => k === 'download' && download != null,
-});
+// Thẻ <a> giả chỉ đủ hai hàm mà laLinkTaiFile dùng. download = null nghĩa là không có thuộc tính.
+function fakeAnchor(href, download) {
+  const attributes = { href, download: download == null ? null : download };
+  return {
+    getAttribute: (name) => (Object.hasOwn(attributes, name) ? attributes[name] : null),
+    hasAttribute: (name) => name === 'download' && download != null,
+  };
+}
 
-// ---- 1. Nhận diện link tải ----
-for (const [href, dl, mong, ten] of [
+// Phần 1: phân biệt link tải với link thường. [href, download, có phải link tải, mô tả]
+const linkCases = [
   ['/files/raw?brain=brain&path=a.png&dl=1', '', true, 'link tải ảnh trong chat (<a download>)'],
   [
     '/files/raw?brain=brain&path=a.docx',
@@ -47,117 +55,123 @@ for (const [href, dl, mong, ten] of [
     true,
     'link /files/raw không có thuộc tính download',
   ],
-  ['/files/zip?brain=brain&path=exports', null, true, 'tải cả thư mục (trang Tệp tin)'],
-  ['/upload/raw?name=x.pdf', null, true, 'file vừa dán vào chat'],
-  ['https://naota.example/files/raw?path=x.png', null, true, 'URL đầy đủ cùng origin'],
-  ['blob:https://naota.example/123', 'code.html', true, 'tải khối code (blob)'],
+  ['/files/zip?brain=brain&path=exports', null, true, 'tải nguyên thư mục (trang Tệp tin)'],
+  ['/upload/raw?name=x.pdf', null, true, 'file vừa dán vào khung chat'],
+  ['https://naota.example/files/raw?path=x.png', null, true, 'URL đầy đủ, cùng origin'],
+  ['blob:https://naota.example/123', 'code.html', true, 'tải một khối code (blob)'],
   ['#open=wiki%2Fa.md', null, false, 'link mở trình sửa trong app'],
-  ['https://google.com/files/raw?x=1', null, false, 'link ngoài trùng đường dẫn'],
+  ['https://google.com/files/raw?x=1', null, false, 'link ngoài có đường dẫn trùng'],
   ['/files/list?path=x', null, false, 'API liệt kê file, không phải tải'],
   ['blob:https://naota.example/9', null, false, 'blob không có download (ảnh xem trước)'],
-])
-  check(
-    (mong ? 'nhận là link tải: ' : 'KHÔNG nhận nhầm: ') + ten,
-    CR.laLinkTaiFile(a(href, dl)) === mong,
-  );
+];
+for (const [href, download, isDownload, description] of linkCases) {
+  const prefix = isDownload ? 'nhận là link tải: ' : 'không nhận lầm: ';
+  check(prefix + description, chatRender.laLinkTaiFile(fakeAnchor(href, download)) === isDownload);
+}
 
-// ---- 2. Nhận diện iOS ----
-const thu = (ua, platform, tp) => {
-  datNav({ userAgent: ua, platform, maxTouchPoints: tp });
-  return CR.laIOS();
-};
-check('iPhone là iOS', thu('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', 'iPhone', 5));
+// Phần 2: nhận diện iOS theo user agent, platform và số điểm chạm.
+function detectsIos(userAgent, platform, maxTouchPoints) {
+  setNavigator({ userAgent, platform, maxTouchPoints });
+  return chatRender.laIOS();
+}
+const MAC_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)';
 check(
-  'iPad khai mình là Mac vẫn là iOS',
-  thu('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', 'MacIntel', 5),
+  'iPhone được tính là iOS',
+  detectsIos('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', 'iPhone', 5),
 );
+check('iPad tự khai là Mac vẫn được tính là iOS', detectsIos(MAC_UA, 'MacIntel', 5));
+check('Mac thật không phải iOS', !detectsIos(MAC_UA, 'MacIntel', 0));
 check(
-  'Mac thật không phải iOS',
-  !thu('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', 'MacIntel', 0),
-);
-check(
-  'Android không phải iOS (giữ tải thẳng như cũ)',
-  !thu('Mozilla/5.0 (Linux; Android 14)', 'Linux armv8l', 5),
+  'Android không phải iOS (vẫn tải thẳng như trước)',
+  !detectsIos('Mozilla/5.0 (Linux; Android 14)', 'Linux armv8l', 5),
 );
 
-// ---- 3. Bộ chặn được gắn đúng chỗ, đúng pha ----
-const chan = src.slice(
-  src.indexOf('const appleDownload = (event) => {'),
-  src.indexOf('const taskBoxClicked'),
+// Phần 3: bộ chặn nằm đúng chỗ và gắn đúng pha.
+const guardBlock = chatRenderSource.slice(
+  chatRenderSource.indexOf('const appleDownload = (event) => {'),
+  chatRenderSource.indexOf('const taskBoxClicked'),
 );
-check('có bộ chặn tải file trên iPhone', chan.length > 500);
+check('chat-render.js có bộ chặn tải file cho iPhone', guardBlock.length > 500);
 check(
-  'gắn ở pha CAPTURE (chạy trước mọi handler khác)',
-  /document\.addEventListener\('click', appleDownload, true\);/.test(src),
+  'gắn ở pha CAPTURE, chạy trước các handler khác',
+  /document\.addEventListener\('click', appleDownload, true\);/.test(chatRenderSource),
 );
+const guardPatterns = [
+  [
+    'chỉ hoạt động trên iOS',
+    /if \(!isAppleMobile\(\) \|\| event\.defaultPrevented \|\| !isPlainClick\(event\)\) return;/,
+  ],
+  ['chặn việc mở trong cùng cửa sổ', /event\.preventDefault\(\);/],
+  ['ảnh trong chat mở bằng lightbox ngay trong app', /openOverlay\(viewUrl, fileName\)/],
+  ['các file khác mở ở CỬA SỔ MỚI (iOS có nút Xong)', /window\.open\([\s\S]{0,160}?'_blank'\);/],
+];
+for (const [label, pattern] of guardPatterns) check(label, pattern.test(guardBlock));
 check(
-  'chỉ chạy trên iOS',
-  /if \(!isAppleMobile\(\) \|\| event\.defaultPrevented \|\| !isPlainClick\(event\)\) return;/.test(
-    chan,
-  ),
-);
-check('chặn điều hướng trong cùng cửa sổ', /event\.preventDefault\(\);/.test(chan));
-check('ảnh trong chat mở lightbox ngay trong app', /openOverlay\(viewUrl, fileName\)/.test(chan));
-check(
-  'file còn lại mở ở CỬA SỔ MỚI (iOS có nút Xong)',
-  /window\.open\([\s\S]{0,160}?'_blank'\);/.test(chan),
-);
-check(
-  'blob đi qua bảng chia sẻ của iOS',
-  /shareBlob\(url/.test(chan) && /navigator\.share\(\{ files:/.test(src),
+  'blob được chuyển qua bảng chia sẻ của iOS',
+  /shareBlob\(url/.test(guardBlock) && /navigator\.share\(\{ files:/.test(chatRenderSource),
 );
 check(
-  'không nhận cú bấm đã có người xử lý (ảnh -> lightbox)',
-  /event\.defaultPrevented/.test(chan),
+  'bỏ qua cú bấm đã có handler khác xử lý (ảnh đi lightbox)',
+  /event\.defaultPrevented/.test(guardBlock),
 );
 
-const vi = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/vi.json'), 'utf8'));
-const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/en.json'), 'utf8'));
+const readDictionary = (lang) =>
+  JSON.parse(fs.readFileSync(path.join(repoRoot, 'dashboard/i18n/' + lang + '.json'), 'utf8'));
+const viStrings = readDictionary('vi');
+const enStrings = readDictionary('en');
 check(
-  'câu báo lỗi có đủ hai thứ tiếng',
-  !!vi['crender.ios_dl_fail'] && !!en['crender.ios_dl_fail'],
+  'câu báo lỗi có cả tiếng Việt và tiếng Anh',
+  !!viStrings['crender.ios_dl_fail'] && !!enStrings['crender.ios_dl_fail'],
 );
-// (ghi nhận: bấm Tải về trong khung xem ảnh trên iPhone chỉ mở một trang mới). Ảnh lưu vào máy qua
-// bảng chia sẻ của iOS ("Lưu hình ảnh"); bảng đó phải mở ngay trong cú bấm, nên ảnh được tải sẵn khi hiện lên.
-const taiVe = src.slice(
-  src.indexOf('const downloadShown = () =>'),
-  src.indexOf('const downloadShown = () =>') + 900,
-);
+
+// Ghi nhận: trên iPhone, bấm Tải về trong khung xem ảnh chỉ mở ra một trang mới. Muốn lưu ảnh
+// vào máy phải qua bảng chia sẻ của iOS ("Lưu hình ảnh"), và bảng đó phải mở ngay trong cú bấm,
+// vì vậy ảnh được tải trước lúc hiện lên.
+const saveStart = chatRenderSource.indexOf('const downloadShown = () =>');
+const saveHandler = chatRenderSource.slice(saveStart, saveStart + 900);
 check(
   'iPhone: bấm Tải về mở bảng chia sẻ với ảnh đã tải sẵn (có nút Lưu hình ảnh)',
   /if \(isAppleMobile\(\) && preparedFile && preparedFile\.url === shownUrl && navigator\.share\)/.test(
-    taiVe,
-  ) && /navigator\.share\(\{ files: \[file\] \}\)/.test(taiVe),
+    saveHandler,
+  ) && /navigator\.share\(\{ files: \[file\] \}\)/.test(saveHandler),
+);
+const shareIndex = saveHandler.indexOf('navigator.share');
+check(
+  'bảng chia sẻ được gọi ngay trong cú bấm, không chờ mạng',
+  shareIndex < saveHandler.indexOf('createElement') &&
+    !/fetch\(/.test(saveHandler.slice(0, shareIndex)),
 );
 check(
-  'bảng chia sẻ gọi NGAY trong cú bấm, không đợi mạng',
-  taiVe.indexOf('navigator.share') < taiVe.indexOf('createElement') &&
-    !/fetch\(/.test(taiVe.slice(0, taiVe.indexOf('navigator.share'))),
+  'người dùng tự đóng bảng thì dừng; lỗi khác thì mở ảnh ở cửa sổ mới như trước',
+  /problem\.name === 'AbortError'\) return;/.test(saveHandler) &&
+    /window\.open\(viewUrl, '_blank'\)/.test(saveHandler),
 );
 check(
-  'tự đóng bảng chia sẻ thì thôi; lỗi khác thì mở ảnh ở cửa sổ mới như cũ',
-  /problem\.name === 'AbortError'\) return;/.test(taiVe) &&
-    /window\.open\(viewUrl, '_blank'\)/.test(taiVe),
+  'ảnh đang xem được tải trước thành File, chỉ trên iOS, bỏ đi khi đã chuyển ảnh khác',
+  /prepareShareFile\(shownUrl, shownName\);/.test(chatRenderSource) &&
+    /url &&\s*isAppleMobile\(\) &&/.test(chatRenderSource) &&
+    /if \(shownUrl !== url \|\| !data \|\| !data\.size\) return;/.test(chatRenderSource) &&
+    /credentials: 'same-origin'/.test(chatRenderSource),
 );
 check(
-  'ảnh đang xem được tải sẵn thành File, chỉ trên iOS, bỏ khi đã sang ảnh khác',
-  /prepareShareFile\(shownUrl, shownName\);/.test(src) &&
-    /url &&\s*isAppleMobile\(\) &&/.test(src) &&
-    /if \(shownUrl !== url \|\| !data \|\| !data\.size\) return;/.test(src) &&
-    /credentials: 'same-origin'/.test(src),
-);
-check(
-  'đóng khung xem thì bỏ ảnh đã tải sẵn',
-  /stepGallery = null;\s*preparedFile = null;/.test(src),
-);
-check(
-  'tên file lưu luôn có đuôi ảnh',
-  CR.lightboxFileName('bao-gia.png', 'image/png') === 'bao-gia.png' &&
-    CR.lightboxFileName('raw', 'image/jpeg') === 'raw.jpg' &&
-    CR.lightboxFileName('anh', 'image/webp') === 'anh.webp' &&
-    CR.lightboxFileName('', '') === 'anh.jpg' &&
-    CR.lightboxFileName('x.jpg?v=2', 'image/jpeg') === 'x.jpg',
+  'đóng khung xem thì xoá ảnh đã tải sẵn',
+  /stepGallery = null;\s*preparedFile = null;/.test(chatRenderSource),
 );
 
-console.log(fails.length ? '\nFAIL: ' + fails.join(', ') : '\nTat ca OK');
-process.exit(fails.length ? 1 : 0);
+// [tên gốc, kiểu MIME, tên file mong đợi]
+const fileNameCases = [
+  ['bao-gia.png', 'image/png', 'bao-gia.png'],
+  ['raw', 'image/jpeg', 'raw.jpg'],
+  ['anh', 'image/webp', 'anh.webp'],
+  ['', '', 'anh.jpg'],
+  ['x.jpg?v=2', 'image/jpeg', 'x.jpg'],
+];
+check(
+  'tên file lưu ra luôn có đuôi ảnh',
+  fileNameCases.every(
+    ([name, mime, expected]) => chatRender.lightboxFileName(name, mime) === expected,
+  ),
+);
+
+console.log(failures.length ? '\nFAIL: ' + failures.join(', ') : '\nTat ca OK');
+process.exit(failures.length ? 1 : 0);

@@ -1,4 +1,4 @@
-"""Cold semantic receipt metadata; construction never captures, migrates or probes."""
+"""Siêu dữ liệu biên nhận ngữ nghĩa ở dạng nguội; dựng đối tượng không chụp, không di trú, không dò gì."""
 
 import json
 from contextlib import closing
@@ -7,78 +7,87 @@ import improvement_store as IM
 from improvement_candidate_records import CandidateRecords, identifier
 from improvement_trial_records import _brain
 
+# Các cột của biên nhận được đưa ra ngoài nguyên tên, sau receipt_id.
+_PUBLIC_COLUMNS = (
+    'candidate_id',
+    'experiment_id',
+    'operation_id',
+    'result_id',
+    'binding_hash',
+    'assessment_hash',
+    'blob_hash',
+    'created_at',
+)
+_BY_CANDIDATE = (
+    'SELECT * FROM improvement_semantic_receipts WHERE candidate_id=? AND brain_id=? '
+    'ORDER BY created_at,id'
+)
+# Biên nhận ngữ nghĩa có từ schema version 6.
+_FIRST_VERSION = 6
+
 
 class SemanticReceipts:
     def __init__(self, assets):
         if type(assets) is not IM.ImprovementStore:
             raise TypeError('concrete_semantic_store_required')
-        self.assets, self.store, self.blobs = assets, assets.store, assets.blobs
+        self.assets = assets
+        self.store = assets.store
+        self.blobs = assets.blobs
+
+    @staticmethod
+    def _scope(principal, candidate_id):
+        """Bộ não của người gọi, sau khi kiểm id ứng viên hợp lệ."""
+        scoped = _brain(principal)
+        identifier(candidate_id)
+        return scoped
+
+    def _connect(self):
+        return closing(self.store._conn())
 
     @staticmethod
     def public(row):
-        return {
-            'receipt_id': row['id'],
-            **{
-                key: row[key]
-                for key in (
-                    'candidate_id',
-                    'experiment_id',
-                    'operation_id',
-                    'result_id',
-                    'binding_hash',
-                    'assessment_hash',
-                    'blob_hash',
-                    'created_at',
-                )
-            },
-        }
+        shown = {'receipt_id': row['id']}
+        shown.update((column, row[column]) for column in _PUBLIC_COLUMNS)
+        return shown
 
     def row(self, connection, principal, candidate_id, receipt_id=None):
-        brain = _brain(principal)
-        identifier(candidate_id)
+        brain = self._scope(principal, candidate_id)
         CandidateRecords._row(connection, brain, candidate_id)
-        rows = list(
-            connection.execute(
-                'SELECT * FROM improvement_semantic_receipts WHERE candidate_id=? AND brain_id=? ORDER BY created_at,id',
-                (candidate_id, brain),
-            )
-        )
+        matches = connection.execute(_BY_CANDIDATE, (candidate_id, brain)).fetchall()
         if receipt_id is not None:
             identifier(receipt_id)
-            rows = [row for row in rows if row['id'] == receipt_id]
-        if len(rows) != 1:
-            raise PermissionError('semantic_receipt_unavailable')
-        return rows[0]
+            matches = [entry for entry in matches if entry['id'] == receipt_id]
+        if len(matches) == 1:
+            return matches[0]
+        raise PermissionError('semantic_receipt_unavailable')
 
     def history(self, principal, candidate_id):
-        brain = _brain(principal)
-        identifier(candidate_id)
-        if IM._schema_version(self.store) < 6:
+        brain = self._scope(principal, candidate_id)
+        if IM._schema_version(self.store) < _FIRST_VERSION:
             return []
-        with closing(self.store._conn()) as connection:
+        with self._connect() as connection:
             CandidateRecords._row(connection, brain, candidate_id)
-            return [
-                self.public(row)
-                for row in connection.execute(
-                    'SELECT * FROM improvement_semantic_receipts '
-                    'WHERE brain_id=? AND candidate_id=? ORDER BY created_at,id',
-                    (brain, candidate_id),
-                )
-            ]
+            receipts = connection.execute(_BY_CANDIDATE, (candidate_id, brain)).fetchall()
+            return [self.public(entry) for entry in receipts]
+
+    def _load(self, principal, blob_hash):
+        return json.loads(self.blobs.read(_brain(principal), blob_hash))
 
     def read(self, principal, candidate_id, receipt_id=None):
-        with closing(self.store._conn()) as connection:
-            row = self.row(connection, principal, candidate_id, receipt_id)
-        value = json.loads(self.blobs.read(_brain(principal), row['blob_hash']))
-        binding = json.loads(self.blobs.read(_brain(principal), row['binding_blob_hash']))
-        if (
-            IM._hash(value) != row['blob_hash']
-            or IM._hash(binding) != row['binding_hash']
-            or value.get('binding') != binding
-            or IM._hash(value.get('assessment')) != row['assessment_hash']
-            or value.get('candidate_id') != candidate_id
-            or value.get('operation_id') != row['operation_id']
-            or value.get('result_id') != row['result_id']
-        ):
+        with self._connect() as connection:
+            stored = self.row(connection, principal, candidate_id, receipt_id)
+        value = self._load(principal, stored['blob_hash'])
+        binding = self._load(principal, stored['binding_blob_hash'])
+        # Mọi điều kiện phải cùng đúng thì biên nhận mới còn nguyên như lúc ghi.
+        intact = (
+            IM._hash(value) == stored['blob_hash']
+            and IM._hash(binding) == stored['binding_hash']
+            and value.get('binding') == binding
+            and IM._hash(value.get('assessment')) == stored['assessment_hash']
+            and value.get('candidate_id') == candidate_id
+            and value.get('operation_id') == stored['operation_id']
+            and value.get('result_id') == stored['result_id']
+        )
+        if not intact:
             raise IM.ConflictError('semantic_receipt_changed')
-        return self.public(row), value
+        return self.public(stored), value

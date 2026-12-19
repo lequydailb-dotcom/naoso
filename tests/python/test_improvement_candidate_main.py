@@ -1,4 +1,4 @@
-"""Candidate routes inside the real app: owner and CSRF gates, plus lazy start and shutdown."""
+"""Candidate routes inside the real app: owner and CSRF gates, plus lazy shutdown wiring."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -7,10 +7,9 @@ import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-import test_improvement_trial_service as scaffolds
+import test_improvement_trial_service as fixtures
 import improvement_candidate_api as API
 
-# Endpoint names of the nine candidate routes main.py registers.
 CANDIDATE_ROUTE_NAMES = {
     'improvement_candidate_contexts',
     'improvement_candidates',
@@ -22,48 +21,44 @@ CANDIDATE_ROUTE_NAMES = {
     'improvement_artifact_review',
     'improvement_candidate_baseline_review',
 }
-PATH_PARAMETERS = ('{candidate_id}', '{authority_id}', '{trial_id}', '{experiment_id}')
+PATH_PLACEHOLDERS = ('{candidate_id}', '{authority_id}', '{trial_id}', '{experiment_id}')
 
 
 def concrete_path(template):
     """Fill every path parameter with a value no real record has."""
-    for parameter in PATH_PARAMETERS:
-        template = template.replace(parameter, 'invalid')
+    for placeholder in PATH_PLACEHOLDERS:
+        template = template.replace(placeholder, 'invalid')
     return template
 
 
-class MainCandidateTests(unittest.TestCase):
+class CandidateRoutesInMainTests(unittest.TestCase):
     def setUp(self):
-        self.main = scaffolds.fixtures.H
+        self.main = fixtures.fixtures.H
         self.assertTrue(
             hasattr(self.main, '_improvement_candidate_operations'),
             'Candidate main wiring is missing',
         )
-        self.f = scaffolds.DashboardServiceTests()
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.stack = self.f.stack
-        # Start every test with no operations owner and not shutting down.
-        self.stack.enter_context(patch.object(self.main, '_IMPROVEMENT_CANDIDATE_OPERATIONS', None))
-        self.stack.enter_context(
-            patch.object(self.main, '_IMPROVEMENT_CANDIDATE_SHUTTING_DOWN', False)
-        )
+        self.case = fixtures.DashboardServiceTests()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        stack = self.case.stack
+        stack.enter_context(patch.object(self.main, '_IMPROVEMENT_CANDIDATE_OPERATIONS', None))
+        stack.enter_context(patch.object(self.main, '_IMPROVEMENT_CANDIDATE_SHUTTING_DOWN', False))
         self.client = TestClient(self.main.app)
 
-    def routes(self):
+    def candidate_routes(self):
         return [
             (route.path, sorted(route.methods)[0])
             for route in self.main.app.routes
             if getattr(route, 'name', '') in CANDIDATE_ROUTE_NAMES
         ]
 
-    def assert_owner_never_built(self):
+    def assert_operations_untouched(self):
         self.assertIsNone(self.main._IMPROVEMENT_CANDIDATE_OPERATIONS)
 
-    def test_api_token_is_rejected_prior_all_nine_route_dependencies(self):
-        routes = self.routes()
+    def test_bearer_token_is_refused_before_any_of_the_nine_routes_resolves(self):
+        routes = self.candidate_routes()
         self.assertEqual(len(routes), 9)
-        # A valid API token but no browser session: refused before any dependency is touched.
         with (
             patch.object(self.main.cfgmod, 'gate_active', return_value=True),
             patch.object(self.main.cfgmod, 'valid_session', return_value=False),
@@ -77,39 +72,38 @@ class MainCandidateTests(unittest.TestCase):
         ):
             for template, method in routes:
                 path = concrete_path(template)
-                reply = self.client.request(
+                response = self.client.request(
                     method,
                     path,
                     headers={'Authorization': 'Bearer synthetic-full-token'},
                     content=b'invalid',
                 )
-                self.assertEqual(reply.status_code, 403, (path, reply.text))
-        self.assert_owner_never_built()
+                self.assertEqual(response.status_code, 403, (path, response.text))
+        self.assert_operations_untouched()
 
-    def test_actual_global_auth_and_csrf_protect_candidate_mutations(self):
-        def only_owner_cookie(cookie):
+    def test_login_and_csrf_guards_cover_every_candidate_write(self):
+        def owner_cookie_only(cookie):
             return cookie == 'owner-cookie'
 
         with (
             patch.object(self.main.cfgmod, 'gate_active', return_value=True),
-            patch.object(self.main.cfgmod, 'valid_session', side_effect=only_owner_cookie),
+            patch.object(self.main.cfgmod, 'valid_session', side_effect=owner_cookie_only),
             patch.object(self.main, '_token_ok', return_value=False),
         ):
             self.assertEqual(self.client.get('/improvement-candidates').status_code, 401)
-            post_paths = [path for path, method in self.routes() if method == 'POST']
+            post_paths = [path for path, method in self.candidate_routes() if method == 'POST']
             for path in post_paths:
-                # The owner's cookie, but sent from a foreign origin.
-                reply = self.client.post(
+                response = self.client.post(
                     path,
                     cookies={'naota_session': 'owner-cookie'},
                     headers={'Origin': 'https://foreign.example'},
                     json={},
                 )
-                self.assertEqual(reply.status_code, 403, (path, reply.text))
-                self.assertEqual(reply.json()['blocked'], 'web_security')
-        self.assert_owner_never_built()
+                self.assertEqual(response.status_code, 403, (path, response.text))
+                self.assertEqual(response.json()['blocked'], 'web_security')
+        self.assert_operations_untouched()
 
-    def test_cold_reads_do_not_initialize_store_operations_or_trial_engine(self):
+    def test_cold_reads_build_no_store_operations_or_trial_engine(self):
         with (
             patch.object(self.main.cfgmod, 'gate_active', return_value=False),
             patch.object(
@@ -126,61 +120,64 @@ class MainCandidateTests(unittest.TestCase):
                 side_effect=AssertionError('No engine capture'),
             ),
         ):
+            brain = str(self.case.f.brain)
             for path in ('/improvement-candidates', '/improvement-candidate-contexts'):
-                reply = self.client.get(path, params={'brain': str(self.f.f.brain)})
-                self.assertIn(reply.status_code, (403, 400, 503))
-        self.assert_owner_never_built()
+                response = self.client.get(path, params={'brain': brain})
+                self.assertIn(response.status_code, (403, 400, 503))
+        self.assert_operations_untouched()
 
-    def test_shutdown_retains_pending_work_and_closes_prior_trial_lifetimes(self):
-        async def shutdown_waits_for_close():
-            get_owner = self.main._improvement_candidate_operations
-            owner = await asyncio.to_thread(get_owner)
-            self.assertIs(owner, await asyncio.to_thread(get_owner))
+    def test_shutdown_finishes_pending_close_and_runs_before_trials(self):
+        build_operations = self.main._improvement_candidate_operations
+
+        async def cancel_during_close():
+            owner = await asyncio.to_thread(build_operations)
+            self.assertIs(owner, await asyncio.to_thread(build_operations))
             close_started = asyncio.Event()
-            release_close = asyncio.Event()
+            allow_close = asyncio.Event()
             real_close = owner.close
 
             async def slow_close():
                 close_started.set()
-                await release_close.wait()
+                await allow_close.wait()
                 await real_close()
 
             with patch.object(owner, 'close', side_effect=slow_close):
                 shutdown = asyncio.create_task(self.main._shutdown_improvement_candidates())
                 await asyncio.wait_for(close_started.wait(), 5)
-                # Cancelling twice must not abandon the close that is still running.
                 for _ in range(2):
                     shutdown.cancel()
                     await asyncio.sleep(0)
                 self.assertFalse(shutdown.done())
-                release_close.set()
+                allow_close.set()
                 with self.assertRaises(asyncio.CancelledError):
                     await shutdown
             self.assertTrue(owner._closed)
             with self.assertRaises(RuntimeError):
                 self.main._improvement_candidate_operations()
 
-        asyncio.run(shutdown_waits_for_close())
+        asyncio.run(cancel_during_close())
 
-        shutdown_order = []
+        order = []
 
         def recorder(label):
             async def record():
-                shutdown_order.append(label)
+                order.append(label)
 
             return record
 
+        main = self.main
+        unrelated = recorder('other')
         with (
-            patch.object(self.main, '_shutdown_improvement_candidates', new=recorder('candidates')),
-            patch.object(self.main, '_shutdown_improvement_trials', new=recorder('trials')),
-            patch.object(self.main.tasks_feature, 'shutdown', new=recorder('other')),
-            patch.object(self.main.zalo_personal_channel, 'stop'),
-            patch.object(self.main.owner_channels, 'ALL', []),
-            patch.object(self.main.mcp_client.pool, 'close_all', new=recorder('other')),
-            patch.object(self.main.terminal.KHO, 'dong_het'),
+            patch.object(main, '_shutdown_improvement_candidates', new=recorder('candidates')),
+            patch.object(main, '_shutdown_improvement_trials', new=recorder('trials')),
+            patch.object(main.tasks_feature, 'shutdown', new=unrelated),
+            patch.object(main.zalo_personal_channel, 'stop'),
+            patch.object(main.owner_channels, 'ALL', []),
+            patch.object(main.mcp_client.pool, 'close_all', new=unrelated),
+            patch.object(main.terminal.KHO, 'dong_het'),
         ):
-            asyncio.run(self.main._shutdown_mcp_pool())
-        self.assertEqual(shutdown_order[:3], ['candidates', 'trials', 'other'])
+            asyncio.run(main._shutdown_mcp_pool())
+        self.assertEqual(order[:3], ['candidates', 'trials', 'other'])
 
 
 if __name__ == '__main__':

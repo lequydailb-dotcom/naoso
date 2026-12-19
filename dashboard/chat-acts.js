@@ -1,219 +1,302 @@
-/* chat-acts.js - hang nut duoi moi tin nhan trong khung chat Naota.
+/* chat-acts.js - the small row of buttons under every message in the Naota chat.
 
-   Moi bong bong co mot hang nho ben duoi. Tin cua NGUOI DUNG: gio gui, tua lai,
-   trich dan, sao chep. Tin cua NAOTA: gio gui, trich dan, sao chep, ghim vao muc luc, doc thanh tieng. Hang nay AN san (opacity 0), chi hien khi
-   hover tren may tinh hoac khi cham vao tin tren dien thoai (.acts-on).
+   Each bubble has a row underneath. A USER message gets: time sent, rewind, quote, copy. A NAOTA
+   message gets: time sent, quote, copy, pin to the table of contents, read aloud. The row is
+   HIDDEN (opacity 0) and only shows on hover on a computer, or after tapping the message on a
+   phone (.acts-on).
 
-   File nay chi giu phan THUAN (khong dung tai lieu DOM that) de test bang node:
+   This file holds only the PURE part (no real DOM needed) so node can test it:
      node dashboard/test_chat_acts.js
-   Phan gan su kien nam trong app.js vi no can sendMessage / chatInput.
+   The event wiring stays in app.js because it needs sendMessage / chatInput.
 
-   Ghi chu: KHONG dung ky tu em dash o bat ky dau. */
+   Note: no em dash character anywhere. */
 (function () {
-  "use strict";
+	'use strict';
 
-  var THU_KEY = ["cact.thu_cn", "cact.thu_2", "cact.thu_3", "cact.thu_4", "cact.thu_5",
-    "cact.thu_6", "cact.thu_7"];
+	// Day names by Date#getDay(), Sunday first.
+	var WEEKDAY_KEYS = [
+		'cact.thu_cn',
+		'cact.thu_2',
+		'cact.thu_3',
+		'cact.thu_4',
+		'cact.thu_5',
+		'cact.thu_6',
+		'cact.thu_7',
+	];
+	function inBrowser() {
+		return typeof window !== 'undefined';
+	}
 
-  // File này chạy hai chế độ: trong trình duyệt và dưới node (test require nó).
-  // Dưới node không có window nên không có ic() - trả về chuỗi rỗng để phần logic
-  // vẫn test được mà không phải kéo cả tầng icon vào. Trong trình duyệt thì
-  // icons.js đã nạp trước (index.html bảo đảm thứ tự, có test canh) nên lấy
-  // được hàm thật.
-  var ic = (typeof window !== "undefined" && window.ic) ? window.ic : function () { return ""; };
+	// Runs both in the browser and under node (the tests require it). Node has no window, hence
+	// no ic(): an empty string keeps the logic testable without loading the icon layer. In the
+	// browser icons.js is already loaded (index.html guarantees the order, a test watches it).
+	var ic =
+		inBrowser() && window.ic
+			? window.ic
+			: function () {
+					return '';
+				};
 
-  // Chu hien ra lay tu tu dien. Trong trinh duyet la window.t (i18n/index.js nap dau tien);
-  // duoi node khong co window nen doc thang vi.json, nho vay ban node van ra chu that chu
-  // khong phai ma khoa tran. Cung mot ly do voi ic() o tren.
-  function tw(khoa) {
-    if (typeof window !== "undefined" && window.t) return window.t(khoa);
-    try { return require("./i18n/vi.json")[khoa] || khoa; } catch (e) { return khoa; }
-  }
+	// Visible words come from the dictionary: window.t in the browser (i18n/index.js loads first),
+	// vi.json read directly under node so the node build still shows real words instead of bare
+	// keys. Same reasoning as ic() above.
+	function tw(key) {
+		if (typeof window !== 'undefined' && window.t) return window.t(key);
+		try {
+			return require('./i18n/vi.json')[key] || key;
+		} catch (e) {
+			return key;
+		}
+	}
 
-  function esc(s) {
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
+	var ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	function esc(value) {
+		return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
+			return ESCAPES[ch];
+		});
+	}
 
-  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+	function twoDigits(n) {
+		return n < 10 ? '0' + n : String(n);
+	}
 
-  // Tin cu luu tu truoc ban nay khong co moc thoi gian -> tra "" de AN phan gio,
-  // KHONG duoc lay gio hien tai vi nhu vay la bia so lieu.
-  function toDate(ts) {
-    if (!ts) return null;
-    var d = new Date(ts);
-    return isNaN(d.getTime()) ? null : d;
-  }
+	// Messages saved before this version carry no timestamp: return null so the time is HIDDEN.
+	// Never fall back to the current time, that would be making the number up.
+	function toDate(ts) {
+		if (!ts) return null;
+		var date = new Date(ts);
+		return isNaN(date.getTime()) ? null : date;
+	}
 
-  function fmtTime(ts) {
-    var d = toDate(ts);
-    return d ? pad2(d.getHours()) + ":" + pad2(d.getMinutes()) : "";
-  }
+	function fmtTime(ts) {
+		var date = toDate(ts);
+		if (!date) return '';
+		return twoDigits(date.getHours()) + ':' + twoDigits(date.getMinutes());
+	}
 
-  function fmtTimeFull(ts) {
-    var d = toDate(ts);
-    if (!d) return "";
-    return tw(THU_KEY[d.getDay()]) + ", " + pad2(d.getDate()) + "/" + pad2(d.getMonth() + 1) +
-      "/" + d.getFullYear() + " " + fmtTime(ts);
-  }
+	function fmtTimeFull(ts) {
+		var date = toDate(ts);
+		if (!date) return '';
+		var day = [twoDigits(date.getDate()), twoDigits(date.getMonth() + 1), date.getFullYear()];
+		return tw(WEEKDAY_KEYS[date.getDay()]) + ', ' + day.join('/') + ' ' + fmtTime(ts);
+	}
 
-  // role: "user" | "naota".
-  //
-  // Tin cua NAOTA chi con gio + sao chep. Nut "Tra loi lai cau hoi phia tren" da BO
-  // no nam ngay canh nut sao chep, ma sao chep la thao tac
-  // hay dung nhat duoi mot cau tra loi - bam truot mot ly la Naota chay lai ca luot,
-  // ton tien va de mat cau tra loi dang doc. Ai muon hoi lai thi go lai cau hoi, hoac
-  // bam "Tua lai" ngay tren bong bong cau hoi cua chinh minh - van con day.
-  //
-  // canResend=false khi khong co CHU de gui lai (tin chi co anh, khong kem loi nhan).
-  // Khi do bo han nut tua lai thay vi de nut bam vao khong ra gi. Bo trong
-  // tham so nay thi mac dinh van co nut, de cac cho goi cu khong doi hanh vi.
-  function actsHtml(role, ts, canResend) {
-    var t = fmtTime(ts);
-    var time = t
-      ? '<span class="msg-time" title="' + esc(fmtTimeFull(ts)) + '">' + esc(t) + "</span>"
-      : "";
-    // "Gui lai" va "Sua lai" gop thanh MOT nut Tua lai: xoa cau nay cung moi thu
-    // ben duoi, dua cau hoi ve o nhap de sua hoac gui lai, hoi thoai di tiep tu do. Gui lai = tua lai roi bam gui.
-    var send = "";
-    if (canResend !== false && role === "user") {
-      send = '<button class="msg-act" type="button" data-act="rewind" title="' + esc(tw("cact.rewind")) + '">↺</button>';
-    }
-    // Trich dan: dat doan nay len tren o nhap de hoi tiep, khoi go lai. Co o ca tin
-    // nguoi dung lan tin Naota. Bam truot cung vo hai: no chi dat chip, khong chay gi.
-    // Tin nguoi dung chi co anh thi khong co chu de trich, bo nut nhu nut gui lai.
-    var quote = (role === "user" && canResend === false) ? "" :
-      '<button class="msg-act" type="button" data-act="quote" title="' + esc(tw("cact.quote")) + '">' + ic("quote") + '</button>';
-    // Duoi cau tra loi them nut GHIM vao muc luc cua cuoc chat (thanh moc /
-    // nut "≡ n/m") va nut LOA doc thanh tieng cau do. Nut ghim chi hien khi bong bong da co ma tin (CSS
-    // .msg-naota[data-mid]): cau dang stream chua luu thi chua ghim duoc.
-    var them = role === "naota"
-      ? '<button class="msg-act" type="button" data-act="pin" title="' + esc(tw("cact.pin")) + '">' + ic("pin") + '</button>' +
-        '<button class="msg-act" type="button" data-act="speak" title="' + esc(tw("cact.speak")) + '">' + ic("volume-2") + '</button>'
-      : "";
-    return '<div class="msg-acts">' + time + send + quote +
-      '<button class="msg-act" type="button" data-act="copy" title="' + esc(tw("cact.copy")) + '">⧉</button>' +
-      them + "</div>";
-  }
+	function actButton(act, titleKey, face) {
+		return (
+			'<button class="msg-act" type="button" data-act="' +
+			act +
+			'" title="' +
+			esc(tw(titleKey)) +
+			'">' +
+			face +
+			'</button>'
+		);
+	}
 
-  function isUserMsg(el) {
-    return !!(el && el.classList && el.classList.contains("msg-user"));
-  }
+	// role: "user" | "naota".
+	//
+	// A NAOTA message keeps only time and copy among the basics. The "Answer the question above
+	// again" button was REMOVED: it sat right next to copy, the most used action under an answer,
+	// so one slip reran the whole turn, cost money and could lose the answer being read. To ask
+	// again, type the question again or press "Rewind" on your own question bubble, still there.
+	//
+	// canResend=false when there is no TEXT to send again (an image-only message without words);
+	// the rewind button is then left out instead of a button that does nothing. Leaving the
+	// argument out still draws it, so older callers behave as before.
+	function actsHtml(role, ts, canResend) {
+		var isUser = role === 'user';
+		var shown = fmtTime(ts);
+		var parts = ['<div class="msg-acts">'];
+		if (shown) {
+			parts.push(
+				'<span class="msg-time" title="' + esc(fmtTimeFull(ts)) + '">' + esc(shown) + '</span>',
+			);
+		}
+		var hasText = canResend !== false;
+		// "Send again" and "Edit" merged into ONE Rewind button: it removes this message and
+		// everything below, puts the question back in the composer to edit or resend, and the
+		// conversation continues from there. Resending is rewind and press send.
+		if (hasText && isUser) parts.push(actButton('rewind', 'cact.rewind', '↺'));
+		// Quote puts this passage above the composer to ask a follow-up without retyping. Both
+		// sides have it, and a slip is harmless (it only adds a chip). An image-only user
+		// message has no text to quote, so it goes, like rewind.
+		if (hasText || !isUser) parts.push(actButton('quote', 'cact.quote', ic('quote')));
+		parts.push(actButton('copy', 'cact.copy', '⧉'));
+		// Under an answer: PIN to the chat's table of contents (the "≡ n/m" button) and a SPEAKER
+		// to read it aloud. Pin only shows once the bubble has a message id (CSS
+		// .msg-naota[data-mid]): an answer still streaming is not saved yet, so it cannot be
+		// pinned.
+		if (role === 'naota') {
+			parts.push(actButton('pin', 'cact.pin', ic('pin')));
+			parts.push(actButton('speak', 'cact.speak', ic('volume-2')));
+		}
+		parts.push('</div>');
+		return parts.join('');
+	}
 
-  // Copy text to the clipboard, shared by the main chat, the Team chat and the code block Copy button. The clipboard
-  // API needs a secure context; on plain HTTP (a LAN or a VPS without https) or with the permission blocked it falls back
-  // to a hidden textarea and execCommand. Resolves true when the text was copied, false when every way failed; never
-  // rejects. `doc`/`nav`/`win` are for tests only.
-  function copy(text, env) {
-    env = env || {};
-    var doc = env.doc || (typeof document !== "undefined" ? document : null);
-    var nav = env.nav || (typeof navigator !== "undefined" ? navigator : null);
-    var win = env.win || (typeof window !== "undefined" ? window : {});
-    var s = String(text == null ? "" : text);
-    function fallback() {
-      if (!doc || !doc.body) return false;
-      var ok = false;
-      var ta = doc.createElement("textarea");
-      ta.value = s; ta.style.cssText = "position:fixed;opacity:0";
-      doc.body.appendChild(ta); ta.select();
-      try { ok = doc.execCommand("copy") !== false; } catch (e) { ok = false; }
-      ta.remove();
-      return ok;
-    }
-    try {
-      if (nav && nav.clipboard && nav.clipboard.writeText && win.isSecureContext) {
-        return Promise.resolve(nav.clipboard.writeText(s)).then(function () { return true; }, fallback);
-      }
-    } catch (e) { /* fall through to the textarea */ }
-    return Promise.resolve().then(fallback);
-  }
+	function isUserMsg(el) {
+		if (!el || !el.classList) return false;
+		return el.classList.contains('msg-user');
+	}
 
-  // Enter in a chat composer, shared by the main chat and the Team chat.
-  //  - A Vietnamese IME (or any IME) can fire keydown Enter before compositionend; sending and clearing the box then
-  //    lets the browser commit the composed letters into the cleared box. Some browsers report isComposing unreliably,
-  //    so the caller also tracks compositionstart/compositionend itself (trackComposition) and passes that flag.
-  //  - A touch screen (the MAIN pointer is a finger) keeps Enter as a new line like every messaging app: an on-screen
-  //    keyboard has no Shift+Enter, so sending on Enter would make a multi-line message impossible. Measured with
-  //    pointer: coarse, not screen width, so a touch laptop with a mouse still sends on Enter.
-  //  - Shift+Enter is a new line on a computer.
-  // `win` is for tests only.
-  function touchMain(win) {
-    win = win || (typeof window !== "undefined" ? window : null);
-    try { return !!(win && win.matchMedia && win.matchMedia("(pointer: coarse)").matches); } catch (e) { return false; }
-  }
-  function enterSends(e, composing, win) {
-    if (!e || composing || e.isComposing || e.keyCode === 229) return false;
-    if (e.key !== "Enter" || e.shiftKey) return false;
-    return !touchMain(win);
-  }
-  // Watch compositionstart/compositionend on `root` (the input itself, or a container whose inputs get redrawn: the
-  // events bubble). Returns a function that says whether an IME composition is running now.
-  function trackComposition(root) {
-    var on = false;
-    if (root && root.addEventListener) {
-      root.addEventListener("compositionstart", function () { on = true; });
-      root.addEventListener("compositionend", function () { on = false; });
-    }
-    return function () { return on; };
-  }
+	function pick(given, name) {
+		if (given) return given;
+		if (name === 'doc') return typeof document !== 'undefined' ? document : null;
+		if (name === 'nav') return typeof navigator !== 'undefined' ? navigator : null;
+		return inBrowser() ? window : {};
+	}
 
-  // The text the user has selected INSIDE `el` (a chat message), trimmed; "" when nothing is selected there. Quoting a
-  // message with part of it selected quotes just that part (main chat and Team chat). `win` is for tests only.
-  function selectedIn(el, win) {
-    win = win || (typeof window !== "undefined" ? window : null);
-    try {
-      var sel = win && win.getSelection && win.getSelection();
-      if (el && sel && !sel.isCollapsed && sel.rangeCount && el.contains(sel.getRangeAt(0).commonAncestorContainer)) {
-        return String(sel.toString() || "").trim();
-      }
-    } catch (e) { /* no selection API */ }
-    return "";
-  }
+	// Copy text to the clipboard; shared by the main chat, the Team chat and the code block Copy
+	// button. The clipboard API needs a secure context, so on plain HTTP (a LAN, a VPS without
+	// https) or with the permission blocked it falls back to a hidden textarea and execCommand.
+	// Resolves true when copied and false when every way failed; never rejects. `env` (doc, nav,
+	// win) is for tests only.
+	function copy(text, env) {
+		var given = env || {};
+		var doc = pick(given.doc, 'doc');
+		var nav = pick(given.nav, 'nav');
+		var win = pick(given.win, 'win');
+		var value = String(text == null ? '' : text);
+		function viaTextarea() {
+			if (!doc || !doc.body) return false;
+			var area = doc.createElement('textarea');
+			area.value = value;
+			area.style.cssText = 'position:fixed;opacity:0';
+			doc.body.appendChild(area);
+			area.select();
+			var done;
+			try {
+				done = doc.execCommand('copy') !== false;
+			} catch (e) {
+				done = false;
+			}
+			area.remove();
+			return done;
+		}
+		try {
+			var clip = nav && nav.clipboard;
+			if (clip && clip.writeText && win.isSecureContext) {
+				return Promise.resolve(clip.writeText(value)).then(function () {
+					return true;
+				}, viaTextarea);
+			}
+		} catch (e) {
+			// fall through to the textarea
+		}
+		return Promise.resolve().then(viaTextarea);
+	}
 
-  // Long messages the user wrote collapse to ten lines with "Show more" (main chat and Team chat): more than CLAMP_LINES
-  // lines or CLAMP_CHARS characters. The text sits in `.utext` (class `clamped` while collapsed) and the toggle is a
-  // `button.clamp-more` in the same bubble; one delegated listener below handles every chat container.
-  var CLAMP_LINES = 10, CLAMP_CHARS = 900;
-  function isLongText(text) {
-    var s = String(text == null ? "" : text);
-    return !!s && (s.split("\n").length > CLAMP_LINES || s.length > CLAMP_CHARS);
-  }
-  function clampButtonHtml(open) {
-    return '<button class="clamp-more" type="button">' + esc(tw(open ? "app.show_less" : "app.show_more")) + "</button>";
-  }
-  // Open or close the long message the button belongs to. Returns true when it is open after the click.
-  function toggleClamp(btn) {
-    var host = (btn.closest && btn.closest(".bubble, .tm-bubble")) || btn.parentNode;
-    var u = host && host.querySelector(".utext");
-    if (!u) return false;
-    u.classList.toggle("clamped");
-    var open = !u.classList.contains("clamped");
-    btn.textContent = tw(open ? "app.show_less" : "app.show_more");
-    return open;
-  }
-  if (typeof document !== "undefined" && document.addEventListener) {
-    document.addEventListener("click", function (e) {
-      var t = e.target;
-      if (t && t.classList && t.classList.contains("clamp-more")) toggleClamp(t);
-    });
-  }
+	// Enter in a chat composer, shared by the main chat and the Team chat.
+	//  - A Vietnamese IME (or any IME) can fire keydown Enter before compositionend; sending and
+	//    clearing the box then lets the browser commit the composed letters into the empty box.
+	//    Some browsers report isComposing unreliably, so callers also track compositionstart and
+	//    compositionend themselves (trackComposition) and pass that flag.
+	//  - On a touch screen (the MAIN pointer is a finger) Enter stays a new line like every
+	//    messaging app: an on-screen keyboard has no Shift+Enter, so sending on Enter would make
+	//    multi-line messages impossible. Judged by pointer: coarse rather than screen width, so a
+	//    touch laptop with a mouse still sends on Enter.
+	//  - On a computer Shift+Enter is a new line.
+	// `win` is for tests only.
+	function touchMain(win) {
+		var view = win || (inBrowser() ? window : null);
+		try {
+			if (!view || !view.matchMedia) return false;
+			return !!view.matchMedia('(pointer: coarse)').matches;
+		} catch (e) {
+			return false;
+		}
+	}
+	function enterSends(e, composing, win) {
+		if (!e || composing) return false;
+		if (e.isComposing || e.keyCode === 229) return false;
+		if (e.key !== 'Enter' || e.shiftKey) return false;
+		return !touchMain(win);
+	}
+	// Follows compositionstart/compositionend on `root` (the input itself, or a container whose
+	// inputs are redrawn: the events bubble). Returns a function telling whether an IME
+	// composition is in progress.
+	function trackComposition(root) {
+		var composing = false;
+		if (root && root.addEventListener) {
+			root.addEventListener('compositionstart', function () {
+				composing = true;
+			});
+			root.addEventListener('compositionend', function () {
+				composing = false;
+			});
+		}
+		return function () {
+			return composing;
+		};
+	}
 
-  var API = {
-    copy: copy,
-    isLongText: isLongText,
-    clampButtonHtml: clampButtonHtml,
-    toggleClamp: toggleClamp,
-    selectedIn: selectedIn,
-    enterSends: enterSends,
-    touchMain: touchMain,
-    trackComposition: trackComposition,
-    fmtTime: fmtTime,
-    fmtTimeFull: fmtTimeFull,
-    actsHtml: actsHtml,
-    isUserMsg: isUserMsg,
-  };
+	// What the user selected INSIDE `el` (a chat message), trimmed; "" when nothing is selected
+	// there. Quoting a message with part of it selected quotes only that part (main and Team
+	// chat). `win` is for tests only.
+	function selectedIn(el, win) {
+		var view = win || (inBrowser() ? window : null);
+		try {
+			var selection = view && view.getSelection && view.getSelection();
+			if (!el || !selection || selection.isCollapsed || !selection.rangeCount) return '';
+			if (!el.contains(selection.getRangeAt(0).commonAncestorContainer)) return '';
+			return String(selection.toString() || '').trim();
+		} catch (e) {
+			// no selection API
+		}
+		return '';
+	}
 
-  if (typeof window !== "undefined") window.NaotaActs = API;
-  if (typeof module !== "undefined" && module.exports) module.exports = API;
+	// Long user messages fold to ten lines with "Show more" (main and Team chat): over
+	// CLAMP_LINES lines or CLAMP_CHARS characters. The text sits in `.utext` (class `clamped`
+	// while folded) and the toggle is a `button.clamp-more` in the same bubble; the single
+	// delegated listener below serves every chat container.
+	var CLAMP_LINES = 10;
+	var CLAMP_CHARS = 900;
+	function isLongText(text) {
+		var body = String(text == null ? '' : text);
+		if (!body) return false;
+		return body.length > CLAMP_CHARS || body.split('\n').length > CLAMP_LINES;
+	}
+	function clampLabel(open) {
+		return tw(open ? 'app.show_less' : 'app.show_more');
+	}
+	function clampButtonHtml(open) {
+		return '<button class="clamp-more" type="button">' + esc(clampLabel(open)) + '</button>';
+	}
+	// Opens or folds the long message this button belongs to; true when it is open afterwards.
+	function toggleClamp(btn) {
+		var bubble = (btn.closest && btn.closest('.bubble, .tm-bubble')) || btn.parentNode;
+		var body = bubble && bubble.querySelector('.utext');
+		if (!body) return false;
+		body.classList.toggle('clamped');
+		var open = !body.classList.contains('clamped');
+		btn.textContent = clampLabel(open);
+		return open;
+	}
+	if (typeof document !== 'undefined' && document.addEventListener) {
+		document.addEventListener('click', function (e) {
+			var target = e.target;
+			if (target && target.classList && target.classList.contains('clamp-more')) {
+				toggleClamp(target);
+			}
+		});
+	}
+
+	var exported = {
+		copy: copy,
+		isLongText: isLongText,
+		clampButtonHtml: clampButtonHtml,
+		toggleClamp: toggleClamp,
+		selectedIn: selectedIn,
+		enterSends: enterSends,
+		touchMain: touchMain,
+		trackComposition: trackComposition,
+		fmtTime: fmtTime,
+		fmtTimeFull: fmtTimeFull,
+		actsHtml: actsHtml,
+		isUserMsg: isUserMsg,
+	};
+
+	if (inBrowser()) window.NaotaActs = exported;
+	if (typeof module !== 'undefined' && module.exports) module.exports = exported;
 })();

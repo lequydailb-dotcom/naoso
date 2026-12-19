@@ -1,239 +1,228 @@
-/* Trang Tích hợp > Token API: chỗ DUY NHẤT tạo được credential cho Naota CLI.
+/* Trang Tích hợp, tab Token API: nơi duy nhất tạo được thông tin đăng nhập cho Naota CLI.
 
        node tests/js/test_token_api_ui.js
 
-   Token là cửa mới vào một máy chủ đang phơi ra Internet, và giao diện này là nơi người dùng
-   gặp nó lần đầu. Ba thứ dưới đây hỏng thì hỏng theo kiểu im lặng, nên phải canh:
+   Mỗi token là một cửa mới vào máy chủ đang mở ra Internet, và đây là chỗ người dùng gặp nó lần
+   đầu. Ba điều sau mà hỏng thì không có lỗi nào hiện ra, nên phải canh:
 
-   1. **Bản thô chỉ tồn tại đúng một lần.** Máy chủ băm token khi lưu, `/auth/tokens` không
-      bao giờ trả lại bản thô. Nếu UI đi lấy `t.token` từ danh sách thì nó sẽ hiện "undefined"
-      cho mọi token cũ - và người dùng kết luận sai rằng token hỏng chứ không phải rằng nó
-      vốn không xem lại được. Bản thô chỉ được đọc từ phản hồi của lệnh TẠO.
-   2. **Phải nói thẳng là không xem lại được**, ngay lúc token hiện ra. Nói sau là muộn.
-   3. **Thu hồi phải hỏi lại.** Bấm nhầm là một máy đang chạy mất kết nối ngay lập tức, và
-      không có đường hoàn tác - token cũ đã băm, không dựng lại được. */
+   1. **Bản thô chỉ có đúng một lần.** Máy chủ lưu token đã băm, `/auth/tokens` không bao giờ trả
+      bản thô. UI mà lấy `t.token` từ danh sách thì token cũ nào cũng hiện "undefined", và người
+      dùng tưởng token hỏng chứ không hiểu là vốn không xem lại được. Bản thô chỉ được đọc từ phản
+      hồi của lệnh TẠO.
+   2. **Nói ngay là không xem lại được**, đúng lúc token hiện ra. Nói sau là đã muộn.
+   3. **Thu hồi phải hỏi lại.** Bấm nhầm là một máy đang chạy mất kết nối tức thì, và không có
+      đường quay lại vì token cũ đã băm, không dựng lại được. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const CON = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const CSS = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.css'), 'utf8');
-// dời chữ tiếng Việt của dashboard vào từ điển i18n: console.js gọi `window.t("khoa")`,
-// câu chữ nằm ở vi.json. Nên mọi khẳng định về LỜI trang nói phải soi HAI VẾ - mã gọi đúng
-// khoá, và khoá đó mang đúng câu - chứ soi một vế thôi là test hở.
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
-const noi = (k, chu) => CON.includes(k) && String(VI[k] || '').includes(chu);
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepo = (...parts) => fs.readFileSync(path.join(repoRoot, ...parts), 'utf8');
+const consoleSrc = readRepo('dashboard', 'console.js');
+const consoleCss = readRepo('dashboard', 'console.css');
+// Chữ tiếng Việt của dashboard nằm ở từ điển i18n: console.js gọi `window.t("khoa")`, câu chữ ở
+// vi.json. Vì vậy khẳng định nào về LỜI trang nói cũng phải soi hai đầu: mã dùng đúng khoá, và
+// khoá đó chứa đúng câu. Soi một đầu là test có lỗ.
+const viStrings = JSON.parse(readRepo('dashboard', 'i18n', 'vi.json'));
+const viText = (key) => String(viStrings[key] || '');
+const saysInCode = (key, phrase) => consoleSrc.includes(key) && viText(key).includes(phrase);
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failures = [];
+const check = (label, passed) => {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failures.push(label);
 };
+// `from` may be a string or a RegExp (when the quote style of the source should not matter).
+const sliceConsole = (from, to) =>
+  consoleSrc.slice(
+    typeof from === 'string' ? consoleSrc.indexOf(from) : consoleSrc.search(from),
+    consoleSrc.indexOf(to),
+  );
 
-// ============================================================
-// 1. Có mặt trong trang Tích hợp, tab Token API
-// ============================================================
+// ===== 1. Có tab Token API trong trang Tích hợp =====
 check(
   'trang Tích hợp có tab Token API',
   /data-wh-tab="tokens"[^>]*>\$\{ic\(['"]key-round['"]\)\}<span>\$\{esc\(t\(['"]cs\.ac_tk_head['"]\)\)\}<\/span>/.test(
-    CON,
-  ) && /Token API/.test(VI['cs.ac_tk_head'] || ''),
+    consoleSrc,
+  ) && /Token API/.test(viText('cs.ac_tk_head')),
 );
-check('có ô đặt tên token', /id="tkName"/.test(CON));
-check('có chọn phạm vi', /id="tkScope"/.test(CON));
-check('hai phạm vi đúng như máy chủ nhận', /value="chat"/.test(CON) && /value="full"/.test(CON));
-check('có nút tạo', /id="tkCreate"/.test(CON));
-
-// Gọi đúng ba endpoint của máy chủ, không tự nghĩ ra đường mới.
+check('có ô nhập tên token', /id="tkName"/.test(consoleSrc));
+check('có ô chọn phạm vi', /id="tkScope"/.test(consoleSrc));
 check(
-  'tạo gọi POST /auth/tokens',
-  /fetch\(['"]\/auth\/tokens['"], \{ method: ['"]POST['"], body: (\w+) \}\)/.test(CON),
+  'đúng hai phạm vi máy chủ chấp nhận',
+  /value="chat"/.test(consoleSrc) && /value="full"/.test(consoleSrc),
 );
-check('liệt kê gọi GET /auth/tokens', /fetch\(['"]\/auth\/tokens['"]\)/.test(CON));
+check('có nút tạo', /id="tkCreate"/.test(consoleSrc));
+
+// Dùng đúng ba endpoint máy chủ có, không bịa thêm đường.
+check(
+  'tạo token gọi POST /auth/tokens',
+  /fetch\(['"]\/auth\/tokens['"], \{ method: ['"]POST['"], body: (\w+) \}\)/.test(consoleSrc),
+);
+check('xem danh sách gọi GET /auth/tokens', /fetch\(['"]\/auth\/tokens['"]\)/.test(consoleSrc));
 check(
   'thu hồi gọi đúng đường',
-  /fetch\(['"]\/auth\/tokens\/revoke['"], \{ method: ['"]POST['"], body: (\w+) \}\)/.test(CON),
+  /fetch\(['"]\/auth\/tokens\/revoke['"], \{ method: ['"]POST['"], body: (\w+) \}\)/.test(consoleSrc),
 );
 
-// ============================================================
-// 2. Bản thô: hiện một lần, và nói rõ là một lần
-// ============================================================
-const khoiTao = CON.slice(
-  CON.search(/document\.getElementById\(['"]tkCreate['"]\)\.onclick/),
-  CON.indexOf('async function renderTokens()'),
+// ===== 2. Bản thô: hiện một lần và nói rõ là một lần =====
+const createBlock = sliceConsole(
+  /document\.getElementById\(['"]tkCreate['"]\)\.onclick/,
+  'async function renderTokens()',
 );
-check('bóc được khối tạo token để soi', khoiTao.length > 200);
+check('cắt được khối tạo token', createBlock.length > 200);
+// Biến được escape ra màn hình phải đúng là biến nhận phản hồi của POST /auth/tokens.
+const createReplyPattern = /(\w+) = await \(await fetch\(['"]\/auth\/tokens['"], \{ method: ['"]POST['"]/;
+const shownTokenVar = (createBlock.match(/esc\((\w+)\.token \|\|/) || [])[1];
+const createReplyVar = (createBlock.match(createReplyPattern) || [])[1];
 check(
-  'bản thô lấy từ phản hồi lệnh TẠO',
-  /esc\((\w+)\.token \|\| (""|'')\)/.test(khoiTao) &&
-    /(\w+) = await \(await fetch\(['"]\/auth\/tokens['"], \{ method: ['"]POST['"]/.test(khoiTao) &&
-    (khoiTao.match(/esc\((\w+)\.token \|\|/) || [])[1] ===
-      (khoiTao.match(
-        /(\w+) = await \(await fetch\(['"]\/auth\/tokens['"], \{ method: ['"]POST['"]/,
-      ) || [])[1],
+  'bản thô lấy từ phản hồi của lệnh tạo',
+  /esc\((\w+)\.token \|\| (""|'')\)/.test(createBlock) &&
+    createReplyPattern.test(createBlock) &&
+    shownTokenVar === createReplyVar,
 );
 check(
-  'CANARY: nói thẳng là đóng trang thì không xem lại được',
-  khoiTao.includes('cs.ac_tk_new_hd') && /không xem lại được/.test(VI['cs.ac_tk_new_hd'] || ''),
+  'CANARY: nói thẳng là rời trang thì không xem lại được',
+  createBlock.includes('cs.ac_tk_new_hd') && /không xem lại được/.test(viText('cs.ac_tk_new_hd')),
 );
-check('có nút copy vì token dài, gõ tay là chép sai', /id="tkCopy"/.test(khoiTao));
-check('chỉ đường luôn cho người dùng dán vào máy kia', /naota login /.test(khoiTao));
+check('có nút sao chép, vì token dài gõ tay dễ sai', /id="tkCopy"/.test(createBlock));
+check('chỉ luôn cách dán vào máy bên kia', /naota login /.test(createBlock));
 
-// Danh sách token KHÔNG có bản thô - máy chủ chỉ trả tên, tiền tố, phạm vi, mốc dùng. UI mà
-// đọc t.token ở đây là hiện "undefined" cho mọi token cũ và người dùng tưởng token hỏng.
-const khoiList = CON.slice(
-  CON.indexOf('async function renderTokens()'),
-  CON.indexOf('let _toastTimer = 0;'),
+// Danh sách không có bản thô: máy chủ chỉ trả tên, tiền tố, phạm vi và mốc dùng. Đọc t.token ở đây
+// là token cũ nào cũng thành "undefined" và người dùng tưởng nó hỏng.
+const listBlock = sliceConsole(
+  'async function renderTokens()',
+  'let _toastTimer = 0;',
 );
-// the variable each listed token is bound to in the list's .map()
-const tv = (khoiList.match(/\.map\(\(?(\w+)\)? =>/) || [])[1] || 't';
-check('bóc được khối danh sách để soi', khoiList.length > 200);
+// Tên biến mà .map() của danh sách gán cho từng token.
+const tokenVar = (listBlock.match(/\.map\(\(?(\w+)\)? =>/) || [])[1] || 't';
+check('cắt được khối danh sách', listBlock.length > 200);
 check(
-  'CANARY: danh sách KHÔNG cố đọc bản thô',
-  !new RegExp('\\b' + tv + '\\.token\\b').test(khoiList),
-);
-check(
-  'danh sách hiện tiền tố để nhận ra token nào',
-  new RegExp('\\b' + tv + '\\.prefix').test(khoiList),
-);
-// Soi ĐIỀU KIỆN chứ không soi tên trường: `last_used_at` còn xuất hiện ở nhánh in ngày, nên
-// chỉ tìm tên trường thì một bản ghim cứng `const dung = false` vẫn lọt - đúng thứ làm mọi
-// token trông như chưa ai dùng, tức là che mất một token lạ đang chạy.
-check(
-  'mốc dùng cuối quyết định bởi chính dữ liệu máy chủ trả',
-  new RegExp('Number\\(' + tv + '\\.last_used_at\\) > 0').test(khoiList),
+  'CANARY: danh sách không tìm đọc bản thô',
+  !new RegExp('\\b' + tokenVar + '\\.token\\b').test(listBlock),
 );
 check(
-  'token chưa dùng lần nào cũng nói rõ',
-  khoiList.includes('cs.tk_never_used') && /chưa dùng lần nào/.test(VI['cs.tk_never_used'] || ''),
+  'danh sách hiện tiền tố để nhận ra token',
+  new RegExp('\\b' + tokenVar + '\\.prefix').test(listBlock),
+);
+// Soi điều kiện chứ không soi tên trường: `last_used_at` còn nằm ở nhánh in ngày, nên chỉ tìm tên
+// trường thì một dòng ghim cứng `const dung = false` vẫn lọt. Mà đó đúng là thứ làm mọi token
+// trông như chưa ai dùng, tức là giấu đi một token lạ đang chạy.
+check(
+  'trạng thái đã dùng do chính dữ liệu máy chủ quyết định',
+  new RegExp('Number\\(' + tokenVar + '\\.last_used_at\\) > 0').test(listBlock),
 );
 check(
-  'chưa có token nào thì nói rõ, không để trống',
-  khoiList.includes('cs.tk_empty') && /Chưa có token nào/.test(VI['cs.tk_empty'] || ''),
-);
-
-// ============================================================
-// 3. Thu hồi là không hoàn tác được
-// ============================================================
-check(
-  'CANARY: thu hồi phải hỏi lại',
-  /confirm\(window\.t\(['"]cs\.tk_revoke_confirm['"]\)\)/.test(khoiList) &&
-    /^Thu hồi token này\?/.test(VI['cs.tk_revoke_confirm'] || ''),
+  'token chưa dùng lần nào cũng ghi rõ',
+  listBlock.includes('cs.tk_never_used') && /chưa dùng lần nào/.test(viText('cs.tk_never_used')),
 );
 check(
-  'lời hỏi nói rõ hậu quả',
-  khoiList.includes('cs.tk_revoke_confirm') &&
-    /mất kết nối ngay/.test(VI['cs.tk_revoke_confirm'] || ''),
-);
-check('thu hồi xong thì vẽ lại danh sách', /renderTokens\(\);\s*\n\s*\};/.test(khoiList));
-
-// ============================================================
-// 4. Chưa tạo token thì không có token - nói đúng điều đó
-// ============================================================
-// Đây là điểm bảo mật quan trọng nhất của cả tính năng: KHÔNG có token mặc định. Người dùng
-// phải hiểu ngay rằng cửa này đóng cho tới khi chính họ mở.
-check(
-  'CANARY: nói rõ chưa tạo thì không đường nào vào',
-  noi('cs.ac_tk_intro_b', 'chưa tạo thì không đường nào vào'),
+  'chưa có token nào thì nói ra, không bỏ trống',
+  listBlock.includes('cs.tk_empty') && /Chưa có token nào/.test(viText('cs.tk_empty')),
 );
 
-// ============================================================
-// 5. CSS đi kèm
-// ============================================================
-check('khối token mới có kiểu riêng để không lướt qua mất', /\.tk-new \{/.test(CSS));
-check('bản thô cho bôi đen cả cụm', /user-select: all/.test(CSS));
-check('danh sách token có kiểu', /\.tk-row \{/.test(CSS));
+// ===== 3. Thu hồi không hoàn tác được =====
+check(
+  'CANARY: thu hồi có hỏi lại',
+  /confirm\(window\.t\(['"]cs\.tk_revoke_confirm['"]\)\)/.test(listBlock) &&
+    /^Thu hồi token này\?/.test(viText('cs.tk_revoke_confirm')),
+);
+check(
+  'câu hỏi nói rõ hậu quả',
+  listBlock.includes('cs.tk_revoke_confirm') &&
+    /mất kết nối ngay/.test(viText('cs.tk_revoke_confirm')),
+);
+check('thu hồi xong thì vẽ lại danh sách', /renderTokens\(\);\s*\n\s*\};/.test(listBlock));
 
-// ============================================================
-// 6. Tài liệu và CLI phải chỉ ĐÚNG trang
-// ============================================================
-// Lỗi thật, bắt được ngay ngày phát hành: cả tài liệu lẫn lời nhắc trong `naota login` đều ghi
-// "Cài đặt > Token API", trong khi mục đó do renderAccount() vẽ, tức là trang **Tài khoản**.
-// Người dùng vào Cài đặt, không thấy gì, và kết luận tính năng chưa có. Không một dòng lỗi nào
-// xuất hiện - đây đúng loại sai mà chỉ test mới bắt được, còn người thì đọc mãi vẫn trượt.
-// the token card moved to the Integrations ("Tích hợp") page. renderTokenPanel draws it, renderWebhooks mounts
-// it in the Token API tab, and the Account page no longer carries it.
-const khoiAcc = CON.slice(
-  CON.indexOf('async function renderAccount('),
-  CON.indexOf('async function renderTfa('),
+// ===== 4. Chưa tạo token là chưa có cửa nào =====
+// Điểm an toàn quan trọng nhất của cả tính năng: không có token mặc định. Người dùng phải hiểu ngay
+// là cửa này đóng cho tới khi chính họ mở.
+check(
+  'CANARY: nói rõ chưa tạo thì không có đường vào',
+  saysInCode('cs.ac_tk_intro_b', 'chưa tạo thì không đường nào vào'),
 );
-const khoiWh = CON.slice(
-  CON.indexOf('async function renderWebhooks('),
-  CON.indexOf('async function renderLearn('),
-);
+
+// ===== 5. CSS đi kèm =====
+check('khối token mới có kiểu riêng cho khỏi bị lướt qua', /\.tk-new \{/.test(consoleCss));
+check('bản thô bôi đen được cả cụm', /user-select: all/.test(consoleCss));
+check('hàng token có kiểu', /\.tk-row \{/.test(consoleCss));
+
+// ===== 6. Tài liệu và CLI phải chỉ đúng trang =====
+// Lỗi thật, phát hiện ngay ngày ra bản: tài liệu và lời nhắc của `naota login` đều ghi
+// "Cài đặt > Token API", trong khi mục đó do renderAccount() vẽ, tức trang Tài khoản. Người dùng
+// vào Cài đặt, không thấy, rồi kết luận tính năng chưa có. Không có dòng lỗi nào, đọc bằng mắt
+// cũng trượt, chỉ test mới bắt được. Sau đó thẻ token chuyển sang trang Tích hợp: renderTokenPanel
+// vẽ, renderWebhooks gắn vào tab Token API, trang Tài khoản không còn mang nó.
+const accountBlock = sliceConsole('async function renderAccount(', 'async function renderTfa(');
+const webhooksBlock = sliceConsole('async function renderWebhooks(', 'async function renderLearn(');
+const tokenPanelBlock = sliceConsole('function renderTokenPanel(', 'async function renderTokens()');
 check(
   'mục Token API do renderTokenPanel vẽ',
-  /function renderTokenPanel\(\w+\)/.test(CON) &&
-    /id="tkCreate"/.test(
-      CON.slice(
-        CON.indexOf('function renderTokenPanel('),
-        CON.indexOf('async function renderTokens()'),
-      ),
-    ),
+  /function renderTokenPanel\(\w+\)/.test(consoleSrc) && /id="tkCreate"/.test(tokenPanelBlock),
 );
 check(
   'trang Tích hợp gắn mục đó vào tab Token API',
-  /renderTokenPanel\(\w+\.querySelector\(['"]#whPanelTokens['"]\)\)/.test(khoiWh),
+  /renderTokenPanel\(\w+\.querySelector\(['"]#whPanelTokens['"]\)\)/.test(webhooksBlock),
 );
 check(
   'trang Tài khoản không còn mục Token API',
-  khoiAcc.length > 500 && !/tkCreate|cs\.ac_tk_head/.test(khoiAcc),
+  accountBlock.length > 500 && !/tkCreate|cs\.ac_tk_head/.test(accountBlock),
 );
-// The rail gives a label about 90px: "API & Webhook" was cut to "API & Webh...", so the page is called "Tích hợp"
-// (Integrations) and its sub line names both doors.
+// Thanh rail chỉ có chừng 90px cho nhãn: "API & Webhook" bị cắt thành "API & Webh...", nên trang
+// tên là "Tích hợp" và dòng phụ nhắc cả hai cửa.
 check(
-  'tên trang ngắn, phụ đề nói rõ webhook và token API',
-  VI['page.webhooks.label'] === 'Tích hợp' &&
-    /webhook/i.test(VI['page.webhooks.sub'] || '') &&
-    /token API/.test(VI['page.webhooks.sub'] || ''),
+  'tên trang ngắn, dòng phụ nói rõ webhook và token API',
+  viStrings['page.webhooks.label'] === 'Tích hợp' &&
+    /webhook/i.test(viText('page.webhooks.sub')) &&
+    /token API/.test(viText('page.webhooks.sub')),
 );
 
-const NOI = [
+const filesMentioningTokens = [
   ['cli/naota_cli/client.py', 'thông báo 401 của CLI'],
   ['cli/naota_cli/commands.py', 'lời nhắc lúc naota login'],
   ['docs/24-cli-terminal.md', 'tài liệu CLI'],
   ['docs/14-bao-mat-tai-khoan.md', 'tài liệu bảo mật'],
   ['docs/17-khac-phuc-su-co.md', 'tài liệu sự cố'],
 ];
-for (const [f, ten] of NOI) {
-  const t = fs.readFileSync(path.join(ROOT, f), 'utf8');
+for (const [relPath, description] of filesMentioningTokens) {
+  const text = readRepo(relPath);
   check(
-    `CANARY: ${ten} không chỉ nhầm sang trang Cài đặt`,
-    !/Cài đặt\s*(>|&gt;)\s*Token API/.test(t),
+    `CANARY: ${description} không chỉ nhầm sang trang Cài đặt`,
+    !/Cài đặt\s*(>|&gt;)\s*Token API/.test(text),
   );
   check(
-    `${ten} không còn chỉ về chỗ cũ (Tài khoản > Token API)`,
-    !/Tài khoản\*?\*?\s*(>|&gt;)\s*Token API/.test(t),
+    `${description} không còn chỉ về chỗ cũ (Tài khoản > Token API)`,
+    !/Tài khoản\*?\*?\s*(>|&gt;)\s*Token API/.test(text),
   );
 }
-// Và phải chỉ ĐÚNG chỗ, chứ không phải chỉ "không sai".
-const DOC = fs.readFileSync(path.join(ROOT, 'docs', '24-cli-terminal.md'), 'utf8');
-check('tài liệu CLI chỉ đúng trang Tích hợp', /Tích hợp\*?\*?\s*(>|&gt;)\s*Token API/.test(DOC));
+// Không chỉ "không sai" mà còn phải chỉ đúng chỗ.
+const cliDoc = readRepo('docs', '24-cli-terminal.md');
+check('tài liệu CLI chỉ đúng trang Tích hợp', /Tích hợp\*?\*?\s*(>|&gt;)\s*Token API/.test(cliDoc));
 
-// ============================================================
-// 7. Có đường sang tài liệu, và đường đó phải còn thật
-// ============================================================
-// Người dùng cầm chuỗi `nts_...` trong tay mà không biết bước kế tiếp là `pip install naota-cli`
-// thì token vừa tạo thành rác. Link chết cũng hỏng im lặng như vậy: đổi tên file tài liệu thì
-// trang vẫn vẽ ra bình thường, chỉ có người bấm mới lãnh 404. Nên soi cả hai đầu.
-const LINKS = [
+// ===== 7. Có link sang tài liệu, và link đó phải còn sống =====
+// Cầm chuỗi `nts_...` mà không biết bước tiếp là `pip install naota-cli` thì token vừa tạo vô dụng.
+// Link chết cũng hỏng lặng lẽ: đổi tên file tài liệu, trang vẫn vẽ bình thường, chỉ người bấm mới
+// gặp 404. Nên soi cả hai đầu.
+const linkedDocs = [
   ['docs/24-cli-terminal.md', 'tài liệu CLI'],
   ['docs/14-bao-mat-tai-khoan.md', 'tài liệu bảo mật'],
 ];
-for (const [f, ten] of LINKS) {
-  check(`thẻ Token API có link tới ${ten}`, CON.includes('/blob/main/' + f));
-  check(`CANARY: ${ten} còn tồn tại đúng đường đó`, fs.existsSync(path.join(ROOT, f)));
+for (const [relPath, description] of linkedDocs) {
+  check(`thẻ Token API có link tới ${description}`, consoleSrc.includes('/blob/main/' + relPath));
+  check(
+    `CANARY: ${description} vẫn còn ở đúng đường đó`,
+    fs.existsSync(path.join(repoRoot, relPath)),
+  );
 }
 check(
-  'link mở tab mới, không cuốn người dùng ra khỏi dashboard',
-  /24-cli-terminal\.md" target="_blank" rel="noopener"/.test(CON),
+  'link mở tab mới, không kéo người dùng rời dashboard',
+  /24-cli-terminal\.md" target="_blank" rel="noopener"/.test(consoleSrc),
 );
-check('lúc token vừa hiện thì chỉ luôn cách cài CLI', /pip install naota-cli/.test(khoiTao));
-check('khối link có kiểu riêng', /\.tk-docs \{/.test(CSS));
+check('token vừa hiện là chỉ luôn cách cài CLI', /pip install naota-cli/.test(createBlock));
+check('khối link có kiểu riêng', /\.tk-docs \{/.test(consoleCss));
 
 console.log('');
-if (fails.length) {
-  console.log('THẤT BẠI ' + fails.length + ': ' + fails.join(', '));
+if (failures.length) {
+  console.log('THẤT BẠI ' + failures.length + ': ' + failures.join(', '));
   process.exit(1);
 }
 console.log('OK - test_token_api_ui: tất cả pass');

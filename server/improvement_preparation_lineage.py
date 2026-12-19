@@ -1,6 +1,8 @@
-"""Actual preparation SQL/blob lineage, without fake arms or host/runner imports."""
+"""Lineage of a preparation as stored in SQL and blobs.
 
-from __future__ import annotations
+It works on the real rows only: no stand-in arms, and nothing from the host or the runner is
+imported.
+"""
 
 import json
 
@@ -16,7 +18,9 @@ from improvement_preparation_protocol import (
 
 
 def current_preparation_fences(connection, brain, proof):
-    """Final SQL refresh after slow observations; never decrypt or regrant."""
+    """Re-read the SQL fences one last time, after the slow observations are done.
+
+    Nothing is decrypted and no authority is granted again here."""
     from improvement_evaluation import EVALUATOR_PIN
 
     frozen = proof['definition']
@@ -50,7 +54,7 @@ def current_preparation_fences(connection, brain, proof):
         or target['source_hash'] != frozen['base_hash']
     ):
         raise IM.ConflictError('preparation_base_changed')
-    # This check must survive the final source observation, not just blob loading.
+    # Run after the last source observation too, not only once the blobs are loaded.
     if connection.execute(
         'SELECT 1 FROM improvement_case_families t JOIN improvement_case_families h '
         'ON h.brain_id=t.brain_id AND h.fingerprint=t.fingerprint WHERE t.brain_id=? AND t.case_set_id=? '

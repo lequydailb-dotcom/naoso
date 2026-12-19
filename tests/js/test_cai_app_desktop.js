@@ -1,103 +1,97 @@
-/* "Mở như app" phải có ở BẢN MÁY TÍNH, không chỉ mobile.
+/* The "install as app" path must work on DESKTOP browsers too, not only on phones.
 
-   Vì sao trước đây desktop không cài được: manifest chỉ khai một icon PNG với
-   sizes "any" - giá trị đó chỉ hợp lệ cho SVG, nên Chrome/Edge desktop coi trang là
-   KHÔNG đủ điều kiện cài và không bao giờ hiện nút cài. iOS thì đi đường
-   apple-touch-icon riêng nên mobile vẫn chạy dạng app được, tạo cảm giác "mobile có,
-   desktop không".
+   Root cause of the old gap: the manifest listed one PNG icon with sizes "any". That
+   value is only valid for SVG, so desktop Chrome and Edge judged the page not
+   installable and never offered the install button. iOS reads apple-touch-icon
+   instead, which is why the phone kept working and the desktop did not.
 
-   Kiểm trên SOURCE thật: manifest phải có icon PNG vuông khai sizes rõ, file icon phải
-   tồn tại, và app.js phải bắt beforeinstallprompt để bày nút "Mở như app".
+   Everything below reads the real source files: square PNG icons with explicit sizes,
+   the icon files on disk, and app.js wiring beforeinstallprompt to the
+   "Mở như app" button.
 
        node tests/js/test_cai_app_desktop.js
 */
 const fs = require('fs');
 const path = require('path');
 
-const root = path.join(__dirname, '..', '..');
-const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
-const manifest = JSON.parse(read('dashboard/manifest.json'));
-const html = read('dashboard/index.html');
-const app = read('dashboard/app.js');
-const css = read('dashboard/style.css');
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepoFile = (relPath) => fs.readFileSync(path.join(repoRoot, relPath), 'utf8');
+const dashboardHas = (fileName) => fs.existsSync(path.join(repoRoot, 'dashboard', fileName));
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const manifest = JSON.parse(readRepoFile('dashboard/manifest.json'));
+const indexHtml = readRepoFile('dashboard/index.html');
+const appJs = readRepoFile('dashboard/app.js');
+const styleCss = readRepoFile('dashboard/style.css');
+
+const failedChecks = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedChecks.push(label);
 }
 
-// ---- 1. Manifest đủ điều kiện cài trên desktop ----
-const icons = manifest.icons || [];
-const i192 = icons.find((i) => i.sizes === '192x192');
-const i512 = icons.find((i) => i.sizes === '512x512');
-check('manifest có icon 192x192', !!i192);
-check('manifest có icon 512x512', !!i512);
+// Installability criteria that live in the manifest itself.
+const iconList = manifest.icons || [];
+const iconWithSize = (size) => iconList.find((icon) => icon.sizes === size);
+check('manifest declares a 192x192 icon', !!iconWithSize('192x192'));
+check('manifest declares a 512x512 icon', !!iconWithSize('512x512'));
 check(
-  'icon khai type image/png',
-  icons.every((i) => i.type === 'image/png'),
+  'every icon is typed image/png',
+  iconList.every((icon) => icon.type === 'image/png'),
 );
 check(
-  "không còn icon PNG khai sizes 'any' (Chrome coi là không hợp lệ)",
-  !icons.some((i) => i.sizes === 'any'),
+  "no PNG icon still says sizes 'any' (Chrome rejects that)",
+  !iconList.some((icon) => icon.sizes === 'any'),
 );
-check('display standalone giữ nguyên', manifest.display === 'standalone');
+check('display stays standalone', manifest.display === 'standalone');
 
-// ---- 1b. KHÔNG khoá chiều dọc ----
-// manifest khai "orientation": "portrait" thì Android/One UI khoá app ở chiều dọc: xoay ngang
-// tablet thì hệ điều hành ép app vào một cột hẹp giữa màn và làm mờ hai bên. Naota là dashboard
-// nhiều cột, cần bung hết chiều ngang, nên orientation phải để thiết bị tự quyết.
-check('manifest KHÔNG khoá portrait', manifest.orientation !== 'portrait');
-check('manifest KHÔNG khoá landscape', manifest.orientation !== 'landscape');
+// Orientation must be left to the device. A "portrait" lock makes Android / One UI
+// squeeze a rotated tablet into a narrow dimmed column, which wastes the wide
+// multi-column dashboard layout.
+const declaredOrientation = manifest.orientation;
+check('manifest does not lock portrait', declaredOrientation !== 'portrait');
+check('manifest does not lock landscape', declaredOrientation !== 'landscape');
 check(
-  "orientation để 'any' hoặc bỏ hẳn (theo cảm biến xoay)",
-  manifest.orientation === undefined || manifest.orientation === 'any',
-  String(manifest.orientation),
+  "orientation is 'any' or absent (follows the rotation sensor)",
+  declaredOrientation === undefined || declaredOrientation === 'any',
 );
 
-// ---- 2. File icon tồn tại thật (khai trong manifest mà thiếu file = cũng không cài được) ----
-check(
-  'dashboard/icon-192.png tồn tại',
-  fs.existsSync(path.join(root, 'dashboard', 'icon-192.png')),
-);
-check(
-  'dashboard/icon-512.png tồn tại',
-  fs.existsSync(path.join(root, 'dashboard', 'icon-512.png')),
-);
+// An icon named in the manifest but missing on disk blocks installation as well.
+for (const iconFile of ['icon-192.png', 'icon-512.png']) {
+  check('dashboard/' + iconFile + ' exists on disk', dashboardHas(iconFile));
+}
 
-// ---- 3. Nút "Mở như app" trên thanh trạng thái ----
-check('index.html có nút installAppBtn', html.indexOf('id="installAppBtn"') !== -1);
+// The status-bar button that offers installation.
 check(
-  'nút ẩn mặc định (chỉ hiện khi trình duyệt báo cài được)',
-  /id="installAppBtn"[^>]*hidden|hidden[^>]*id="installAppBtn"/.test(html),
+  'index.html carries the installAppBtn button',
+  indexHtml.indexOf('id="installAppBtn"') !== -1,
 );
-check('CSS có .install-app-btn', css.indexOf('.install-app-btn') !== -1);
+check(
+  'button starts hidden (shown only once the browser says it can install)',
+  /id="installAppBtn"[^>]*hidden|hidden[^>]*id="installAppBtn"/.test(indexHtml),
+);
+check('style.css styles .install-app-btn', styleCss.indexOf('.install-app-btn') !== -1);
 
-// ---- 4. app.js bắt đúng luồng cài của Chromium ----
-check('nghe beforeinstallprompt', app.indexOf("addEventListener('beforeinstallprompt'") !== -1);
+// app.js has to follow the Chromium install flow step by step.
+const appContains = (snippet) => appJs.indexOf(snippet) !== -1;
+check('listens for beforeinstallprompt', appContains("addEventListener('beforeinstallprompt'"));
 check(
-  'chặn mini-infobar tự bung (preventDefault)',
-  /beforeinstallprompt[\s\S]{0,200}preventDefault\(\)/.test(app),
+  'suppresses the automatic mini-infobar (preventDefault)',
+  /beforeinstallprompt[\s\S]{0,200}preventDefault\(\)/.test(appJs),
 );
-check('bấm nút mới bung hộp cài (prompt())', app.indexOf('.prompt()') !== -1);
+check('install dialog opens only on click (prompt())', appContains('.prompt()'));
 check(
-  'đã chạy dạng app thì không bày nút (display-mode: standalone)',
-  app.indexOf('display-mode: standalone') !== -1,
+  'no button when already running as an app (display-mode: standalone)',
+  appContains('display-mode: standalone'),
 );
-check(
-  'cài xong thì giấu nút (appinstalled)',
-  app.indexOf("addEventListener('appinstalled'") !== -1,
-);
+check('button hides after install (appinstalled)', appContains("addEventListener('appinstalled'"));
 
-// ---- cache-bust: đổi manifest phải đổi ?v= để trình duyệt đọc bản mới ----
-check(
-  'manifest.json đã bump ?v= (>= 3)',
-  Number((html.match(/manifest\.json\?v=(\d+)/) || [])[1] || 0) >= 3,
-);
+// Changing the manifest needs a new ?v= so browsers drop the cached copy.
+const manifestVersionMatch = indexHtml.match(/manifest\.json\?v=(\d+)/) || [];
+check('manifest.json link bumped to ?v= 3 or later', Number(manifestVersionMatch[1] || 0) >= 3);
 
 console.log();
-if (fails.length) {
-  console.log('THAT BAI ' + fails.length + ': ' + fails.join(', '));
+if (failedChecks.length) {
+  console.log('FAILED ' + failedChecks.length + ': ' + failedChecks.join(', '));
   process.exit(1);
 }
-console.log('OK - test_cai_app_desktop: tat ca pass');
+console.log('OK - test_cai_app_desktop: all checks passed');

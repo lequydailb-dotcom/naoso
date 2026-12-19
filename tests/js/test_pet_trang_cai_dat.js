@@ -1,36 +1,39 @@
-/* Trang Cài đặt linh vật phải VẼ RA ĐƯỢC, không chỉ "trông có vẻ đúng".
+/* The mascot settings page must actually RENDER, not just look right in the source.
 
        node tests/js/test_pet_trang_cai_dat.js
 
-   Lỗi thật, lỗi đã gặp: mở Cài đặt > Linh vật thì chỉ thấy tiêu đề và một đường
-   kẻ, bên dưới TRỐNG TRƠN. Không hộp lỗi, không dòng đỏ, không gì cả.
+   A real bug: Settings > Mascot showed its title and a divider and nothing else below. No
+   error box, no red line, nothing.
 
-   Nguyên nhân: bản cũ đặt `nhanMat` ở scope của renderPetCard nhưng để nó đọc `mats`,
-   biến chỉ được khai bên trong `ve()`. Mỗi lần vẽ là một ReferenceError ném ra giữa lúc dựng
-   chuỗi template, nên `host.innerHTML = ...` không bao giờ chạy tới. Trang rỗng.
+   Cause: an older version declared `nhanMat` in the scope of renderPetCard but had it read
+   `mats`, a variable that only exists inside `ve()`. Every render threw a ReferenceError while
+   the template string was being built, so `host.innerHTML = ...` was never reached.
 
-   VÌ SAO KHÔNG TEST NÀO BẮT ĐƯỢC. Phép thử cũ soi MÃ NGUỒN bằng regex: nó hỏi "trong
-   console.js có dòng nhanMat tra theo khoá không". Có. Xanh. Trong khi tính năng chết hẳn.
-   Soi chữ không thay được việc CHẠY: một biến ngoài tầm với đọc lên vẫn y hệt một biến đúng.
+   Why no test noticed: the old check grepped the SOURCE and asked whether console.js had a
+   nhanMat line looking things up by key. It did, so it passed while the feature was dead.
+   Reading text cannot replace running it; a variable out of reach reads exactly like one in
+   reach.
 
-   Nên test này NẠP THẬT pet.js, BÓC THẬT hàm renderPetCard ra khỏi console.js, chạy nó với
-   một cái DOM giả, rồi soi chuỗi HTML nó trả về. Bóc bằng cách đếm ngoặc nên nó bám theo mã
-   nguồn thật; hàm đổi tên hay biến mất thì test này đỏ, và đỏ như vậy là ĐÚNG. */
+   So this test LOADS the real pet.js, CUTS the real renderPetCard out of console.js, runs it
+   against a fake DOM and inspects the HTML it produces. The cut is done by counting braces, so
+   it follows the live source; if the function is renamed or removed this test goes red, which
+   is the right outcome. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const dashboardDir = path.resolve(__dirname, '..', '..', 'dashboard');
+const readDashboard = (name) => fs.readFileSync(path.join(dashboardDir, name), 'utf8');
+
+const failed = [];
+function check(label, passed, detail) {
+  const suffix = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failed.push(label);
 }
 
-// ---- DOM giả, vừa đủ cho một lần vẽ ----
-function nut() {
-  const o = {
+// A DOM node with just enough surface for one render pass.
+function makeNode() {
+  return {
     _html: '',
     disabled: false,
     textContent: '',
@@ -40,125 +43,126 @@ function nut() {
     setAttribute() {},
     addEventListener() {},
     appendChild() {},
-    querySelector: () => nut(),
+    querySelector: () => makeNode(),
     querySelectorAll: () => [],
     get innerHTML() {
       return this._html;
     },
-    set innerHTML(v) {
-      this._html = String(v);
+    set innerHTML(value) {
+      this._html = String(value);
     },
   };
-  return o;
 }
 
-function napPet() {
-  const el = () => nut();
-  const win = {
+// Run pet.js with stand-in browser globals and hand back the window it filled in.
+function loadPetModule() {
+  const fakeWindow = {
     NaotaPet: null,
     matchMedia: () => ({ matches: false, addEventListener() {} }),
     addEventListener() {},
     innerWidth: 1280,
     innerHeight: 800,
   };
-  const doc = {
+  const fakeDocument = {
     documentElement: {
       dataset: { naotaTheme: 'dark' },
       getAttribute: () => 'dark',
       classList: { contains: () => false },
     },
+    body: makeNode(),
     addEventListener() {},
     querySelectorAll: () => [],
-    querySelector: () => el(),
-    getElementById: () => el(),
-    createElement: () => el(),
-    createElementNS: () => el(),
-    body: el(),
+    querySelector: makeNode,
+    getElementById: makeNode,
+    createElement: makeNode,
+    createElementNS: makeNode,
   };
-  new Function(
-    'window',
-    'document',
-    'localStorage',
-    'navigator',
-    'matchMedia',
-    'requestAnimationFrame',
-    'cancelAnimationFrame',
-    'getComputedStyle',
-    fs.readFileSync(path.join(ROOT, 'dashboard', 'pet.js'), 'utf8'),
-  )(
-    win,
-    doc,
-    { getItem: () => null, setItem() {} },
-    { userAgent: 'node' },
-    win.matchMedia,
-    () => 0,
-    () => {},
-    () => ({ getPropertyValue: () => '' }),
-  );
-  return win;
+  const globals = {
+    window: fakeWindow,
+    document: fakeDocument,
+    localStorage: { getItem: () => null, setItem() {} },
+    navigator: { userAgent: 'node' },
+    matchMedia: fakeWindow.matchMedia,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+  };
+  const names = Object.keys(globals);
+  new Function(...names, readDashboard('pet.js'))(...names.map((name) => globals[name]));
+  return fakeWindow;
 }
 
-// ---- Bóc renderPetCard ra khỏi console.js bằng cách đếm ngoặc ----
-function bocHam(src, khai) {
-  const i = src.indexOf(khai);
-  if (i < 0) return null;
-  let d = 0,
-    j = src.indexOf('{', i);
-  const dau = j;
-  for (; j < src.length; j++) {
-    if (src[j] === '{') d++;
-    else if (src[j] === '}' && !--d) break;
+// The body of the function declared by `header`, found by matching braces from its first "{".
+function functionBody(source, header) {
+  const start = source.indexOf(header);
+  if (start < 0) return null;
+  const open = source.indexOf('{', start);
+  let depth = 0;
+  let pos = open;
+  while (pos < source.length) {
+    const ch = source[pos];
+    if (ch === '{') depth++;
+    else if (ch === '}' && --depth === 0) break;
+    pos++;
   }
-  return src.slice(dau + 1, j);
+  return source.slice(open + 1, pos);
 }
 
-const consoleSrc = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const than = bocHam(consoleSrc, 'function renderPetCard(host, fromServer) {');
+const renderBody = functionBody(
+  readDashboard('console.js'),
+  'function renderPetCard(host, fromServer) {',
+);
 check(
-  'bóc được hàm renderPetCard khỏi console.js',
-  !!than && than.length > 2000,
-  than ? than.length + ' ký tự' : 'không thấy',
+  'renderPetCard can be cut out of console.js',
+  !!renderBody && renderBody.length > 2000,
+  renderBody ? renderBody.length + ' ký tự' : 'không thấy',
 );
 
-const vi = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
-const t = (k) => (typeof vi[k] === 'string' ? vi[k] : '!!THIEU:' + k + '!!');
-const win = napPet();
-// Bộ chỉnh diện mạo nằm trong pet.js và dịch qua window.t: cho nó dùng CÙNG từ
-// điển giả, để nhãn thiếu trong pet.js cũng lộ ra như nhãn thiếu trong console.js.
-win.t = t;
-const P = win.NaotaPet;
-const esc = (s) =>
-  String(s == null ? '' : s).replace(
-    /[&<>"]/g,
-    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c],
-  );
+const viStrings = JSON.parse(readDashboard(path.join('i18n', 'vi.json')));
+// Missing keys show up as a loud marker in the HTML instead of falling back quietly.
+const translate = (key) =>
+  typeof viStrings[key] === 'string' ? viStrings[key] : '!!THIEU:' + key + '!!';
+const petWindow = loadPetModule();
+// The appearance controls live in pet.js and translate through window.t. Give them the SAME
+// dictionary so a missing label in pet.js is caught just like one in console.js.
+petWindow.t = translate;
+const Pet = petWindow.NaotaPet;
+const HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+const escapeHtml = (text) =>
+  String(text == null ? '' : text).replace(/[&<>"]/g, (ch) => HTML_ENTITIES[ch]);
 
-const host = nut();
-let noRender = null;
+const host = makeNode();
+let renderError = null;
 try {
-  new Function('host', 'fromServer', 'window', 't', 'esc', 'SAVE_ICON', 'Icons', than)(
-    host,
-    null,
-    win,
-    t,
-    esc,
-    '<svg/>',
-    { warn: () => '' },
+  const render = new Function(
+    'host',
+    'fromServer',
+    'window',
+    't',
+    'esc',
+    'SAVE_ICON',
+    'Icons',
+    renderBody,
   );
-} catch (e) {
-  noRender = e;
+  render(host, null, petWindow, translate, escapeHtml, '<svg/>', { warn: () => '' });
+} catch (err) {
+  renderError = err;
 }
 check(
-  'VẼ ĐƯỢC, không ném lỗi giữa chừng',
-  noRender === null,
-  noRender && noRender.constructor.name + ': ' + noRender.message,
+  'it RENDERS without throwing halfway',
+  renderError === null,
+  renderError && renderError.constructor.name + ': ' + renderError.message,
 );
 
 const html = host.innerHTML;
-check('trang KHÔNG rỗng (đúng cái ảnh báo lỗi)', html.length > 1000, html.length + ' ký tự');
+check(
+  'the page is NOT empty (the exact symptom from the bug report)',
+  html.length > 1000,
+  html.length + ' ký tự',
+);
 
-// ---- Đủ năm hàng chọn ----
-for (const [ten, dau] of [
+// --- every picker row is present --------------------------------------------------------------
+const PICKER_ROWS = [
   ['hình dáng', 'data-pet-shape='],
   ['thanh trượt cỡ', 'type="range" class="pet-range" data-pet-size '],
   ['màu thân', 'data-pet-palette='],
@@ -168,34 +172,39 @@ for (const [ten, dau] of [
   ['màu mắt tự chọn', 'type="color" data-pet-eye-color '],
   ['ô gõ mã màu mắt', 'data-pet-eye-color-hex'],
   ['thanh trượt cỡ mắt', 'type="range" class="pet-range" data-pet-eye-size '],
-])
-  check('có hàng chọn ' + ten, html.includes(dau));
+];
+for (const [rowName, marker] of PICKER_ROWS)
+  check('has the picker row ' + rowName, html.includes(marker));
 
-// ---- Mọi màu đều ra ô, và mọi nhãn đều dịch được ----
-const soO = (dau) =>
-  (html.match(new RegExp(dau.replace(/[-[\]{}()*+?.\\^$|]/g, '\\$&'), 'g')) || []).length;
+// --- every colour gets a swatch and every label is translated ---------------------------------
+const escapeRegExp = (text) => text.replace(/[-[\]{}()*+?.\\^$|]/g, '\\$&');
+const occurrences = (marker) => (html.match(new RegExp(escapeRegExp(marker), 'g')) || []).length;
+const bodySwatches = occurrences('data-pet-palette=');
+const bodyColours = Object.keys(Pet.palettes()).length;
 check(
-  'vẽ đủ ô cho MỌI màu thân',
-  soO('data-pet-palette=') === Object.keys(P.palettes()).length,
-  `${soO('data-pet-palette=')} ô / ${Object.keys(P.palettes()).length} màu`,
+  'a swatch for EVERY body colour',
+  bodySwatches === bodyColours,
+  `${bodySwatches} ô / ${bodyColours} màu`,
+);
+const eyeSwatches = occurrences('data-pet-eye=');
+const eyeColours = Object.keys(Pet.eyeColors()).length;
+check(
+  'a swatch for EVERY eye colour',
+  eyeSwatches === eyeColours,
+  `${eyeSwatches} ô / ${eyeColours} màu`,
 );
 check(
-  'vẽ đủ ô cho MỌI màu mắt',
-  soO('data-pet-eye=') === Object.keys(P.eyeColors()).length,
-  `${soO('data-pet-eye=')} ô / ${Object.keys(P.eyeColors()).length} màu`,
-);
-check(
-  'không nhãn nào thiếu bản dịch',
+  'no label is missing its translation',
   !html.includes('!!THIEU:'),
   (html.match(/!!THIEU:[^!]+!!/g) || []).slice(0, 4).join(', '),
 );
 
-// ---- Mỗi màu mắt mang ĐÚNG tên của nó, không phải cùng một tên ----
-// Đây là lỗi cũ đã sửa: bản cũ viết cứng "trắng thì Trắng, còn lại Đen".
-const tenMat = Object.keys(P.eyeColors()).map((k) => vi['pet.eye.' + k]);
-const thieuTen = tenMat.filter((n) => !html.includes(`title="${n}"`));
-check('mỗi màu mắt hiện ĐÚNG tên riêng của nó', thieuTen.length === 0, thieuTen.join(', '));
-check('và các tên đó khác nhau thật', new Set(tenMat).size === tenMat.length);
+// --- each eye colour carries ITS OWN name -----------------------------------------------------
+// A bug fixed earlier: the old code hard-wired "white is Trắng, everything else is Đen".
+const eyeNames = Object.keys(Pet.eyeColors()).map((key) => viStrings['pet.eye.' + key]);
+const unnamed = eyeNames.filter((name) => !html.includes(`title="${name}"`));
+check('every eye colour shows its own name', unnamed.length === 0, unnamed.join(', '));
+check('and those names really differ', new Set(eyeNames).size === eyeNames.length);
 
-console.log(fails.length ? '\nFAIL: ' + fails.join(', ') : '\nTat ca OK');
-process.exit(fails.length ? 1 : 0);
+console.log(failed.length ? '\nFAIL: ' + failed.join(', ') : '\nTat ca OK');
+process.exit(failed.length ? 1 : 0);

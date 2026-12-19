@@ -1,198 +1,213 @@
-/* Quả cầu não phải ĐÓNG BĂNG khi không có gì động, và sống lại NGAY khi có.
+/* The brain sphere must sit FROZEN while nothing moves, and wake up the moment something does.
  *
  *     node tests/js/test_qua_cau_nghi_khi_ranh.js
  *
- * Vì sao có file này. Lỗi đã gặp: dùng bản mới trên máy yếu thì
- * "siêu đơ". Đo trên bộ não 844 note (Chromium, CDP Performance.TaskDuration): màn chính ăn
- * 34% một nhân CPU trong lúc KHÔNG AI ĐỤNG VÀO GÌ. Hồ sơ CPU cho thấy thủ phạm không phải
- * JavaScript (chỉ ~5%) mà là phần TÔ ĐIỂM ẢNH của trình duyệt: đồ thị được đặt
- * `autoPauseRedraw(false)`, tức là vẽ lại mọi khung hình mãi mãi, kể cả khi vật lý đã nguội
- * và bức vẽ ra giống hệt bức trước. Tắt phần vẽ thừa đó: 34% xuống 19%.
+ * Background: on a weak machine the new build felt badly stuck. Profiling a brain of 844 notes
+ * (Chromium, CDP Performance.TaskDuration) showed the main screen using 34% of one core while
+ * nobody touched anything. JavaScript was only about 5% of that; the rest was the browser
+ * painting pixels, because the graph was set to autoPauseRedraw(false) and repainted every
+ * frame forever, even after the physics had settled and each frame matched the last one.
+ * Dropping those useless repaints took it from 34% to 19%.
  *
- * Nhưng nhẹ mà hỏng thì vô nghĩa, nên file này canh CẢ HAI chiều:
- *   - rảnh thì phải đóng băng (nếu không, lỗi hiệu năng quay lại trong im lặng);
- *   - có giọng nói, có nhịp NGHĨ, hoặc con trỏ chạm vào vùng đồ thị thì phải vẽ lại NGAY.
+ * Lighter but broken is no win, so this file guards both directions:
+ *   - idle means frozen (otherwise the slowdown creeps back without anyone noticing);
+ *   - voice, the THINKING pulse or a pointer over the graph area must restart drawing at once.
  *
- * Chiều thứ hai quan trọng hơn người ta tưởng: thư viện đồ thị dò con trỏ đang ở trên chấm
- * nào NGAY TRONG vòng vẽ của nó. Dừng vẽ thì nó thôi dò, nên nếu chỉ dựa vào onNodeHover để
- * bật lại thì thành con gà quả trứng và hiệu ứng rọi sáng chết hẳn. Vì thế phải nghe chuột
- * ngay trên khung chứa. Đã kiểm trên Chromium thật: đứng yên 0 lần vẽ/giây, đưa chuột vào
- * vùng đồ thị lên 44 lần/giây, rời ra thì về 0. */
+ * The second direction is subtler than it looks. The graph library works out which node is
+ * under the pointer inside its own draw loop, so once drawing stops it stops looking. Waking it
+ * through onNodeHover alone is chicken and egg and the hover highlight dies for good. Hence
+ * the pointer listeners on the container itself. Verified in real Chromium: 0 draws per second
+ * at rest, 44 per second with the pointer over the graph, back to 0 after it leaves. */
+const fs = require('fs');
+const path = require('path');
+
 global.window = global;
 global.document = { createElement: () => ({ getContext: () => null }) };
 global.window.dispatchEvent = () => {};
-// Đồng hồ giả chạy MỘT CHIỀU cho cả file. Bản đầu của test này vặn đồng hồ tiến rồi trả về
-// thật, khiến thời gian ĐI LÙI - chuyện performance.now() không bao giờ làm - và test tự đỏ
-// vì một tình huống không có ngoài đời.
-let _gio = 1e6;
-global.performance = { now: () => _gio };
-const troi = (ms) => {
-  _gio += ms;
+
+// One fake clock for the whole file that only ever moves forward. An early version of this test
+// wound the clock ahead and then back, so time ran backwards, which performance.now() never
+// does, and the test went red over a situation that cannot happen for real.
+let fakeNow = 1e6;
+global.performance = { now: () => fakeNow };
+const advanceClock = (ms) => {
+  fakeNow += ms;
 };
 
 require('../../dashboard/graph.js');
 const NaotaGraph = window.NaotaGraph;
 
-let fails = 0;
-const check = (ten, ok) => {
-  console.log((ok ? 'ok   ' : 'FAIL ') + ten);
-  if (!ok) fails++;
-};
+let failCount = 0;
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failCount++;
+}
 
-// Khung chứa giả: chỉ cần ghi lại các bộ nghe chuột đã đăng ký.
-function khungGia() {
-  const nghe = {};
+// Fake container: it only remembers which pointer listeners were added and can fire them.
+function makeContainer() {
+  const listeners = {};
   return {
-    nghe,
-    addEventListener(loai, fn) {
-      (nghe[loai] = nghe[loai] || []).push(fn);
+    listeners,
+    addEventListener(type, handler) {
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(handler);
     },
-    ban(loai) {
-      (nghe[loai] || []).forEach((fn) => fn({}));
+    fire(type) {
+      for (const handler of listeners[type] || []) handler({});
     },
     contains: () => true,
   };
 }
-// Đồ thị giả: nhớ MỌI lần bị gọi autoPauseRedraw.
-function doThiGia(log) {
+// Fake graph library: records every autoPauseRedraw call.
+function makeLibraryGraph(calls) {
   return {
-    autoPauseRedraw(v) {
-      log.push(v);
+    autoPauseRedraw(value) {
+      calls.push(value);
       return this;
     },
   };
 }
 
-const log = [];
-const cont = khungGia();
-const g = new NaotaGraph(cont, {});
-g.graph = doThiGia(log);
-g.container = cont;
-g._ngheChuot();
+const pauseCalls = [];
+const lastPauseCall = () => pauseCalls[pauseCalls.length - 1];
+const container = makeContainer();
+const sphere = new NaotaGraph(container, {});
+sphere.graph = makeLibraryGraph(pauseCalls);
+sphere.container = container;
+sphere._ngheChuot();
 
-// ---- 1. Mặc định là NGHỈ ----
-check('mới dựng thì chưa vẽ liên tục', g._veLienTuc === false);
+const isDrawing = () => sphere._veLienTuc;
+const silentFrames = (count) => {
+  for (let i = 0; i < count; i++) sphere.setLevel(0);
+};
+// Let the level decay fully, wait out the grace period, then take one more silent frame.
+function coolDown() {
+  silentFrames(200);
+  advanceClock(NaotaGraph.AN_HAN_MS + 50);
+  sphere.setLevel(0);
+}
+
+// --- 1. resting is the default -------------------------------------------------------------
+check('a freshly built sphere is not drawing continuously', isDrawing() === false);
+const graphSource = fs.readFileSync(
+  path.join(__dirname, '..', '..', 'dashboard', 'graph.js'),
+  'utf8',
+);
 check(
-  'nguồn đã khai autoPauseRedraw(true), không còn (false)',
-  (() => {
-    const src = require('fs').readFileSync(
-      require('path').join(__dirname, '..', '..', 'dashboard', 'graph.js'),
-      'utf8',
-    );
-    return /\.autoPauseRedraw\(true\)/.test(src) && !/\.autoPauseRedraw\(false\)/.test(src);
-  })(),
+  'the source declares autoPauseRedraw(true) and no longer (false)',
+  /\.autoPauseRedraw\(true\)/.test(graphSource) && !/\.autoPauseRedraw\(false\)/.test(graphSource),
 );
 
-// ---- 2. Im lặng thì KHÔNG bật vẽ ----
-for (let i = 0; i < 5; i++) g.setLevel(0);
-check('im lặng: vẫn đóng băng', g._veLienTuc === false);
-check('và không hề gọi thư viện lần nào', log.length === 0);
+// --- 2. silence never turns drawing on -----------------------------------------------------
+silentFrames(5);
+check('silence: still frozen', isDrawing() === false);
+check('and the library was never called', pauseCalls.length === 0);
 
-// ---- 3. Có tiếng nói thì bật NGAY ----
-g.setLevel(0.9);
-check('có giọng nói: vẽ liên tục ngay', g._veLienTuc === true);
-check('đã bảo thư viện thôi bỏ khung', log[log.length - 1] === false);
+// --- 3. a voice turns it on at once --------------------------------------------------------
+sphere.setLevel(0.9);
+check('voice: continuous drawing straight away', isDrawing() === true);
+check('the library was told to stop skipping frames', lastPauseCall() === false);
 
-// ---- 4. Dứt tiếng: còn ân hạn thì CHƯA đóng băng ----
-// Mức âm xuống CHẬM có chủ đích (6% mỗi nhịp, xem setLevel), nên phải hạ hẳn xuống dưới
-// ngưỡng rồi mới đo được quãng ân hạn - đây chính là chỗ bản đầu của test này đoán sai.
-for (let i = 0; i < 5; i++) g.setLevel(0);
-check('vừa dứt tiếng: mức âm còn cao nên vẫn vẽ', g._veLienTuc === true);
-for (let i = 0; i < 200; i++) g.setLevel(0);
-check('mức âm đã về 0 nhưng còn ân hạn: vẫn vẽ', g._veLienTuc === true);
+// --- 4. right after the voice ends the grace period keeps it drawing -----------------------
+// The level falls slowly on purpose (6% per frame, see setLevel), so it has to reach zero
+// before the grace period can even be measured. The first version of this test missed that.
+silentFrames(5);
+check('voice just ended: the level is still high, so it keeps drawing', isDrawing() === true);
+silentFrames(200);
+check('level back at 0 but still in grace: keeps drawing', isDrawing() === true);
 
-// ---- 5. Hết ân hạn thì đóng băng ----
-troi(NaotaGraph.AN_HAN_MS + 50);
-g.setLevel(0);
-check('hết ân hạn: đóng băng lại', g._veLienTuc === false);
-check('và đã bảo thư viện tự bỏ khung', log[log.length - 1] === true);
+// --- 5. once grace runs out it freezes -----------------------------------------------------
+advanceClock(NaotaGraph.AN_HAN_MS + 50);
+sphere.setLevel(0);
+check('grace over: frozen again', isDrawing() === false);
+check('and the library was told to skip frames itself', lastPauseCall() === true);
 
-// ---- 6. Nhịp NGHĨ cũng đánh thức ----
-g.setThinking(true);
-check('đang nghĩ: vẽ liên tục', g._veLienTuc === true);
-g.setThinking(false);
-for (let i = 0; i < 200; i++) g.setLevel(0);
-troi(NaotaGraph.AN_HAN_MS + 50);
-g.setLevel(0);
-check('nghĩ xong, hết ân hạn: đóng băng', g._veLienTuc === false);
+// --- 6. the THINKING pulse wakes it too ----------------------------------------------------
+sphere.setThinking(true);
+check('thinking: continuous drawing', isDrawing() === true);
+sphere.setThinking(false);
+coolDown();
+check('done thinking and grace over: frozen', isDrawing() === false);
 
-// ---- 7. CHỐT QUAN TRỌNG NHẤT: chuột chạm vào là sống lại ----
-// Thiếu vế này thì hover chết mà test vẫn xanh - đúng kiểu "nhẹ đi bằng cách bỏ tính năng".
+// --- 7. the key guard: a pointer over the graph brings it back -----------------------------
+// Without this half, hover would die while the test stayed green: "lighter" by deleting a feature.
 check(
-  'có nghe chuột trên khung chứa đồ thị',
-  !!cont.nghe.pointerenter && !!cont.nghe.pointermove && !!cont.nghe.pointerleave,
+  'the graph container listens to the pointer',
+  !!container.listeners.pointerenter &&
+    !!container.listeners.pointermove &&
+    !!container.listeners.pointerleave,
 );
-cont.ban('pointerenter');
-check('chuột chạm vào vùng đồ thị: vẽ lại NGAY', g._veLienTuc === true);
-cont.ban('pointermove');
-check('rê tiếp vẫn giữ vẽ', g._veLienTuc === true);
-cont.ban('pointerleave');
-for (let i = 0; i < 200; i++) g.setLevel(0);
-troi(NaotaGraph.AN_HAN_MS + 50);
-g.setLevel(0);
-check('chuột rời ra, hết ân hạn: đóng băng lại', g._veLienTuc === false);
+container.fire('pointerenter');
+check('pointer enters the graph area: drawing at once', isDrawing() === true);
+container.fire('pointermove');
+check('moving on keeps it drawing', isDrawing() === true);
+container.fire('pointerleave');
+coolDown();
+check('pointer left and grace over: frozen again', isDrawing() === false);
 
-// ---- 7b. It freezes BY ITSELF when the grace period ends (2026-11-12) ----
-// The steps above call setLevel(0) after the wait, as the voice pump did on every frame when this file was written.
-// The pump has since stopped calling it in silence, so nothing looked again after the last event and the graph kept
-// drawing every frame for good once the pointer had crossed it (measured: 88% of a slow main thread, idle).
+// --- 7b. freezing happens ON ITS OWN when grace ends (2026-11-12) --------------------------
+// The steps above call setLevel(0) after waiting, which the voice pump used to do every frame.
+// The pump no longer does that in silence, so nothing re-checked after the last event and the
+// graph kept drawing forever once the pointer had passed over it (measured: 88% of a slow main
+// thread while idle). Here timers are faked so the grace timer itself must do the freezing.
 {
-  const timers = [];
-  const realSet = global.setTimeout,
-    realClear = global.clearTimeout;
-  global.setTimeout = (fn, ms) => {
-    const t = { fn, at: _gio + ms, off: false };
-    timers.push(t);
-    return t;
+  const pendingTimers = [];
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  global.setTimeout = (callback, delay) => {
+    const timer = { callback, dueAt: fakeNow + delay, cancelled: false };
+    pendingTimers.push(timer);
+    return timer;
   };
-  global.clearTimeout = (t) => {
-    if (t) t.off = true;
+  global.clearTimeout = (timer) => {
+    if (timer) timer.cancelled = true;
   };
-  const runDue = () => {
-    timers
-      .filter((t) => !t.off && t.at <= _gio)
-      .forEach((t) => {
-        t.off = true;
-        t.fn();
-      });
-  };
-  cont.ban('pointerenter');
-  check('pointer over the graph: drawing', g._veLienTuc === true);
-  cont.ban('pointerleave');
-  check('just left: still drawing (grace)', g._veLienTuc === true);
-  troi(NaotaGraph.AN_HAN_MS - 100);
-  runDue();
-  check('grace not over yet: still drawing', g._veLienTuc === true);
-  troi(200);
-  runDue();
+  function fireDueTimers() {
+    const due = pendingTimers.filter((timer) => !timer.cancelled && timer.dueAt <= fakeNow);
+    for (const timer of due) {
+      timer.cancelled = true;
+      timer.callback();
+    }
+  }
+
+  container.fire('pointerenter');
+  check('pointer over the graph: drawing', isDrawing() === true);
+  container.fire('pointerleave');
+  check('just left: still drawing (grace)', isDrawing() === true);
+  advanceClock(NaotaGraph.AN_HAN_MS - 100);
+  fireDueTimers();
+  check('grace not over yet: still drawing', isDrawing() === true);
+  advanceClock(200);
+  fireDueTimers();
   check(
     'grace over and NOBODY called setLevel: it froze by itself',
-    g._veLienTuc === false && log[log.length - 1] === true,
+    isDrawing() === false && lastPauseCall() === true,
   );
   check(
     'no timer is left running while frozen',
-    timers.every((t) => t.off),
+    pendingTimers.every((timer) => timer.cancelled),
   );
-  g.setThinking(true);
-  g.setThinking(false);
-  troi(NaotaGraph.AN_HAN_MS + 50);
-  runDue();
-  check('the end of a thought freezes by itself too', g._veLienTuc === false);
-  global.setTimeout = realSet;
-  global.clearTimeout = realClear;
+  sphere.setThinking(true);
+  sphere.setThinking(false);
+  advanceClock(NaotaGraph.AN_HAN_MS + 50);
+  fireDueTimers();
+  check('the end of a thought freezes by itself too', isDrawing() === false);
+
+  global.setTimeout = originalSetTimeout;
+  global.clearTimeout = originalClearTimeout;
 }
 
-// ---- 8. Không gọi thư viện thừa ----
-const truoc = log.length;
-for (let i = 0; i < 50; i++) g.setLevel(0);
+// --- 8. no needless library calls ----------------------------------------------------------
+const callsBefore = pauseCalls.length;
+silentFrames(50);
 check(
-  'đang đóng băng mà bị gọi 50 lần: không đổi trạng thái thì không gọi lại thư viện',
-  log.length === truoc,
+  'frozen and poked 50 times: no state change means no further library call',
+  pauseCalls.length === callsBefore,
 );
 
 console.log('');
-if (fails) {
-  console.log('FAIL ' + fails + ' mục');
+if (failCount) {
+  console.log('FAIL ' + failCount + ' mục');
   process.exit(1);
 }
 console.log('TẤT CẢ PASS');

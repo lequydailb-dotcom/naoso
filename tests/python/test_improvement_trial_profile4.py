@@ -1,4 +1,9 @@
-"""TrialProfile4, its options and handlers with an engineering binding; no native call."""
+"""Version 4 trial profile: real options and handlers, bound to a fake native runtime.
+
+Nothing here starts the native CLI. The fake binding below stands in for the real
+native owner, which has its own tests; this file only checks how a profile hands its
+policy, environment and prompt to that binding and what the receipt records afterwards.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -13,9 +18,10 @@ from improvement_claude import TrialProfile
 from improvement_native_protocol import _ENV_FIXED, _ENV_PATHS
 from improvement_read_outcome_proof import correlate_read_outcomes
 from improvement_store import _hash, _json
-import test_improvement_native_skill_reads as L
+import test_improvement_native_skill_reads as native_reads
 import test_improvement_read_outcome_broker as F
 
+# Receipt keys shared by every profile version; newer versions add to this set.
 BASE = {
     'version',
     'trial_id',
@@ -41,21 +47,24 @@ BASE = {
     'actual_reasoning',
     'coverage',
 }
-HOST = 'trial_read_broker_observation'
+BROKER_EVENT = 'trial_read_broker_observation'
+USER_TASK = 'Exact user task\r\n日本語'
+SESSION = 'session-a'
 
 
 class EngineeringBinding:
-    """Covers only the profile-to-binding seam; the root tests exercise the real native owner."""
+    """Fake of NativeProfileBinding: records what the profile passes in, starts nothing."""
 
     instances = []
 
     def __init__(self, runtime, **kwargs):
         if runtime == 'reject':
             raise ValueError('engineering_binding_rejected')
-        self.runtime, self.arguments = runtime, copy.deepcopy(kwargs)
+        self.runtime = runtime
+        self.arguments = copy.deepcopy(kwargs)
         self.delivery = None
         self.clients = []
-        self.__class__.instances.append(self)
+        type(self).instances.append(self)
 
     def create_client(self, options):
         self.clients.append(options)
@@ -66,22 +75,37 @@ class EngineeringBinding:
         return copy.deepcopy(self.delivery)
 
 
+def _first_event(events, kind):
+    return next(event for event in events if event['type'] == kind)
+
+
+def _tool_call(tool, manifest):
+    """Return (handler name, arguments) for a read of the skill or of the fixture."""
+    if tool == F.SKILL:
+        return 'skill_asset_read', F.skill_args(manifest)
+    return 'fixture_read', F.fixture_args()
+
+
 class TrialProfileFourTests(unittest.TestCase):
+    # installation, bind and handlers are borrowed by the version 5 tests, so they
+    # must only rely on module-level helpers, never on other methods of this class.
     def installation(self, version=4):
-        with patch.object(L, 'make_manifest', side_effect=lambda: F.manifest(2)):
-            return L.NativeSkillProfileTests.installation(self, version)
+        with patch.object(native_reads, 'make_manifest', side_effect=lambda: F.manifest(2)):
+            return native_reads.NativeSkillProfileTests.installation(self, version)
 
     def bind(self, profile, **changes):
-        surroundings = {**dict.fromkeys(_ENV_PATHS, 'engineering-private-path'), **_ENV_FIXED}
-        kw_args = {'environment': surroundings, 'user_prompt': 'Exact user task\r\n日本語'}
+        environment = dict.fromkeys(_ENV_PATHS, 'engineering-private-path')
+        environment.update(_ENV_FIXED)
+        arguments = {'environment': environment, 'user_prompt': USER_TASK}
+        arguments.update(changes)
         with patch('improvement_native_profile.NativeProfileBinding', EngineeringBinding):
-            profile.bind_native_runtime(object(), **{**kw_args, **changes})
-        return EngineeringBinding.instances[-1], surroundings
+            profile.bind_native_runtime(object(), **arguments)
+        return EngineeringBinding.instances[-1], environment
 
     def handlers(self, profile, engine):
-        return L.NativeSkillProfileTests.handlers(self, profile, engine)
+        return native_reads.NativeSkillProfileTests.handlers(self, profile, engine)
 
-    def test_four_installation_refuses_legacy_options_and_start_without_binding(self):
+    def test_unbound_v4_profile_has_no_options_start_or_client_factory(self):
         profile, engine, _, _ = self.installation()
         with self.assertRaisesRegex(ValueError, 'native.*unbound'):
             profile.options(engine)
@@ -89,40 +113,44 @@ class TrialProfileFourTests(unittest.TestCase):
             asyncio.run(profile.before_query())
         self.assertFalse(hasattr(profile, 'create_client'))
 
-    def test_binding_policy_environment_identity_and_factory_are_exact_and_defensive(self):
-        profile, engine, listing, sandbox = self.installation()
-        binding, surroundings = self.bind(profile)
-        wanted = {
+    def test_bound_v4_profile_passes_exact_policy_and_copies_environment(self):
+        profile, engine, manifest, workspace = self.installation()
+        fake_binding, environment = self.bind(profile)
+        pinned = profile.pin
+        query_policy = {
             'version': 2,
-            'cli_path': profile.pin['cli_path'],
-            'model': profile.pin['model'],
-            'reasoning': profile.pin['reasoning'],
+            'cli_path': pinned['cli_path'],
+            'model': pinned['model'],
+            'reasoning': pinned['reasoning'],
             'prompt_hash': hashlib.sha256(profile.system_prompt.encode()).hexdigest(),
-            'cwd': sandbox['path'],
+            'cwd': workspace['path'],
             'tools': [F.FIXTURE, F.SKILL],
             'tool_policy': 'pinned_skill',
         }
+        identity = {key: workspace[key] for key in ('trial_id', 'attempt', 'input_hash')}
         self.assertEqual(
-            binding.arguments,
+            fake_binding.arguments,
             {
                 'kind': 'trial',
-                'identity': {key: sandbox[key] for key in ('trial_id', 'attempt', 'input_hash')},
-                'data_hash': sandbox['input_hash'],
-                'user_prompt': 'Exact user task\r\n日本語',
-                'environment': surroundings,
-                'query_policy': wanted,
+                'identity': identity,
+                'data_hash': workspace['input_hash'],
+                'user_prompt': USER_TASK,
+                'environment': environment,
+                'query_policy': query_policy,
             },
         )
-        surroundings['HOME'] = 'caller mutation'
-        settings, _ = self.handlers(profile, engine)
-        self.assertEqual(settings.env, binding.arguments['environment'])
-        self.assertEqual(settings.allowed_tools, [F.FIXTURE, F.SKILL])
-        self.assertEqual(set(settings.mcp_servers), {'fixture', 'skill'})
-        self.assertIs(profile.create_client(settings), binding)
-        settings.env['HOME'] = 'return mutation'
-        self.assertEqual(profile.options(engine).env, binding.arguments['environment'])
+        # Changing the caller's dict afterwards must not leak into the binding.
+        environment['HOME'] = 'caller mutation'
+        sdk_options, _ = self.handlers(profile, engine)
+        self.assertEqual(sdk_options.env, fake_binding.arguments['environment'])
+        self.assertEqual(sdk_options.allowed_tools, [F.FIXTURE, F.SKILL])
+        self.assertEqual(set(sdk_options.mcp_servers), {'fixture', 'skill'})
+        self.assertIs(profile.create_client(sdk_options), fake_binding)
+        # Nor may changing the options we were handed.
+        sdk_options.env['HOME'] = 'return mutation'
+        self.assertEqual(profile.options(engine).env, fake_binding.arguments['environment'])
 
-    def test_binding_lifecycle_is_four_installed_once_and_before_options_or_start(self):
+    def test_only_v4_profiles_bind_and_only_once(self):
         profile, _, _, _ = self.installation()
         with patch('improvement_native_profile.NativeProfileBinding', EngineeringBinding):
             with self.assertRaises(ValueError):
@@ -131,33 +159,40 @@ class TrialProfileFourTests(unittest.TestCase):
         self.bind(profile)
         with self.assertRaises(ValueError):
             self.bind(profile)
-        for version in (1, 2, 3):
-            legacy, _, _, _ = self.installation(version)
-            with self.subTest(version=version), self.assertRaises(ValueError):
-                self.bind(legacy)
-            self.assertFalse(hasattr(legacy, 'create_client'))
+        for older in (1, 2, 3):
+            legacy_profile, _, _, _ = self.installation(older)
+            with self.subTest(version=older), self.assertRaises(ValueError):
+                self.bind(legacy_profile)
+            self.assertFalse(hasattr(legacy_profile, 'create_client'))
 
-    def test_four_handlers_emit_exact_envelopes_and_actual_fixture_source_events(self):
-        profile, engine, listing, _ = self.installation()
+    def test_v4_read_handlers_return_canonical_envelopes_and_log_fixture_hits(self):
+        profile, engine, manifest, _ = self.installation()
         self.bind(profile)
-        _, responders = self.handlers(profile, engine)
-        for name, pos_args, content in (
-            ('skill_asset_read', F.skill_args(listing), F.SKILL_CONTENT),
+        _, tool_handlers = self.handlers(profile, engine)
+        reads = [
+            ('skill_asset_read', F.skill_args(manifest), F.SKILL_CONTENT),
             ('fixture_read', F.fixture_args(), F.FIXTURE_CONTENT),
-        ):
-            reply = asyncio.run(responders[name](pos_args))
-            val = json.loads(reply['content'][0]['text'])
-            self.assertEqual(reply['content'][0]['text'], _json(val))
-            self.assertEqual(set(val), F.ENVELOPE_FIELDS)
-            self.assertEqual(val['result']['content'], content)
+        ]
+        for handler_name, call_args, expected_content in reads:
+            reply = asyncio.run(tool_handlers[handler_name](call_args))
+            text = reply['content'][0]['text']
+            envelope = json.loads(text)
+            self.assertEqual(text, _json(envelope))
+            self.assertEqual(set(envelope), F.ENVELOPE_FIELDS)
+            self.assertEqual(envelope['result']['content'], expected_content)
             self.assertIs(reply['is_error'], False)
         self.assertEqual(profile.broker.events[-1]['status'], 'fixture_hit')
-        denied = asyncio.run(responders['fixture_read']({'path': 'foreign'}))
-        self.assertIs(denied['is_error'], True)
-        self.assertEqual(json.loads(denied['content'][0]['text'])['result'], F.MISS)
+        refused = asyncio.run(tool_handlers['fixture_read']({'path': 'foreign'}))
+        self.assertIs(refused['is_error'], True)
+        self.assertEqual(json.loads(refused['content'][0]['text'])['result'], F.MISS)
         self.assertEqual(profile.broker.events[-1]['status'], 'fixture_miss')
 
-    def complete(self, *, flag=None, early=False, tool=F.SKILL):
+    def _run_one_read_session(self, *, flag=None, early=False, tool=F.SKILL):
+        """Drive one full session with a single read and return everything it produced.
+
+        early=True calls the handler before the native init message arrives, so the
+        broker has to hold the read until init binds it.
+        """
         from claude_agent_sdk import (
             AssistantMessage,
             ResultMessage,
@@ -167,103 +202,97 @@ class TrialProfileFourTests(unittest.TestCase):
             UserMessage,
         )
 
-        profile, engine, listing, sandbox = self.installation()
-        binding, _ = self.bind(profile)
-        _, responders = self.handlers(profile, engine)
-        pos_args = F.skill_args(listing) if tool == F.SKILL else F.fixture_args()
-        name = 'skill_asset_read' if tool == F.SKILL else 'fixture_read'
-        occurrences = []
+        profile, engine, manifest, workspace = self.installation()
+        fake_binding, _ = self.bind(profile)
+        _, tool_handlers = self.handlers(profile, engine)
+        handler_name, call_args = _tool_call(tool, manifest)
+
+        def call_handler():
+            return asyncio.run(tool_handlers[handler_name](call_args))
+
+        events = []
         if early:
-            reply = asyncio.run(responders[name](pos_args))
-            queued = profile.installation_receipt('session-a')
-            self.assertEqual(queued['read_outcome_proofs'], [])
-            self.assertEqual(queued['asset_revisions'][0]['observed_use'], 'unknown')
-        occurrences += profile.observe(
-            SystemMessage('init', {'tools': [F.FIXTURE, F.SKILL], 'session_id': 'session-a'})
+            reply = call_handler()
+            receipt_so_far = profile.installation_receipt(SESSION)
+            self.assertEqual(receipt_so_far['read_outcome_proofs'], [])
+            self.assertEqual(receipt_so_far['asset_revisions'][0]['observed_use'], 'unknown')
+        init = SystemMessage('init', {'tools': [F.FIXTURE, F.SKILL], 'session_id': SESSION})
+        events.extend(profile.observe(init))
+        if early:
+            self.assertEqual([event['type'] for event in events], ['native_system', BROKER_EVENT])
+        use = ToolUseBlock('read-a', tool, call_args)
+        events.extend(
+            profile.observe(AssistantMessage([use], model=profile.pin['model'], session_id=SESSION))
         )
-        if early:
-            self.assertEqual([event['type'] for event in occurrences], ['native_system', HOST])
-        occurrences += profile.observe(
-            AssistantMessage(
-                [ToolUseBlock('read-a', tool, pos_args)],
-                model=profile.pin['model'],
-                session_id='session-a',
+        if not early:
+            reply = call_handler()
+        result_block = ToolResultBlock('read-a', copy.deepcopy(reply['content']), flag)
+        delivered = profile.observe(UserMessage([result_block]))
+        if not early:
+            self.assertEqual([event['type'] for event in delivered], [BROKER_EVENT, 'tool_result'])
+        events.extend(delivered)
+        fake_binding.delivery = {'version': 1, 'engineering_only': 'completed-write-snapshot'}
+        events.extend(
+            profile.observe(
+                ResultMessage('success', 0, 0, False, 1, SESSION, result='Exact final\r\n')
             )
         )
-        if not early:
-            reply = asyncio.run(responders[name](pos_args))
-        delivered = profile.observe(
-            UserMessage([ToolResultBlock('read-a', copy.deepcopy(reply['content']), flag)])
-        )
-        if not early:
-            self.assertEqual([event['type'] for event in delivered], [HOST, 'tool_result'])
-        occurrences += delivered
-        binding.delivery = {'version': 1, 'engineering_only': 'completed-write-snapshot'}
-        occurrences += profile.observe(
-            ResultMessage('success', 0, 0, False, 1, 'session-a', result='Exact final\r\n')
-        )
-        voucher = next(
-            event['receipt'] for event in occurrences if event['type'] == 'installation_receipt'
-        )
-        return profile, listing, sandbox, occurrences, voucher, binding
+        receipt = _first_event(events, 'installation_receipt')['receipt']
+        return profile, manifest, workspace, events, receipt, fake_binding
 
-    def test_before_init_handler_is_bound_only_after_actual_init_then_exact_raw_none_delivery(self):
-        _, listing, sandbox, occurrences, voucher, _ = self.complete(early=True)
-        evidence = correlate_read_outcomes(listing, sandbox, occurrences)
-        self.assertEqual(evidence['verdict'], 'pass')
-        self.assertEqual(voucher['read_outcome_proofs'], evidence['proofs'])
-        self.assertIs(
-            next(event for event in occurrences if event['type'] == 'tool_result')[
-                'native_is_error'
-            ],
-            None,
-        )
+    def test_read_made_before_init_is_held_until_init_and_keeps_raw_none_flag(self):
+        _, manifest, workspace, events, receipt, _ = self._run_one_read_session(early=True)
+        proof = correlate_read_outcomes(manifest, workspace, events)
+        self.assertEqual(proof['verdict'], 'pass')
+        self.assertEqual(receipt['read_outcome_proofs'], proof['proofs'])
+        self.assertIs(_first_event(events, 'tool_result')['native_is_error'], None)
 
-    def test_receipt4_exact_keys_read_proofs_input_snapshot_and_reasoning_remain_separate(self):
-        profile, _, _, occurrences, voucher, binding = self.complete()
+    def test_v4_receipt_keys_proofs_and_delivery_snapshot_are_independent_copies(self):
+        profile, _, _, events, receipt, fake_binding = self._run_one_read_session()
         self.assertEqual(
-            set(voucher), BASE | {'effective_view', 'read_outcome_proofs', 'native_input_delivery'}
+            set(receipt), BASE | {'effective_view', 'read_outcome_proofs', 'native_input_delivery'}
         )
-        self.assertEqual(voucher['version'], 4)
-        self.assertNotIn('asset_read_proofs', voucher)
-        self.assertEqual(voucher['asset_revisions'][0]['observed_use'], 'observed')
-        self.assertIsNone(voucher['actual_reasoning'])
-        self.assertEqual(voucher['coverage']['reasoning'], 'unknown')
-        self.assertEqual(voucher['native_input_delivery'], binding.delivery)
-        voucher['native_input_delivery'].clear()
-        voucher['read_outcome_proofs'].clear()
-        anew = profile.installation_receipt('session-a')
-        self.assertEqual(anew['native_input_delivery'], binding.delivery)
-        self.assertEqual(len(anew['read_outcome_proofs']), 1)
-        self.assertIsNone(next(event for event in occurrences if event['type'] == 'usage')['usage'])
+        self.assertEqual(receipt['version'], 4)
+        self.assertNotIn('asset_read_proofs', receipt)
+        self.assertEqual(receipt['asset_revisions'][0]['observed_use'], 'observed')
+        self.assertIsNone(receipt['actual_reasoning'])
+        self.assertEqual(receipt['coverage']['reasoning'], 'unknown')
+        self.assertEqual(receipt['native_input_delivery'], fake_binding.delivery)
+        # The receipt is a copy: emptying it must not touch the profile's own record.
+        receipt['native_input_delivery'].clear()
+        receipt['read_outcome_proofs'].clear()
+        fresh = profile.installation_receipt(SESSION)
+        self.assertEqual(fresh['native_input_delivery'], fake_binding.delivery)
+        self.assertEqual(len(fresh['read_outcome_proofs']), 1)
+        self.assertIsNone(_first_event(events, 'usage')['usage'])
 
-    def test_actual_native_error_is_preserved_and_fixture_read_never_marks_skill_observed(self):
-        for marker in (False, True):
-            _, _, _, occurrences, voucher, _ = self.complete(flag=marker)
-            outcome = next(event for event in occurrences if event['type'] == 'tool_result')
-            self.assertIs(outcome['is_error'], marker)
-            self.assertIs(outcome['native_is_error'], marker)
+    def test_native_error_flag_survives_and_fixture_reads_leave_skill_unobserved(self):
+        for native_flag in (False, True):
+            _, _, _, events, receipt, _ = self._run_one_read_session(flag=native_flag)
+            tool_result = _first_event(events, 'tool_result')
+            self.assertIs(tool_result['is_error'], native_flag)
+            self.assertIs(tool_result['native_is_error'], native_flag)
             self.assertEqual(
-                voucher['asset_revisions'][0]['observed_use'], 'unknown' if marker else 'observed'
+                receipt['asset_revisions'][0]['observed_use'],
+                'unknown' if native_flag else 'observed',
             )
-        _, _, _, _, voucher, _ = self.complete(tool=F.FIXTURE)
-        self.assertEqual(voucher['asset_revisions'][0]['observed_use'], 'unknown')
+        _, _, _, _, receipt, _ = self._run_one_read_session(tool=F.FIXTURE)
+        self.assertEqual(receipt['asset_revisions'][0]['observed_use'], 'unknown')
 
-    def test_old_receipt_sets_tools_environment_and_missing_factory_stay_exact(self):
-        for version in (1, 2, 3):
-            profile, engine, _, _ = self.installation(version)
-            settings, _ = self.handlers(profile, engine)
+    def test_v1_to_v3_profiles_keep_their_old_receipts_tools_and_empty_env(self):
+        for older in (1, 2, 3):
+            profile, engine, _, _ = self.installation(older)
+            sdk_options, _ = self.handlers(profile, engine)
             self.assertFalse(hasattr(profile, 'create_client'))
-            self.assertEqual(settings.env, {})
-            wanted = (
-                BASE
-                | ({'effective_view'} if version > 1 else set())
-                | ({'asset_read_proofs'} if version == 3 else set())
-            )
-            self.assertEqual(set(profile.installation_receipt('session-a')), wanted)
-            self.assertEqual(
-                settings.allowed_tools, [F.FIXTURE, F.SKILL] if version == 3 else [F.FIXTURE]
-            )
+            self.assertEqual(sdk_options.env, {})
+            receipt_keys = set(BASE)
+            if older > 1:
+                receipt_keys.add('effective_view')
+            if older == 3:
+                receipt_keys.add('asset_read_proofs')
+            self.assertEqual(set(profile.installation_receipt(SESSION)), receipt_keys)
+            tools = [F.FIXTURE, F.SKILL] if older == 3 else [F.FIXTURE]
+            self.assertEqual(sdk_options.allowed_tools, tools)
 
 
 if __name__ == '__main__':

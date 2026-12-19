@@ -1,132 +1,126 @@
-// Naota Store: with no sign-in password the page says so and offers a button to the Account page.
+// Naota Store without a sign-in password: the page explains it and links to the Account page.
 //
 //     node tests/js/test_store_need_password.js
 //
-// Owner report 2026-11-17: on a local install with no password the Store stayed empty. Every other page
-// is open there, but the Store needs a real session (installing a pack runs someone else's code), and
-// none can exist until a password is set. The server now answers `need_password`; this checks the page
-// turns that into the server's message plus one button that goes to Account.
+// Reported by the owner on 2026-11-17: a local install with no password showed an empty Store.
+// Other pages are open in that setup, but the Store needs a real session because installing a
+// pack runs third-party code, and no session can exist before a password is set. The server now
+// replies with `need_password`; the page must show the server's text plus one button to Account.
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const repoRoot = path.resolve(__dirname, '..', '..');
+const packsSource = fs.readFileSync(path.join(repoRoot, 'dashboard', 'packs.js'), 'utf8');
+
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-function node(tag) {
-  return {
-    tag: tag,
-    children: [],
-    style: {},
-    appendChild(c) {
-      this.children.push(c);
-      return c;
-    },
+// Bare DOM element: enough for packs.js to append a button under the message.
+function fakeElement(tag) {
+  const element = { tag, children: [], style: {} };
+  element.appendChild = (child) => {
+    element.children.push(child);
+    return child;
   };
+  return element;
 }
-const doc = {
+
+const fakeDocument = {
   activeElement: null,
   getElementById: () => null,
   querySelector: () => null,
   querySelectorAll: () => [],
-  createElement: (tag) => node(tag),
+  createElement: fakeElement,
   body: { appendChild() {} },
 };
-let wentTo = '';
-const win = {
-  ic: () => '<svg></svg>',
-  Alpine: {
-    store: () => ({
-      go(id) {
-        wentTo = id;
-      },
-    }),
-  },
-};
-globalThis.Alpine = win.Alpine;
 
-const REFUSED = {
+let navigatedTo = '';
+const alpine = {
+  store: () => ({
+    go(page) {
+      navigatedTo = page;
+    },
+  }),
+};
+globalThis.Alpine = alpine;
+
+// Evaluate packs.js with a window of our own and a fetch that always returns `reply`.
+function loadPacks(browserWindow, reply) {
+  const fetchStub = () => Promise.resolve({ json: () => Promise.resolve(reply) });
+  new Function('window', 'document', 'fetch', packsSource)(browserWindow, fakeDocument, fetchStub);
+  return browserWindow.NaotaPacks;
+}
+
+const NEED_PASSWORD_REPLY = {
   ok: false,
   need_password: true,
   error: 'Naota Store needs a sign-in password. Set one on the Account page, then sign in.',
 };
-new Function(
-  'window',
-  'document',
-  'fetch',
-  fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8'),
-)(win, doc, () => Promise.resolve({ json: () => Promise.resolve(REFUSED) }));
-const P = win.NaotaPacks || {};
+const mainWindow = { ic: () => '<svg></svg>', Alpine: alpine };
+const packs = loadPacks(mainWindow, NEED_PASSWORD_REPLY) || {};
 
 check(
-  'packs.js exposes render and showNeedPassword',
-  typeof P.render === 'function' && typeof P.showNeedPassword === 'function',
+  'packs.js exports render and showNeedPassword',
+  typeof packs.render === 'function' && typeof packs.showNeedPassword === 'function',
 );
 
-(async () => {
-  const msg = node('div');
-  const el = {
-    _html: '',
-    firstElementChild: msg,
-    set innerHTML(v) {
-      this._html = v;
+const hasButton = (element) => element.children.some((child) => child.tag === 'button');
+
+async function needPasswordShowsButton() {
+  const message = fakeElement('div');
+  let markup = '';
+  const host = {
+    firstElementChild: message,
+    set innerHTML(value) {
+      markup = value;
     },
     get innerHTML() {
-      return this._html;
+      return markup;
     },
   };
-  await P.render(el);
-  check("the page shows the server's message", el.innerHTML.includes('needs a sign-in password'));
-  const btn = msg.children.find((c) => c.tag === 'button');
-  check('a button is added under the message', !!btn && btn.id === 'pkSetPassword');
-  check('the button has a label', !!btn && !!btn.textContent);
-  if (btn) btn.onclick();
-  check('clicking it opens the Account page', wentTo === 'account');
+  await packs.render(host);
+  check('the server message is shown', host.innerHTML.includes('needs a sign-in password'));
+  const button = message.children.find((child) => child.tag === 'button');
+  check('a button appears below the message', !!button && button.id === 'pkSetPassword');
+  check('the button carries a label', !!button && !!button.textContent);
+  if (button) button.onclick();
+  check('the button navigates to the Account page', navigatedTo === 'account');
+}
 
-  // A refusal WITHOUT need_password (a password exists, the session ran out) adds no button.
-  const msg2 = node('div');
-  const el2 = { firstElementChild: msg2, innerHTML: '' };
-  const P2win = { ic: () => '', Alpine: win.Alpine };
-  new Function(
-    'window',
-    'document',
-    'fetch',
-    fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8'),
-  )(P2win, doc, () =>
-    Promise.resolve({
-      json: () => Promise.resolve({ ok: false, error: 'Sign in to Naota to manage packs.' }),
-    }),
-  );
-  await P2win.NaotaPacks.render(el2);
-  check(
-    'with a password set, no Set-a-password button',
-    !msg2.children.some((c) => c.tag === 'button'),
-  );
+// Password exists but the session expired: refusal has no need_password, so no button.
+async function expiredSessionShowsNoButton() {
+  const message = fakeElement('div');
+  const otherWindow = { ic: () => '', Alpine: alpine };
+  const expired = { ok: false, error: 'Sign in to Naota to manage packs.' };
+  await loadPacks(otherWindow, expired).render({ firstElementChild: message, innerHTML: '' });
+  check('no Set-a-password button when a password already exists', !hasButton(message));
+}
 
-  // The companion-pack offer after a Zalo QR sign-in says a password is missing instead of "not found".
-  const P3win = { ic: () => '', Alpine: win.Alpine };
-  new Function(
-    'window',
-    'document',
-    'fetch',
-    fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8'),
-  )(P3win, doc, () =>
-    Promise.resolve({
-      json: () => Promise.resolve({ ok: false, need_password: true, error: 'x' }),
-    }),
-  );
+// After a Zalo QR sign-in Naota offers the companion pack; missing password must be reported as
+// such, not as "not found".
+async function companionInstallReportsNeedPassword() {
+  const zaloWindow = { ic: () => '', Alpine: alpine };
+  const zaloPacks = loadPacks(zaloWindow, { ok: false, need_password: true, error: 'x' });
   check(
-    'installing a companion pack without a password reports need_password',
-    (await P3win.NaotaPacks.caiGoiKho('naota.zalo')) === 'need_password',
+    'companion pack install without a password returns need_password',
+    (await zaloPacks.caiGoiKho('naota.zalo')) === 'need_password',
   );
+}
+
+async function main() {
+  await needPasswordShowsButton();
+  await expiredSessionShowsNoButton();
+  await companionInstallReportsNeedPassword();
 
   console.log();
-  if (fails.length) {
-    console.log('FAIL - test_store_need_password: ' + fails.join(', '));
+  if (failed.length) {
+    console.log('FAIL - test_store_need_password: ' + failed.join(', '));
     process.exit(1);
   }
   console.log('OK - test_store_need_password: all pass');
-})();
+}
+
+main();

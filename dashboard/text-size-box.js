@@ -1,57 +1,79 @@
-/* text-size-box.js - the text size box at the top of Settings, General tab. Lazy group "textsize".
- *
- * Four levels: Small, Medium, Large, Extra large. The size itself is applied by the inline script in index.html
- * (window.NaotaTextSize), before the first paint; this box only shows the choice and changes it. A desktop browser
- * ignores the viewport tag that does the scaling and already has its own zoom, so it gets that hint instead of four
- * buttons that would do nothing.
- *
- *   window.NaotaTextSizeBox.render(box)   draws into `box`; pure parts are exported for node tests.
- */
-(function () {
-  "use strict";
+/* text-size-box.js: the text size box at the top of Settings > General (lazy group "textsize").
 
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
+   Four levels: Small, Medium, Large, Extra large. The inline script in index.html applies the
+   size (window.NaotaTextSize) before the first paint; this box only shows the choice and
+   changes it. Desktop browsers ignore the scaling viewport tag and have their own zoom, so they
+   get a hint about that instead of four buttons that would do nothing.
 
-  // The box's HTML. `TS` is window.NaotaTextSize, `t` the dictionary, `mac` whether the hint names Cmd.
-  function html(TS, t, mac) {
-    var cur = TS.get();
-    // Each key is written out in full (no string building) so test_i18n can check it is in the dictionary.
-    var names = { s: t("settings.textsize.s"), m: t("settings.textsize.m"), l: t("settings.textsize.l"), xl: t("settings.textsize.xl") };
-    var head = '<div class="ts-head"><b>' + esc(t("settings.textsize.title")) + '</b><small>' + esc(t("settings.textsize.sub")) + '</small></div>';
-    if (!TS.touch()) {
-      return head + '<p class="ts-hint">' + esc(t(mac ? "settings.textsize.desktop_mac" : "settings.textsize.desktop")) + '</p>';
-    }
-    // Two levels can land on the same real size on a small phone (the cap in index.html): say so instead of leaving
-    // a button that seems dead.
-    var capped = TS.scale("xl") === TS.scale("l");
-    return head +
-      '<div class="seg ts-seg" role="group" aria-label="' + esc(t("settings.textsize.title")) + '">' +
-      TS.levels.map(function (v) {
-        return '<button type="button" class="seg-btn' + (cur === v ? " sel" : "") + '" data-text-size="' + v + '" aria-pressed="' + (cur === v) + '">' +
-          '<span class="ts-a ts-a-' + v + '" aria-hidden="true">A</span><span class="seg-lb">' + esc(names[v]) + '</span></button>';
-      }).join("") + '</div>' +
-      (capped ? '<p class="ts-hint">' + esc(t("settings.textsize.capped")) + '</p>' : "");
-  }
+   window.NaotaTextSizeBox.render(box) draws into `box`; the pure markup builder is exported
+   for node tests. */
+(() => {
+	'use strict';
 
-  if (typeof module !== "undefined" && module.exports) module.exports = { html: html };
-  if (typeof document === "undefined") return;
+	const ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ENTITIES[char]);
 
-  function render(box) {
-    var TS = window.NaotaTextSize;
-    if (!box || !TS) return;
-    box.innerHTML = html(TS, window.t, /Mac/.test(navigator.platform || ""));
-    box.querySelectorAll("[data-text-size]").forEach(function (b) {
-      b.onclick = function () { TS.set(b.getAttribute("data-text-size")); };   // the event below redraws the box
-    });
-  }
-  // Registered once for the whole visit; the box is skipped when it is not on the page.
-  window.addEventListener("naota-text-size-change", function () { render(document.getElementById("vpTextSizeBox")); });
-  // The dictionary arrived late or the language changed: draw the labels again.
-  window.addEventListener("naota:i18n", function () { render(document.getElementById("vpTextSizeBox")); });
+	const hint = (text) => `<p class="ts-hint">${escapeHtml(text)}</p>`;
 
-  window.NaotaTextSizeBox = { render: render };
+	function levelButton(level, label, current) {
+		const pressed = level === current;
+		const classes = pressed ? 'seg-btn sel' : 'seg-btn';
+		return (
+			`<button type="button" class="${classes}" data-text-size="${level}" aria-pressed="${pressed}">` +
+			`<span class="ts-a ts-a-${level}" aria-hidden="true">A</span>` +
+			`<span class="seg-lb">${escapeHtml(label)}</span></button>`
+		);
+	}
+
+	// Markup of the box. `sizes` is window.NaotaTextSize, `tr` the dictionary lookup, `onMac`
+	// whether the desktop hint should name Cmd.
+	function html(sizes, tr, onMac) {
+		const current = sizes.get();
+		// Keys stay spelled out in full (no concatenation) so test_i18n can find them.
+		const labels = {
+			s: tr('settings.textsize.s'),
+			m: tr('settings.textsize.m'),
+			l: tr('settings.textsize.l'),
+			xl: tr('settings.textsize.xl'),
+		};
+		const title = escapeHtml(tr('settings.textsize.title'));
+		const header =
+			`<div class="ts-head"><b>${title}</b>` +
+			`<small>${escapeHtml(tr('settings.textsize.sub'))}</small></div>`;
+		if (!sizes.touch()) {
+			const key = onMac ? 'settings.textsize.desktop_mac' : 'settings.textsize.desktop';
+			return header + hint(tr(key));
+		}
+		const buttons = sizes.levels.map((level) => levelButton(level, labels[level], current));
+		// On a small phone the cap in index.html can make two levels the same real size; say so
+		// rather than leave a button that looks dead.
+		const sameAsLarge = sizes.scale('xl') === sizes.scale('l');
+		const note = sameAsLarge ? hint(tr('settings.textsize.capped')) : '';
+		return (
+			header +
+			`<div class="seg ts-seg" role="group" aria-label="${title}">${buttons.join('')}</div>` +
+			note
+		);
+	}
+
+	if (typeof module !== 'undefined' && module.exports) module.exports = { html };
+	if (typeof document === 'undefined') return;
+
+	function render(box) {
+		const sizes = window.NaotaTextSize;
+		if (!box || !sizes) return;
+		box.innerHTML = html(sizes, window.t, /Mac/.test(navigator.platform || ''));
+		for (const button of box.querySelectorAll('[data-text-size]')) {
+			// The change event below redraws the box.
+			button.onclick = () => sizes.set(button.getAttribute('data-text-size'));
+		}
+	}
+
+	// Registered once per visit; render skips quietly when the box is not on the page.
+	const redraw = () => render(document.getElementById('vpTextSizeBox'));
+	window.addEventListener('naota-text-size-change', redraw);
+	// A late dictionary or a language switch: draw the labels again.
+	window.addEventListener('naota:i18n', redraw);
+
+	window.NaotaTextSizeBox = { render };
 })();

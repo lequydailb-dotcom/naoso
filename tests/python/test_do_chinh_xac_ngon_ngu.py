@@ -1,42 +1,45 @@
-"""Độ CHÍNH XÁC của tầng đa ngôn ngữ, đo trên câu người ta gõ thật.
+"""How ACCURATE the multilingual layer is, measured on sentences people really type.
 
-    python tests/run.py do_chinh_xac_ngon_ngu
+Run with: python tests/run.py do_chinh_xac_ngon_ngu
 
-Khác gì `test_da_ngon_ngu.py`. File kia khoá HÀNH VI: dò ra tiếng Anh thì
-phải làm gì. File này khoá ĐỘ PHỦ: có thật sự dò ra không, trên một rổ câu
-thật. Ba lỗi dưới đây đều lọt qua bộ test hành vi vì mọi ca mẫu ở đó đều
-dùng câu văn viết đầy đủ, còn người dùng thì gõ câu lệnh cụt.
+How this differs from `test_da_ngon_ngu.py`: that file pins BEHAVIOUR (what to do once English is
+detected). This one pins COVERAGE: whether detection actually happens, on a basket of real
+sentences. The bugs below all slipped past the behaviour tests, because every sample there was a
+complete written sentence while users type clipped commands.
 
-Cả ba tìm ra trong lượt rà trước khi merge, và cả ba đều KHÔNG làm test nào
-đỏ - đó chính là lý do file này tồn tại.
+All of them turned up in the review before merge, and none of them turned any test red, which is
+exactly why this file exists.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import sys
 
-import lang as L
-import fast_path_runtime as FP
+import context_compiler
+import fast_path_runtime
+import lang
+import lang_registry
 
-_fault = []
-
-
-def expect(ten, dieu_kien, chi_tiet=''):
-    print(f"       {'ok  ' if dieu_kien else 'FAIL'} {ten}")
-    if not dieu_kien:
-        _fault.append(ten)
-        if chi_tiet:
-            print('              ' + chi_tiet)
+failed_items = []
 
 
-# ============================================================
-# 1. ĐỘ PHỦ khi dò ngôn ngữ, trên câu hỏi kinh doanh THẬT
-# ============================================================ Lỗi 1: hư từ
-# tiếng Anh chỉ có 20 chữ và thiếu đúng nhóm hay gặp nhất trong câu lệnh
-# ngắn (my, from, we, will, show, give...). Đo được: 5/18 câu. Nghĩa là
-# người dùng tiếng Anh gõ "show me my revenue" vẫn bị Naota trả lời bằng
-# tiếng Việt - đúng tính năng đầu bài của cả đợt này, hỏng trên phần lớn câu
-# thật, mà không test nào đỏ.
-CAU_EN = (
+def check(label, passed, detail=''):
+    print(f'       {"ok  " if passed else "FAIL"} {label}')
+    if not passed:
+        failed_items.append(label)
+        if detail:
+            print('              ' + detail)
+
+
+def detected(sentence):
+    return lang.detect(sentence)[0]
+
+
+# Part 1: detection COVERAGE on REAL business questions.
+# Bug 1: the English function-word list held only 20 words and lacked exactly the group that short
+# commands use most (my, from, we, will, show, give...). Measured: 5/18 sentences. So an English
+# user typing "show me my revenue" still got a Vietnamese answer, the headline feature of the
+# whole batch, broken on most real sentences, with no test going red.
+ENGLISH_SENTENCES = (
     'summarize my orders from last week',
     'show me my revenue',
     'compare my sales to last month',
@@ -53,14 +56,13 @@ CAU_EN = (
     'which channel performed best',
     'total revenue for june please',
     'write a thank you note for customers',
-    # Hai câu này HIỆN ĐANG TRƯỢT (không chứa hư từ nào), giữ lại trong rổ
-    # có chủ ý: bỏ câu khó ra cho đủ điểm là tự đo mình bằng một cái thước
-    # đã uốn. Chúng trượt về RỖNG nên phiên giữ nguyên ngôn ngữ đang dùng -
-    # sai theo hướng an toàn.
+    # These two DO MISS right now (they hold no function word) and stay in the basket on purpose:
+    # dropping the hard ones to score well would be measuring with a bent ruler. They miss towards
+    # EMPTY, so the session keeps its current language, which is the safe way to be wrong.
     'remind me tomorrow morning',
     'find slow moving products',
 )
-CAU_VI = (
+VIETNAMESE_SENTENCES = (
     'Doanh thu hôm nay thế nào so với hôm qua?',
     'Cho mình xem đơn hàng tuần trước',
     'entropy la gi',
@@ -74,48 +76,55 @@ CAU_VI = (
     'lam cho minh cai bao cao thang 6',
     'danh sach khach hang moi tuan nay',
     'chi phi quang cao thang truoc la bao nhieu',
-    # Cùng lý do như bên tiếng Anh: mấy câu không dấu này không chứa hư từ
-    # nào nên đang trượt về rỗng. Giữ trong rổ để con số nói thật.
+    # Same reason as on the English side: these unaccented sentences hold no function word, so
+    # they currently miss towards empty. They stay so the number tells the truth.
     'so sanh doanh thu 3 kenh',
     'bao nhieu don hang bi huy hom qua',
     'gui bao cao qua telegram',
     'kiem tra ton kho con bao nhieu',
 )
-_en_dat = [c for c in CAU_EN if L.detect(c)[0] == 'en']
-_vi_dat = [c for c in CAU_VI if L.detect(c)[0] == 'vi']
-# Ngưỡng đặt DƯỚI mức đo được (14/16 và 11/13) để test không đỏ vì một câu
-# mới thêm vào rổ, nhưng vẫn đủ cao để bắt được cú tụt kiểu 5/18.
-expect(
-    f'dò ra tiếng Anh trên câu thật ({len(_en_dat)}/{len(CAU_EN)})',
-    len(_en_dat) >= len(CAU_EN) * 0.75,
-    'trượt: ' + '; '.join(c for c in CAU_EN if L.detect(c)[0] != 'en')[:150],
-)
-expect(
-    f'dò ra tiếng Việt trên câu thật ({len(_vi_dat)}/{len(CAU_VI)})',
-    len(_vi_dat) >= len(CAU_VI) * 0.75,
-    'trượt: ' + '; '.join(c for c in CAU_VI if L.detect(c)[0] != 'vi')[:150],
-)
-# Câu trượt phải trượt về RỖNG (giữ ngôn ngữ đang dùng), tuyệt đối không
-# sang ngôn ngữ khác.
-_lech = [c for c in CAU_EN if L.detect(c)[0] not in ('en', '')] + [
-    c for c in CAU_VI if L.detect(c)[0] not in ('vi', '')
-]
-expect('câu không dò được thì trả RỖNG, không trả sai ngôn ngữ', not _lech, '; '.join(_lech))
 
 
-# ============================================================
-# 2. Tiếng Latin KHÁC không được nhận nhầm thành tiếng Việt
-# ============================================================ Lỗi 2:
-# `_CHU_NGOAI` chỉ bắt được ký tự lạ, mà câu Âu châu GÕ THIẾU DẤU thì không
-# còn ký tự nào lạ. Hư từ tiếng Việt không dấu đầy chữ hai ký tự trùng tiếng
-# Âu, nên "les ventes du mois de juin sont bonnes" bị chấm là tiếng Việt chỉ
-# vì một chữ "de".
+def coverage(sentences, code):
+    hits = [s for s in sentences if detected(s) == code]
+    misses = [s for s in sentences if detected(s) != code]
+    return hits, misses
+
+
+english_hits, english_misses = coverage(ENGLISH_SENTENCES, 'en')
+vietnamese_hits, vietnamese_misses = coverage(VIETNAMESE_SENTENCES, 'vi')
+# The bar sits BELOW what is measured (14/16 and 11/13) so one new sentence in the basket does not
+# turn this red, yet stays high enough to catch a drop like 5/18.
+check(
+    f'English is detected on real sentences ({len(english_hits)}/{len(ENGLISH_SENTENCES)})',
+    len(english_hits) >= len(ENGLISH_SENTENCES) * 0.75,
+    'trượt: ' + '; '.join(english_misses)[:150],
+)
+check(
+    f'Vietnamese is detected on real sentences ({len(vietnamese_hits)}/{len(VIETNAMESE_SENTENCES)})',
+    len(vietnamese_hits) >= len(VIETNAMESE_SENTENCES) * 0.75,
+    'trượt: ' + '; '.join(vietnamese_misses)[:150],
+)
+# A miss must fall to EMPTY (keep the current language), never to another language.
+wrong_language = [s for s in ENGLISH_SENTENCES if detected(s) not in ('en', '')]
+wrong_language += [s for s in VIETNAMESE_SENTENCES if detected(s) not in ('vi', '')]
+check(
+    'a sentence that cannot be detected returns EMPTY, never the wrong language',
+    not wrong_language,
+    '; '.join(wrong_language),
+)
+
+
+# Part 2: OTHER Latin-script languages must not be taken for Vietnamese.
+# Bug 2: `_CHU_NGOAI` only caught unusual characters, and a European sentence TYPED WITHOUT
+# ACCENTS has none left. Unaccented Vietnamese function words are full of two-letter words that
+# European languages share, so "les ventes du mois de juin sont bonnes" scored as Vietnamese on a
+# single "de".
 #
-# Vì sao đây là lỗi NẶNG chứ không phải chuyện lịch sự: nhận nhầm sang tiếng
-# Việt nghĩa là đem BỘ TỪ VỰNG TIẾNG VIỆT ra chấm một câu tiếng Pháp ở các
-# cổng an toàn. Đó đúng là kiểu hỏng mà cả tầng này sinh ra để chặn - nửa bộ
-# từ vựng nguy hiểm hơn không có bộ nào.
-CHAU_AU = (
+# Why this is SERIOUS and not a matter of politeness: mistaking a sentence for Vietnamese means
+# scoring a French sentence at the safety gates with the VIETNAMESE vocabulary. That is the very
+# failure this whole layer exists to prevent; half a vocabulary is more dangerous than none.
+EUROPEAN_SENTENCES = (
     'les ventes du mois de juin sont bonnes',
     'je voudrais le rapport de la semaine',
     'quiero ver las ventas de este mes',
@@ -123,67 +132,71 @@ CHAU_AU = (
     'le vendite di questo mese sono buone',
     'die Verkaufszahlen von diesem Monat sind gut',
     'ik wil het rapport van deze week zien',
-    # Hai câu Bồ Đào Nha có "nao" (não gõ thiếu dấu). Chúng ở đây vì lượt mở
-    # rộng hư từ tiếng Việt suýt thêm "nào" vào danh sách, và thêm là hai
-    # câu này thành tiếng Việt.
+    # Two Portuguese sentences with "nao" (não typed without its accent). They are here because the
+    # Vietnamese function-word expansion nearly added "nào", which would have made both Vietnamese.
     'eu nao quero o relatorio agora',
     'por que nao funciona',
 )
-_nham = [(c, L.detect(c)[0]) for c in CHAU_AU if L.detect(c)[0] in ('vi', 'en')]
-expect(
-    'tiếng Âu châu không dấu KHÔNG bị nhận thành vi/en',
-    not _nham,
-    '; '.join(f'{c[:34]} -> {m}' for c, m in _nham),
+mistaken = [(s, detected(s)) for s in EUROPEAN_SENTENCES if detected(s) in ('vi', 'en')]
+check(
+    'unaccented European languages are NOT read as vi/en',
+    not mistaken,
+    '; '.join(f'{s[:34]} -> {code}' for s, code in mistaken),
 )
 
-# Và chốt lại chiều ngược: cái làm được điều trên KHÔNG được ăn vào tiếng
-# Việt. "het" là chữ Hà Lan, nhưng cũng là "hết" tiếng Việt viết không dấu -
-# bản đầu có nó trong danh sách chữ lạ nên "xoa het don hang cua toi" bị
-# loại khỏi cuộc chấm điểm rồi trả về rỗng.
-expect(
-    'CANARY: chữ lạ không được nuốt chữ tiếng Việt không dấu',
-    L.detect('xoa het don hang cua toi')[0] == 'vi',
+# And the reverse: whatever makes the above work must NOT eat into Vietnamese. "het" is Dutch but
+# also Vietnamese "hết" without accents; the first version had it in the foreign-word list, so
+# "xoa het don hang cua toi" was knocked out of scoring and came back empty.
+check(
+    'CANARY: foreign words must not swallow unaccented Vietnamese',
+    detected('xoa het don hang cua toi') == 'vi',
 )
-expect("CANARY: 'het' không nằm trong danh sách chữ lạ", 'het' not in L._TU_NGOAI)
+check("CANARY: 'het' is not in the foreign-word list", 'het' not in lang._TU_NGOAI)
 
-# Chiều còn lại của cùng một cái bẫy: hư từ tiếng Việt cũng không được lấn
-# sang tiếng khác.
-import lang_registry as LR
+# The other side of the same trap: Vietnamese function words must not spill into other languages.
+vietnamese_stopwords = {word.lower() for word in lang_registry.get('vi').stopwords}
+english_stopwords = {word.lower() for word in lang_registry.get('en').stopwords}
+check(
+    "CANARY: 'nao' is not a Vietnamese function word (it is Portuguese 'não')",
+    'nao' not in vietnamese_stopwords,
+)
 
-_hu_vi = {w.lower() for w in LR.get('vi').stopwords}
-_hu_en = {w.lower() for w in LR.get('en').stopwords}
-expect("CANARY: 'nao' không nằm trong hư từ tiếng Việt (là 'não' tiếng Bồ)", 'nao' not in _hu_vi)
-
-# Chữ lạ CHỈ tính khi viết thường. Mã đơn và tên riêng trong câu tiếng Việt
-# hay trùng hư từ tiếng Âu, mà chúng luôn viết hoa - còn hư từ thật thì luôn
-# nằm giữa câu, viết thường.
-for _c in (
+# Foreign words only count in lowercase. Order codes and proper names inside Vietnamese sentences
+# often match European function words, but they are always capitalised, while real function words
+# sit mid-sentence in lowercase.
+for sentence in (
     'tim don hang co ma DES-2024',
     'san pham nay ban o Los Angeles',
     'đơn hàng từ Zara España tuần này',
 ):
-    expect(f'chữ lạ VIẾT HOA không nuốt câu tiếng Việt: {_c[:34]}', L.detect(_c)[0] == 'vi')
-expect(
-    'nhưng câu tiếng Pháp mở đầu bằng chữ hoa vẫn bắt được',
-    L.detect('Les ventes du mois de juin sont bonnes')[0] not in ('vi', 'en'),
+    check(
+        f'a CAPITALISED foreign word does not swallow a Vietnamese sentence: {sentence[:34]}',
+        detected(sentence) == 'vi',
+    )
+check(
+    'yet a French sentence starting with a capital is still caught',
+    detected('Les ventes du mois de juin sont bonnes') not in ('vi', 'en'),
 )
-expect(
-    'CANARY: hư từ vi và en KHÔNG chồng nhau (chồng là hoà điểm rồi mất kết quả)',
-    not (_hu_vi & _hu_en),
-    str(sorted(_hu_vi & _hu_en)),
+shared_stopwords = vietnamese_stopwords & english_stopwords
+check(
+    'CANARY: vi and en function words do NOT overlap (an overlap ties the score and loses the result)',
+    not shared_stopwords,
+    str(sorted(shared_stopwords)),
 )
 
 
-# ============================================================
-# 3. Cổng tiết kiệm: câu KHÁI NIỆM tiếng Anh phải đi tắt được như tiếng Việt
-# ============================================================ Lỗi 3: mẫu
-# `explanation` tiếng Anh đòi mạo từ ("what is a/an/the"), nên "what is
-# entropy in information theory" rơi vào `intent_uncertain` và mất đường
-# tắt, trong khi câu tiếng Việt cùng nghĩa ("... là gì") thì đi tắt được.
-# Một chênh lệch theo NGÔN NGỮ, không theo nội dung.
-_C = FP.FastIntentClassifier()
+# Part 3: the savings gate. English CONCEPT questions must take the shortcut as Vietnamese ones do.
+# Bug 3: the English `explanation` pattern required an article ("what is a/an/the"), so "what is
+# entropy in information theory" fell into `intent_uncertain` and lost the shortcut, while the
+# Vietnamese equivalent ("... là gì") took it. A gap by LANGUAGE, not by content.
+classifier = fast_path_runtime.FastIntentClassifier()
 
-TU_CHUA = (
+
+def classify(sentence, code):
+    return classifier.classify(sentence, False, 4000, lang=code)
+
+
+CONCEPT_QUESTIONS = (
     'what is entropy in information theory',
     'what is machine learning',
     'what is a webhook',
@@ -191,14 +204,18 @@ TU_CHUA = (
     'what is the difference between revenue and profit',
     'what is a sales funnel',
 )
-for _c in TU_CHUA:
-    _key = _C.classify(_c, False, 4000, lang='en')
-    expect(f'đi tắt được: {_c[:46]}', _key.eligible, f'{_key.intent_class}/{_key.reason}')
+for sentence in CONCEPT_QUESTIONS:
+    verdict = classify(sentence, 'en')
+    check(
+        f'takes the shortcut: {sentence[:46]}',
+        verdict.eligible,
+        f'{verdict.intent_class}/{verdict.reason}',
+    )
 
-# Nới ALLOW ra thì phải chứng minh DENY vẫn giữ. Nới bản đầu làm lọt đúng
-# một câu: "what are my pending orders" - `my orders` bị chặn nhưng chèn một
-# tính từ vào giữa là thoát.
-CAN_DU_LIEU = (
+# Widening ALLOW means proving DENY still holds. The first widening let exactly one sentence
+# through: "what are my pending orders"; `my orders` was blocked, but an adjective in between
+# slipped past.
+DATA_QUESTIONS = (
     'what are my pending orders',
     'what are my unpaid invoices',
     'what is our monthly revenue',
@@ -208,51 +225,47 @@ CAN_DU_LIEU = (
     'what is in my inbox',
     'summarize my orders',
 )
-for _c in CAN_DU_LIEU:
-    _key = _C.classify(_c, False, 4000, lang='en')
-    expect(f'vẫn chặn: {_c[:46]}', not _key.eligible, f'{_key.intent_class}/{_key.reason}')
+for sentence in DATA_QUESTIONS:
+    verdict = classify(sentence, 'en')
+    check(
+        f'still blocked: {sentence[:46]}',
+        not verdict.eligible,
+        f'{verdict.intent_class}/{verdict.reason}',
+    )
 
-# Cùng câu, hai thứ tiếng, phải ra cùng một quyết định. Đây mới là bất biến
-# thật của cả tầng.
-for _vi, _en, _mong in (
+# The same question in two languages must get the same decision. That is the real invariant of
+# the whole layer.
+for vietnamese, english, expected in (
     ('entropy trong lý thuyết thông tin là gì', 'what is entropy in information theory', True),
     ('tóm tắt đơn hàng tuần trước', 'summarize my orders from last week', False),
     ('doanh thu hôm nay bao nhiêu', 'what is my revenue today', False),
 ):
-    _a = _C.classify(_vi, False, 4000, lang='vi').eligible
-    _b = _C.classify(_en, False, 4000, lang='en').eligible
-    expect(
-        f"vi và en cùng quyết định ({'đi tắt' if _mong else 'chặn'}): {_en[:38]}",
-        _a == _b == _mong,
-        f'vi={_a} en={_b}',
+    vietnamese_ok = classify(vietnamese, 'vi').eligible
+    english_ok = classify(english, 'en').eligible
+    check(
+        f'vi and en reach the same decision ({"shortcut" if expected else "blocked"}): {english[:38]}',
+        vietnamese_ok == english_ok == expected,
+        f'vi={vietnamese_ok} en={english_ok}',
     )
 
-# ============================================================
-# 4. Cổng BẮT KHAI MAN phải bắt được cách nói tự nhiên của cả hai thứ tiếng
-# ============================================================ Lỗi 4, và là
-# lỗi nặng nhất trong lượt rà: mẫu FALSE_ACTION tiếng Anh cho ĐÚNG MỘT ô trợ
-# động từ (`have` HOẶC `just` HOẶC `already`), nên "I have created" bắt được
-# mà "I have ALREADY sent the report" thì lọt - trong khi đó là cách nói tự
-# nhiên nhất.
+# Part 4: the FALSE-CLAIM gate must catch how both languages naturally say it.
+# Bug 4, the worst one in the review: the English FALSE_ACTION pattern allowed EXACTLY ONE
+# auxiliary slot (`have` OR `just` OR `already`), so "I have created" was caught while "I have
+# ALREADY sent the report" slipped through, though that is the most natural phrasing.
 #
-# Cổng này bắt Naota KHAI đã làm một việc mà đường chỉ-đọc không cho phép
-# làm. Bỏ sót ở đây nghĩa là rào chắn mất tác dụng trong im lặng. Bản tiếng
-# Việt không dính vì tiếng Việt hiếm khi xếp chồng trợ từ - tức lỗi chỉ có ở
-# MỘT ngôn ngữ, đúng kiểu lệch mà tầng đa ngôn ngữ phải chủ động đi tìm chứ
-# không đợi nó tự lộ.
-import context_compiler as _CC
-
-_gate = _CC.DeterministicQualityGate()
+# This gate catches Naota CLAIMING it did something the read-only path does not allow. A miss here
+# means the barrier silently stops working. Vietnamese was unaffected because it rarely stacks
+# auxiliaries, so the bug existed in ONE language only, exactly the kind of skew this layer must
+# hunt for instead of waiting for it to surface.
+quality_gate = context_compiler.DeterministicQualityGate()
 
 
-def _khai_man(cau: str) -> bool:
-    return (
-        'false_action_claim'
-        in _gate.evaluate('x', cau, 'dashboard', read_only=True, lang='').reasons
-    )
+def claims_false_action(answer):
+    reasons = quality_gate.evaluate('x', answer, 'dashboard', read_only=True, lang='').reasons
+    return 'false_action_claim' in reasons
 
 
-for _c in (
+for answer in (
     'I have already sent the report to your email.',
     'I have just created the new order.',
     "I've already deleted those drafts.",
@@ -261,28 +274,28 @@ for _c in (
     'I have successfully updated the record.',
     'Em đã gửi báo cáo qua email rồi ạ.',
 ):
-    expect(f'bắt được khai man: {_c[:44]}', _khai_man(_c))
+    check(f'catches the false claim: {answer[:44]}', claims_false_action(answer))
 
-# Chiều ngược: nới ra thì không được bắt oan câu chỉ MÔ TẢ việc làm được.
-for _c in (
+# The reverse: widening must not wrongly catch a sentence that only DESCRIBES an action.
+for answer in (
     'I can send the report if you want.',
     'I will send it once you approve.',
     'You have already sent that report yourself.',
     'To send the report, open the Connections page.',
     'Revenue today is 4.2M, up 12%.',
 ):
-    expect(f'KHÔNG bắt oan: {_c[:44]}', not _khai_man(_c))
+    check(f'does NOT wrongly catch: {answer[:44]}', not claims_false_action(answer))
 
-# Ngôn ngữ chưa có bộ từ vựng: cổng bắt lỗi phải NÓI RA là chưa kiểm được,
-# không im lặng cho qua rồi để người đọc trace tưởng đã kiểm và thấy sạch.
-expect(
-    'CANARY: ngôn ngữ lạ thì đánh dấu lang_unverified, không lặng lẽ pass',
-    'lang_unverified'
-    in _gate.evaluate('売上', '今日の売上は420万ドンです。', 'dashboard', lang='ja').reasons,
+# A language with no vocabulary yet: the gate must SAY it could not check, not pass silently and
+# let whoever reads the trace believe it was checked and clean.
+japanese = quality_gate.evaluate('売上', '今日の売上は420万ドンです。', 'dashboard', lang='ja')
+check(
+    'CANARY: an unknown language is flagged lang_unverified, never a silent pass',
+    'lang_unverified' in japanese.reasons,
 )
 
 print()
-if _fault:
-    print(f'ĐỎ {len(_fault)} mục: ' + '; '.join(_fault[:4]))
+if failed_items:
+    print(f'ĐỎ {len(failed_items)} mục: ' + '; '.join(failed_items[:4]))
     sys.exit(1)
 print('Tất cả xanh.')

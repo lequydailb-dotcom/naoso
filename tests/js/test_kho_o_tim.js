@@ -1,262 +1,238 @@
-// Kho cai dat: O TIM phai go duoc lien mach, khong phai moi lan mot chu cai.
+// Store search box: typing must flow letter after letter, not stall after every keystroke.
 //
 //     node tests/js/test_kho_o_tim.js
 //
-// Vi sao file nay ton tai
-// -----------------------
-// Lỗi đã gặp lại: "phan store tim kiem chi viet duoc 1 chu cai 1 lan". Nguyen
-// nhan: moi nhip `oninput` goi `veLuoi`, ma `veLuoi` thay sach `host.innerHTML` - o dang go bi
-// vut khoi trang va o MOI thay cho no. Doan cu co goi `o.focus()`, nhung `o` la o CU da roi
-// khoi trang nen focus vao no khong lam gi ca: con tro roi ve body, phai bam chuot lai moi go
-// duoc chu thu hai.
+// Background
+// ----------
+// The reported bug: "the store search only takes one letter at a time". Each `oninput` redraws
+// the grid, and the redraw replaces `host.innerHTML` wholesale, so the box being typed into is
+// thrown away and a fresh one takes its place. Focusing the old element did nothing because it
+// was already detached, the caret fell back to <body>, and the user had to click again before
+// the second letter.
 //
-// Test nay GO THAT: dung mot DOM gia du de `veKho` chay het, roi ban `oninput` hai lan lien
-// tiep nhu nguoi dung go "cl". Neu con tro khong duoc tra lai o moi, nhip thu hai khong con o
-// nao dang focus de go vao - va do la dung cai loi can bat.
+// So this file really types: a fake DOM just large enough for `veKho` to finish, then two
+// `oninput` events back to back as if the user typed "cl". If the caret is not handed to the new
+// box, the second event finds nothing focused, which is exactly the regression to catch.
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const REPO = path.resolve(__dirname, '..', '..');
+const failures = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failures.push(label);
 }
 
-// ---- DOM gia toi thieu ----
-// Chi mo phong dung nhung gi tang kho dung toi: `innerHTML` (dat vao thi o #pkQ cu chet, o moi
-// sinh ra dung nhu trinh duyet lam), `getElementById`, va `activeElement` di theo `focus()`.
-const doc = {
+// ---- Fake DOM ----
+// Only what the store layer touches: `innerHTML` (assigning it kills the old #pkQ and creates
+// a new one, like a browser does), `getElementById`, and `activeElement` that follows `focus()`.
+const elementsById = {};
+const fakeDocument = {
   activeElement: null,
-  getElementById: (id) => doc._nut[id] || null,
+  getElementById: (id) => elementsById[id] || null,
   querySelector: () => null,
   querySelectorAll: () => [],
+  body: { appendChild() {} },
   createElement: () => ({
     style: {},
-    classList: { add() {}, remove() {} },
-    querySelectorAll: () => [],
     appendChild() {},
+    querySelectorAll: () => [],
+    classList: { add() {}, remove() {} },
   }),
-  body: { appendChild() {} },
-  _nut: {},
 };
 
-function oMoi(html) {
-  // Doc lai `value=` ma tang kho vua ve ra, y het trinh duyet dung o tu the HTML.
-  const m = html.match(/id="pkQ"[^>]*value="([^"]*)"/);
-  if (!m) return null;
-  const o = {
+// A search input whose focus() counts calls and moves document.activeElement to itself.
+function makeSearchInput(value, caret) {
+  return {
     id: 'pkQ',
-    value: m[1].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>'),
-    selectionStart: null,
-    selectionEnd: null,
-    soLanFocus: 0,
+    value,
+    selectionStart: caret,
+    selectionEnd: caret,
+    focusCount: 0,
     focus() {
-      this.soLanFocus++;
-      doc.activeElement = this;
+      this.focusCount++;
+      fakeDocument.activeElement = this;
     },
-    setSelectionRange(a, b) {
-      this.selectionStart = a;
-      this.selectionEnd = b;
+    setSelectionRange(start, end) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
     },
   };
-  return o;
 }
 
+// Rebuild the input from the markup the store just rendered, the way a browser parses it.
+function inputFromMarkup(markup) {
+  const found = markup.match(/id="pkQ"[^>]*value="([^"]*)"/);
+  if (!found) return null;
+  const decoded = found[1].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+  return makeSearchInput(decoded, null);
+}
+
+let renderedMarkup = '';
 const host = {
-  _html: '',
   get innerHTML() {
-    return this._html;
+    return renderedMarkup;
   },
-  set innerHTML(v) {
-    this._html = v;
-    const o = oMoi(v);
-    doc._nut.pkQ = o; // o cu vut di, o moi thay cho - dung nhu innerHTML that
-    doc._nut.pkLamMoi = { onclick: null };
-    doc._nut.pkChon2 = { onclick: null };
-    host._oHienTai = o;
+  set innerHTML(markup) {
+    renderedMarkup = markup;
+    // The old box is gone and a new one replaces it, just like a real innerHTML assignment.
+    elementsById.pkQ = inputFromMarkup(markup);
+    elementsById.pkLamMoi = { onclick: null };
+    elementsById.pkChon2 = { onclick: null };
   },
-  querySelector: (sel) => (sel === '#pkQ' ? doc._nut.pkQ : null),
+  querySelector: (selector) => (selector === '#pkQ' ? elementsById.pkQ : null),
   querySelectorAll: () => [],
-  _oHienTai: null,
 };
 
-const win = { ic: () => '<svg></svg>', Alpine: { store: () => ({ go() {} }) } };
-const goi = (id, ten, mo) => ({
-  id: id,
-  kind: 'connector',
-  name: { vi: ten },
-  description: { vi: mo },
-  tier: 'data',
-  verified: true,
-  nguon: 'kho',
-  author: { name: 'Naota' },
-  version: '1.0.0',
-  installed: false,
-  download: { url: 'https://x/y.zip', sha256: 'a' },
-  nhom: 'Ban hang',
-});
-const DANH_MUC = {
+function catalogPack([id, title, blurb]) {
+  return {
+    id,
+    kind: 'connector',
+    name: { vi: title },
+    description: { vi: blurb },
+    author: { name: 'Naota' },
+    version: '1.0.0',
+    tier: 'data',
+    nhom: 'Ban hang',
+    nguon: 'kho',
+    verified: true,
+    installed: false,
+    download: { url: 'https://x/y.zip', sha256: 'a' },
+  };
+}
+const catalog = {
   ok: true,
   fetched_at: Math.floor(Date.now() / 1000),
   packs: [
-    goi('naota.pancake-pos', 'Pancake POS', 'Don hang, doanh thu'),
-    goi('naota.shopify', 'Shopify', 'Tra cuu san pham'),
-    goi('naota.webcake', 'Webcake', 'Dung trang ban hang'),
-  ],
+    ['naota.pancake-pos', 'Pancake POS', 'Don hang, doanh thu'],
+    ['naota.shopify', 'Shopify', 'Tra cuu san pham'],
+    ['naota.webcake', 'Webcake', 'Dung trang ban hang'],
+  ].map(catalogPack),
 };
 
-const _alpineCu = globalThis.Alpine;
-globalThis.Alpine = win.Alpine;
-new Function(
-  'window',
-  'document',
-  'fetch',
-  fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8'),
-)(win, doc, () => Promise.resolve({ json: () => Promise.resolve(DANH_MUC) }));
-const P = win.NaotaPacks || {};
+const fakeWindow = { ic: () => '<svg></svg>', Alpine: { store: () => ({ go() {} }) } };
+const previousAlpine = globalThis.Alpine;
+globalThis.Alpine = fakeWindow.Alpine;
+const packsSource = fs.readFileSync(path.join(REPO, 'dashboard', 'packs.js'), 'utf8');
+const fakeFetch = () => Promise.resolve({ json: () => Promise.resolve(catalog) });
+new Function('window', 'document', 'fetch', packsSource)(fakeWindow, fakeDocument, fakeFetch);
+const packs = fakeWindow.NaotaPacks || {};
 
 check(
-  'packs.js phoi ra veKho / ghiConTro / traConTro',
-  typeof P.veKho === 'function' &&
-    typeof P.ghiConTro === 'function' &&
-    typeof P.traConTro === 'function',
+  'packs.js exposes veKho, ghiConTro and traConTro',
+  ['veKho', 'ghiConTro', 'traConTro'].every((name) => typeof packs[name] === 'function'),
 );
 
-// ---- 1. Cap ghi/tra con tro, tach rieng ----
-doc._nut.pkQ = null;
-check('khong co o tim thi ghiConTro tra ve rong', P.ghiConTro(host) === null);
+// ---- 1. Saving and restoring the caret on their own ----
+elementsById.pkQ = null;
+check('with no search box, ghiConTro returns null', packs.ghiConTro(host) === null);
 
-const oA = {
-  id: 'pkQ',
-  value: 'c',
-  selectionStart: 1,
-  selectionEnd: 1,
-  soLanFocus: 0,
-  focus() {
-    this.soLanFocus++;
-  },
-  setSelectionRange(a, b) {
-    this.selectionStart = a;
-    this.selectionEnd = b;
-  },
-};
-doc._nut.pkQ = oA;
-doc.activeElement = null;
-check('o tim co nhung KHONG dang go thi khong ghi gi', P.ghiConTro(host) === null);
+const firstBox = makeSearchInput('c', 1);
+elementsById.pkQ = firstBox;
+fakeDocument.activeElement = null;
+check('a box that is present but not focused saves nothing', packs.ghiConTro(host) === null);
 
-doc.activeElement = oA;
-const nho = P.ghiConTro(host);
+fakeDocument.activeElement = firstBox;
+const savedCaret = packs.ghiConTro(host);
 check(
-  'dang go thi ghi lai dung vi tri con tro',
-  !!nho && nho.dau === 1 && nho.cuoi === 1 && nho.cu === oA,
+  'while typing, the caret position is saved exactly',
+  !!savedCaret && savedCaret.dau === 1 && savedCaret.cuoi === 1 && savedCaret.cu === firstBox,
 );
 
-// Ve lai: o A chet, o B thay cho.
-const oB = {
-  id: 'pkQ',
-  value: 'c',
-  selectionStart: null,
-  selectionEnd: null,
-  soLanFocus: 0,
-  focus() {
-    this.soLanFocus++;
-  },
-  setSelectionRange(a, b) {
-    this.selectionStart = a;
-    this.selectionEnd = b;
-  },
-};
-doc._nut.pkQ = oB;
-P.traConTro(host, nho);
-check('tra con tro cho o MOI chu khong phai o cu', oB.soLanFocus === 1 && oA.soLanFocus === 0);
+// A redraw: the first box dies, a second one takes over.
+const secondBox = makeSearchInput('c', null);
+elementsById.pkQ = secondBox;
+packs.traConTro(host, savedCaret);
 check(
-  'con tro ve dung cho no dang dung, khong nhay xuong cuoi',
-  oB.selectionStart === 1 && oB.selectionEnd === 1,
+  'the caret goes to the NEW box, not the detached one',
+  secondBox.focusCount === 1 && firstBox.focusCount === 0,
 );
-
-// Go chen vao GIUA chuoi: con tro phai o lai giua.
-doc.activeElement = oB;
-oB.value = 'cake';
-oB.selectionStart = 2;
-oB.selectionEnd = 2;
-const nho2 = P.ghiConTro(host);
-const oC = {
-  id: 'pkQ',
-  value: 'cake',
-  selectionStart: null,
-  selectionEnd: null,
-  soLanFocus: 0,
-  focus() {
-    this.soLanFocus++;
-  },
-  setSelectionRange(a, b) {
-    this.selectionStart = a;
-    this.selectionEnd = b;
-  },
-};
-doc._nut.pkQ = oC;
-P.traConTro(host, nho2);
 check(
-  'go chen vao giua chuoi thi con tro o lai giua',
-  oC.selectionStart === 2 && oC.selectionEnd === 2,
+  'the caret lands where it was, not at the end',
+  secondBox.selectionStart === 1 && secondBox.selectionEnd === 1,
 );
 
-// ---- 2. Go THAT hai chu lien tiep qua duong ve lai ----
+// Typing in the middle of the text keeps the caret in the middle.
+fakeDocument.activeElement = secondBox;
+secondBox.value = 'cake';
+secondBox.setSelectionRange(2, 2);
+const midCaret = packs.ghiConTro(host);
+const thirdBox = makeSearchInput('cake', null);
+elementsById.pkQ = thirdBox;
+packs.traConTro(host, midCaret);
+check(
+  'a caret in the middle of the text stays in the middle',
+  thirdBox.selectionStart === 2 && thirdBox.selectionEnd === 2,
+);
+
+// One keystroke: put the text and caret on the box, then fire its input handler. While an
+// input method is composing, only selectionStart moves, as in the original scenario.
+function typeInto(box, text, composing) {
+  box.value = text;
+  box.selectionStart = text.length;
+  if (!composing) box.selectionEnd = text.length;
+  box.oninput({ isComposing: composing });
+}
+
+// ---- 2. Two real keystrokes through the redraw path ----
 (async () => {
-  await P.veKho(
-    { querySelector: () => null, querySelectorAll: () => [] },
-    host,
-    false,
-    'connector',
-  );
+  const emptyScope = { querySelector: () => null, querySelectorAll: () => [] };
+  await packs.veKho(emptyScope, host, false, 'connector');
 
-  const o1 = doc._nut.pkQ;
-  check('ve xong kho thi co o tim va no rong', !!o1 && o1.value === '');
-  check('chua go thi luoi con du 3 muc', (host.innerHTML.match(/data-kho-act/g) || []).length >= 3);
-
-  // Nhip 1: nguoi dung bam vao o roi go "c".
-  doc.activeElement = o1;
-  o1.value = 'c';
-  o1.selectionStart = 1;
-  o1.selectionEnd = 1;
-  o1.oninput({ isComposing: false });
-
-  const o2 = doc._nut.pkQ;
-  check('go chu thu nhat thi o bi thay moi (luoi ve lai)', o2 !== o1);
-  check('o moi giu nguyen chu vua go', o2 && o2.value === 'c');
-  // Day la cai lam cho "chi go duoc 1 chu cai 1 lan": neu con tro khong theo sang o moi thi
-  // khong con o nao nhan phim, nguoi dung phai bam chuot lai.
-  check('con tro CHUYEN sang o moi, khong roi ve body', doc.activeElement === o2);
-  check('con tro dung o cuoi chu vua go', o2 && o2.selectionStart === 1);
-
-  // Nhip 2: go tiep chu thu hai NGAY, khong bam chuot lai.
-  o2.value = 'cl';
-  o2.selectionStart = 2;
-  o2.selectionEnd = 2;
-  o2.oninput({ isComposing: false });
-
-  const o3 = doc._nut.pkQ;
-  check('go duoc chu thu hai lien mach', o3 && o3.value === 'cl' && o3 !== o2);
-  check('con tro van con trong o sau chu thu hai', doc.activeElement === o3);
+  const initialBox = elementsById.pkQ;
   check(
-    "loc that su chay: 'cl' khong khop muc nao",
-    host.innerHTML.indexOf('Khong co muc nao khop') !== -1 ||
-      host.innerHTML.indexOf('Không có mục nào khớp') !== -1,
+    'after drawing the store there is an empty search box',
+    !!initialBox && initialBox.value === '',
+  );
+  const packRows = host.innerHTML.match(/data-kho-act/g) || [];
+  check('before typing the grid still lists all 3 packs', packRows.length >= 3);
+
+  // Keystroke one: the user clicks into the box and types "c".
+  fakeDocument.activeElement = initialBox;
+  typeInto(initialBox, 'c', false);
+
+  const afterFirst = elementsById.pkQ;
+  check('the first letter redraws the grid with a new box', afterFirst !== initialBox);
+  check('the new box keeps the letter just typed', afterFirst && afterFirst.value === 'c');
+  // This is the "one letter at a time" bug: without the caret following, no box gets the next
+  // key and the user has to click again.
+  check(
+    'focus MOVES to the new box instead of falling back to body',
+    fakeDocument.activeElement === afterFirst,
+  );
+  check('the caret sits after the typed letter', afterFirst && afterFirst.selectionStart === 1);
+
+  // Keystroke two, right away, with no extra click.
+  typeInto(afterFirst, 'cl', false);
+
+  const afterSecond = elementsById.pkQ;
+  check(
+    'the second letter goes in without a break',
+    afterSecond && afterSecond.value === 'cl' && afterSecond !== afterFirst,
+  );
+  check(
+    'focus is still in the box after the second letter',
+    fakeDocument.activeElement === afterSecond,
+  );
+  const grid = host.innerHTML;
+  check(
+    "filtering really ran: 'cl' matches no pack",
+    grid.indexOf('Khong co muc nao khop') !== -1 || grid.indexOf('Không có mục nào khớp') !== -1,
   );
 
-  // ---- 3. Bo go tieng Viet: dang dung chu thi DUNG ve lai ----
-  // Gboard telex / bo go san cua macOS dung mot chu qua nhieu nhip `input` co `isComposing`.
-  // Ve lai giua chung la o dang dung chu bi vut di, dau thanh mat theo.
-  o3.value = 'cla';
-  o3.selectionStart = 3;
-  o3.oninput({ isComposing: true });
-  check('dang dung chu (IME) thi KHONG ve lai', doc._nut.pkQ === o3);
-  o3.oncompositionend();
-  check('bo go chot chu xong moi loc', doc._nut.pkQ !== o3 && doc._nut.pkQ.value === 'cla');
+  // ---- 3. Vietnamese input methods: no redraw while a syllable is being composed ----
+  // Telex keyboards build one letter across several `input` events flagged `isComposing`;
+  // redrawing in between would throw the box away along with the pending tone mark.
+  typeInto(afterSecond, 'cla', true);
+  check('while composing (IME) the grid is NOT redrawn', elementsById.pkQ === afterSecond);
+  afterSecond.oncompositionend();
+  check(
+    'filtering waits until the input method commits',
+    elementsById.pkQ !== afterSecond && elementsById.pkQ.value === 'cla',
+  );
 
-  if (_alpineCu === undefined) delete globalThis.Alpine;
-  else globalThis.Alpine = _alpineCu;
-  console.log(fails.length ? '\nFAIL: ' + fails.join(' | ') : '\nTat ca xanh.');
-  process.exit(fails.length ? 1 : 0);
+  if (previousAlpine === undefined) delete globalThis.Alpine;
+  else globalThis.Alpine = previousAlpine;
+  console.log(failures.length ? '\nFAIL: ' + failures.join(' | ') : '\nAll checks passed.');
+  process.exit(failures.length ? 1 : 0);
 })();

@@ -1,100 +1,129 @@
-"""Plugin bundled: thời gian & ngày theo Việt Nam. Thuần stdlib, readonly.
+"""Bundled plugin: today's date and time in the configured timezone. Standard library only, read only.
 
-Ví dụ MẪU cho tool plugin đơn giản nhất: register 2 tool đọc, không hook, không state.
-Handler dạng handler(args: dict, ctx) -> str. ctx là PluginContext (slug, vault_root, data_dir, ...).
-"""
-from __future__ import annotations
+It is also the TEMPLATE for the simplest tool plugin: two read tools, no hook, no state. A handler
+is handler(args: dict, ctx) -> str, where ctx is the PluginContext (slug, vault_root, data_dir...).
+
+The timezone and the weekday names COME FROM THE SETTINGS, no longer pinned to Vietnam: once the
+owner changes the timezone in Settings the tools answer in it straight away, no restart needed.
+
+The slug stays `datetime-vn` on purpose even though the plugin is no longer Vietnam-only: renaming
+it would force a migration on every running brain for nothing but a nicer name. The tool names
+`naota_now` / `naota_date_add` stay too, since prompts and habits already rely on them.
+
+When the settings cannot be loaded (a plugin may run outside the server process) it falls back to
+UTC+7: that is still Naota's default, and Vietnam has no daylight saving, so the offset is a
+constant that can be trusted."""
 
 import json
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 
-# Múi giờ và tên thứ ĐỌC TỪ CẤU HÌNH, không còn ghim cứng Việt Nam. Người dùng đổi múi giờ ở
-# trang Cài đặt thì tool này trả đúng giờ của họ ngay, không phải khởi động lại.
-#
-# SLUG giữ nguyên là `datetime-vn` có chủ ý, dù plugin nay không còn chỉ phục vụ VN: đổi slug
-# là bắt mọi brain đang chạy phải di trú, đổi lấy đúng một cái tên đẹp hơn. Tên tool
-# `naota_now` / `naota_date_add` cũng giữ - chúng đã nằm trong prompt và trong thói quen dùng.
-#
-# Rơi về UTC+7 khi chưa nạp được cấu hình (plugin có thể chạy ngoài tiến trình server), vì đó
-# vẫn là mặc định của Naota và VN không có giờ mùa hè nên nó là hằng số đáng tin.
-_TZ_DU_PHONG = timezone(timedelta(hours=7))
-_WD_DU_PHONG = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"]
+_FALLBACK_ZONE = timezone(timedelta(hours=7))
+_FALLBACK_ZONE_NAME = 'Asia/Ho_Chi_Minh (UTC+7)'
+_FALLBACK_WEEKDAYS = ['Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy', 'Chủ Nhật']
+_DAY_FORMAT = '%Y-%m-%d'
 
 
-def _tz():
-    try:
+def _from_locale(reader: str, fallback):
+    """Call localefmt.<reader>() when the server's settings are reachable, else use `fallback`."""
+    with suppress(Exception):
         import localefmt
-        return localefmt.tz()
-    except Exception:
-        return _TZ_DU_PHONG
+
+        return getattr(localefmt, reader)()
+    return fallback
 
 
-def _ten_tz():
-    try:
-        import localefmt
-        return localefmt.ten_tz()
-    except Exception:
-        return "Asia/Ho_Chi_Minh (UTC+7)"
+def _zone():
+    return _from_locale('tz', _FALLBACK_ZONE)
 
 
-def _wd(n):
-    """Tên thứ theo NGÔN NGỮ GIAO DIỆN đang chọn."""
-    try:
+def _zone_name():
+    return _from_locale('ten_tz', _FALLBACK_ZONE_NAME)
+
+
+def _weekday(index):
+    """The weekday's name in the interface language currently picked."""
+    names = None
+    with suppress(Exception):
         import config as cfgmod
         import lang_registry
-        ma = (cfgmod.read_settings().get("locale") or {}).get("ui_lang") or ""
-        tuan = lang_registry.get(ma).weekdays
-        if tuan and len(tuan) == 7:
-            return tuan[n]
-    except Exception:
-        pass
-    return _WD_DU_PHONG[n]
+
+        ui_lang = (cfgmod.read_settings().get('locale') or {}).get('ui_lang') or ''
+        names = lang_registry.get(ui_lang).weekdays
+    week = names if names and len(names) == 7 else _FALLBACK_WEEKDAYS
+    return week[index]
 
 
-def _now(args, ctx):
-    n = datetime.now(_tz())
-    return json.dumps({
-        "iso": n.isoformat(timespec="seconds"),
-        "date": n.strftime("%Y-%m-%d"),
-        "time": n.strftime("%H:%M:%S"),
-        "weekday": _wd(n.weekday()),
-        "tz": _ten_tz(),
-    }, ensure_ascii=False)
+def _as_json(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False)
 
 
-def _date_add(args, ctx):
-    args = args or {}
-    try:
-        days = int(args.get("days", 0))
-    except (TypeError, ValueError):
+def _tool_now(params, plugin_ctx):
+    moment = datetime.now(_zone())
+    snapshot = {
+        'iso': moment.isoformat(timespec='seconds'),
+        'date': moment.strftime(_DAY_FORMAT),
+        'time': moment.strftime('%H:%M:%S'),
+        'weekday': _weekday(moment.weekday()),
+        'tz': _zone_name(),
+    }
+    return _as_json(snapshot)
+
+
+def _start_day(raw):
+    """The day to count from: `from` when given, otherwise now. None when `from` is malformed."""
+    if not raw:
+        return datetime.now(_zone())
+    with suppress(ValueError):
+        return datetime.strptime(str(raw), _DAY_FORMAT).replace(tzinfo=_zone())
+    return None
+
+
+def _whole_number(value):
+    with suppress(TypeError, ValueError):
+        return int(value)
+    return None
+
+
+def _tool_date_add(params, plugin_ctx):
+    params = params or {}
+    offset = _whole_number(params.get('days', 0))
+    if offset is None:
         return "ERROR: 'days' phải là số nguyên (âm = lùi về trước)."
-    base_s = args.get("from")
-    if base_s:
-        try:
-            base = datetime.strptime(str(base_s), "%Y-%m-%d").replace(tzinfo=_tz())
-        except ValueError:
-            return "ERROR: 'from' phải dạng YYYY-MM-DD."
-    else:
-        base = datetime.now(_tz())
-    d = base + timedelta(days=days)
-    return json.dumps({"date": d.strftime("%Y-%m-%d"), "weekday": _wd(d.weekday())}, ensure_ascii=False)
+    start = _start_day(params.get('from'))
+    if start is None:
+        return "ERROR: 'from' phải dạng YYYY-MM-DD."
+    target = start + timedelta(days=offset)
+    return _as_json({'date': target.strftime(_DAY_FORMAT), 'weekday': _weekday(target.weekday())})
 
 
-def register(ctx):
-    ctx.register_tool(
-        name="naota_now",
-        description=("Ngày giờ hiện tại theo múi giờ đã cấu hình: iso, date, time, thứ trong tuần. "
-                     "Dùng khi cần biết 'hôm nay', 'bây giờ mấy giờ', đặt nhắc hẹn, hay đóng dấu thời gian báo cáo."),
-        handler=_now, min_mode="readonly",
-        schema={"type": "object", "properties": {}},
-    )
-    ctx.register_tool(
-        name="naota_date_add",
-        description=("Tính ngày cách hôm nay (hoặc cách ngày 'from') N ngày. Tham số: days (số nguyên, "
-                     "âm = trước), from (YYYY-MM-DD, tuỳ chọn). Dùng cho 'ngày mai', '3 ngày nữa', 'tuần trước'."),
-        handler=_date_add, min_mode="readonly",
-        schema={"type": "object",
-                "properties": {"days": {"type": "integer", "description": "Số ngày cộng thêm (âm = lùi)"},
-                               "from": {"type": "string", "description": "Ngày gốc YYYY-MM-DD (bỏ trống = hôm nay)"}},
-                "required": ["days"]},
-    )
+_NOW_DESCRIPTION = (
+    'Ngày giờ hiện tại theo múi giờ đã cấu hình: iso, date, time, thứ trong tuần. '
+    "Dùng khi cần biết 'hôm nay', 'bây giờ mấy giờ', đặt nhắc hẹn, hay đóng dấu thời gian báo cáo."
+)
+_DATE_ADD_DESCRIPTION = (
+    "Tính ngày cách hôm nay (hoặc cách ngày 'from') N ngày. Tham số: days (số nguyên, "
+    "âm = trước), from (YYYY-MM-DD, tuỳ chọn). Dùng cho 'ngày mai', '3 ngày nữa', 'tuần trước'."
+)
+_DATE_ADD_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'days': {'type': 'integer', 'description': 'Số ngày cộng thêm (âm = lùi)'},
+        'from': {'type': 'string', 'description': 'Ngày gốc YYYY-MM-DD (bỏ trống = hôm nay)'},
+    },
+    'required': ['days'],
+}
+
+
+def register(host):
+    for name, description, handler, schema in (
+        ('naota_now', _NOW_DESCRIPTION, _tool_now, {'type': 'object', 'properties': {}}),
+        ('naota_date_add', _DATE_ADD_DESCRIPTION, _tool_date_add, _DATE_ADD_SCHEMA),
+    ):
+        host.register_tool(
+            name=name,
+            description=description,
+            handler=handler,
+            min_mode='readonly',
+            schema=schema,
+        )

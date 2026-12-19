@@ -117,8 +117,8 @@ check(
 
 // ---- 4. Loa đi theo mic ----
 check(
-  'quick-settings phơi window.NaotaTts.set đi qua applyState',
-  /window\.NaotaTts = \{ set: applyState/.test(qs),
+  'quick-settings phơi window.NaotaTts.set đi qua setSpeech',
+  /window\.NaotaTts = \{ set: setSpeech/.test(qs),
 );
 check('bấm mic: loa bật/tắt theo handsFree', /window\.NaotaTts\.set\(talkMode\)/.test(app));
 // phím Space không còn mở mic (bấm mic là gọi), nên không còn đường "giữ Space bật loa".
@@ -146,7 +146,7 @@ check(
 // ---- 5. Mic là công tắc DUY NHẤT (đã chốt: "không cần nút bật tắt loa nữa") ----
 check('CANARY: không còn #ttsToggleBar trong HTML', html.indexOf('id="ttsToggleBar"') === -1);
 check('không còn CSS .tts-bar-btn', !/\.tts-bar-btn/.test(css));
-check('quick-settings không còn tra cứu nút đã gỡ', !/\$\("ttsToggleBar"\)/.test(qs));
+check('quick-settings không còn tra cứu nút đã gỡ', !/['"]ttsToggleBar['"]/.test(qs));
 
 // ---- 5b. iPhone: nghe từng câu, phát bằng một phần tử Audio dùng lại ----
 // WebKit không nghe liên tục được: continuous=true là một phiên "ghi âm" không tự kết thúc,

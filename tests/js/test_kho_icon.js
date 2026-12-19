@@ -1,121 +1,131 @@
-// Kho cai dat: icon tren the.
+// Store cards: the icon in each card header.
 //
 //     node tests/js/test_kho_icon.js
 //
-// Nguoi dung che o chu cai dam mau ("Su", "LP") la xau va khong noi len gi. Gio: logo that neu co,
-// tro ly (agent) ve chan dung tro ly y nhu trang Cong su (NaotaAvatar), con lai la icon cua LOAI
-// (skill = manh ghep "puzzle", quy trinh = "workflow", cong cu = "toolbox") tren o mau nhat.
+// Users found the old coloured letter tiles ("Su", "LP") ugly and meaningless. A card now shows
+// the real logo when there is one, an agent shows the same portrait as the Team page
+// (NaotaAvatar), and everything else shows the icon of its kind (skill = "puzzle",
+// workflow = "workflow", tool = "toolbox") on a pale tile.
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const repoRoot = path.resolve(__dirname, '..', '..');
+
+const failedNames = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedNames.push(label);
 }
 
-const doc = {
+// Just enough DOM for packs.js to load; nothing here is rendered.
+const fakeElement = () => ({
+  style: {},
+  classList: { add() {}, remove() {} },
+  querySelectorAll: () => [],
+  appendChild() {},
+});
+const fakeDocument = {
+  body: { appendChild() {} },
+  createElement: fakeElement,
   getElementById: () => null,
   querySelector: () => null,
   querySelectorAll: () => [],
-  createElement: () => ({
-    style: {},
-    classList: { add() {}, remove() {} },
-    querySelectorAll: () => [],
-    appendChild() {},
-  }),
-  body: { appendChild() {} },
 };
-const avatarGoi = [];
-const win = {
-  ic: (t) => '<svg data-ic="' + t + '"></svg>',
-  Icons: { has: (t) => t === 'megaphone' },
+
+// Every NaotaAvatar.html call is logged as [slug, size].
+const avatarCalls = [];
+const fakeAlpine = { store: () => ({ go() {} }) };
+const fakeWindow = {
+  Alpine: fakeAlpine,
   NaotaPet: {},
+  Icons: { has: (name) => name === 'megaphone' },
+  ic: (name) => '<svg data-ic="' + name + '"></svg>',
   NaotaAvatar: {
-    html: (a, size) => {
-      avatarGoi.push([a.slug, size]);
-      return '<span class="agent-avatar" data-slug="' + a.slug + '"></span>';
+    html: (agent, size) => {
+      avatarCalls.push([agent.slug, size]);
+      return '<span class="agent-avatar" data-slug="' + agent.slug + '"></span>';
     },
   },
-  Alpine: { store: () => ({ go() {} }) },
 };
-const _alpineCu = globalThis.Alpine;
-globalThis.Alpine = win.Alpine;
-new Function(
-  'window',
-  'document',
-  'fetch',
-  fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8'),
-)(win, doc, () => Promise.resolve({}));
-const P = win.NaotaPacks || {};
 
-const goi = (o) =>
-  Object.assign(
-    {
-      id: 'naota.x',
-      kind: 'skill',
-      name: { vi: 'Superpowers' },
-      description: { vi: 'a' },
-      tier: 'data',
-      verified: true,
-      nguon: 'kho',
-      author: { name: 'A' },
-      version: '1.0.0',
-    },
-    o,
-  );
-const dau = (html) =>
-  html.slice(html.indexOf('<div class="kho-dau">'), html.indexOf('<span class="kho-nhom">'));
+const previousAlpine = globalThis.Alpine;
+globalThis.Alpine = fakeAlpine;
+const packsSource = fs.readFileSync(path.join(repoRoot, 'dashboard', 'packs.js'), 'utf8');
+const runPacks = new Function('window', 'document', 'fetch', packsSource);
+runPacks(fakeWindow, fakeDocument, () => Promise.resolve({}));
+const packs = fakeWindow.NaotaPacks || {};
 
-const skill = dau(P.theKho(goi({})));
-check(
-  'skill: icon manh ghep cua trang Ky nang',
-  skill.includes('data-ic="puzzle"') && skill.includes('kho-ava-ic'),
-);
-check('skill: khong con o chu cai', !/>Su</.test(skill));
-check('skill: o co mau rieng theo id', /--kho-mau:#[0-9a-f]{6}/.test(skill));
-check(
-  'quy trinh: icon quy trinh',
-  dau(P.theKho(goi({ kind: 'workflow' }))).includes('data-ic="workflow"'),
-);
-check('cong cu: icon cong cu', dau(P.theKho(goi({ kind: 'tool' }))).includes('data-ic="toolbox"'));
-check('loai la: icon goi', dau(P.theKho(goi({ kind: 'la-lam' }))).includes('data-ic="package"'));
+const basePack = {
+  id: 'naota.x',
+  kind: 'skill',
+  name: { vi: 'Superpowers' },
+  description: { vi: 'a' },
+  tier: 'data',
+  verified: true,
+  nguon: 'kho',
+  author: { name: 'A' },
+  version: '1.0.0',
+};
 
-const agent = dau(P.theKho(goi({ id: 'naota.tro-ly', kind: 'agent' })));
+// Render a card for basePack with `overrides`, and keep only its header part.
+function cardHeader(overrides = {}) {
+  const html = packs.theKho(Object.assign({}, basePack, overrides));
+  return html.slice(html.indexOf('<div class="kho-dau">'), html.indexOf('<span class="kho-nhom">'));
+}
+
+const skillHeader = cardHeader();
 check(
-  'agent: chan dung tro ly nhu trang Cong su',
-  agent.includes('class="agent-avatar"') && agent.includes('kho-ava-agent'),
+  'skill: dùng icon mảnh ghép như trang Kỹ năng',
+  skillHeader.includes('data-ic="puzzle"') && skillHeader.includes('kho-ava-ic'),
+);
+check('skill: không còn ô chữ cái', !/>Su</.test(skillHeader));
+check('skill: ô có màu riêng suy ra từ id', /--kho-mau:#[0-9a-f]{6}/.test(skillHeader));
+
+// Kinds without a logo fall back to their own icon; an unknown kind gets the package icon.
+const iconByKind = [
+  ['quy trình: icon quy trình', 'workflow', 'workflow'],
+  ['công cụ: icon hộp đồ nghề', 'tool', 'toolbox'],
+  ['loại lạ: icon gói', 'la-lam', 'package'],
+];
+for (const [label, kind, iconName] of iconByKind) {
+  check(label, cardHeader({ kind }).includes('data-ic="' + iconName + '"'));
+}
+
+const agentHeader = cardHeader({ id: 'naota.tro-ly', kind: 'agent' });
+check(
+  'agent: chân dung trợ lý giống trang Cộng sự',
+  agentHeader.includes('class="agent-avatar"') && agentHeader.includes('kho-ava-agent'),
 );
 check(
-  'agent: chan dung theo id goi, co 40px',
-  avatarGoi.some((x) => x[0] === 'naota.tro-ly' && x[1] === 40),
+  'agent: chân dung lấy theo id gói, cỡ 40px',
+  avatarCalls.some(([slug, size]) => slug === 'naota.tro-ly' && size === 40),
 );
 
 check(
-  'logo that van la anh',
-  dau(P.theKho(goi({ kind: 'connector', icon: 'https://kho/a.png' }))).includes(
+  'logo thật vẫn hiện bằng ảnh',
+  cardHeader({ kind: 'connector', icon: 'https://kho/a.png' }).includes(
     '<img src="https://kho/a.png"',
   ),
 );
 check(
-  'icon Lucide khai san duoc dung',
-  dau(P.theKho(goi({ icon: 'megaphone' }))).includes('data-ic="megaphone"'),
+  'tên icon Lucide có sẵn thì được dùng',
+  cardHeader({ icon: 'megaphone' }).includes('data-ic="megaphone"'),
 );
 check(
-  'ten icon la khong dung, roi ve icon loai',
-  dau(P.theKho(goi({ icon: 'khong-co' }))).includes('data-ic="puzzle"'),
+  'tên icon không có thì bỏ qua, về icon của loại',
+  cardHeader({ icon: 'khong-co' }).includes('data-ic="puzzle"'),
 );
 
-delete win.NaotaAvatar;
+// Without the portrait library the agent card must still show something sensible.
+delete fakeWindow.NaotaAvatar;
 check(
-  'agent khi chua nap thu vien chan dung: roi ve icon tro ly',
-  dau(P.theKho(goi({ kind: 'agent' }))).includes('data-ic="bot"'),
+  'agent khi chưa có thư viện chân dung: về icon trợ lý',
+  cardHeader({ kind: 'agent' }).includes('data-ic="bot"'),
 );
 
-globalThis.Alpine = _alpineCu;
-if (fails.length) {
-  console.log(`FAIL - test_kho_icon: ${fails.length} loi: ${fails.join('; ')}`);
+globalThis.Alpine = previousAlpine;
+if (failedNames.length) {
+  console.log(`FAIL - test_kho_icon: ${failedNames.length} lỗi: ${failedNames.join('; ')}`);
   process.exit(1);
 }
-console.log('OK - test_kho_icon: tat ca pass');
+console.log('OK - test_kho_icon: mọi mục đều qua');

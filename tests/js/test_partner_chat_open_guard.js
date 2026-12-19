@@ -1,286 +1,327 @@
-/* The Partners page chat box never stays locked in silence, and a new version starts with fresh batch lists.
+/* Partners page: the chat box must not stay locked without a word, and a new release must not
+   reuse the batch lists the old release learned.
 
-       node tests/js/test_partner_chat_open_guard.js
+   Run:  node tests/js/test_partner_chat_open_guard.js
 
-   Seen after an update: on the Partners page "only clicking into the chat does not
-   work", while the voice button and the effort picker did, and Ctrl+Shift+R changed nothing. The chat box is locked
-   (disabled) until the partner's chat is open, and opening it waited on batched reads (fetch-gop.js) with no limit, so a
-   read that never answered left the box locked for good with nothing on screen. The batch itself is pinned in
-   tests/js/test_read_batch.js and tests/python/test_read_batch.py. Pinned here:
-   - workspace.js: an open that hangs shows the error and its Retry after OPEN_WAIT_MS, and the box still unlocks (and
-     the error goes) if the open finishes after all;
-   - an open that is only slow does not show the error: it waits while fetch-gop.js is retrying reads (its reconnect
-     band is on screen), the Naota Core POST is cut after CORE_SESSION_WAIT_MS instead of hanging for good, and app.js
-     does not hand a load stuck in flight to the Retry that follows;
-   - freshness.js: the first page opened on a new version drops the batch lists ("naota.batch.*") the previous
-     version recorded, which Ctrl+Shift+R does not clear, and nothing else. */
+   The bug report, after an update: on the Partners page clicking into the chat did nothing,
+   though the voice button and the effort picker worked, and a hard reload (Ctrl+Shift+R) did
+   not help. The input is disabled until the partner's chat session is open. Opening it waited
+   on batched reads from fetch-gop.js with no time limit, so one read that never came back kept
+   the input disabled forever and showed nothing. (The batching itself is covered by
+   tests/js/test_read_batch.js and tests/python/test_read_batch.py.)
+
+   This file covers:
+   - workspace.js openChat: when the open hangs, the slow-open error with its Retry appears after
+     OPEN_WAIT_MS; if the open completes later anyway, the input unlocks and the error goes away.
+   - A merely slow open stays quiet: no error while fetch-gop.js is still retrying (its
+     reconnect band is showing), the Naota Core POST is aborted after CORE_SESSION_WAIT_MS, and
+     app.js does not hand a request stuck in flight to the Retry that follows.
+   - freshness.js: the first page of a new version deletes the "naota.batch.*" lists saved by
+     the previous version (a hard reload does not clear localStorage) and leaves every other key. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const ROOT = path.join(__dirname, '../..');
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') +
-      name +
-      (!cond && extra !== undefined ? '  ' + JSON.stringify(extra) : ''),
-  );
-  if (!cond) fails.push(name);
-}
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
-// ---- workspace.js: moPhien with a chat that never opens -------------------------------------------------------------
-async function openGuard() {
-  const src = read('dashboard/workspace.js');
-  const m = /var OPEN_WAIT_MS = (\d+);/.exec(src);
-  check(
-    'OPEN_WAIT_MS is a real wait, under 20 seconds',
-    m && +m[1] >= 5000 && +m[1] <= 20000,
-    m && m[1],
-  );
-  let piece = src.slice(
-    src.indexOf('\tasync function openChat('),
-    src.indexOf('\tasync function runWorkflow()'),
-  );
-  piece = piece
+const REPO = path.join(__dirname, '../..');
+const readRepoFile = (relPath) => fs.readFileSync(path.join(REPO, relPath), 'utf8');
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const failedLabels = [];
+function expect(label, passed, detail) {
+  let line = (passed ? 'ok   ' : 'FAIL ') + label;
+  if (!passed && detail !== undefined) line += '  ' + JSON.stringify(detail);
+  console.log(line);
+  if (!passed) failedLabels.push(label);
+}
+
+const SLOW_ERROR_KEY = 'ws.err_session_slow';
+const AGENT = { slug: 'viet-email' };
+const neverSettles = () => new Promise(() => {});
+
+// ---------- workspace.js: opening a partner chat ----------
+
+// Cuts openChat (up to the next function) out of workspace.js and shrinks its waits so the test
+// runs in milliseconds.
+function extractOpenSession(workspaceJs) {
+  const from = workspaceJs.indexOf('\tasync function openChat(');
+  const to = workspaceJs.indexOf('\tasync function runWorkflow()');
+  return workspaceJs
+    .slice(from, to)
     .replace(/var OPEN_WAIT_MS = \d+;/, 'var OPEN_WAIT_MS = 60;')
     .replace(/var OPEN_RECHECK_MS = \d+;/, 'var OPEN_RECHECK_MS = 20;')
     .replace(/var CORE_SESSION_WAIT_MS = \d+;/, 'var CORE_SESSION_WAIT_MS = 40;');
-  const wm = /var OPEN_WAIT_MS = (\d+);/.exec(src);
-  check(
-    'OPEN_WAIT_MS covers the 4 s a batched read may wait plus a slow open',
-    wm && +wm[1] >= 16000,
-    wm && wm[1],
-  );
+}
 
-  function run(openSession, extra) {
-    const errEls = [];
-    const ident = {
-      innerHTML: '',
-      querySelectorAll: () =>
-        errEls.splice(0).map((n) => ({
-          remove() {
-            ident.innerHTML = ident.innerHTML.replace(n, '');
-          },
-        })),
-    };
-    const ctx = {
-      openTicket: 0,
-      chatUsable: false,
-      pageShown: true,
-      setTimeout,
-      clearTimeout,
-      Promise,
-      view: {
-        loai: 'agent',
-        sessionCuaPhien: {},
-        el: { querySelector: (s) => (s === '#wsIdentity' ? ident : null) },
-      },
-      lastChatBy: {},
-      lastChatKey: () => 'k',
-      channelOf: (x) => 'agent:' + x.slug,
-      brainKey: () => 'b',
-      stillViewing: () => true,
-      rightDrawnFor: () => true,
-      drawRight() {},
-      drawHeader() {},
-      saveSpot() {},
-      coTinChuaDoc: () => false,
-      daDoc() {},
-      mountAuto() {},
-      t: (k) => k,
-      formOf: (o) => o,
-      getJson: async (u) => (u.indexOf('/sessions?') === 0 ? { sessions: [{ id: 's1' }] } : {}),
-      showError(msg) {
-        const tag = '<err:' + msg + '>';
-        ident.innerHTML += tag;
-        errEls.push(tag);
-      },
-      window: {
-        NaotaSessions: {
-          _cur: null,
-          open: openSession,
-          current() {
-            return this._cur;
-          },
-          new() {},
+// Builds a sandbox holding every global openChat touches, then evaluates openChat inside it.
+// `sessionsOpen` stands in for window.NaotaSessions.open; `overrides.ctx` / `overrides.window`
+// replace or add globals.
+function sandboxWithOpenSession(source, sessionsOpen, overrides) {
+  const pendingErrors = [];
+  const identityPanel = {
+    innerHTML: '',
+    // Every error drawn so far is handed back as a removable node.
+    querySelectorAll: () =>
+      pendingErrors.splice(0).map((tag) => ({
+        remove() {
+          identityPanel.innerHTML = identityPanel.innerHTML.replace(tag, '');
         },
-      },
-    };
-    Object.assign(ctx, (extra && extra.ctx) || {});
-    Object.assign(ctx.window, (extra && extra.window) || {});
-    ctx.setChatUsable = (v) => {
-      ctx.chatUsable = v;
-    };
-    vm.createContext(ctx);
-    vm.runInContext(piece, ctx);
-    return { ctx, ident };
+      })),
+  };
+  const fakeSessions = {
+    _cur: null,
+    open: sessionsOpen,
+    current() {
+      return this._cur;
+    },
+    new() {},
+  };
+  const sandbox = {
+    openTicket: 0,
+    chatUsable: false,
+    pageShown: true,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    view: {
+      loai: 'agent',
+      sessionCuaPhien: {},
+      el: { querySelector: (sel) => (sel === '#wsIdentity' ? identityPanel : null) },
+    },
+    lastChatBy: {},
+    lastChatKey: () => 'k',
+    channelOf: (agent) => 'agent:' + agent.slug,
+    brainKey: () => 'b',
+    stillViewing: () => true,
+    rightDrawnFor: () => true,
+    drawRight() {},
+    drawHeader() {},
+    saveSpot() {},
+    coTinChuaDoc: () => false,
+    daDoc() {},
+    mountAuto() {},
+    t: (key) => key,
+    formOf: (payload) => payload,
+    getJson: async (url) => (url.indexOf('/sessions?') === 0 ? { sessions: [{ id: 's1' }] } : {}),
+    showError(message) {
+      const tag = '<err:' + message + '>';
+      identityPanel.innerHTML += tag;
+      pendingErrors.push(tag);
+    },
+    window: { NaotaSessions: fakeSessions },
+  };
+  const extra = overrides || {};
+  Object.assign(sandbox, extra.ctx || {});
+  Object.assign(sandbox.window, extra.window || {});
+  sandbox.setChatUsable = (isReady) => {
+    sandbox.chatUsable = isReady;
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox);
+  return { page: sandbox, panel: identityPanel };
+}
+
+async function checkOpenTimeouts() {
+  const workspaceJs = readRepoFile('dashboard/workspace.js');
+  const waitSetting = /var OPEN_WAIT_MS = (\d+);/.exec(workspaceJs);
+  const waitMs = waitSetting && +waitSetting[1];
+  expect(
+    'OPEN_WAIT_MS is set and stays below 20 s',
+    waitSetting && waitMs >= 5000 && waitMs <= 20000,
+    waitSetting && waitSetting[1],
+  );
+  expect(
+    'OPEN_WAIT_MS leaves room for a 4 s batched read plus a slow open',
+    waitSetting && waitMs >= 16000,
+    waitSetting && waitSetting[1],
+  );
+  const openSessionSource = extractOpenSession(workspaceJs);
+  const sandbox = (sessionsOpen, overrides) =>
+    sandboxWithOpenSession(openSessionSource, sessionsOpen, overrides);
+
+  // 1. The open never resolves: input stays disabled, but the user sees the error and Retry.
+  {
+    const { page, panel } = sandbox(neverSettles);
+    page.openChat(AGENT, false);
+    await sleep(150);
+    expect(
+      'a hung open shows the slow-open error, not a silent disabled box',
+      page.chatUsable === false && panel.innerHTML.includes(SLOW_ERROR_KEY),
+      panel.innerHTML,
+    );
   }
 
-  // A chat that never opens: the box stays locked, but the error and Retry show.
-  let t = run(() => new Promise(() => {}));
-  t.ctx.openChat({ slug: 'viet-email' }, false);
-  await wait(150);
-  check(
-    'an open that hangs shows the slow-open error instead of a silent locked box',
-    t.ctx.chatUsable === false && t.ident.innerHTML.includes('ws.err_session_slow'),
-    t.ident.innerHTML,
-  );
-
-  // A chat that opens late: the box unlocks and the error leaves.
-  let finish;
-  t = run(function (id) {
-    const self = this;
-    return new Promise((ok) => {
-      finish = () => {
-        self._cur = id;
-        ok();
-      };
+  // 2. The open resolves only after the error appeared: input unlocks, error is removed.
+  {
+    let completeOpen;
+    const { page, panel } = sandbox(function (sessionId) {
+      const sessions = this;
+      return new Promise((resolve) => {
+        completeOpen = () => {
+          sessions._cur = sessionId;
+          resolve();
+        };
+      });
     });
-  });
-  const done = t.ctx.openChat({ slug: 'viet-email' }, false);
-  await wait(150);
-  const shown = t.ident.innerHTML.includes('ws.err_session_slow');
-  finish();
-  await done;
-  check(
-    'an open that finishes late unlocks the box and clears the error',
-    shown && t.ctx.chatUsable === true && !t.ident.innerHTML.includes('ws.err_session_slow'),
-    t.ident.innerHTML,
-  );
+    const opening = page.openChat(AGENT, false);
+    await sleep(150);
+    const errorWasShown = panel.innerHTML.includes(SLOW_ERROR_KEY);
+    completeOpen();
+    await opening;
+    expect(
+      'a late open unlocks the box and removes the error',
+      errorWasShown && page.chatUsable === true && !panel.innerHTML.includes(SLOW_ERROR_KEY),
+      panel.innerHTML,
+    );
+  }
 
-  // A quick open: no error ever shows (the timer is cleared).
-  t = run(function (id) {
-    this._cur = id;
-    return Promise.resolve();
-  });
-  await t.ctx.openChat({ slug: 'viet-email' }, false);
-  await wait(150);
-  check(
-    'a quick open shows no error',
-    t.ctx.chatUsable === true && t.ident.innerHTML === '',
-    t.ident.innerHTML,
-  );
+  // 3. The open resolves at once: the slow-open timer is cancelled, nothing is drawn.
+  {
+    const { page, panel } = sandbox(function (sessionId) {
+      this._cur = sessionId;
+      return Promise.resolve();
+    });
+    await page.openChat(AGENT, false);
+    await sleep(150);
+    expect(
+      'a fast open draws no error at all',
+      page.chatUsable === true && panel.innerHTML === '',
+      panel.innerHTML,
+    );
+  }
 
-  // no error while reads are being retried; it shows once the retries are over.
-  let retrying = true;
-  t = run(() => new Promise(() => {}), { window: { NaotaFetchGop: { retrying: () => retrying } } });
-  t.ctx.openChat({ slug: 'viet-email' }, false);
-  await wait(150);
-  check(
-    'while fetch-gop.js retries, the slow-open error waits',
-    !t.ident.innerHTML.includes('ws.err_session_slow'),
-    t.ident.innerHTML,
-  );
-  retrying = false;
-  await wait(100);
-  check(
-    'once the retries end, the error and its Retry show',
-    t.ident.innerHTML.includes('ws.err_session_slow'),
-    t.ident.innerHTML,
-  );
+  // 4. fetch-gop.js reports it is retrying: hold the error back until it stops.
+  {
+    let stillRetrying = true;
+    const { page, panel } = sandbox(neverSettles, {
+      window: { NaotaFetchGop: { retrying: () => stillRetrying } },
+    });
+    page.openChat(AGENT, false);
+    await sleep(150);
+    expect(
+      'no slow-open error while fetch-gop.js is retrying',
+      !panel.innerHTML.includes(SLOW_ERROR_KEY),
+      panel.innerHTML,
+    );
+    stillRetrying = false;
+    await sleep(100);
+    expect(
+      'when retrying stops, the error and Retry appear',
+      panel.innerHTML.includes(SLOW_ERROR_KEY),
+      panel.innerHTML,
+    );
+  }
 
-  // the Naota Core POST that never answers is cut, and the open ends with the error instead of hanging.
-  let sawSignal = false;
-  t = run(() => new Promise(() => {}), {
-    ctx: {
-      AbortController,
-      getJson: (u, opt) => {
-        if (u !== '/naota-core/session') return Promise.resolve({});
-        sawSignal = !!(opt && opt.signal);
-        return new Promise((ok, no) => {
-          if (opt && opt.signal)
-            opt.signal.addEventListener('abort', () => no(new Error('aborted')));
-        });
-      },
-    },
-  });
-  const ended = t.ctx.openChat({ slug: 'naota-core', system: true }, false);
-  const res = await Promise.race([ended, wait(400).then(() => 'hung')]);
-  check('the Naota Core POST carries a time limit', sawSignal);
-  check(
-    'a Naota Core POST that hangs ends the open with the error',
-    res === false && t.ident.innerHTML.includes('ws.err_session') && t.ctx.chatUsable === false,
-    { res, html: t.ident.innerHTML },
-  );
+  // 5. The Naota Core session POST never answers: it must be aborted, ending the open with an error.
+  {
+    let postHadSignal = false;
+    const hangingCoreApi = (url, options) => {
+      if (url !== '/naota-core/session') return Promise.resolve({});
+      const signal = options && options.signal;
+      postHadSignal = !!signal;
+      return new Promise((resolve, reject) => {
+        if (signal) signal.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    };
+    const { page, panel } = sandbox(neverSettles, {
+      ctx: { AbortController, getJson: hangingCoreApi },
+    });
+    const opening = page.openChat({ slug: 'naota-core', system: true }, false);
+    const outcome = await Promise.race([opening, sleep(400).then(() => 'hung')]);
+    expect('the Naota Core POST is sent with an abort signal', postHadSignal);
+    expect(
+      'a hung Naota Core POST ends the open with an error',
+      outcome === false && panel.innerHTML.includes('ws.err_session') && page.chatUsable === false,
+      { res: outcome, html: panel.innerHTML },
+    );
+  }
 
-  for (const f of ['dashboard/i18n/vi.json', 'dashboard/i18n/en.json']) {
-    check(f + ' has ws.err_session_slow', !!JSON.parse(read(f))['ws.err_session_slow']);
+  for (const dictPath of ['dashboard/i18n/vi.json', 'dashboard/i18n/en.json']) {
+    const dictionary = JSON.parse(readRepoFile(dictPath));
+    expect(dictPath + ' defines ' + SLOW_ERROR_KEY, !!dictionary[SLOW_ERROR_KEY]);
   }
 }
 
-// ---- app.js: Retry does not join a load stuck in flight --------------------------------------------------------
-function staleLoad() {
-  const app = read('dashboard/app.js');
-  const start = app.indexOf('function fetchSession(');
-  const fn = app.slice(app.lastIndexOf('\n', start) + 1, app.indexOf('\n}', start) + 2);
-  let now = 1000000,
-    fetches = 0;
-  const ctx = {
+// ---------- app.js: a stuck load is not reused by Retry ----------
+function checkStuckLoadIsReplaced() {
+  const appJs = readRepoFile('dashboard/app.js');
+  const declAt = appJs.indexOf('function fetchSession(');
+  const lineStart = appJs.lastIndexOf('\n', declAt) + 1;
+  const bodyEnd = appJs.indexOf('\n}', declAt) + 2;
+  const loaderSource = appJs.slice(lineStart, bodyEnd);
+
+  let fakeNow = 1000000;
+  let requestCount = 0;
+  const sandbox = {
     sessionLoads: new Map(),
     sessionUrl: (id) => '/sessions/' + id,
     writeSessionCache() {},
-    Date: { now: () => now },
+    Date: { now: () => fakeNow },
     fetch: () => {
-      fetches++;
-      return new Promise(() => {});
+      requestCount += 1;
+      return neverSettles();
     },
   };
-  vm.createContext(ctx);
-  vm.runInContext(fn, ctx);
-  const a = ctx.fetchSession('s1');
-  const b = ctx.fetchSession('s1');
-  check(
-    'two loads of one chat at the same moment share one request',
-    a === b && fetches === 1,
-    fetches,
+  vm.createContext(sandbox);
+  vm.runInContext(loaderSource, sandbox);
+
+  const first = sandbox.fetchSession('s1');
+  const sameMoment = sandbox.fetchSession('s1');
+  expect(
+    'two simultaneous loads of a chat reuse one request',
+    first === sameMoment && requestCount === 1,
+    requestCount,
   );
-  now += 11 * 1000;
-  const c = ctx.fetchSession('s1');
-  check(
-    'a load stuck in flight for 10 s is not handed out again',
-    c !== a && fetches === 2,
-    fetches,
+
+  fakeNow += 11 * 1000;
+  const afterStall = sandbox.fetchSession('s1');
+  expect(
+    'a load hanging for over 10 s is replaced, not handed out again',
+    afterStall !== first && requestCount === 2,
+    requestCount,
   );
-  check('the new load is the one kept in flight', ctx.sessionLoads.get('s1') === c);
+  expect('the replacement is what stays in flight', sandbox.sessionLoads.get('s1') === afterStall);
 }
 
-// ---- freshness.js: a new version drops the old batch lists ------------------------------------------------------------
-function freshPage(version, store) {
-  const keys = () => Object.keys(store);
-  const ls = {
+// ---------- freshness.js: a new version forgets old batch lists ----------
+
+// Runs freshness.js once as if a page of `version` were loading, with `saved` as localStorage.
+function loadPageAtVersion(version, saved) {
+  const savedKeys = () => Object.keys(saved);
+  const storage = {
     get length() {
-      return keys().length;
+      return savedKeys().length;
     },
-    key: (i) => keys()[i] || null,
-    getItem: (k) => (k in store ? store[k] : null),
-    setItem: (k, v) => {
-      store[k] = String(v);
+    key: (index) => savedKeys()[index] || null,
+    getItem: (key) => (key in saved ? saved[key] : null),
+    setItem: (key, value) => {
+      saved[key] = String(value);
     },
-    removeItem: (k) => {
-      delete store[k];
+    removeItem: (key) => {
+      delete saved[key];
     },
   };
-  const doc = {
+  const freshnessTag = { textContent: JSON.stringify({ version, assets: {} }) };
+  const fakeDocument = {
     readyState: 'loading',
     hidden: false,
-    getElementById: (id) =>
-      id === 'naota-fresh' ? { textContent: JSON.stringify({ version, assets: {} }) } : null,
+    getElementById: (id) => (id === 'naota-fresh' ? freshnessTag : null),
     addEventListener() {},
   };
-  const win = {
-    document: doc,
-    localStorage: ls,
+  const fakeWindow = {
+    document: fakeDocument,
+    localStorage: storage,
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     addEventListener() {},
     setTimeout() {},
     setInterval() {},
-    fetch: () => new Promise(() => {}),
+    fetch: neverSettles,
     navigator: {},
     isSecureContext: false,
+    t: (key) => key,
+  };
+  // Built-ins the script expects to find as globals of its window.
+  const builtIns = {
     TextEncoder,
-    t: (k) => k,
     Uint32Array,
     Uint8Array,
     Promise,
@@ -291,76 +332,79 @@ function freshPage(version, store) {
     String,
     Number,
   };
-  win.window = win;
-  vm.createContext(win);
-  vm.runInContext(read('dashboard/freshness.js'), win);
+  Object.assign(fakeWindow, builtIns);
+  fakeWindow.window = fakeWindow;
+  vm.createContext(fakeWindow);
+  vm.runInContext(readRepoFile('dashboard/freshness.js'), fakeWindow);
 }
 
-function versionCaches() {
-  const store = {
+function checkVersionDropsBatchLists() {
+  const saved = {
     'naota.batch.chat': '["/x"]',
     'naota.batch.boot': '[]',
     'naota_last_page': 'workspace',
     'naota.theme': 'dark',
   };
-  freshPage('0.507.2', store);
-  check(
-    'first ever page: nothing is dropped, the version is noted',
-    store['naota.batch.chat'] && store['naota-fresh-version'] === '0.507.2',
-    store,
-  );
-  freshPage('0.507.2', store);
-  check(
-    'same version again: the batch lists stay',
-    !!store['naota.batch.chat'] && !!store['naota.batch.boot'],
-  );
-  freshPage('0.508.1', store);
-  check(
-    'a new version drops every batch list of the old one',
-    !('naota.batch.chat' in store) &&
-      !('naota.batch.boot' in store) &&
-      store['naota-fresh-version'] === '0.508.1',
-    store,
-  );
-  check(
-    "and nothing else: the owner's own choices stay",
-    store['naota_last_page'] === 'workspace' && store['naota.theme'] === 'dark',
+
+  loadPageAtVersion('0.507.2', saved);
+  expect(
+    'very first load keeps everything and records the version',
+    saved['naota.batch.chat'] && saved['naota-fresh-version'] === '0.507.2',
+    saved,
   );
 
-  const idx = read('dashboard/index.html');
-  check(
-    'freshness.js runs before fetch-gop.js reads the lists',
-    idx.indexOf('src="/static/freshness.js"') > 0 &&
-      idx.indexOf('src="/static/freshness.js"') < idx.indexOf('src="/static/fetch-gop.js'),
+  loadPageAtVersion('0.507.2', saved);
+  expect(
+    'reloading the same version keeps the batch lists',
+    !!saved['naota.batch.chat'] && !!saved['naota.batch.boot'],
   );
-  for (const f of [
+
+  loadPageAtVersion('0.508.1', saved);
+  const batchGone = !('naota.batch.chat' in saved) && !('naota.batch.boot' in saved);
+  expect(
+    'a newer version removes all batch lists from the older one',
+    batchGone && saved['naota-fresh-version'] === '0.508.1',
+    saved,
+  );
+  expect(
+    'other saved settings of the owner survive',
+    saved['naota_last_page'] === 'workspace' && saved['naota.theme'] === 'dark',
+  );
+
+  const indexHtml = readRepoFile('dashboard/index.html');
+  const freshnessAt = indexHtml.indexOf('src="/static/freshness.js"');
+  expect(
+    'freshness.js is loaded ahead of fetch-gop.js',
+    freshnessAt > 0 && freshnessAt < indexHtml.indexOf('src="/static/fetch-gop.js'),
+  );
+
+  const EM_DASH = String.fromCharCode(0x2014);
+  const EN_DASH = String.fromCharCode(0x2013);
+  const filesWithoutDashes = [
     'dashboard/freshness.js',
     'dashboard/workspace.js',
     'dashboard/fetch-gop.js',
     'dashboard/app.js',
     'tests/js/test_partner_chat_open_guard.js',
-  ]) {
-    const s = read(f);
-    check(
-      f + ' has no long dash',
-      s.indexOf(String.fromCharCode(0x2014)) < 0 && s.indexOf(String.fromCharCode(0x2013)) < 0,
-    );
+  ];
+  for (const relPath of filesWithoutDashes) {
+    const text = readRepoFile(relPath);
+    expect(relPath + ' contains no long dash', !text.includes(EM_DASH) && !text.includes(EN_DASH));
   }
 }
 
-openGuard()
-  .then(staleLoad)
-  .then(versionCaches)
-  .then(
-    () => {
-      if (fails.length) {
-        console.log('\nFAIL - test_partner_chat_open_guard: ' + fails.length);
-        process.exit(1);
-      }
-      console.log('\nOK - test_partner_chat_open_guard: all pass');
-    },
-    (e) => {
-      console.log('FAIL crashed: ' + ((e && e.stack) || e));
-      process.exit(1);
-    },
-  );
+async function main() {
+  await checkOpenTimeouts();
+  checkStuckLoadIsReplaced();
+  checkVersionDropsBatchLists();
+  if (failedLabels.length) {
+    console.log('\nFAIL - test_partner_chat_open_guard: ' + failedLabels.length);
+    process.exit(1);
+  }
+  console.log('\nOK - test_partner_chat_open_guard: all pass');
+}
+
+main().catch((err) => {
+  console.log('FAIL crashed: ' + ((err && err.stack) || err));
+  process.exit(1);
+});

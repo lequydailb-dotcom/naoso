@@ -1,204 +1,220 @@
-/* A file link in a team chat opens the file where the owner can see it.
+/* Clicking a file link inside a team chat must show that file somewhere the owner can see.
 
        node tests/js/test_team_file_link.js
 
-   Owner, 2026-11-15: files the team writes ("ghi ở marketing/bai-dang/...md") could not be clicked open on the Teams
-   page. The click did reach console.js: the docked editor (#noteEditor) opened, but in its own place on the main screen,
-   behind the Teams page, because the page had no [data-ne-host] frame for it. No error, no toast, nothing on screen.
-   The Partners page (0.59.2) and the Coding page (0.63.4) once broke the same way.
+   Owner report, 2026-11-15: on the Teams page, a file the team mentioned (for example
+   "ghi ở marketing/bai-dang/...md") did nothing when clicked. console.js did handle the click
+   and opened the docked editor (#noteEditor), but in its home spot on the main screen, hidden
+   behind the Teams page, since that page offered no [data-ne-host] slot. No error, no toast,
+   nothing visible. Partners (0.59.2) and Coding (0.63.4) once failed in the same way.
 
-   Guarded here:
-   1. The Teams page has its own frame in the chat column, and console.js docks the editor there on that page.
-   2. Leaving or redrawing the page gives the editor back before the frame is thrown away.
-   3. Opening another team closes a docked file.
-   4. A page with no frame at all gets the popup editor instead of a docked open out of sight. */
+   What is held here:
+   1. Teams has its own slot in the chat column, and console.js docks the editor into it there.
+   2. Leaving or re-rendering the page hands the editor back before the slot is discarded.
+   3. Switching to another team closes a docked file.
+   4. A page with no slot uses the popup editor rather than docking out of view. */
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const CON = D('console.js');
-const TM = D('teams.js');
-const CSS = D('console.css');
+const REPO = path.join(__dirname, '..', '..');
+const dashboardFile = (name) => fs.readFileSync(path.join(REPO, 'dashboard', name), 'utf8');
+const consoleJs = dashboardFile('console.js');
+const teamsJs = dashboardFile('teams.js');
+const consoleCss = dashboardFile('console.css');
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
-const between = (src, from, len) => {
-  const i = src.indexOf(from);
-  return i < 0 ? '' : src.slice(i, i + len);
-};
+const SAMPLE_FILE = 'marketing/bai-dang/2026-11-15-fiona-calibration-14-bai-xuong-lap-rap.md';
 
-// ---- 1. the frame and the docking ----
-const shell = between(TM, 'function shellEl()', 2600);
-check('teams.js shell found', shell.length > 0);
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
+
+// `length` characters of `text` starting at `marker`, or '' when the marker is missing.
+function excerpt(text, marker, length) {
+  const start = text.indexOf(marker);
+  if (start < 0) return '';
+  return text.slice(start, start + length);
+}
+
+// ---- 1. the slot and the docking ----
+const shellSrc = excerpt(teamsJs, 'function shellEl()', 2600);
+check('teams.js shell found', shellSrc.length > 0);
 check(
-  'CANARY: the team chat column has a frame the editor docks into',
-  /<div class="tm-edit" data-ne-host><\/div><\/section>/.test(shell),
+  'CANARY: the team chat column has a slot for the editor',
+  /<div class="tm-edit" data-ne-host><\/div><\/section>/.test(shellSrc),
 );
+const slotAt = shellSrc.indexOf('class="tm-edit"');
 check(
-  "the frame sits inside .tm-chat (after the composer), so it takes the chat column's place",
-  shell.indexOf('class="tm-composer"') < shell.indexOf('class="tm-edit"') &&
-    shell.indexOf('<section class="tm-chat">') < shell.indexOf('class="tm-edit"'),
+  'the slot lives in .tm-chat after the composer, so it replaces the chat column',
+  shellSrc.indexOf('class="tm-composer"') < slotAt &&
+    shellSrc.indexOf('<section class="tm-chat">') < slotAt,
 );
 
-const openNote = between(CON, 'async function openNote(rel, entry, options)', 4000);
-check('openNote found', openNote.length > 0);
+const openNoteSrc = excerpt(consoleJs, 'async function openNote(rel, entry, options)', 4000);
+check('openNote found', openNoteSrc.length > 0);
 check(
-  'CANARY: openNote docks the editor on the Teams page too',
+  'CANARY: openNote also docks the editor on the Teams page',
   /classList\.contains\('on-chat'\) \|\| document\.body\.classList\.contains\('on-teams'\)\)\s*_borrowNoteEditor\(\)/.test(
-    openNote,
+    openNoteSrc,
   ),
 );
 check(
-  'the Teams page still marks the body on-teams',
-  /document\.body\.classList\.add\('on-teams'\)/.test(CON),
+  'the Teams page still adds on-teams to the body',
+  /document\.body\.classList\.add\('on-teams'\)/.test(consoleJs),
 );
 
+const cssRules = [
+  [
+    'CSS: an open file shows its slot in the chat column',
+    /\.tm-chat\.edit-on > \.tm-edit \{ display: flex; \}/,
+  ],
+  [
+    'CSS: the rest of the column is hidden meanwhile',
+    /\.tm-chat\.edit-on > :not\(\.tm-edit\) \{ display: none; \}/,
+  ],
+  ['CSS: the slot stays hidden while no file is open', /\.tm-edit \{ display: none;/],
+  [
+    'CSS: a docked editor is not floating, unless maximized',
+    /\.tm-edit > \.note-editor:not\(\.ne-full\) \{ position: static;/,
+  ],
+];
+for (const [label, rule] of cssRules) check(label, rule.test(consoleCss));
+
+// ---- 2. leaving or re-rendering returns the editor ----
+const teamsPageSrc = excerpt(consoleJs, "if (key === 'teams') {", 1600);
+check('renderPage Teams branch found', teamsPageSrc.length > 0);
+const leaveHookAt = teamsPageSrc.indexOf('_pageLeave = () => {');
 check(
-  'CSS: an open file shows its frame in the chat column',
-  /\.tm-chat\.edit-on > \.tm-edit \{ display: flex; \}/.test(CSS),
+  'CANARY: leaving Teams returns the editor to the main screen',
+  leaveHookAt > 0 && teamsPageSrc.indexOf('_returnNoteEditor();', leaveHookAt) > leaveHookAt,
 );
+const firstReturnAt = teamsPageSrc.indexOf('_returnNoteEditor();');
 check(
-  'CSS: and hides the rest of the column',
-  /\.tm-chat\.edit-on > :not\(\.tm-edit\) \{ display: none; \}/.test(CSS),
-);
-check('CSS: the frame is hidden while no file is open', /\.tm-edit \{ display: none;/.test(CSS));
-check(
-  'CSS: the docked editor drops its floating position, except maximized',
-  /\.tm-edit > \.note-editor:not\(\.ne-full\) \{ position: static;/.test(CSS),
+  'redrawing Teams returns the editor before rendering',
+  firstReturnAt >= 0 && firstReturnAt < leaveHookAt,
 );
 
-// ---- 2. leaving or redrawing gives the editor back ----
-const teamsBranch = between(CON, "if (key === 'teams') {", 1600);
-check('renderPage Teams branch found', teamsBranch.length > 0);
-const leaveAt = teamsBranch.indexOf('_pageLeave = () => {');
+// ---- 3. switching team closes the docked file ----
+check('console.js publishes closeNote', /window\.NaotaCloseNote = closeNote;/.test(consoleJs));
+const openTeamSrc = excerpt(teamsJs, 'function selectTeam(ident, taskIdent)', 400);
 check(
-  'CANARY: leaving the Teams page gives the editor back to the main screen',
-  leaveAt > 0 && teamsBranch.indexOf('_returnNoteEditor();', leaveAt) > leaveAt,
+  'CANARY: opening a team closes a file docked in its chat column',
+  /closeFileDock\(\);/.test(openTeamSrc),
+);
+const closeDockedSrc = excerpt(teamsJs, 'function closeFileDock()', 400);
+check(
+  'only a file docked on THIS page is closed, one open elsewhere stays',
+  /state\.el\.contains\(editorEl\)/.test(closeDockedSrc),
 );
 check(
-  'drawing the Teams page again gives it back before rendering',
-  teamsBranch.indexOf('_returnNoteEditor();') >= 0 &&
-    teamsBranch.indexOf('_returnNoteEditor();') < leaveAt,
-);
-
-// ---- 3. another team closes the docked file ----
-check('console.js exposes closeNote', /window\.NaotaCloseNote = closeNote;/.test(CON));
-const openTeam = between(TM, 'function selectTeam(ident, taskIdent)', 400);
-check(
-  'CANARY: opening a team closes a file docked in the chat column',
-  /closeFileDock\(\);/.test(openTeam),
-);
-const closeDocked = between(TM, 'function closeFileDock()', 400);
-check(
-  'only a file docked in THIS page is closed (a file open elsewhere stays)',
-  /state\.el\.contains\(editorEl\)/.test(closeDocked),
-);
-check(
-  'closing goes through NaotaCloseNote (writes unsaved text)',
-  /window\.NaotaCloseNote\(\)/.test(closeDocked),
+  'closing uses NaotaCloseNote, which saves pending text',
+  /window\.NaotaCloseNote\(\)/.test(closeDockedSrc),
 );
 
-// ---- 4. no frame: the popup, never an open out of sight ----
-const canDock = between(CON, 'function _neCanDock()', 700);
-check('_neCanDock found', canDock.length > 0);
-check('the main screen docks in place', /if \(current === 'home'\) return true;/.test(canDock));
+// ---- 4. no slot: popup, never hidden docking ----
+const canDockSrc = excerpt(consoleJs, 'function _neCanDock()', 700);
+check('_neCanDock found', canDockSrc.length > 0);
+check('the main screen docks in place', /if \(current === 'home'\) return true;/.test(canDockSrc));
 check(
   'the Files page docks into its list (#fmEdit)',
-  /on-files'\)\) return !!document\.getElementById\('fmEdit'\)/.test(canDock),
+  /on-files'\)\) return !!document\.getElementById\('fmEdit'\)/.test(canDockSrc),
 );
 check(
-  'a page that hosts the editor needs its [data-ne-host] frame',
+  'a page hosting the editor must have its [data-ne-host] slot',
   /\(bodyClasses\.contains\('on-chat'\) \|\| bodyClasses\.contains\('on-teams'\)\) &&\s*!!document\.querySelector\('\[data-ne-host\]'\)/.test(
-    canDock,
+    canDockSrc,
   ),
 );
-const openVault = between(CON, 'function openVaultPath(absPath)', 1800);
+const openVaultSrc = excerpt(consoleJs, 'function openVaultPath(absPath)', 1800);
 check(
-  'CANARY: openVaultPath docks only where the editor can be seen',
-  /!isNarrow\(\) && _neCanDock\(\) && typeof window\.NaotaOpenNote === 'function'/.test(openVault),
+  'CANARY: openVaultPath docks only where the editor is visible',
+  /!isNarrow\(\) && _neCanDock\(\) && typeof window\.NaotaOpenNote === 'function'/.test(
+    openVaultSrc,
+  ),
 );
 check(
-  'otherwise the popup editor opens the file',
-  openVault.indexOf('_neCanDock()') < openVault.indexOf('window.NaotaEditFile(tidy)'),
+  'otherwise the file opens in the popup editor',
+  openVaultSrc.indexOf('_neCanDock()') < openVaultSrc.indexOf('window.NaotaEditFile(tidy)'),
 );
 
-// ---- openVaultPath run for real: no frame -> popup, frame -> docked ----
-const vm = require('vm');
-const ovpSrc = CON.slice(
-  CON.indexOf('\tfunction openVaultPath('),
-  CON.indexOf('\n\t}\n', CON.indexOf('\tfunction openVaultPath(')) + 3,
-);
-const lineRe = (/\n\tconst LINE_SUFFIX_RE = [^\n]+/.exec(CON) || [''])[0];
-const exts = ['VT_IMG_EXTS', 'VT_TEXT_EXTS'].map(
-  (n) => (new RegExp('\\n\\tconst ' + n + ' = \\[[^\\]]*\\];').exec(CON) || [''])[0],
-);
-function openOn(dockable) {
-  const opened = [];
-  const ctx = {
+// ---- openVaultPath executed: no slot gives popup, slot gives docked ----
+function sliceOpenVaultPath() {
+  const header = '\tfunction openVaultPath(';
+  const start = consoleJs.indexOf(header);
+  return consoleJs.slice(start, consoleJs.indexOf('\n\t}\n', start) + 4);
+}
+
+function moduleConstant(pattern) {
+  const found = pattern.exec(consoleJs);
+  return found ? found[0] : '';
+}
+
+const openVaultPathCode = sliceOpenVaultPath();
+const helperConstants =
+  moduleConstant(/\n\tconst LINE_SUFFIX_RE = [^\n]+/) +
+  ['VT_IMG_EXTS', 'VT_TEXT_EXTS']
+    .map((name) => moduleConstant(new RegExp('\\n\\tconst ' + name + ' = \\[[^\\]]*\\];')))
+    .join('');
+
+function openWithDocking(dockable) {
+  const actions = [];
+  const sandbox = {
     window: {
-      NaotaOpenNote: (p) => opened.push('docked:' + p),
-      NaotaEditFile: (p) => opened.push('popup:' + p),
+      NaotaOpenNote: (rel) => actions.push('docked:' + rel),
+      NaotaEditFile: (rel) => actions.push('popup:' + rel),
     },
-    _goFileUri: (p) => p,
+    _goFileUri: (rel) => rel,
     isNarrow: () => false,
-    _vtRaw: (p) => p,
+    _vtRaw: (rel) => rel,
     _neCanDock: () => dockable,
-    openFilesAt: (p) => opened.push('files:' + p),
+    openFilesAt: (rel) => actions.push('files:' + rel),
   };
-  vm.createContext(ctx);
+  vm.createContext(sandbox);
   vm.runInContext(
-    lineRe + exts.join('') + '\n' + ovpSrc + '\nthis.openVaultPath = openVaultPath;',
-    ctx,
+    helperConstants + '\n' + openVaultPathCode + '\nthis.openVaultPath = openVaultPath;',
+    sandbox,
   );
-  ctx.openVaultPath('marketing/bai-dang/2026-11-15-fiona-calibration-14-bai-xuong-lap-rap.md');
-  return opened.join(',');
+  sandbox.openVaultPath(SAMPLE_FILE);
+  return actions.join(',');
 }
 check(
-  "CANARY run: the screenshot's file on a page with no frame opens in the popup",
-  openOn(false) === 'popup:marketing/bai-dang/2026-11-15-fiona-calibration-14-bai-xuong-lap-rap.md',
+  "CANARY run: the screenshot's file opens in the popup when the page has no slot",
+  openWithDocking(false) === 'popup:' + SAMPLE_FILE,
 );
 check(
-  'run: the same file on a page with a frame opens docked',
-  openOn(true) === 'docked:marketing/bai-dang/2026-11-15-fiona-calibration-14-bai-xuong-lap-rap.md',
+  'run: with a slot the same file opens docked',
+  openWithDocking(true) === 'docked:' + SAMPLE_FILE,
 );
 
-// ---- behaviour of _neCanDock, run on a stub page ----
-const fnSrc = canDock.slice(0, canDock.indexOf('\n\t}\n') + 3);
-function canDockOn(active, classes, nodes) {
+// ---- _neCanDock executed against stub pages ----
+const canDockCode = canDockSrc.slice(0, canDockSrc.indexOf('\n\t}\n') + 3);
+function dockDecision(activePage, bodyClasses, presentNodes) {
   const document = {
-    body: { classList: { contains: (c) => classes.includes(c) } },
-    getElementById: (id) => (nodes.includes('#' + id) ? {} : null),
-    querySelector: (sel) => (nodes.includes(sel) ? {} : null),
+    body: { classList: { contains: (name) => bodyClasses.includes(name) } },
+    getElementById: (id) => (presentNodes.includes('#' + id) ? {} : null),
+    querySelector: (selector) => (presentNodes.includes(selector) ? {} : null),
   };
-  const window = { Alpine: { store: () => ({ active }) } };
-  const Alpine = window.Alpine;
-  // eslint-disable-next-line no-new-func
-  return new Function('window', 'document', 'Alpine', fnSrc + '\nreturn _neCanDock();')(
-    window,
-    document,
-    Alpine,
-  );
+  const Alpine = { store: () => ({ active: activePage }) };
+  const window = { Alpine };
+  const run = new Function('window', 'document', 'Alpine', canDockCode + '\nreturn _neCanDock();');
+  return run(window, document, Alpine);
 }
-check('run: main screen -> dock', canDockOn('home', [], []) === true);
-check(
-  'run: Teams page with its frame -> dock',
-  canDockOn('teams', ['on-teams'], ['[data-ne-host]']) === true,
-);
-check('run: Teams page without a frame -> popup', canDockOn('teams', ['on-teams'], []) === false);
-check('run: Chat page -> dock', canDockOn('chat', ['on-chat'], ['[data-ne-host]']) === true);
-check('run: Files page -> dock', canDockOn('files', ['on-files'], ['#fmEdit']) === true);
-check('run: Tasks page (no frame) -> popup', canDockOn('tasks', [], []) === false);
-check(
-  'run: Chatbot inbox (no frame) -> popup',
-  canDockOn('conversations', [], ['[data-ne-host]']) === false,
-);
 
-if (fails.length) {
-  console.error('\n' + fails.length + ' FAIL');
+const dockCases = [
+  ['run: main screen -> dock', ['home', [], []], true],
+  ['run: Teams page with its slot -> dock', ['teams', ['on-teams'], ['[data-ne-host]']], true],
+  ['run: Teams page without a slot -> popup', ['teams', ['on-teams'], []], false],
+  ['run: Chat page -> dock', ['chat', ['on-chat'], ['[data-ne-host]']], true],
+  ['run: Files page -> dock', ['files', ['on-files'], ['#fmEdit']], true],
+  ['run: Tasks page (no slot) -> popup', ['tasks', [], []], false],
+  ['run: Chatbot inbox (no slot) -> popup', ['conversations', [], ['[data-ne-host]']], false],
+];
+for (const [label, args, expected] of dockCases) check(label, dockDecision(...args) === expected);
+
+if (failed.length) {
+  console.error('\n' + failed.length + ' FAIL');
   process.exit(1);
 }
 console.log('\nAll good.');

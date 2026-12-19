@@ -97,7 +97,7 @@ check(
     'quiet_status = self.giau_trang_thai or not trace_wanted()' in tg,
 )
 sl = (SERVER / 'slack_bot.py').read_text(encoding='utf-8')
-check('slack: no status message when off', 'if not self.giau_trang_thai and trace_wanted():' in sl)
+check('slack: no status message when off', 'show_status = not self.giau_trang_thai and trace_wanted()' in sl)
 
 # ---- 4. dashboard --------------------------------------------------------------------------------------
 js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')

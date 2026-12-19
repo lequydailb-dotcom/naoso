@@ -91,7 +91,8 @@ check(
 );
 check(
   'the backup box draws the unknown state with a retry',
-  /ph === "unknown"/.test(blJs) && /data-bl="retry"/.test(blJs),
+  /ph === ["']unknown["']/.test(blJs) &&
+    /data-bl="retry"|actionButton\([^)]*["']retry["']/.test(blJs),
 );
 
 // ---- every screen goes through the rule ----

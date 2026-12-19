@@ -1,19 +1,18 @@
-"""The bot says it needs a person, in its own words.
+"""Bot tự nói bằng lời của nó rằng cần một người vào.
 
-A bot turn used to count as "stuck" (the "Bot bí" tab, the "needs a human" bell) only when its reply held one of a
-fixed list of phrases (`chatbot_runtime._DAU_BI`). A shop that let its Agent word it differently ("Mình sẽ gửi cho
-quản lý") lost both the tab and the bell. Now the bot's own model decides, in the same turn, on the
-same engine and model as the reply, with no extra call and no new setting.
+Trước đây một lượt bot chỉ bị tính là "bí" (tab "Bot bí", chuông "cần người") khi câu trả lời chứa một
+trong danh sách cụm từ cố định (`chatbot_runtime._DAU_BI`). Shop nào để Agent nói khác đi ("Mình sẽ
+gửi cho quản lý") là mất cả tab lẫn chuông. Giờ chính model của bot quyết định, ngay trong lượt đó,
+trên cùng engine và model với câu trả lời, không tốn thêm lời gọi nào và không thêm cài đặt nào.
 
-How it works:
-  - every bot prompt carries `PROMPT_HINT`: when a person must step in, the model still writes its reply to the
-    customer and adds one hidden line at the end, `<!-- NAOTA_NEED_HUMAN: <message to the owner> -->`;
-  - `pick` takes every such marker out of the reply on every channel, so none reaches a customer, and keeps the
-    first message for the owner;
-  - the chatbot runtime flags the turn as stuck and rings the owner's bell with that message.
+Cách chạy:
+  - prompt của mọi bot mang `PROMPT_HINT`: khi cần một người vào, model vẫn viết câu trả lời cho
+    khách rồi thêm một dòng ẩn ở cuối, `<!-- NAOTA_NEED_HUMAN: <lời nhắn cho chủ> -->`;
+  - `pick` gỡ mọi dấu như vậy khỏi câu trả lời trên mọi kênh, để không dấu nào tới tay khách, và giữ
+    lời nhắn đầu tiên cho chủ;
+  - runtime của chatbot đánh dấu lượt đó là bí và rung chuông của chủ với lời nhắn ấy.
 
-The phrase list stays as a quiet fallback for Agents that never write the marker.
-"""
+Danh sách cụm từ vẫn còn làm đường lùi lặng lẽ cho Agent không bao giờ viết dấu."""
 
 from __future__ import annotations
 
@@ -22,15 +21,21 @@ from typing import Any, Optional, Tuple
 
 TAG = 'NAOTA_NEED_HUMAN'
 NOTE_MAX = 500
-# A well-formed marker: `<!-- NAOTA_NEED_HUMAN: message -->`, any case, the colon and the opener optional. It closes
-# only at `-->`, so a message holding "size M -> L" is not cut in two.
-_MARK_RE = re.compile(
-    r'`?(?:<!-{1,3}\s*)?NAOTA[ _-]?NEED[ _-]?HUMAN\s*:?(.*?)-{2,3}>`?', re.I | re.S
-)
-# What is left after the well-formed ones: a marker never closed. Everything from it to the end goes, since the
-# rest is the owner's message the model forgot to close, and the instructions put the marker last.
-_OPEN_RE = re.compile(r'`?(?:<!-{1,3}\s*)?NAOTA[ _-]?NEED[ _-]?HUMAN.*\Z', re.I | re.S)
-_HEAD_RE = re.compile(r'^`?(?:<!-{1,3}\s*)?NAOTA[ _-]?NEED[ _-]?HUMAN\s*:?', re.I)
+
+# Tên dấu, chấp nhận cả cách viết lệch: NAOTA NEED HUMAN, naota-need-human...
+_NAME = r'NAOTA[ _-]?NEED[ _-]?HUMAN'
+# Phần mở đầu tuỳ chọn: dấu ` và `<!--` (một tới ba gạch).
+_OPENER = r'`?(?:<!-{1,3}\s*)?'
+# Dấu viết đúng: `<!-- NAOTA_NEED_HUMAN: lời nhắn -->`, hoa thường gì cũng được, dấu hai chấm và phần mở
+# tuỳ chọn. Chỉ đóng ở `-->`, nên lời nhắn có "size M -> L" không bị cắt đôi.
+_MARK_RE = re.compile(_OPENER + _NAME + r'\s*:?(.*?)-{2,3}>`?', re.I | re.S)
+# Thứ còn lại sau các dấu viết đúng: một dấu không bao giờ đóng. Bỏ từ nó tới hết, vì phần sau là lời
+# nhắn cho chủ mà model quên đóng, và hướng dẫn đã dặn đặt dấu ở cuối cùng.
+_OPEN_RE = re.compile(_OPENER + _NAME + r'.*\Z', re.I | re.S)
+_HEAD_RE = re.compile('^' + _OPENER + _NAME + r'\s*:?', re.I)
+_ANY_RE = re.compile(_NAME, re.I)
+_CLOSER_TAIL = re.compile(r'-{1,3}>`?\s*\Z')
+_LONE_OPENER_TAIL = re.compile(r'<!-{1,3}\s*\Z')
 
 PROMPT_HINT = f"""
 ## When a person must step in
@@ -46,24 +51,31 @@ answered the message fully, and do not add it again for later messages about the
 
 
 def _note(raw: str) -> str:
-    t = re.sub(r'-{1,3}>`?\s*\Z', '', str(raw or '').strip())
-    return ' '.join(t.split())[:NOTE_MAX]
+    """Lời nhắn cho chủ: bỏ phần đóng thừa ở cuối, gộp khoảng trắng, cắt ở NOTE_MAX."""
+    trimmed = _CLOSER_TAIL.sub('', str(raw or '').strip())
+    return ' '.join(trimmed.split())[:NOTE_MAX]
+
+
+def _tidy(reply: str) -> str:
+    # một phần mở `<!--` còn trơ trọi ở cuối
+    reply = _LONE_OPENER_TAIL.sub('', reply.rstrip())
+    reply = re.sub(r'[ \t]+\n', '\n', reply)
+    return re.sub(r'\n{3,}', '\n\n', reply).strip()
 
 
 def pick(text: Any) -> Tuple[str, Optional[str]]:
-    """(reply without any need-human marker, the owner's message or None when there is no marker).
+    """(câu trả lời đã bỏ mọi dấu cần người, lời nhắn cho chủ hoặc None khi không có dấu nào).
 
-    "" = a marker without a message. Every marker leaves the reply, well-formed or not, so none reaches a customer."""
-    s = str(text or '')
-    if not re.search(r'NAOTA[ _-]?NEED[ _-]?HUMAN', s, re.I):
-        return s, None
-    notes = [_note(m.group(1)) for m in _MARK_RE.finditer(s)]
-    clean = _MARK_RE.sub('', s)
-    rest = _OPEN_RE.search(clean)
-    if rest:
-        notes.append(_note(_HEAD_RE.sub('', rest.group(0).strip())))
-        clean = clean[: rest.start()]
-    clean = re.sub(r'<!-{1,3}\s*\Z', '', clean.rstrip())  # an opener left alone at the end
-    clean = re.sub(r'[ \t]+\n', '\n', clean)
-    clean = re.sub(r'\n{3,}', '\n\n', clean).strip()
-    return clean, next((n for n in notes if n), '')
+    "" nghĩa là có dấu mà không có lời nhắn. Dấu nào cũng bị gỡ khỏi câu trả lời, đúng dạng hay
+    không, nên không dấu nào tới tay khách."""
+    original = str(text or '')
+    if not _ANY_RE.search(original):
+        return original, None
+    notes = [_note(found.group(1)) for found in _MARK_RE.finditer(original)]
+    reply = _MARK_RE.sub('', original)
+    unclosed = _OPEN_RE.search(reply)
+    if unclosed:
+        notes.append(_note(_HEAD_RE.sub('', unclosed.group(0).strip())))
+        reply = reply[: unclosed.start()]
+    first_note = next(filter(None, notes), '')
+    return _tidy(reply), first_note

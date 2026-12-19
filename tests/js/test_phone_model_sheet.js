@@ -229,28 +229,27 @@ check(
 // ---- plan-limit.js ----
 check(
   'the ring tells the row it is there (the pill rounds its left end on it)',
-  pl.includes('btn.parentElement.classList.toggle("has-ring", !!c.brain)'),
+  pl.includes('const row = button.parentElement;') &&
+    pl.includes("if (row) row.classList.toggle('has-ring', Boolean(view.brain));"),
 );
 check(
   'the ring leaves its click and Escape to the sheet on a phone',
-  /document\.addEventListener\("click", function \(e\) \{\s*if \(sheetOwns\(\)\) return;/.test(
-    pl,
-  ) &&
-    /e\.key === "Escape" && popOpen\(\) && !sheetOwns\(\)/.test(pl) &&
+  /document\.addEventListener\('click', \(event\) => \{\s*if \(sheetOwns\(\)\) return;/.test(pl) &&
+    /event\.key !== 'Escape' \|\| !isPopOpen\(\) \|\| sheetOwns\(\)\) return;/.test(pl) &&
     /sheetOwns: function \(\) \{\s*return usesSheet\(\) \|\| sheetShown\(\);\s*\}/.test(mp),
 );
 check(
   'the usage panel can be shown inside the sheet without closing the others',
-  /function showInSheet\(\) \{[\s\S]*?p\.hidden = false;[\s\S]*?paintPop\(\);\s*refresh\(true, true\);/.test(
+  /function showInSheet\(\) \{[\s\S]*?pop\.hidden = false;[\s\S]*?paintPop\(\);\s*refresh\(true, true\);/.test(
     pl,
   ) &&
     !/function showInSheet\(\) \{[^}]*closeAll/.test(pl) &&
-    pl.includes('api.showInSheet = showInSheet;'),
+    /Object\.assign\(api, \{[^}]*\bshowInSheet,/.test(pl),
 );
 check(
   'in the sheet the percent stands alone, with the full wording kept for a tooltip and screen readers',
-  /pctEl\.textContent = inSheet \? ws\[i\]\.pct \+ "%" : used;/.test(pl) &&
-    /pctEl\.setAttribute\("aria-label", used\)/.test(pl),
+  /pctEl\.textContent = inSheet \? meter\.pct \+ '%' : used;/.test(pl) &&
+    /pctEl\.setAttribute\('aria-label', used\)/.test(pl),
 );
 
 const dash = String.fromCharCode(0x2014),

@@ -51,7 +51,7 @@ check(
 const RAIL = fs.readFileSync(path.join(__dirname, '../../dashboard/rail-unread.js'), 'utf8');
 check(
   'the rail skips running chats and counts again when a run ends',
-  RAIL.includes('unreadSkipQuery()') && RAIL.includes('"naota:chat-turn"'),
+  RAIL.includes('unreadSkipQuery()') && /["']naota:chat-turn["']/.test(RAIL),
 );
 
 // ---- the events ----

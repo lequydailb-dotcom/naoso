@@ -1,41 +1,40 @@
-"""Slack transport, connected through Socket Mode.
+"""Naota's Slack channel, spoken over Socket Mode.
 
-Socket Mode rather than an Events API webhook: Naota dials OUT to Slack over a WebSocket, so it runs on a
-laptop or behind NAT without a public URL, just like the Telegram and Zalo long-poll loops. The Events API
-would need a public HTTPS endpoint plus a signing secret for each install.
+Why Socket Mode: the bot opens an outgoing WebSocket to Slack, so nothing has to listen on a public
+address. A laptop or a box behind NAT works the same way the Telegram and Zalo pollers do, with no
+HTTPS endpoint and no per-install signing secret as the Events API would demand.
 
-A Slack app gives two tokens and both are needed:
-  - the bot token `xoxb-...` does all the talking and reading (chat.postMessage, auth.test, files);
-  - the app-level token `xapp-...`, scope `connections:write`, is used only to open the socket.
+Two tokens come with every Slack app and the bot uses both:
+  - `xoxb-...` (bot token): every Web API call, i.e. posting, auth.test, file transfer;
+  - `xapp-...` (app-level token with `connections:write`): only for opening the socket.
 
-`SlackBot` honours the same transport contract as `TelegramBot` and `ZaloBot` (see `bot_gateway`), so the
-owner's control channel in main.py and the customer bots in `chatbot_runtime` drive it without caring which
-platform is behind it.
+The class keeps the transport contract of `TelegramBot` and `ZaloBot` (described in `bot_gateway`),
+so main.py's owner channel and `chatbot_runtime`'s customer bots can drive it like any other.
 
-Where Slack behaves differently from Telegram (behaviour, not just naming):
-  1. Slack resends any envelope that is not ACKed within 3 seconds. The ACK is sent before any work, and
-     redeliveries are dropped by the dedupe set anyway.
-  2. With both subscriptions on, a channel mention arrives twice (`message` plus `app_mention`), so the
-     dedupe key is (channel, ts) and not the event id.
-  3. In a channel the bot replies only when mentioned or inside a thread it has already answered; in a DM it
-     replies to everything. Channel replies go into the message's thread, never flooding a busy channel.
-  4. Bots have no typing indicator. The owner gets one status message that is edited while tools run and
-     ends as the tool-trail line; customer bots show nothing.
-  5. Slack writes mrkdwn, not Markdown (`*bold*`, `_italic_`, `<url|text>`). `md_to_mrkdwn` covers the usual
-     cases and whatever it misses still reads as plain text. Slack escapes `&`, `<`, `>` both ways: outgoing
-     text escapes them (a bare `<` would start a control sequence) and `inbound_text` decodes incoming text,
-     so the model sees `a < b`, `@Kim`, `#sales` instead of `a &lt; b`, `<@U123>`, `<#C123|sales>`.
+Slack quirks this module deals with:
+  1. An envelope that is not ACKed inside 3 seconds is delivered again. We ACK first and work after;
+     a repeat is caught by the dedupe memory regardless.
+  2. A channel mention shows up as both `message` and `app_mention` when both are subscribed, so
+     duplicates are keyed on (channel, ts) rather than on the event id.
+  3. In channels the bot only speaks when mentioned or inside a thread it already took part in; a DM
+     always gets an answer. Channel answers go to the thread of the message, keeping channels tidy.
+  4. There is no typing indicator for bots. The owner sees a single status post that is edited while
+     tools run and finally becomes the tool-trail line. Customer bots show nothing.
+  5. Slack speaks mrkdwn (`*bold*`, `_italic_`, `<url|text>`), not Markdown; `md_to_mrkdwn`
+     handles the common cases and anything left over still reads fine as plain text. `&`, `<` and
+     `>` are escaped in both directions: outgoing so a stray `<` cannot open a control sequence,
+     incoming (`inbound_text`) so the engine reads `a < b`, `@Kim`, `#sales`.
 
-Parity pass of 2026-11-20 (against Telegram, Discord and Lark):
-  - A turn answers in the thread of ITS OWN message (`meta["thread_ts"]`). Keeping one slot per chat let a
-    newer message in another thread of the same channel steal a running answer.
-  - "A thread the bot already answered" survives a restart: an unknown thread is looked up once with
-    conversations.replies, so a customer picking up an old thread is not ignored.
-  - Channels carry a name (`chat_title`, from conversations.info) in the bot inbox and group list, and the bot
-    reports being added to or removed from a channel, as on Telegram.
-  - An HTTP 429 waits for Retry-After and retries instead of losing the answer.
-  The scopes these need (channels:read, groups:read, mpim:*) are optional: an app made from the older
-  manifest still works, just without channel names or join and leave events.
+Behaviour aligned with Telegram, Discord and Lark (2026-11-20):
+  - Each turn answers inside the thread its own message came from (`meta["thread_ts"]`), so a newer
+    message elsewhere in the channel cannot pull a running answer into another thread.
+  - Whether the bot already answered a thread is remembered across restarts: a thread it has not
+    seen yet is checked once via conversations.replies.
+  - Channel names (`chat_title`, from conversations.info) appear in the bot inbox and group list,
+    and joining or leaving a channel is reported like on Telegram.
+  - HTTP 429 is waited out (Retry-After) and the call repeated, instead of dropping the answer.
+  These features use optional scopes (channels:read, groups:read, mpim:*). Apps built from the
+  older manifest keep working, only without channel names and join/leave notices.
 """
 
 from __future__ import annotations
@@ -56,123 +55,139 @@ from bot_gateway import HangLuot, dong_vet, parse_chat_ids, ten_tool, trace_want
 
 SLACK_API = 'https://slack.com/api/{method}'
 
-# Slack would take 40k characters in one message, but a chat wall is unreadable and Slack folds long posts
-# behind "Show more". Answers are cut at a length people actually read.
+# Slack accepts up to 40k characters per post, but nobody reads a wall like that and Slack folds
+# long posts behind "Show more", so answers are split well below it.
 MAX_MSG = 3900
-MAX_DEDUPE = 2000
-MAX_DOWNLOAD_MB = 20
-STATUS_EDIT_EVERY = 2.5  # minimum seconds between two edits of the owner's status message
-RECONNECT_MAX = 60  # longest pause between reconnect attempts, seconds
-MAX_CACHE = 500  # entries kept per cache (user names, channel names, thread lookups)
-RATE_LIMIT_RETRIES = 2
-RATE_LIMIT_MAX_WAIT = 30  # seconds; a longer Retry-After is not worth holding an answer for
+SEEN_WINDOW = 2000  # how many (channel, ts) keys the dedupe memory holds
+DOWNLOAD_LIMIT_MB = 20
+STATUS_EDIT_EVERY = 2.5  # seconds that must pass between two edits of the owner's status post
+RECONNECT_MAX = 60  # cap, in seconds, on the backoff between socket reconnects
+MAX_CACHE = 500  # size at which a lookup cache (names, titles, threads) is emptied
+RETRIES_ON_429 = 2
+RATE_LIMIT_MAX_WAIT = 30  # a Retry-After longer than this is cut down to it
 
-_RE_MENTION = re.compile(r'<@([A-Z0-9]+)(?:\|[^>]*)?>')
-_ANGLE_REFERENCE = re.compile(r'<([^<>\n]+)>')
-_TOKEN_SEPARATORS = re.compile(r'[\s,;]+')
-_UNSAFE_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-_CODE_FENCE = re.compile(r'(```.*?```)', re.S)
+_MENTION = re.compile(r'<@([A-Z0-9]+)(?:\|[^>]*)?>')
+_WIRE_REFERENCE = re.compile(r'<([^<>\n]+)>')
+_TOKEN_SPLIT = re.compile(r'[\s,;]+')
+_BAD_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_FENCED_CODE = re.compile(r'(```.*?```)', re.S)
+_GT_NOT_AT_LINE_START = re.compile(r'(?<!^)(?<!\n)>')
+_WEB_SCHEME = re.compile(r'^https?://')
 
-# Markdown -> mrkdwn rewrites for prose (code fences are left alone), applied in this order.
-_MRKDWN_RULES = (
-    (re.compile(r'!\[([^\]]*)\]\(([^)]+)\)'), r'\1'),  # an image keeps only its alt text
-    (re.compile(r'\[([^\]]+)\]\((https?://[^)\s]+)\)'), r'<\2|\1>'),  # [text](url) -> <url|text>
-    (re.compile(r'^#{1,6}\s+(.+?)\s*#*$', re.M), r'*\1*'),  # a heading becomes a bold line
+# Markdown to mrkdwn, applied one after another to text outside code fences.
+_PROSE_REWRITES = (
+    (re.compile(r'!\[([^\]]*)\]\(([^)]+)\)'), r'\1'),  # image: keep the alt text only
+    (re.compile(r'\[([^\]]+)\]\((https?://[^)\s]+)\)'), r'<\2|\1>'),  # link to <url|text>
+    (re.compile(r'^#{1,6}\s+(.+?)\s*#*$', re.M), r'*\1*'),  # heading to a bold line
     (re.compile(r'\*\*(.+?)\*\*'), r'*\1*'),
     (re.compile(r'__(.+?)__'), r'*\1*'),
     (re.compile(r'~~(.+?)~~'), r'~\1~'),
 )
 
-# Subtypes of `message` that are a person writing; every other subtype (edits, deletes, joins) is skipped.
-_TURN_SUBTYPES = (None, 'file_share', 'thread_broadcast')
-_MEMBERSHIP_EVENTS = ('member_joined_channel', 'member_left_channel', 'channel_left', 'group_left')
+# `message` subtypes that mean a person wrote something; edits, deletions, joins and the rest are
+# ignored.
+_HUMAN_SUBTYPES = (None, 'file_share', 'thread_broadcast')
+_CHANNEL_MEMBERSHIP = ('member_joined_channel', 'member_left_channel', 'channel_left', 'group_left')
+_ENTITY_DECODING = (('&lt;', '<'), ('&gt;', '>'), ('&amp;', '&'))
 
 
-def split_tokens(raw) -> tuple:
-    """Pull (bot_token, app_token) out of one string holding "xoxb-..." and "xapp-..." in any order,
-    separated by spaces, commas or semicolons.
-
-    They share one string because the channel-account store keeps a single encrypted secret per
-    account, and both tokens are secret."""
-    found = {'xoxb-': '', 'xapp-': ''}
-    for piece in _TOKEN_SEPARATORS.split(str(raw or '').strip()):
-        for prefix in found:
-            if piece.startswith(prefix):
-                found[prefix] = piece
-    return found['xoxb-'], found['xapp-']
+def _describe(exc: BaseException) -> str:
+    return f'{type(exc).__name__}: {exc}'
 
 
-def escape(text: str) -> str:
-    """Escape Slack's three control characters. A `>` opening a line stays: that is a quote."""
-    escaped = str(text or '').replace('&', '&amp;').replace('<', '&lt;')
-    return re.sub(r'(?<!^)(?<!\n)>', '&gt;', escaped)
+def split_tokens(raw: object) -> tuple[str, str]:
+    """Find the bot token ("xoxb-...") and the app token ("xapp-...") in one string, whatever their
+    order and whether spaces, commas or semicolons separate them.
+
+    The channel-account store keeps one encrypted secret per account, which is why both tokens
+    travel together. When a prefix repeats, the last piece carrying it wins."""
+    bot_token = app_token = ''
+    for piece in _TOKEN_SPLIT.split(str(raw or '').strip()):
+        if piece.startswith('xoxb-'):
+            bot_token = piece
+        elif piece.startswith('xapp-'):
+            app_token = piece
+    return bot_token, app_token
 
 
-def md_to_mrkdwn(text: str) -> str:
-    """Turn the Markdown engines write into Slack mrkdwn. Inside code fences nothing changes except the
-    escaping Slack needs everywhere."""
-    converted = []
-    for index, segment in enumerate(_CODE_FENCE.split(str(text or ''))):
-        segment = escape(segment)
-        if index % 2 == 0:
-            for pattern, replacement in _MRKDWN_RULES:
-                segment = pattern.sub(replacement, segment)
-        converted.append(segment)
-    return ''.join(converted)
+def escape(text: object) -> str:
+    """Escape the characters Slack treats as markup. A `>` at the start of a line is a quote and is
+    left alone."""
+    out = str(text or '').replace('&', '&amp;').replace('<', '&lt;')
+    return _GT_NOT_AT_LINE_START.sub('&gt;', out)
+
+
+def _prose_to_mrkdwn(prose: str) -> str:
+    for rule, target in _PROSE_REWRITES:
+        prose = rule.sub(target, prose)
+    return prose
+
+
+def md_to_mrkdwn(text: object) -> str:
+    """Convert engine Markdown to Slack mrkdwn. Code fences only get the escaping Slack needs."""
+    parts = _FENCED_CODE.split(str(text or ''))
+    # re.split with one group alternates prose (even index) and fenced code (odd index).
+    return ''.join(
+        escape(part) if position % 2 else _prose_to_mrkdwn(escape(part))
+        for position, part in enumerate(parts)
+    )
 
 
 def _readable_reference(body: str, names: dict) -> str:
-    """One `<...>` reference of Slack's wire format, as a person would have typed it."""
+    """Render one `<...>` wire reference the way a person would have typed it."""
     target, _, label = body.partition('|')
-    sigil, rest = target[:1], target[1:]
-    if sigil == '@':
-        return '@' + (label or names.get(rest) or rest)
-    if sigil == '#':
-        return '#' + (label or rest)
-    if sigil == '!':
+    head, tail = target[:1], target[1:]
+    if head == '@':
+        return '@' + (label or names.get(tail) or tail)
+    if head == '#':
+        return '#' + (label or tail)
+    if head == '!':
         if target.startswith('!subteam^'):
             return label or '@team'
-        return '@' + (label or rest.split('^')[0])
+        return '@' + (label or tail.split('^')[0])
     if target.startswith('mailto:'):
-        return label or target[len('mailto:') :]
-    bare = re.sub(r'^https?://', '', target)
-    if label and label not in (target, bare):
-        return f'{label} ({target})'
-    return target
+        return label or target.removeprefix('mailto:')
+    same_as_target = label in (target, _WEB_SCHEME.sub('', target))
+    return f'{label} ({target})' if label and not same_as_target else target
 
 
-def inbound_text(text: str, names=None) -> str:
-    """Slack's wire text back into what the person typed; `names` maps user id -> display name.
+def inbound_text(text: object, names: dict | None = None) -> str:
+    """Undo Slack's wire encoding; `names` maps a user id to the name to show.
 
-    `<@U1>` -> `@Kim`, `<#C1|sales>` -> `#sales`, `<!here>` -> `@here`, `<url|label>` -> `label (url)`,
-    `<url>` -> `url`, and finally `&lt; &gt; &amp;` -> `< > &`."""
-    lookup = names or {}
-    plain = _ANGLE_REFERENCE.sub(
-        lambda match: _readable_reference(match.group(1), lookup), str(text or '')
+    Examples: `<@U1>` becomes `@Kim`, `<#C1|sales>` becomes `#sales`, `<!here>` becomes `@here`,
+    `<url|label>` becomes `label (url)`, `<url>` becomes `url`; entities are decoded last."""
+    known = names or {}
+    decoded = _WIRE_REFERENCE.sub(
+        lambda hit: _readable_reference(hit.group(1), known), str(text or '')
     )
-    for entity, char in (('&lt;', '<'), ('&gt;', '>'), ('&amp;', '&')):
-        plain = plain.replace(entity, char)
-    return plain
+    for entity, char in _ENTITY_DECODING:
+        decoded = decoded.replace(entity, char)
+    return decoded
 
 
-def _chunks(text: str, size: int = MAX_MSG) -> list:
-    """Cut a long answer into pieces of at most `size`, at a blank line or line break when one falls in the
-    second half of the piece, so no message stops mid-word."""
-    remaining = str(text or '')
-    if len(remaining) <= size:
-        return [remaining]
+def _break_point(text: str, size: int) -> int:
+    """Where to cut `text` so the first piece fits in `size`: a paragraph break, else a line break,
+    as long as it lies in the second half; otherwise hard at `size`."""
+    floor = size // 2
+    for separator in ('\n\n', '\n'):
+        position = text.rfind(separator, 0, size)
+        if position >= floor:
+            return position
+    return size
+
+
+def _chunks(text: object, size: int = MAX_MSG) -> list[str]:
+    """Split a long answer into posts no longer than `size`, never mid-word when it can help it."""
+    rest = str(text or '')
+    if len(rest) <= size:
+        return [rest]
     pieces = []
-    half = size // 2
-    while len(remaining) > size:
-        cut = remaining.rfind('\n\n', 0, size)
-        if cut < half:
-            cut = remaining.rfind('\n', 0, size)
-        if cut < half:
-            cut = size
-        pieces.append(remaining[:cut].rstrip())
-        remaining = remaining[cut:].lstrip('\n')
-    if remaining.strip():
-        pieces.append(remaining)
+    while len(rest) > size:
+        at = _break_point(rest, size)
+        pieces.append(rest[:at].rstrip())
+        rest = rest[at:].lstrip('\n')
+    if rest.strip():
+        pieces.append(rest)
     return pieces
 
 
@@ -181,15 +196,22 @@ def _log(line: str) -> None:
 
 
 def _bounded_put(cache: dict, key, value) -> None:
-    """Store into a small cache, emptying it first once it has grown past MAX_CACHE."""
+    """Write into a lookup cache; a cache past MAX_CACHE entries is wiped before the write."""
     if len(cache) > MAX_CACHE:
         cache.clear()
     cache[key] = value
 
 
+def _forget_channel(pairs, chat):
+    """Drop the (chat, thread) keys that belong to `chat` from a set or a dict."""
+    if isinstance(pairs, dict):
+        return {key: value for key, value in pairs.items() if key[0] != chat}
+    return {key for key in pairs if key[0] != chat}
+
+
 class SlackBot(HangLuot):
-    """Honours the `TelegramBot` contract: start(), stop(), status, last_error, _task, send_text,
-    send_file, and the attributes `bot_gateway.HangLuot` relies on."""
+    """Slack side of the shared bot contract: start(), stop(), status, last_error, _task,
+    send_text, send_file, plus what `bot_gateway.HangLuot` expects to find."""
 
     def __init__(
         self,
@@ -206,643 +228,658 @@ class SlackBot(HangLuot):
         stt_fn=None,
         **_ignored,
     ):
-        self.token, self.app_token = split_tokens(token)
-        self.giau_trang_thai = bool(giau_trang_thai)
+        bot_token, app_token = split_tokens(token)
+        self.token = bot_token
+        self.app_token = app_token
         self.chat_ids = parse_chat_ids(chat_id)
+        self.giau_trang_thai = bool(giau_trang_thai)
         self.commands = list(commands or [])
+
+        # Hooks handed in by the gateway.
         self.answer_fn = answer_fn
         self.command_fn = command_fn
-        # Buttons would need an Interactivity request URL, which Socket Mode apps do not set up.
-        self.callback_fn = None
         self.precheck_fn = precheck_fn
         self.event_fn = event_fn
-        self.download_dir = download_dir
         self.stt_fn = stt_fn
+        # Buttons need an Interactivity request URL, which a Socket Mode app does not have.
+        self.callback_fn = None
+        self.download_dir = download_dir
+
+        # Lifecycle, read by the gateway and the Channels page.
+        self.status = 'off'  # off | starting | polling | error | stopped
+        self.last_error = ''
+        self._stop = False
         self._task = None
         self._current = {}
         self._cho = {}
-        self._stop = False
-        self.status = 'off'  # off | starting | polling | error | stopped
-        self.last_error = ''
-        self.bot_id = ''  # the bot's USER id (U...), the id mentions point at
+
+        # Who the bot is, filled by auth.test.
+        self.bot_id = ''  # the bot's USER id (U...); mentions point at this one
         self.bot_username = ''
         self.team = ''
         self.loi_danh_tinh = ''
         self.doc_moi_tin_nhom = False
+
+        # Per-run memory.
         self._seen_keys = set()
         self._seen_queue = deque()
-        self._thread = {}  # chat -> thread_ts the latest message there asked to be answered in
-        self._joined_threads = set()  # (chat, thread_ts) pairs the bot has posted in
+        self._thread = {}  # chat -> thread_ts the newest message there wants its answer in
+        self._joined_threads = set()  # (chat, thread_ts) where the bot has posted
         self._user_names = {}  # user id -> display name
-        self._channel_titles = {}  # channel id -> "#name", "" for a DM or when unknown
-        self._thread_lookups = {}  # (chat, thread_ts) -> whether the bot has a reply there
+        self._channel_titles = {}  # channel id -> "#name", or "" for a DM / unknown
+        self._thread_lookups = {}  # (chat, thread_ts) -> whether the bot replied there
 
     # ---- Web API ------------------------------------------------------------------------
 
     async def _request(self, client, method, token=None, json_body=None, form=None):
-        """POST one Web API method and always return a dict. A network failure comes back as
-        `{"ok": False, "error": ..., "net_error": True}`, so callers only handle one shape.
+        """POST a Web API method. The result is always a dict; a transport failure becomes
+        `{"ok": False, "error": ..., "net_error": True}` so callers deal with one shape only.
 
-        On HTTP 429 (Slack allows about one message per second per channel) it sleeps for
-        Retry-After and tries again; previously a burst of chunks or a busy channel lost the rest of
-        the answer, leaving only a log line."""
-        headers = {'Authorization': f'Bearer {token or self.token}'}
-        as_json = json_body is not None
-        if as_json:
+        A 429 (Slack allows roughly one post per second per channel) is waited out using
+        Retry-After and the request is sent again, so bursts of chunks are no longer lost."""
+        headers = {'Authorization': 'Bearer ' + str(token or self.token)}
+        if json_body is None:
+            payload = {'data': form or {}}
+        else:
             headers['Content-Type'] = 'application/json; charset=utf-8'
-        endpoint = SLACK_API.format(method=method)
-        body = {'json': json_body} if as_json else {'data': form or {}}
-        attempt = 0
-        while attempt <= RATE_LIMIT_RETRIES:
+            payload = {'json': json_body}
+        url = SLACK_API.format(method=method)
+        for attempt in range(RETRIES_ON_429 + 1):
             try:
-                response = await client.post(endpoint, headers=headers, **body)
+                response = await client.post(url, headers=headers, **payload)
             except Exception as exc:
-                return {'ok': False, 'error': f'{type(exc).__name__}: {exc}', 'net_error': True}
-            throttled = response.status_code == 429
-            if throttled and attempt < RATE_LIMIT_RETRIES:
+                return {'ok': False, 'error': _describe(exc), 'net_error': True}
+            limited = response.status_code == 429
+            if limited and attempt < RETRIES_ON_429:
                 await asyncio.sleep(_retry_delay(response))
-                attempt += 1
                 continue
             try:
                 return response.json() or {}
             except Exception:
-                code = 'ratelimited' if throttled else f'HTTP {response.status_code}'
-                return {'ok': False, 'error': code}
+                reason = 'ratelimited' if limited else f'HTTP {response.status_code}'
+                return {'ok': False, 'error': reason}
         return {'ok': False, 'error': 'ratelimited'}
 
     async def _api(self, client, method, token=None, **payload):
-        """A Web API call with a JSON body."""
-        return await self._request(client, method, token=token, json_body=payload or {})
+        """Web API call whose arguments go out as a JSON body."""
+        return await self._request(client, method, token, dict(payload))
 
     async def _api_fields(self, client, method, **fields):
-        """A call sent as form fields; users.info, conversations.* and files.getUploadURLExternal
-        accept nothing else."""
+        """Web API call sent as form fields, the only encoding users.info, conversations.* and
+        files.getUploadURLExternal take."""
         return await self._request(client, method, form=fields)
 
     async def _post(self, client, chat, text, thread_ts=None):
-        message = {'channel': chat, 'text': md_to_mrkdwn(text), 'unfurl_links': False}
-        if thread_ts:
-            message['thread_ts'] = thread_ts
-        return await self._api(client, 'chat.postMessage', **message)
+        in_thread = {'thread_ts': thread_ts} if thread_ts else {}
+        return await self._api(
+            client,
+            'chat.postMessage',
+            channel=chat,
+            text=md_to_mrkdwn(text),
+            unfurl_links=False,
+            **in_thread,
+        )
 
     async def _send(self, client, chat, text, reply_markup=None, thread_ts=None):
-        """Post an answer in readable pieces. `reply_markup` is taken and ignored so that
-        `bot_gateway._dispatch` can call every channel alike. `thread_ts` is the thread of the turn
-        being answered; when absent, the thread of the chat's latest message is used."""
-        if self.giau_trang_thai and not str(text or '').strip():
+        """Post an answer as one or more readable pieces. `reply_markup` exists only so that
+        `bot_gateway._dispatch` can call every channel the same way. Without `thread_ts` the
+        thread of the chat's newest message is used."""
+        blank = not str(text or '').strip()
+        if blank and self.giau_trang_thai:
             return
-        body = text or localefmt.chu('(không có nội dung)', '(no content)')
-        thread = thread_ts or self._thread.get(chat)
-        for piece in _chunks(body):
-            sent = await self._post(client, chat, piece, thread)
-            if not sent.get('ok'):
-                _log(f'[slack send] {str(sent.get("error"))[:200]}')
-            elif thread:
-                self._joined_threads.add((chat, thread))
+        where = thread_ts or self._thread.get(chat)
+        content = text or localefmt.chu('(không có nội dung)', '(no content)')
+        for piece in _chunks(content):
+            result = await self._post(client, chat, piece, where)
+            if result.get('ok'):
+                if where:
+                    self._joined_threads.add((chat, where))
+            else:
+                _log(f'[slack send] {str(result.get("error"))[:200]}')
 
     async def send_text(self, chat, text):
-        """Post ONE message outside any turn (reminders, the owner answering from the inbox) and
-        return (ok, error). It opens its own HTTP client, so the socket need not be running."""
-        body = str(text or '').strip()
-        if not body:
+        """Send ONE message outside a turn (a reminder, the owner replying from the inbox) and
+        return (ok, error). Uses its own HTTP client, so the socket does not have to be up."""
+        message = str(text or '').strip()
+        if not message:
             return False, 'empty message'
         if not self.token:
             return False, localefmt.chu(
                 'thiếu bot token Slack (xoxb-...)', 'missing Slack bot token (xoxb-...)'
             )
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-            for piece in _chunks(body):
-                sent = await self._post(client, chat, piece)
-                if not sent.get('ok'):
-                    return False, _explain_error(sent.get('error'))
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as http:
+            for piece in _chunks(message):
+                result = await self._post(http, chat, piece)
+                if not result.get('ok'):
+                    return False, _explain_error(result.get('error'))
         return True, ''
 
     async def send_file(self, path, caption='', chat=None, thread_ts=None):
-        """Upload through Slack's current three-step flow (files.upload was retired in 2025):
-        getUploadURLExternal, PUT the bytes to that URL, then completeUploadExternal.
+        """Upload with Slack's three-call flow (files.upload was retired in 2025): ask
+        getUploadURLExternal for a slot, PUT the bytes there, then completeUploadExternal.
         Returns (ok, error)."""
-        target = chat or (self.chat_ids[0] if self.chat_ids else '')
-        if not target:
+        destination = chat or next(iter(self.chat_ids), '')
+        if not destination:
             return False, 'no channel to send to'
-        source = Path(str(path))
+        local = Path(str(path))
         try:
-            if not source.is_file():
+            if not local.is_file():
                 return False, f'file not found: {path}'
-            content = source.read_bytes()
+            data = local.read_bytes()
         except Exception as exc:
-            return False, f'{type(exc).__name__}: {exc}'
-        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
+            return False, _describe(exc)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as http:
             slot = await self._api_fields(
-                client,
-                'files.getUploadURLExternal',
-                filename=source.name,
-                length=str(len(content)),
+                http, 'files.getUploadURLExternal', filename=local.name, length=str(len(data))
             )
             if not slot.get('ok'):
                 return False, _explain_error(slot.get('error'))
             try:
-                uploaded = await client.post(slot['upload_url'], content=content)
+                put = await http.post(slot['upload_url'], content=data)
             except Exception as exc:
-                return False, f'{type(exc).__name__}: {exc}'
-            if uploaded.status_code >= 300:
-                return False, f'upload HTTP {uploaded.status_code}'
-            finish = {
-                'files': [{'id': slot.get('file_id'), 'title': source.name}],
-                'channel_id': target,
+                return False, _describe(exc)
+            if put.status_code >= 300:
+                return False, f'upload HTTP {put.status_code}'
+            completion = {
+                'files': [{'id': slot.get('file_id'), 'title': local.name}],
+                'channel_id': destination,
             }
             if caption:
-                finish['initial_comment'] = md_to_mrkdwn(str(caption))[:3000]
-            thread = thread_ts or self._thread.get(target)
-            if thread:
-                finish['thread_ts'] = thread
-            done = await self._api(client, 'files.completeUploadExternal', **finish)
-            if not done.get('ok'):
-                return False, _explain_error(done.get('error'))
+                completion['initial_comment'] = md_to_mrkdwn(str(caption))[:3000]
+            where = thread_ts or self._thread.get(destination)
+            if where:
+                completion['thread_ts'] = where
+            finished = await self._api(http, 'files.completeUploadExternal', **completion)
+            if not finished.get('ok'):
+                return False, _explain_error(finished.get('error'))
         return True, ''
 
     # ---- Who is who ---------------------------------------------------------------------
 
     async def _identify(self, client) -> bool:
-        """auth.test: learn the bot's own user id, name and workspace."""
-        info = await self._api(client, 'auth.test')
-        if not info.get('ok'):
-            reason = _explain_error(info.get('error'))
-            self.loi_danh_tinh = localefmt.chu(
-                f'Slack từ chối bot token ({reason}).', f'Slack refused the bot token ({reason}).'
-            )
-            return False
-        self.bot_id = str(info.get('user_id') or '')
-        self.bot_username = str(info.get('user') or '')
-        self.team = str(info.get('team') or '')
-        self.loi_danh_tinh = ''
-        return True
+        """Call auth.test to learn the bot's user id, its name and the workspace."""
+        me = await self._api(client, 'auth.test')
+        if me.get('ok'):
+            self.bot_id = str(me.get('user_id') or '')
+            self.bot_username = str(me.get('user') or '')
+            self.team = str(me.get('team') or '')
+            self.loi_danh_tinh = ''
+            return True
+        why = _explain_error(me.get('error'))
+        refusal = localefmt.chu(
+            f'Slack từ chối bot token ({why}).', f'Slack refused the bot token ({why}).'
+        )
+        self.loi_danh_tinh = refusal
+        return False
 
-    async def _display_name(self, client, uid) -> str:
-        user_id = str(uid or '')
-        if not user_id:
+    async def _display_name(self, client, user_id) -> str:
+        wanted = str(user_id or '')
+        if wanted == '':
             return ''
-        if user_id in self._user_names:
-            return self._user_names[user_id]
-        info = await self._api_fields(client, 'users.info', user=user_id)
-        user = info.get('user') or {}
-        profile = user.get('profile') or {}
-        shown = profile.get('display_name') or profile.get('real_name') or user.get('name') or ''
-        _bounded_put(self._user_names, user_id, str(shown))
-        return self._user_names[user_id]
+        cached = self._user_names.get(wanted)
+        if cached is not None:
+            return cached
+        found = await self._api_fields(client, 'users.info', user=wanted)
+        account = found.get('user') or {}
+        profile = account.get('profile') or {}
+        name = profile.get('display_name') or profile.get('real_name') or account.get('name') or ''
+        _bounded_put(self._user_names, wanted, str(name))
+        return self._user_names[wanted]
 
     async def _channel_title(self, client, chat) -> str:
-        """ "#sales" for a channel; "" for a DM, or when the app lacks channels:read / groups:read
-        (apps made from the manifest before 2026-11-20). Failures are cached too, so a missing scope
-        costs one call per channel rather than one per message."""
+        """ "#sales" for a channel. Empty for a DM, or when the app has no channels:read /
+        groups:read (manifests older than 2026-11-20). Refusals are cached as well, so a missing
+        scope costs one call per channel instead of one per message."""
         channel_id = str(chat or '')
-        if not channel_id or channel_id.startswith('D'):
+        if channel_id.startswith('D') or not channel_id:
             return ''
         if channel_id in self._channel_titles:
             return self._channel_titles[channel_id]
-        info = await self._api_fields(client, 'conversations.info', channel=channel_id)
-        channel = info.get('channel') or {}
-        title = ''
-        # A group DM gets a machine name ("mpdm-kim--an-1"); the inbox shows its people instead.
-        is_named_channel = channel.get('name') and not (
-            channel.get('is_im') or channel.get('is_mpim')
-        )
-        if info.get('ok') and is_named_channel:
-            title = '#' + str(channel['name'])
-        if len(self._channel_titles) > MAX_CACHE:
+        found = await self._api_fields(client, 'conversations.info', channel=channel_id)
+        channel = found.get('channel') or {}
+        # Group DMs carry a machine name like "mpdm-kim--an-1"; the inbox lists the people instead.
+        direct = channel.get('is_im') or channel.get('is_mpim')
+        named = found.get('ok') and channel.get('name') and not direct
+        title = '#' + str(channel['name']) if named else ''
+        # Only a network failure deserves another try later; any API answer, even a no, sticks.
+        if found.get('ok') or not found.get('net_error'):
+            _bounded_put(self._channel_titles, channel_id, title)
+        elif len(self._channel_titles) > MAX_CACHE:
             self._channel_titles.clear()
-        # A network failure is worth retrying later; an API answer (even a refusal) is final.
-        if info.get('ok') or not info.get('net_error'):
-            self._channel_titles[channel_id] = title
         return title
 
     async def _bot_spoke_in(self, client, chat, thread) -> bool:
-        """Has the bot posted in this thread? Threads seen this run answer from memory; any other
-        one (the bot restarted, or the thread is old) is read once through conversations.replies,
-        so continuing a thread the bot answered still works after a restart."""
-        key = (str(chat or ''), str(thread or ''))
-        if not (key[0] and key[1]):
+        """Did the bot post in this thread? Threads met during this run are answered from memory;
+        any other (after a restart, or an old thread) is read once through conversations.replies,
+        so a thread the bot answered keeps working across restarts."""
+        pair = (str(chat or ''), str(thread or ''))
+        if '' in pair:
             return False
-        if key in self._joined_threads:
+        if pair in self._joined_threads:
             return True
-        if key in self._thread_lookups:
-            return self._thread_lookups[key]
-        history = await self._api_fields(
-            client, 'conversations.replies', channel=key[0], ts=key[1], limit='200'
+        if pair in self._thread_lookups:
+            return self._thread_lookups[pair]
+        replies = await self._api_fields(
+            client, 'conversations.replies', channel=pair[0], ts=pair[1], limit='200'
         )
-        spoke = False
-        if self.bot_id:
-            authors = (str(item.get('user') or '') for item in history.get('messages') or [])
-            spoke = self.bot_id in authors
+        posters = {str(entry.get('user') or '') for entry in replies.get('messages') or []}
+        spoke = bool(self.bot_id) and self.bot_id in posters
         if spoke:
-            self._joined_threads.add(key)
-        if len(self._thread_lookups) > MAX_CACHE:
-            self._thread_lookups.clear()
-        if not history.get('net_error'):
-            self._thread_lookups[key] = spoke
+            self._joined_threads.add(pair)
+        if replies.get('net_error'):
+            if len(self._thread_lookups) > MAX_CACHE:
+                self._thread_lookups.clear()
+        else:
+            _bounded_put(self._thread_lookups, pair, spoke)
         return spoke
 
     async def _readable(self, client, text) -> str:
-        """The message as the person meant it (see `inbound_text`), with other people's mentions
-        turned into their names."""
-        names = {}
-        for user_id in set(_RE_MENTION.findall(str(text or ''))):
-            if user_id != self.bot_id:
-                names[user_id] = await self._display_name(client, user_id)
-        return inbound_text(text, names)
+        """The message as its writer meant it (see `inbound_text`), with other people's mentions
+        replaced by their names."""
+        others = set(_MENTION.findall(str(text or ''))) - {self.bot_id}
+        lookup = {}
+        for user_id in others:
+            lookup[user_id] = await self._display_name(client, user_id)
+        return inbound_text(text, lookup)
 
     # ---- Incoming events ----------------------------------------------------------------
 
     def _already_seen(self, key) -> bool:
-        """Remember `key`; True when it was already remembered (a redelivery or a double event)."""
+        """Record `key`; answer True when it was recorded before (a redelivery or twin event)."""
         if not key:
             return False
         if key in self._seen_keys:
             return True
         self._seen_keys.add(key)
         self._seen_queue.append(key)
-        while len(self._seen_queue) > MAX_DEDUPE:
+        while len(self._seen_queue) > SEEN_WINDOW:
             self._seen_keys.discard(self._seen_queue.popleft())
         return False
 
     def _addressed(self, event) -> bool:
         if event.get('type') == 'app_mention':
             return True
-        if not self.bot_id:
-            return False
-        return self.bot_id in _RE_MENTION.findall(str(event.get('text') or ''))
+        return bool(self.bot_id) and self.bot_id in _MENTION.findall(str(event.get('text') or ''))
 
     def _without_own_mention(self, text) -> str:
-        raw = str(text or '')
+        cleaned = str(text or '')
         if self.bot_id:
-            raw = re.sub(rf'<@{re.escape(self.bot_id)}(?:\|[^>]*)?>', '', raw)
-        return raw.strip()
+            own = re.compile(rf'<@{re.escape(self.bot_id)}(?:\|[^>]*)?>')
+            cleaned = own.sub('', cleaned)
+        return cleaned.strip()
 
     async def _turn_meta(self, client, event) -> dict:
         chat = str(event.get('channel') or '')
-        private = str(event.get('channel_type') or '') == 'im' or chat.startswith('D')
-        user_id = str(event.get('user') or '')
-        name = await self._display_name(client, user_id)
+        is_dm = chat.startswith('D') or str(event.get('channel_type') or '') == 'im'
+        sender = str(event.get('user') or '')
+        sender_name = await self._display_name(client, sender)
         thread = str(event.get('thread_ts') or '')
         mentioned = self._addressed(event)
-        in_bot_thread = False
-        if thread and not private:
-            in_bot_thread = (chat, thread) in self._joined_threads
-            if not (in_bot_thread or mentioned):
-                in_bot_thread = await self._bot_spoke_in(client, chat, thread)
-        title = '' if private else await self._channel_title(client, chat)
-        return {
-            'platform': 'slack',
-            'chat_id': chat,
-            'chat_type': 'private' if private else 'group',
-            'chat_title': title,
-            'user_name': name,
-            'username': name,
-            'user_id': user_id,
-            'message_id': str(event.get('ts') or ''),
-            'bot_username': self.bot_username,
-            'mentioned': mentioned,
-            'reply_to_bot': in_bot_thread,
-        }
+        replying = False
+        if thread and not is_dm:
+            replying = (chat, thread) in self._joined_threads
+            if not mentioned and not replying:
+                replying = await self._bot_spoke_in(client, chat, thread)
+        meta = dict(platform='slack', chat_id=chat, chat_type='private' if is_dm else 'group')
+        meta['chat_title'] = '' if is_dm else await self._channel_title(client, chat)
+        meta.update(user_name=sender_name, username=sender_name, user_id=sender)
+        meta.update(message_id=str(event.get('ts') or ''), bot_username=self.bot_username)
+        meta.update(mentioned=mentioned, reply_to_bot=replying)
+        return meta
 
     def _download_folder(self, chat) -> Path:
-        chosen = self.download_dir(chat) if callable(self.download_dir) else self.download_dir
-        return Path(chosen) if chosen else Path('slack-inbox')
+        where = self.download_dir
+        if callable(where):
+            where = where(chat)
+        return Path(where) if where else Path('slack-inbox')
 
     async def _transcribe(self, data, name) -> str:
-        """A voice clip as the line the turn reads: its transcript, or why there is none."""
-        if not self.stt_fn:
+        """A voice clip turned into the line the turn reads: the transcript, or why there is none."""
+        transcriber = self.stt_fn
+        if not transcriber:
             return stt.loi_thanh_dong('thieu_key')
         try:
-            result = await self.stt_fn(data, name)
+            heard = await transcriber(data, name) or {}
         except Exception as exc:
-            result = {
-                'ok': False,
-                'noi_voi_naota': stt.loi_thanh_dong('loi', f'{type(exc).__name__}: {exc}'),
-            }
-        result = result or {}
-        if result.get('ok'):
-            return stt.khoi_thoai(result.get('text'), 'Slack')
-        return result.get('noi_voi_naota') or stt.loi_thanh_dong('loi')
+            heard = {'ok': False, 'noi_voi_naota': stt.loi_thanh_dong('loi', _describe(exc))}
+        if heard.get('ok'):
+            return stt.khoi_thoai(heard.get('text'), 'Slack')
+        return heard.get('noi_voi_naota') or stt.loi_thanh_dong('loi')
+
+    async def _fetch_private(self, client, url) -> bytes:
+        response = await client.get(
+            url,
+            headers={'Authorization': f'Bearer {self.token}'},
+            timeout=httpx.Timeout(180.0),
+            follow_redirects=True,
+        )
+        response.raise_for_status()
+        return response.content
 
     async def _attachments_note(self, client, event, meta) -> str:
-        """Fetch what the user attached (at most four files). Voice clips are transcribed, other
-        files saved to the download folder; the result is a few lines for the turn's text."""
-        lines = []
-        limit_bytes = MAX_DOWNLOAD_MB * 1024 * 1024
-        for item in (event.get('files') or [])[:4]:
-            name = str(item.get('name') or item.get('title') or 'file')
-            url = item.get('url_private_download') or item.get('url_private')
-            size = int(item.get('size') or 0)
-            if not url:
+        """Take care of what the user attached (first four files): voice clips are transcribed,
+        anything else lands in the download folder. Returns lines to add to the turn's text."""
+        added = []
+        ceiling = DOWNLOAD_LIMIT_MB * 1024 * 1024
+        for attached in (event.get('files') or [])[:4]:
+            label = str(attached.get('name') or attached.get('title') or 'file')
+            link = attached.get('url_private_download') or attached.get('url_private')
+            too_big = int(attached.get('size') or 0) > ceiling
+            if not link:
                 continue
-            if size > limit_bytes:
-                lines.append(f'[{name}: > {MAX_DOWNLOAD_MB}MB, not downloaded]')
+            if too_big:
+                added.append(f'[{label}: > {DOWNLOAD_LIMIT_MB}MB, not downloaded]')
                 continue
             try:
-                response = await client.get(
-                    url,
-                    headers={'Authorization': f'Bearer {self.token}'},
-                    timeout=httpx.Timeout(180.0),
-                    follow_redirects=True,
-                )
-                response.raise_for_status()
-                data = response.content
+                blob = await self._fetch_private(client, link)
             except Exception as exc:
-                lines.append(f'[{name}: download failed, {type(exc).__name__}]')
+                added.append(f'[{label}: download failed, {type(exc).__name__}]')
                 continue
-            is_voice = str(item.get('mimetype') or '').startswith('audio/')
-            if is_voice or item.get('subtype') == 'slack_audio':
-                lines.append(await self._transcribe(data, name))
+            audio = str(attached.get('mimetype') or '').startswith('audio/')
+            if audio or attached.get('subtype') == 'slack_audio':
+                added.append(await self._transcribe(blob, label))
                 continue
-            folder = self._download_folder(meta.get('chat_id', ''))
-            folder.mkdir(parents=True, exist_ok=True)
-            saved = folder / _UNSAFE_FILENAME.sub('_', f'slack_{int(time.time())}_{name}')
-            saved.write_bytes(data)
-            lines.append(
+            inbox = self._download_folder(meta.get('chat_id', ''))
+            inbox.mkdir(parents=True, exist_ok=True)
+            target = inbox / _BAD_FILENAME_CHARS.sub('_', f'slack_{int(time.time())}_{label}')
+            target.write_bytes(blob)
+            added.append(
                 localefmt.chu(
-                    f'[Người dùng gửi file qua Slack, đã tải về: {saved}]',
-                    f'[The user sent a file on Slack, downloaded to: {saved}]',
+                    f'[Người dùng gửi file qua Slack, đã tải về: {target}]',
+                    f'[The user sent a file on Slack, downloaded to: {target}]',
                 )
             )
-        return '\n'.join(lines)
+        return '\n'.join(added)
 
     def _is_person_message(self, event) -> bool:
-        """A plain message (or file share) written by someone other than this bot. The bot's own
-        posts, edits, deletes and joins also arrive as `message`, with a subtype or a bot_id."""
-        if event.get('bot_id') or event.get('subtype') not in _TURN_SUBTYPES:
+        """A plain message or file share from someone other than this bot. The bot's own posts,
+        and edits, deletions and joins, arrive as `message` too, marked by a subtype or bot_id."""
+        from_a_bot = bool(event.get('bot_id'))
+        if from_a_bot or event.get('subtype') not in _HUMAN_SUBTYPES:
             return False
         return str(event.get('user') or '') != self.bot_id
 
+    def _may_use(self, meta, chat) -> bool:
+        allowed = self.chat_ids
+        return not allowed or meta['user_id'] in allowed or chat in allowed
+
     async def _on_event(self, client, ev):
         kind = ev.get('type')
-        if kind in _MEMBERSHIP_EVENTS:
+        if kind in _CHANNEL_MEMBERSHIP:
             await self._membership_changed(client, ev)
             return
-        if kind not in ('message', 'app_mention') or not self._is_person_message(ev):
+        wanted = kind in ('message', 'app_mention') and self._is_person_message(ev)
+        if not wanted:
             return
         chat = str(ev.get('channel') or '')
         if not chat or self._already_seen(f'{chat}:{ev.get("ts")}'):
             return
         meta = await self._turn_meta(client, ev)
-        in_channel = meta['chat_type'] != 'private'
-        if in_channel:
+        group_chat = meta['chat_type'] != 'private'
+        if group_chat:
             await self._announce_group(meta)
-            # In a channel the owner bot speaks only when called, or when someone continues a
-            # thread it answered; the rest is people talking to each other. A customer bot gets
-            # the message anyway, flags included, and its reply policy decides in the precheck.
-            if not (meta['mentioned'] or meta['reply_to_bot']) and not self.giau_trang_thai:
+            # The owner bot answers in a channel only when called, or when a thread it answered
+            # goes on; anything else is people talking among themselves. A customer bot sees the
+            # message regardless, flags attached, and its own reply policy decides in precheck.
+            called = meta['mentioned'] or meta['reply_to_bot']
+            if not called and not self.giau_trang_thai:
                 return
-        allowed = not self.chat_ids or meta['user_id'] in self.chat_ids or chat in self.chat_ids
-        if not allowed:
-            refusal = localefmt.chu(
-                'Bạn không có quyền dùng bot Naota này.',
-                'You are not allowed to use this Naota bot.',
+        if not self._may_use(meta, chat):
+            await self._send(
+                client,
+                chat,
+                localefmt.chu(
+                    'Bạn không có quyền dùng bot Naota này.',
+                    'You are not allowed to use this Naota bot.',
+                ),
             )
-            await self._send(client, chat, refusal)
             return
-        text = await self._readable(client, self._without_own_mention(ev.get('text')))
-        # Slack grabs anything starting with "/" as one of its own slash commands and rejects it
-        # ("not a valid command") before Naota sees it, so "!stop", "!new"... stand in for the
-        # bot commands other channels type with a slash.
-        if len(text) > 1 and text[0] == '!' and text[1].isalpha():
-            text = '/' + text[1:]
+        body = await self._readable(client, self._without_own_mention(ev.get('text')))
+        # Slack claims every message starting with "/" as its own slash command and rejects it
+        # before Naota sees it, so "!stop", "!new"... stand in for the slash commands of other
+        # channels.
+        if body[:1] == '!' and body[1:2].isalpha():
+            body = '/' + body[1:]
         if ev.get('files'):
-            attached = await self._attachments_note(client, ev, meta)
-            if attached:
-                text = f'{text}\n{attached}'.strip()
-        if not text:
+            extra = await self._attachments_note(client, ev, meta)
+            if extra:
+                body = f'{body}\n{extra}'.strip()
+        if body == '':
             return
-        thread = str(ev.get('thread_ts') or '')
-        if in_channel and not thread:
-            thread = str(ev.get('ts') or '')
-        self._thread[chat] = thread or None
-        # The turn holds on to ITS thread: `_thread[chat]` moves as soon as someone writes in
-        # another thread of the channel, and this answer must not follow it.
-        meta['thread_ts'] = thread
-        await self._dispatch(client, chat, text, meta)
+        own_thread = str(ev.get('thread_ts') or '')
+        if not own_thread and group_chat:
+            own_thread = str(ev.get('ts') or '')
+        self._thread[chat] = own_thread or None
+        # The turn keeps ITS OWN thread: `_thread[chat]` moves as soon as someone writes in another
+        # thread of the channel, and this answer must stay put.
+        meta['thread_ts'] = own_thread
+        await self._dispatch(client, chat, body, meta)
 
     async def _announce_group(self, meta, kind='thay_nhom'):
-        if not self.event_fn:
+        notify = self.event_fn
+        if not notify:
             return
-        details = {
-            'chat_id': meta.get('chat_id', ''),
-            'chat_title': meta.get('chat_title', ''),
-            'chat_type': meta.get('chat_type', ''),
-            'chat_id_moi': '',
-        }
+        info = {key: meta.get(key, '') for key in ('chat_id', 'chat_title', 'chat_type')}
+        info['chat_id_moi'] = ''
         try:
-            await self.event_fn(kind, details)
+            await notify(kind, info)
         except Exception as exc:
-            _log(f'[slack group event] {type(exc).__name__}: {exc}')
+            _log(f'[slack group event] {_describe(exc)}')
 
     async def _membership_changed(self, client, event):
-        """The bot joined or left a channel (Telegram's `vao_nhom` / `roi_nhom`). Joining puts the
-        channel on the Chatbot page at once, before anyone calls the bot; leaving takes it off so
-        the page stops offering a channel the bot is no longer in."""
+        """The bot joined or left a channel (Telegram's `vao_nhom` / `roi_nhom`). A join puts the
+        channel on the Chatbot page right away, before anyone calls the bot; a leave removes it so
+        the page no longer offers a channel the bot has left."""
         kind = event.get('type')
-        chat = str(event.get('channel') or '')
-        if not chat:
+        channel = str(event.get('channel') or '')
+        if channel == '':
             return
-        about_a_member = kind in ('member_joined_channel', 'member_left_channel')
-        if about_a_member and (not self.bot_id or str(event.get('user') or '') != self.bot_id):
-            return  # another member came or went; nothing to do with the bot
+        if kind in ('member_joined_channel', 'member_left_channel'):
+            someone_else = not self.bot_id or str(event.get('user') or '') != self.bot_id
+            if someone_else:
+                return
         if kind == 'member_joined_channel':
-            await self._announce_group(
-                {
-                    'chat_id': chat,
-                    'chat_title': await self._channel_title(client, chat),
-                    'chat_type': 'group',
-                },
-                'vao_nhom',
-            )
+            title = await self._channel_title(client, channel)
+            joined = {'chat_id': channel, 'chat_title': title, 'chat_type': 'group'}
+            await self._announce_group(joined, 'vao_nhom')
             return
-        self._channel_titles.pop(chat, None)
-        self._joined_threads = {pair for pair in self._joined_threads if pair[0] != chat}
-        self._thread_lookups = {
-            pair: spoke for pair, spoke in self._thread_lookups.items() if pair[0] != chat
-        }
-        await self._announce_group(
-            {'chat_id': chat, 'chat_title': '', 'chat_type': 'group'}, 'roi_nhom'
-        )
+        self._channel_titles.pop(channel, None)
+        self._joined_threads = _forget_channel(self._joined_threads, channel)
+        self._thread_lookups = _forget_channel(self._thread_lookups, channel)
+        left = {'chat_id': channel, 'chat_title': '', 'chat_type': 'group'}
+        await self._announce_group(left, 'roi_nhom')
 
     # ---- A turn -------------------------------------------------------------------------
 
-    async def _handle_turn(self, client, chat, text, meta=None):
-        tools_used = []
-        started = time.monotonic()
-        thread = str((meta or {}).get('thread_ts') or '') or self._thread.get(chat)
-        status_ts = None
-        edited_at = 0.0
-
-        # With the trail switched off there is no status message, so nothing is left in the chat.
-        if not self.giau_trang_thai and trace_wanted():
-            first = await self._post(
-                client, chat, localefmt.chu('⏳ Đang làm...', '⏳ Working...'), thread
-            )
-            if first.get('ok'):
-                status_ts = first.get('ts')
-
-        async def progress(line):
-            nonlocal edited_at
-            tool = ten_tool(line)
-            if tool and tool not in tools_used:
-                tools_used.append(tool)
-            if not status_ts or time.monotonic() - edited_at <= STATUS_EDIT_EVERY:
-                return
-            edited_at = time.monotonic()
-            label = '⏳ ' + ' · '.join(tools_used[-4:]) if tools_used else '⏳'
-            await self._api(client, 'chat.update', channel=chat, ts=status_ts, text=label)
-
-        try:
-            reply = await self.answer_fn(text, meta, progress)
-        except asyncio.CancelledError:
-            if status_ts:
-                await self._api(client, 'chat.delete', channel=chat, ts=status_ts)
-            return
-        except Exception as exc:
-            _log(f'[slack turn failed] {type(exc).__name__}: {exc}')
-            from telegram_bot import CAU_LOI_NGUOI_THAT
-
-            reply = CAU_LOI_NGUOI_THAT if self.giau_trang_thai else f'⚠ {type(exc).__name__}: {exc}'
-
-        attachments = []
-        silent = False
-        if isinstance(reply, dict):
-            attachments = reply.get('files') or []
-            silent = bool(reply.get('im_lang'))
-            reply = reply.get('text') or ''
-        if status_ts:
-            # The status message turns into the tool trail, a record of what Naota touched that
-            # stays in the conversation, as on Telegram.
-            trail = escape(dong_vet(tools_used, time.monotonic() - started))
-            await self._api(client, 'chat.update', channel=chat, ts=status_ts, text=trail)
-        has_text = bool(str(reply or '').strip())
-        if silent and not has_text and not attachments:
-            return
-        if has_text or not attachments:
-            await self._send(client, chat, reply, thread_ts=thread)
-        for item in attachments:
-            if isinstance(item, dict):
-                file_path, file_caption = item.get('path'), item.get('caption', '')
+    async def _deliver_files(self, client, chat, files, thread):
+        for entry in files:
+            if isinstance(entry, dict):
+                file_path, note = entry.get('path'), entry.get('caption', '')
             else:
-                file_path, file_caption = item, ''
-            ok, error = await self.send_file(file_path, file_caption, chat=chat, thread_ts=thread)
+                file_path, note = entry, ''
+            ok, error = await self.send_file(file_path, note, chat=chat, thread_ts=thread)
             if ok:
                 continue
             _log(f'[slack send file] {file_path}: {error}')
-            if not self.giau_trang_thai:
-                warning = f'⚠ {Path(str(file_path)).name}: {error}'
-                await self._send(client, chat, warning, thread_ts=thread)
+            if self.giau_trang_thai:
+                continue
+            warning = f'⚠ {Path(str(file_path)).name}: {error}'
+            await self._send(client, chat, warning, thread_ts=thread)
+
+    async def _handle_turn(self, client, chat, text, meta=None):
+        used = []
+        began = time.monotonic()
+        thread = str((meta or {}).get('thread_ts') or '') or self._thread.get(chat)
+        status = {'ts': None, 'edited': 0.0}
+
+        # With the trail switched off no status post is made, so nothing stays behind in the chat.
+        show_status = not self.giau_trang_thai and trace_wanted()
+        if show_status:
+            working = localefmt.chu('⏳ Đang làm...', '⏳ Working...')
+            posted = await self._post(client, chat, working, thread)
+            if posted.get('ok'):
+                status['ts'] = posted.get('ts')
+
+        async def progress(line):
+            name = ten_tool(line)
+            if name and name not in used:
+                used.append(name)
+            now = time.monotonic()
+            if not status['ts'] or now - status['edited'] <= STATUS_EDIT_EVERY:
+                return
+            status['edited'] = now
+            shown = '⏳ ' + ' · '.join(used[-4:]) if used else '⏳'
+            await self._api(client, 'chat.update', channel=chat, ts=status['ts'], text=shown)
+
+        try:
+            answer = await self.answer_fn(text, meta, progress)
+        except asyncio.CancelledError:
+            if status['ts']:
+                await self._api(client, 'chat.delete', channel=chat, ts=status['ts'])
+            return
+        except Exception as exc:
+            _log(f'[slack turn failed] {_describe(exc)}')
+            from telegram_bot import CAU_LOI_NGUOI_THAT
+
+            answer = CAU_LOI_NGUOI_THAT if self.giau_trang_thai else f'⚠ {_describe(exc)}'
+
+        files, quiet = [], False
+        if isinstance(answer, dict):
+            files = answer.get('files') or []
+            quiet = bool(answer.get('im_lang'))
+            answer = answer.get('text') or ''
+        if status['ts']:
+            # The status post becomes the tool trail: a lasting record, as on Telegram, of what
+            # Naota touched during the turn.
+            trail = escape(dong_vet(used, time.monotonic() - began))
+            await self._api(client, 'chat.update', channel=chat, ts=status['ts'], text=trail)
+        wrote = bool(str(answer or '').strip())
+        if quiet and not (wrote or files):
+            return
+        if wrote or not files:
+            await self._send(client, chat, answer, thread_ts=thread)
+        await self._deliver_files(client, chat, files, thread)
 
     # ---- Socket Mode --------------------------------------------------------------------
 
     async def _socket_url(self, client) -> str:
-        opened = await self._api(client, 'apps.connections.open', token=self.app_token)
-        if opened.get('ok') and opened.get('url'):
-            return str(opened['url'])
-        raise RuntimeError(_explain_error(opened.get('error')))
+        answer = await self._api(client, 'apps.connections.open', token=self.app_token)
+        if not (answer.get('ok') and answer.get('url')):
+            raise RuntimeError(_explain_error(answer.get('error')))
+        return str(answer['url'])
+
+    async def _on_envelope(self, client, socket, envelope) -> bool:
+        """Handle one socket frame; True means Slack asked for a fresh socket."""
+        # ACK comes first: Slack redelivers anything unacknowledged after 3 seconds, and a turn
+        # takes far longer than that.
+        envelope_id = envelope.get('envelope_id')
+        if envelope_id:
+            await socket.send(json.dumps({'envelope_id': envelope_id}))
+        kind = envelope.get('type')
+        if kind == 'disconnect':
+            return True  # Slack rotates its sockets; reconnect
+        if kind == 'hello':
+            self.status = 'polling'
+            self.last_error = ''
+            _log(f'[slack] connected as @{self.bot_username} ({self.team})')
+        elif kind == 'events_api':
+            event = (envelope.get('payload') or {}).get('event') or {}
+            asyncio.create_task(self._guarded_event(client, event))
+        return False
 
     async def _serve_socket(self, client, websockets, on_connected) -> None:
-        """One socket session, until Slack asks for a reconnect or the bot is stopped."""
+        """Run one socket session until Slack wants a new one or the bot stops."""
         url = await self._socket_url(client)
         async with websockets.connect(url, max_size=8 * 1024 * 1024, ping_interval=30) as socket:
             on_connected()
             async for frame in socket:
                 if self._stop:
-                    break
+                    return
                 try:
                     envelope = json.loads(frame)
                 except Exception:
                     continue
-                # ACK before anything else: Slack resends whatever is not acknowledged within 3
-                # seconds, and an engine turn takes much longer than that.
-                if envelope.get('envelope_id'):
-                    await socket.send(json.dumps({'envelope_id': envelope['envelope_id']}))
-                kind = envelope.get('type')
-                if kind == 'disconnect':
-                    break  # Slack rotates sockets; open a new one
-                if kind == 'hello':
-                    self.status = 'polling'
-                    self.last_error = ''
-                    _log(f'[slack] connected as @{self.bot_username} ({self.team})')
-                elif kind == 'events_api':
-                    event = (envelope.get('payload') or {}).get('event') or {}
-                    asyncio.create_task(self._guarded_event(client, event))
+                if await self._on_envelope(client, socket, envelope):
+                    return
+
+    def _missing_tokens(self) -> str:
+        if self.token and self.app_token:
+            return ''
+        return localefmt.chu(
+            'Cần đủ hai token: bot token (xoxb-...) và app token (xapp-...).',
+            'Both tokens are needed: the bot token (xoxb-...) and the app token (xapp-...).',
+        )
 
     async def _run(self):
         import websockets
 
-        pause = 2
+        backoff = {'seconds': 2}
 
         def connected():
-            nonlocal pause
-            pause = 2
+            backoff['seconds'] = 2
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
-            if not (self.token and self.app_token):
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as http:
+            problem = self._missing_tokens()
+            if not problem and not await self._identify(http):
+                problem = self.loi_danh_tinh
+            if problem:
                 self.status = 'error'
-                self.last_error = localefmt.chu(
-                    'Cần đủ hai token: bot token (xoxb-...) và app token (xapp-...).',
-                    'Both tokens are needed: the bot token (xoxb-...) and the app token (xapp-...).',
-                )
-                return
-            if not await self._identify(client):
-                self.status = 'error'
-                self.last_error = self.loi_danh_tinh
+                self.last_error = problem
                 return
             while not self._stop:
                 try:
-                    await self._serve_socket(client, websockets, connected)
+                    await self._serve_socket(http, websockets, connected)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     if self._stop:
                         break
-                    problem = f'{type(exc).__name__}: {exc}'[:300]
-                    self.status = 'error'
-                    self.last_error = problem
-                    _log(f'[slack socket] {problem}')
-                    await asyncio.sleep(pause)
-                    pause = min(RECONNECT_MAX, pause * 2)
+                    reason = _describe(exc)[:300]
+                    self.status, self.last_error = 'error', reason
+                    _log(f'[slack socket] {reason}')
+                    await asyncio.sleep(backoff['seconds'])
+                    backoff['seconds'] = min(RECONNECT_MAX, backoff['seconds'] * 2)
         _log('[slack] stopped')
 
     async def _guarded_event(self, client, event):
         try:
             await self._on_event(client, event)
         except Exception as exc:
-            _log(f'[slack event] {type(exc).__name__}: {exc}')
+            _log(f'[slack event] {_describe(exc)}')
 
     def start(self):
-        self._stop = False
         self.status = 'starting'
-        if self._task is None or self._task.done():
+        self._stop = False
+        idle = self._task is None or self._task.done()
+        if idle:
             self._task = asyncio.create_task(self._run())
 
     def stop(self):
-        self._stop = True
         self.status = 'stopped'
-        for running in list(self._current.values()):
-            if running and not running.done():
-                running.cancel()
-        self._current.clear()
-        self._cho.clear()
-        if self._task:
-            self._task.cancel()
-            self._task = None
+        self._stop = True
+        turns = [task for task in self._current.values() if task and not task.done()]
+        for task in turns:
+            task.cancel()
+        for registry in (self._current, self._cho):
+            registry.clear()
+        main_loop, self._task = self._task, None
+        if main_loop:
+            main_loop.cancel()
 
 
 def _retry_delay(response) -> int:
-    """Seconds to wait after a 429: Retry-After, kept between 1 and RATE_LIMIT_MAX_WAIT."""
+    """How long to sleep after a 429: Retry-After, held between 1 and RATE_LIMIT_MAX_WAIT."""
+    raw = response.headers.get('Retry-After') or 1
     try:
-        asked = int(response.headers.get('Retry-After') or 1)
+        wait = int(raw)
     except (TypeError, ValueError):
-        asked = 1
-    return max(1, min(asked, RATE_LIMIT_MAX_WAIT))
+        wait = 1
+    return min(max(wait, 1), RATE_LIMIT_MAX_WAIT)
 
 
-# Slack error codes the owner can do something about, put into words (Vietnamese, English).
-# Any other code is shown as it is.
-_ERRORS = {
+# Slack error codes put into words the owner can act on, as (Vietnamese, English). Codes missing
+# here are shown unchanged.
+_ERROR_WORDS = {
     'invalid_auth': ('token không hợp lệ', 'invalid token'),
     'not_authed': ('thiếu token', 'no token sent'),
     'account_inactive': ('app hoặc workspace đã bị gỡ', 'the app or workspace was removed'),
@@ -866,10 +903,10 @@ _ERRORS = {
 }
 
 
-def _explain_error(code) -> str:
-    code = str(code or 'unknown_error')
-    words = _ERRORS.get(code)
-    if not words:
-        return code
-    vietnamese, english = words
-    return localefmt.chu(f'{vietnamese} ({code})', f'{english} ({code})')
+def _explain_error(code: object) -> str:
+    code_text = str(code or 'unknown_error')
+    words = _ERROR_WORDS.get(code_text)
+    if words is None:
+        return code_text
+    vi_words, en_words = words
+    return localefmt.chu(f'{vi_words} ({code_text})', f'{en_words} ({code_text})')

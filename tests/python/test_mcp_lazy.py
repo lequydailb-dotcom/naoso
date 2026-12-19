@@ -1,17 +1,16 @@
-"""Test chế độ LAZY TOOLS của mcp_hub (chống phình context khi đấu
-nhiều connector).
+"""LAZY TOOLS mode of mcp_hub, which keeps the prompt small when many connectors are plugged in.
 
-Chạy tay / CI (không cần pytest, không chạm mạng):
+Run by hand or in CI (no pytest, no network):
 
     python tests/run.py mcp_lazy
 
-Phủ: _lazy_config mặc định, _lazy_on (auto ngưỡng + ép bật/tắt),
-_rank_tools (khớp cụm/từ khoá/namespace, query rỗng),
-_connector_menu, _apply_lazy (giấu pool, giữ builtin, tắt thì
-nguyên vẹn) và DISPATCH qua route lazy (search trả JSON, run gọi
-đúng tool + giữ lớp _guard, các nhánh lỗi name)."""
+Covered: the defaults of _lazy_config; _lazy_on (auto threshold plus forced on/off); _rank_tools
+(phrase, keyword and namespace matches, empty query); _connector_menu; _apply_lazy (hides the
+pool, keeps the core tools, leaves everything alone when off); and DISPATCH through the lazy
+route (search answers JSON, run reaches the right tool through its _guard, the bad-name paths).
+"""
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import asyncio
 import json
 import os
@@ -23,227 +22,252 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-lazytest
 import config  # noqa: E402
 import mcp_hub  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def verify(name, predicate):
-    print(('ok   ' if predicate else 'FAIL ') + name)
-    if not predicate:
-        _fails.append(name)
+def check(name, cond):
+    print(('ok   ' if cond else 'FAIL ') + name)
+    if not cond:
+        failures.append(name)
 
 
-def set_lazy(conf):
-    """Ép settings mcp.* cho các hàm đọc config (mode/threshold/top_k)."""
-    config.read_settings = lambda: {'mcp': conf}  # type: ignore[assignment]
+def set_lazy(cfg):
+    """Make every config reader see `cfg` as the mcp.* settings (mode, threshold, top_k)."""
+    config.read_settings = lambda: {'mcp': cfg}  # type: ignore[assignment]
 
 
-# == fixtures: pool MCP (route entry CÓ 'conn') + builtin (chỉ 'call') ==
-_calls = []  # ghi lại tool nào được dispatch tới (chứng minh run đi qua _guard)
+def search(route, query):
+    return mcp_client_call(route, mcp_hub._LAZY_SEARCH, {'query': query})
 
 
-def _guarded(fn, deny=False):
-    async def _call(args):
-        _calls.append((fn, args))
-        return (
-            'ERROR: bị chặn quyền (giả lập)'
-            if deny
-            else f'OK[{fn}]:{json.dumps(args, ensure_ascii=False)}'
-        )
-
-    return _call
+def run_tool(route, request):
+    return mcp_client_call(route, mcp_hub._LAZY_RUN, request)
 
 
-def _mcp_tool(fn, ns, name, desc, connector_id='pos', deny=False):
+# Fixtures. MCP pool entries carry a 'conn' in their route entry; builtins carry only 'call'.
+dispatched = []  # every (fn, args) that reached a tool, which proves run went through _guard
+
+
+def recording_guard(fn, deny=False):
+    async def guard(args):
+        dispatched.append((fn, args))
+        if deny:
+            return 'ERROR: bị chặn quyền (giả lập)'
+        return f'OK[{fn}]:{json.dumps(args, ensure_ascii=False)}'
+
+    return guard
+
+
+def mcp_tool(fn, ns, name, desc, connector_id='pos', deny=False):
     spec = {
         'fn': fn,
-        'server': ns,
         'name': name,
-        'description': desc,
-        'schema': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
-        'conn_id': 'c1',
-        'connector_id': connector_id,
+        'server': ns,
         'namespace': ns,
         'label': ns,
+        'description': desc,
+        'conn_id': 'c1',
+        'connector_id': connector_id,
+        'schema': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
     }
-    ent = {'call': _guarded(fn, deny), 'conn': {'id': 'c1', 'namespace': ns}, 'tool': name}
-    return spec, ent
+    entry = {'call': recording_guard(fn, deny), 'tool': name, 'conn': {'id': 'c1', 'namespace': ns}}
+    return spec, entry
 
 
-def _builtin(fn, desc):
+def builtin_tool(fn, desc):
     spec = {
         'fn': fn,
-        'server': 'naota',
         'name': fn,
+        'server': 'naota',
         'description': desc,
         'schema': {'type': 'object', 'properties': {}},
     }
-    ent = {'call': _guarded(fn)}  # KHÔNG 'conn' → luôn hiện
-    return spec, ent
+    # No 'conn' key: the hub sees this as one of its own tools.
+    return spec, {'call': recording_guard(fn)}
 
 
-def _fixture():
-    """(tools_spec, route) gồm 3 tool POS + 2 tool Ads + 2 builtin."""
+POS_ORDER = ('pos__pos_order', 'pos', 'pos_order', 'Đơn hàng, doanh thu, chốt đơn POS')
+POS_STOCK = ('pos__pos_stock', 'pos', 'pos_stock', 'Tồn kho sản phẩm')
+ADS_INSIGHTS = (
+    'ads__ads_insights',
+    'ads',
+    'ads_insights',
+    'Hiệu suất quảng cáo Facebook',
+    'meta-ads',
+)
+
+FIXTURE_MCP = [
+    POS_ORDER,
+    ('pos__pos_customer', 'pos', 'pos_customer', 'Khách hàng POS'),
+    POS_STOCK,
+    ADS_INSIGHTS,
+    ('ads__ads_campaign', 'ads', 'ads_campaign', 'Chiến dịch quảng cáo', 'meta-ads'),
+]
+FIXTURE_BUILTINS = [('naota_connections', 'Liệt kê nguồn'), ('naota_use_skill', 'Nạp skill')]
+
+
+def collect(pairs):
+    """Turn (spec, entry) pairs into the (tools_spec, route) shape _apply_lazy takes."""
     tools, route = [], {}
-    data = [
-        _mcp_tool('pos__pos_order', 'pos', 'pos_order', 'Đơn hàng, doanh thu, chốt đơn POS'),
-        _mcp_tool('pos__pos_customer', 'pos', 'pos_customer', 'Khách hàng POS'),
-        _mcp_tool('pos__pos_stock', 'pos', 'pos_stock', 'Tồn kho sản phẩm'),
-        _mcp_tool(
-            'ads__ads_insights', 'ads', 'ads_insights', 'Hiệu suất quảng cáo Facebook', 'meta-ads'
-        ),
-        _mcp_tool('ads__ads_campaign', 'ads', 'ads_campaign', 'Chiến dịch quảng cáo', 'meta-ads'),
-    ]
-    for spec, ent in data:
+    for spec, entry in pairs:
         tools.append(spec)
-        route[spec['fn']] = ent
-    for fn, desc in [('naota_connections', 'Liệt kê nguồn'), ('naota_use_skill', 'Nạp skill')]:
-        spec, ent = _builtin(fn, desc)
-        tools.append(spec)
-        route[fn] = ent
+        route[spec['fn']] = entry
     return tools, route
 
 
-# == _lazy_config mặc định ==
+def full_fixture():
+    """Three POS tools, two Ads tools and two builtins."""
+    pairs = [mcp_tool(*row) for row in FIXTURE_MCP]
+    pairs += [builtin_tool(fn, desc) for fn, desc in FIXTURE_BUILTINS]
+    return collect(pairs)
+
+
+def fns_of(tools):
+    return {tool['fn'] for tool in tools}
+
+
+def search_description(tools):
+    return next(tool for tool in tools if tool['fn'] == mcp_hub._LAZY_SEARCH)['description']
+
+
+# Defaults of _lazy_config.
 set_lazy({})
-mode, thr, top_k = mcp_hub._lazy_config()
-verify("_lazy_config mặc định = ('auto', 40, 8)", (mode, thr, top_k) == ('auto', 40, 8))
-set_lazy({'lazy_threshold': 'bad', 'lazy_top_k': 999})
-_, thr2, top_k2 = mcp_hub._lazy_config()
-verify('_lazy_config: threshold sai → 40, top_k kẹp ≤ 50', thr2 == 40 and top_k2 == 50)
-
-# == _lazy_on ==
-set_lazy({'lazy_tools': 'auto', 'lazy_threshold': 40})
-verify('_lazy_on auto: 50 tool (>40) → bật', mcp_hub._lazy_on(50) is True)
-verify('_lazy_on auto: 10 tool (≤40) → tắt', mcp_hub._lazy_on(10) is False)
-set_lazy({'lazy_tools': True})
-verify('_lazy_on ép True → bật kể cả ít tool', mcp_hub._lazy_on(1) is True)
-set_lazy({'lazy_tools': False})
-verify('_lazy_on ép False → tắt kể cả nhiều tool', mcp_hub._lazy_on(500) is False)
-set_lazy({'lazy_tools': 'off'})
-verify("_lazy_on 'off' → tắt", mcp_hub._lazy_on(500) is False)
-
-# == _rank_tools ==
-pool = [
-    s
-    for s, _ in [
-        _mcp_tool('pos__pos_order', 'pos', 'pos_order', 'Đơn hàng, doanh thu, chốt đơn POS'),
-        _mcp_tool('pos__pos_stock', 'pos', 'pos_stock', 'Tồn kho sản phẩm'),
-        _mcp_tool(
-            'ads__ads_insights', 'ads', 'ads_insights', 'Hiệu suất quảng cáo Facebook', 'meta-ads'
-        ),
-    ]
-]
-r = mcp_hub._rank_tools(pool, 'doanh thu pos hôm nay', 8)
-verify("_rank_tools: 'doanh thu pos' → pos_order đứng đầu", r and r[0]['fn'] == 'pos__pos_order')
-r2 = mcp_hub._rank_tools(pool, 'quảng cáo', 8)
-verify(
-    "_rank_tools: 'quảng cáo' → ra ads_insights", any(t['fn'] == 'ads__ads_insights' for t in r2)
+default_mode, default_threshold, default_top_k = mcp_hub._lazy_config()
+check(
+    "_lazy_config defaults to ('auto', 40, 8)",
+    (default_mode, default_threshold, default_top_k) == ('auto', 40, 8),
 )
-verify('_rank_tools: query rỗng → []', mcp_hub._rank_tools(pool, '', 8) == [])
-verify('_rank_tools: không khớp gì → []', mcp_hub._rank_tools(pool, 'zzzxxxqqq', 8) == [])
-verify(
-    '_rank_tools: top_k cắt đúng',
+set_lazy({'lazy_threshold': 'bad', 'lazy_top_k': 999})
+_mode, threshold, top_k = mcp_hub._lazy_config()
+check(
+    '_lazy_config: a bad threshold becomes 40, top_k is clamped to 50',
+    threshold == 40 and top_k == 50,
+)
+
+# _lazy_on with every kind of setting.
+set_lazy({'lazy_tools': 'auto', 'lazy_threshold': 40})
+check('_lazy_on auto: 50 tools (over 40) -> on', mcp_hub._lazy_on(50) is True)
+check('_lazy_on auto: 10 tools (40 or fewer) -> off', mcp_hub._lazy_on(10) is False)
+set_lazy({'lazy_tools': True})
+check('_lazy_on forced True -> on even with one tool', mcp_hub._lazy_on(1) is True)
+set_lazy({'lazy_tools': False})
+check('_lazy_on forced False -> off even with many tools', mcp_hub._lazy_on(500) is False)
+set_lazy({'lazy_tools': 'off'})
+check("_lazy_on 'off' -> off", mcp_hub._lazy_on(500) is False)
+
+# _rank_tools.
+pool = [mcp_tool(*row)[0] for row in (POS_ORDER, POS_STOCK, ADS_INSIGHTS)]
+ranked = mcp_hub._rank_tools(pool, 'doanh thu pos hôm nay', 8)
+check(
+    "_rank_tools: 'doanh thu pos' puts pos_order first",
+    ranked and ranked[0]['fn'] == 'pos__pos_order',
+)
+ranked = mcp_hub._rank_tools(pool, 'quảng cáo', 8)
+check(
+    "_rank_tools: 'quảng cáo' finds ads_insights",
+    any(t['fn'] == 'ads__ads_insights' for t in ranked),
+)
+check('_rank_tools: empty query -> []', mcp_hub._rank_tools(pool, '', 8) == [])
+check('_rank_tools: nothing matches -> []', mcp_hub._rank_tools(pool, 'zzzxxxqqq', 8) == [])
+check(
+    '_rank_tools: top_k limits the result',
     len(mcp_hub._rank_tools(pool, 'pos ads tồn kho quảng cáo', 1)) == 1,
 )
 
-# == _connector_menu ==
+# _connector_menu.
 menu = mcp_hub._connector_menu(pool)
-verify('_connector_menu: nêu namespace pos + ads', 'pos' in menu and 'ads' in menu)
-verify('_connector_menu: có đếm số tool', 'tool' in menu)
+check('_connector_menu: names both namespaces pos and ads', 'pos' in menu and 'ads' in menu)
+check('_connector_menu: includes a tool count', 'tool' in menu)
 
-# == _apply_lazy: BẬT → giấu pool, giữ builtin, thêm 2 meta-tool ==
+# _apply_lazy switched ON: pool hidden, two meta tools added.
 set_lazy({'lazy_tools': True})
-tools, route = _fixture()
-lt, lr = mcp_hub._apply_lazy(tools, route)
-lfns = {t['fn'] for t in lt}
-verify('_apply_lazy bật: có naota_search_tools', mcp_hub._LAZY_SEARCH in lfns)
-verify('_apply_lazy bật: có naota_run_tool', mcp_hub._LAZY_RUN in lfns)
-# Builtin KHÔNG còn được miễn: naota_connections và
-# naota_use_skill đều phình theo số nguồn/số skill người dùng
-# cắm thêm, đúng số hạng O(N) mà tầng lazy sinh ra để chống.
-# Trước đây chúng lọt lưới vì pool suy ra từ "có conn hay
-# không", mà builtin thì không có.
-verify(
-    '_apply_lazy bật: builtin phình theo N cũng bị giấu',
-    'naota_connections' not in lfns and 'naota_use_skill' not in lfns,
+lazy_tools, lazy_route = mcp_hub._apply_lazy(*full_fixture())
+visible = fns_of(lazy_tools)
+check('_apply_lazy on: naota_search_tools is offered', mcp_hub._LAZY_SEARCH in visible)
+check('_apply_lazy on: naota_run_tool is offered', mcp_hub._LAZY_RUN in visible)
+# Builtins are no longer exempt. naota_connections and naota_use_skill grow with every source
+# and skill the user adds, which is exactly the O(N) cost the lazy layer exists to remove. They
+# used to slip through because the pool was derived from "has a conn or not".
+check(
+    '_apply_lazy on: builtins that grow with N are hidden too',
+    'naota_connections' not in visible and 'naota_use_skill' not in visible,
 )
-verify(
-    '_apply_lazy bật: tool pool MCP bị giấu',
-    not any(f.startswith(('pos__', 'ads__')) for f in lfns),
+check(
+    '_apply_lazy on: MCP pool tools are hidden',
+    not any(fn.startswith(('pos__', 'ads__')) for fn in visible),
 )
-verify(
-    '_apply_lazy bật: route lazy KHÔNG chứa tool pool',
-    not any(f.startswith(('pos__', 'ads__')) for f in lr),
+check(
+    '_apply_lazy on: the lazy route holds no pool tool',
+    not any(fn.startswith(('pos__', 'ads__')) for fn in lazy_route),
 )
-verify('_apply_lazy bật: fixture không có tool hạt nhân → còn đúng 2 meta', len(lt) == 2)
-verify(
-    '_apply_lazy bật: builtin bị giấu vẫn GỌI ĐƯỢC qua run',
-    'naota_use_skill' in lr or mcp_hub._LAZY_RUN in lr,
+check(
+    '_apply_lazy on: with no core tool in the fixture only the 2 meta tools remain',
+    len(lazy_tools) == 2,
 )
-search_spec = next(t for t in lt if t['fn'] == mcp_hub._LAZY_SEARCH)
-verify(
-    '_apply_lazy: mô tả search nhúng thực đơn nguồn',
-    'pos' in search_spec['description'] and 'ads' in search_spec['description'],
+check(
+    '_apply_lazy on: a hidden builtin can still be CALLED through run',
+    'naota_use_skill' in lazy_route or mcp_hub._LAZY_RUN in lazy_route,
+)
+description = search_description(lazy_tools)
+check(
+    '_apply_lazy: the search description embeds the source menu',
+    'pos' in description and 'ads' in description,
 )
 
-# == _apply_lazy: TẮT → nguyên vẹn ==
+# _apply_lazy switched OFF: the inputs come back untouched.
 set_lazy({'lazy_tools': False})
-tools2, route2 = _fixture()
-lt0, lr0 = mcp_hub._apply_lazy(tools2, route2)
-verify('_apply_lazy tắt: trả nguyên tools_spec', lt0 is tools2)
-verify('_apply_lazy tắt: trả nguyên route', lr0 is route2)
+plain_tools, plain_route = full_fixture()
+returned_tools, returned_route = mcp_hub._apply_lazy(plain_tools, plain_route)
+check('_apply_lazy off: tools_spec is returned as is', returned_tools is plain_tools)
+check('_apply_lazy off: route is returned as is', returned_route is plain_route)
 
-# == auto dưới ngưỡng → không đụng (5 tool pool < 40) ==
+# auto below the threshold: five pool tools is under 40, nothing changes.
 set_lazy({'lazy_tools': 'auto', 'lazy_threshold': 40})
-tools3, route3 = _fixture()
-lt_auto, _ = mcp_hub._apply_lazy(tools3, route3)
-verify('_apply_lazy auto: 5 tool < ngưỡng → không lazy', lt_auto is tools3)
+small_tools, small_route = full_fixture()
+auto_tools, _ = mcp_hub._apply_lazy(small_tools, small_route)
+check('_apply_lazy auto: 5 tools under the threshold -> not lazy', auto_tools is small_tools)
 
-# == Phase 8 ép lazy để số MCP tăng không làm prompt đầu tăng theo ==
+# Phase 8 forces lazy so that adding MCPs does not grow the first prompt.
 set_lazy({'lazy_tools': False})
-tools4, route4 = _fixture()
-lt_forced, _ = mcp_hub._apply_lazy(tools4, route4, force=True)
-forced_fns = {t['fn'] for t in lt_forced}
-verify(
-    '_apply_lazy Phase 8 force: giấu pool dù global setting tắt',
-    mcp_hub._LAZY_SEARCH in forced_fns and not any(x.startswith('pos__') for x in forced_fns),
+forced_tools, _ = mcp_hub._apply_lazy(*full_fixture(), force=True)
+forced = fns_of(forced_tools)
+check(
+    '_apply_lazy Phase 8 force: the pool is hidden although the global setting is off',
+    mcp_hub._LAZY_SEARCH in forced and not any(fn.startswith('pos__') for fn in forced),
 )
 
 
-# ------------------------------------ AMBIENT - connector đấu vào TÀI KHOẢN
-# Claude (Drive/Gmail...): tool native mcp__*, hub chỉ KỂ cho model biết + chỉ
-# cách gọi (không qua run). Trước đây lazy layer mù với nhóm này.
-# ------------------------------------
-_AMB = [{'name': 'Google Drive', 'url': 'https://g'}, {'name': 'Gmail', 'url': ''}]
+# AMBIENT connectors are wired into the Claude ACCOUNT (Drive, Gmail...) and show up as native
+# mcp__* tools. The hub only tells the model they exist and how to call them; they never go
+# through run. The lazy layer used to be blind to this group.
+AMBIENT = [{'name': 'Google Drive', 'url': 'https://g'}, {'name': 'Gmail', 'url': ''}]
 
-# == _ambient_prefix / _match_ambient (pure) ==
-verify(
-    "_ambient_prefix: 'Google Drive' → 'Google_Drive'",
+# Pure helpers _ambient_prefix and _match_ambient.
+check(
+    "_ambient_prefix: 'Google Drive' -> 'Google_Drive'",
     mcp_hub._ambient_prefix('Google Drive') == 'Google_Drive',
 )
-verify("_ambient_prefix: rỗng → 'mcp'", mcp_hub._ambient_prefix('') == 'mcp')
-verify(
-    "_match_ambient: 'tìm file trên drive' → Google Drive",
-    [s['name'] for s in mcp_hub._match_ambient(_AMB, 'tìm file trên drive')] == ['Google Drive'],
+check("_ambient_prefix: empty -> 'mcp'", mcp_hub._ambient_prefix('') == 'mcp')
+drive_hits = [server['name'] for server in mcp_hub._match_ambient(AMBIENT, 'tìm file trên drive')]
+check("_match_ambient: 'tìm file trên drive' -> Google Drive", drive_hits == ['Google Drive'])
+check(
+    "_match_ambient: matches on the prefix 'google_drive'",
+    any(s['name'] == 'Google Drive' for s in mcp_hub._match_ambient(AMBIENT, 'đọc google_drive')),
 )
-verify(
-    "_match_ambient: khớp theo prefix 'google_drive'",
-    any(s['name'] == 'Google Drive' for s in mcp_hub._match_ambient(_AMB, 'đọc google_drive')),
-)
-verify('_match_ambient: query rỗng → []', mcp_hub._match_ambient(_AMB, '') == [])
-verify('_match_ambient: không khớp → []', mcp_hub._match_ambient(_AMB, 'doanh thu pos') == [])
+check('_match_ambient: empty query -> []', mcp_hub._match_ambient(AMBIENT, '') == [])
+check('_match_ambient: no match -> []', mcp_hub._match_ambient(AMBIENT, 'doanh thu pos') == [])
 
-# == _ambient_enabled / _ambient_servers theo settings (không đụng CLI khi tắt) ==
+# _ambient_enabled and _ambient_servers follow the settings and skip the CLI when off.
 set_lazy({'ambient_hint': False})
-verify('_ambient_enabled: tắt qua settings', mcp_hub._ambient_enabled() is False)
-verify('_ambient_servers: tắt → [] (không đụng CLI)', mcp_hub._ambient_servers() == [])
+check('_ambient_enabled: can be switched off in settings', mcp_hub._ambient_enabled() is False)
+check('_ambient_servers: off -> [] (the CLI is not touched)', mcp_hub._ambient_servers() == [])
 set_lazy({})
-verify('_ambient_enabled: mặc định bật', mcp_hub._ambient_enabled() is True)
+check('_ambient_enabled: on by default', mcp_hub._ambient_enabled() is True)
 
-# == _ambient_refresh: nạp từ claude mcp list, chỉ lấy 'connected' ==
+# _ambient_refresh loads from `claude mcp list` and keeps only connected servers.
 import claude_cli  # noqa: E402
 
-_orig_native = claude_cli.mcp_native_list
+real_native_list = claude_cli.mcp_native_list
 claude_cli.mcp_native_list = lambda: [
     {'name': 'Google Drive', 'url': 'https://g', 'connected': True},
     {'name': 'Gmail', 'url': '', 'connected': True},
@@ -251,300 +275,286 @@ claude_cli.mcp_native_list = lambda: [
 ]
 try:
     mcp_hub._ambient_refresh()
-    _got = [s['name'] for s in mcp_hub._ambient_cache['servers']]
-    verify("_ambient_refresh: lấy đúng server 'connected'", _got == ['Google Drive', 'Gmail'])
-    verify('_ambient_refresh: bỏ server chưa connected', 'Chưa auth' not in _got)
+    cached_names = [server['name'] for server in mcp_hub._ambient_cache['servers']]
+    check(
+        "_ambient_refresh: keeps exactly the 'connected' servers",
+        cached_names == ['Google Drive', 'Gmail'],
+    )
+    check('_ambient_refresh: drops a server that is not connected', 'Chưa auth' not in cached_names)
 finally:
-    claude_cli.mcp_native_list = _orig_native
+    claude_cli.mcp_native_list = real_native_list
     mcp_hub._ambient_cache.update({'ts': 0.0, 'servers': [], 'refreshing': False})
 
-# == _connector_menu kèm ambient ==
-menu_amb = mcp_hub._connector_menu(pool, _AMB)
-verify(
-    '_connector_menu ambient: nêu Google Drive + tiền tố native',
-    'Google Drive' in menu_amb and 'mcp__Google_Drive__' in menu_amb,
+# _connector_menu with and without ambient servers.
+ambient_menu = mcp_hub._connector_menu(pool, AMBIENT)
+check(
+    '_connector_menu ambient: names Google Drive and its native prefix',
+    'Google Drive' in ambient_menu and 'mcp__Google_Drive__' in ambient_menu,
 )
-verify(
-    '_connector_menu không ambient: KHÔNG có tài khoản Claude',
+check(
+    '_connector_menu without ambient: no Claude account listed',
     'Google Drive' not in mcp_hub._connector_menu(pool),
 )
 
-# == _connections_json(include_ambient) + _apply_lazy(include_ambient) - monkeypatch nguồn ==
-_orig_amb = mcp_hub._ambient_servers
-mcp_hub._ambient_servers = lambda: list(_AMB)
+# _connections_json(include_ambient) and _apply_lazy(include_ambient), with the source patched.
+real_ambient_servers = mcp_hub._ambient_servers
+mcp_hub._ambient_servers = lambda: list(AMBIENT)
 try:
-    cj = mcp_hub._connections_json(include_ambient=True)
-    verify('_connections_json ambient: có source claude_account', 'claude_account' in cj)
-    verify(
-        '_connections_json ambient: chỉ tool native mcp__Google_Drive__',
-        'mcp__Google_Drive__' in cj,
+    connections = mcp_hub._connections_json(include_ambient=True)
+    check(
+        '_connections_json ambient: has the claude_account source', 'claude_account' in connections
     )
-    verify(
-        '_connections_json KHÔNG ambient: bỏ tài khoản Claude',
+    check(
+        '_connections_json ambient: points only to native mcp__Google_Drive__ tools',
+        'mcp__Google_Drive__' in connections,
+    )
+    check(
+        '_connections_json without ambient: the Claude account is left out',
         'claude_account' not in mcp_hub._connections_json(include_ambient=False),
     )
 
     set_lazy({'lazy_tools': True})
-    tools_a, route_a = _fixture()
-    lta, _lra = mcp_hub._apply_lazy(tools_a, route_a, include_ambient=True)
-    search_a = next(t for t in lta if t['fn'] == mcp_hub._LAZY_SEARCH)
-    verify(
-        '_apply_lazy ambient: mô tả search nhúng connector tài khoản',
-        'mcp__Google_Drive__' in search_a['description'],
+    with_ambient, _ = mcp_hub._apply_lazy(*full_fixture(), include_ambient=True)
+    check(
+        '_apply_lazy ambient: the search description embeds the account connectors',
+        'mcp__Google_Drive__' in search_description(with_ambient),
     )
-    ltn, _lrn = mcp_hub._apply_lazy(_fixture()[0], _fixture()[1])  # include_ambient mặc định False
-    search_n = next(t for t in ltn if t['fn'] == mcp_hub._LAZY_SEARCH)
-    verify(
-        '_apply_lazy KHÔNG ambient: search không nhúng tài khoản Claude',
-        'Google Drive' not in search_n['description'],
+    without_ambient, _ = mcp_hub._apply_lazy(*full_fixture())  # include_ambient defaults to False
+    check(
+        '_apply_lazy without ambient: the search description has no Claude account',
+        'Google Drive' not in search_description(without_ambient),
     )
 finally:
-    mcp_hub._ambient_servers = _orig_amb
+    mcp_hub._ambient_servers = real_ambient_servers
 
 
-async def _dispatch_tests():
+def tool_names_in(reply):
+    return [tool['name'] for tool in json.loads(reply).get('tools', [])]
+
+
+async def dispatch_scenarios():
     set_lazy({'lazy_tools': True})
-    tools, route = _fixture()
-    _lt, lr = mcp_hub._apply_lazy(tools, route)
+    _tools, route = mcp_hub._apply_lazy(*full_fixture())
 
-    res = await mcp_client_call(lr, mcp_hub._LAZY_SEARCH, {'query': 'doanh thu pos'})
-    ok = False
+    # search through the lazy route answers JSON listing the matching tool.
     try:
-        obj = json.loads(res)
-        ok = any(t['name'] == 'pos__pos_order' for t in obj.get('tools', []))
+        found_order = 'pos__pos_order' in tool_names_in(await search(route, 'doanh thu pos'))
     except Exception:
-        ok = False
-    verify('dispatch search: trả JSON chứa pos__pos_order', ok)
+        found_order = False
+    check('dispatch search: the JSON contains pos__pos_order', found_order)
 
-    res_empty = await mcp_client_call(lr, mcp_hub._LAZY_SEARCH, {'query': ''})
-    verify('dispatch search rỗng → gợi ý menu', 'Nguồn đang đấu' in res_empty)
+    # With nothing to match, search answers with the menu instead of tool JSON.
+    check('dispatch empty search -> menu hint', 'Nguồn đang đấu' in await search(route, ''))
 
-    _calls.clear()
-    res_run = await mcp_client_call(
-        lr, mcp_hub._LAZY_RUN, {'name': 'pos__pos_order', 'args': {'x': 'hôm nay'}}
+    # run reaches the requested pool tool through that tool's _guard.
+    dispatched.clear()
+    reply = await run_tool(route, {'name': 'pos__pos_order', 'args': {'x': 'hôm nay'}})
+    check(
+        'dispatch run: reaches the right pool tool',
+        dispatched and dispatched[0][0] == 'pos__pos_order',
     )
-    verify('dispatch run: gọi tới đúng tool pool', _calls and _calls[0][0] == 'pos__pos_order')
-    verify('dispatch run: trả kết quả tool', res_run.startswith('OK[pos__pos_order]'))
+    check('dispatch run: returns the tool result', reply.startswith('OK[pos__pos_order]'))
 
-    _calls.clear()
-    await mcp_client_call(lr, mcp_hub._LAZY_RUN, {'name': 'pos__pos_stock', 'args': '{"x":"1"}'})
-    verify('dispatch run: args chuỗi JSON được parse', _calls and _calls[0][1] == {'x': '1'})
+    # args given as a JSON string are still parsed.
+    dispatched.clear()
+    await run_tool(route, {'name': 'pos__pos_stock', 'args': '{"x":"1"}'})
+    check(
+        'dispatch run: a JSON string in args is parsed',
+        dispatched and dispatched[0][1] == {'x': '1'},
+    )
 
-    _calls.clear()
-    r_bad = await mcp_client_call(lr, mcp_hub._LAZY_RUN, {'name': 'khong_co', 'args': {}})
-    r_meta = await mcp_client_call(lr, mcp_hub._LAZY_RUN, {'name': mcp_hub._LAZY_RUN, 'args': {}})
-    r_none = await mcp_client_call(lr, mcp_hub._LAZY_RUN, {'args': {}})
-    verify('dispatch run: tên sai → ERROR', r_bad.startswith('ERROR'))
-    verify('dispatch run: gọi meta-tool → ERROR', r_meta.startswith('ERROR'))
-    verify('dispatch run: thiếu name → ERROR', r_none.startswith('ERROR'))
-    verify('dispatch run: các nhánh lỗi KHÔNG dispatch tool nào', _calls == [])
+    # Unknown name, a meta tool, or no name at all: a clear ERROR and nothing dispatched.
+    dispatched.clear()
+    unknown = await run_tool(route, {'name': 'khong_co', 'args': {}})
+    meta = await run_tool(route, {'name': mcp_hub._LAZY_RUN, 'args': {}})
+    nameless = await run_tool(route, {'args': {}})
+    check('dispatch run: unknown name -> ERROR', unknown.startswith('ERROR'))
+    check('dispatch run: calling a meta tool -> ERROR', meta.startswith('ERROR'))
+    check('dispatch run: missing name -> ERROR', nameless.startswith('ERROR'))
+    check('dispatch run: none of the error paths dispatched a tool', dispatched == [])
 
-    tools_d, route_d = _fixture()
-    spec, ent = _mcp_tool('pos__pos_refund', 'pos', 'pos_refund', 'Hoàn tiền (danger)', deny=True)
-    tools_d.append(spec)
-    route_d[spec['fn']] = ent
-    _ltd, lrd = mcp_hub._apply_lazy(tools_d, route_d)
-    r_deny = await mcp_client_call(lrd, mcp_hub._LAZY_RUN, {'name': 'pos__pos_refund', 'args': {}})
-    verify('dispatch run: giữ lớp _guard (tool bị chặn → ERROR quyền)', 'bị chặn quyền' in r_deny)
+    # run KEEPS the _guard layer: a denied tool returns the guard's own ERROR.
+    refund = mcp_tool('pos__pos_refund', 'pos', 'pos_refund', 'Hoàn tiền (danger)', deny=True)
+    guarded_tools, guarded_route = full_fixture()
+    guarded_tools.append(refund[0])
+    guarded_route[refund[0]['fn']] = refund[1]
+    _tools, denied_route = mcp_hub._apply_lazy(guarded_tools, guarded_route)
+    denied = await run_tool(denied_route, {'name': 'pos__pos_refund', 'args': {}})
+    check(
+        'dispatch run: _guard still applies (denied tool -> permission ERROR)',
+        'bị chặn quyền' in denied,
+    )
 
-    # == AMBIENT trong search: query khớp connector tài khoản → chỉ tool native (không qua run) ==
+    # AMBIENT in search: a query about an account connector points only to native tools.
     set_lazy({'lazy_tools': True})
-    _orig_amb = mcp_hub._ambient_servers
+    real_servers = mcp_hub._ambient_servers
     mcp_hub._ambient_servers = lambda: [{'name': 'Google Drive', 'url': 'https://g'}]
     try:
-        tools_am, route_am = _fixture()
-        _lam, lram = mcp_hub._apply_lazy(tools_am, route_am, include_ambient=True)
-        res_dr = await mcp_client_call(lram, mcp_hub._LAZY_SEARCH, {'query': 'tìm file trên drive'})
-        obj_dr = json.loads(res_dr)
-        verify(
-            'dispatch search ambient: trả tai_khoan_claude', bool(obj_dr.get('tai_khoan_claude'))
+        _tools, ambient_route = mcp_hub._apply_lazy(*full_fixture(), include_ambient=True)
+        # "drive" matches nothing in the pos/ads pool, so only the native tool may come back.
+        drive_reply = json.loads(await search(ambient_route, 'tìm file trên drive'))
+        check(
+            'dispatch search ambient: returns tai_khoan_claude',
+            bool(drive_reply.get('tai_khoan_claude')),
         )
-        verify(
-            'dispatch search ambient: chỉ tool native mcp__Google_Drive__',
-            'mcp__Google_Drive__' in str(obj_dr.get('tai_khoan_claude')),
+        check(
+            'dispatch search ambient: points only to native mcp__Google_Drive__',
+            'mcp__Google_Drive__' in str(drive_reply.get('tai_khoan_claude')),
         )
-        verify('dispatch search ambient: KHÔNG bịa tool pool cho drive', 'tools' not in obj_dr)
-        res_pos = await mcp_client_call(lram, mcp_hub._LAZY_SEARCH, {'query': 'doanh thu pos'})
-        obj_pos = json.loads(res_pos)
-        verify(
-            'dispatch search ambient: query pos vẫn trả tool pool',
-            any(t['name'] == 'pos__pos_order' for t in obj_pos.get('tools', [])),
+        check('dispatch search ambient: invents no pool tool for drive', 'tools' not in drive_reply)
+        # A POS query still returns pool tools and nothing about the account.
+        pos_reply = json.loads(await search(ambient_route, 'doanh thu pos'))
+        check(
+            'dispatch search ambient: a pos query still returns pool tools',
+            any(tool['name'] == 'pos__pos_order' for tool in pos_reply.get('tools', [])),
         )
-        verify(
-            'dispatch search ambient: query pos KHÔNG kèm tài khoản Claude',
-            'tai_khoan_claude' not in obj_pos,
+        check(
+            'dispatch search ambient: a pos query carries no Claude account',
+            'tai_khoan_claude' not in pos_reply,
         )
     finally:
-        mcp_hub._ambient_servers = _orig_amb
+        mcp_hub._ambient_servers = real_servers
 
 
 async def mcp_client_call(route, fn, args):
-    """Gọi qua đúng đường mcp_client.call_route (entry {'call'})."""
+    """Go through mcp_client.call_route, the same path real calls take (entry {'call'})."""
     import mcp_client
 
     return await mcp_client.call_route(route, fn, args)
 
 
-asyncio.run(_dispatch_tests())
+asyncio.run(dispatch_scenarios())
 
 
-# ------------------------------------ Nhóm tool HẠT NHÂN + ngưỡng theo KÍCH
-# THƯỚC ------------------------------------
-def _core_fixture():
-    """Pool nhỏ nhưng có đủ tool hạt nhân, để kiểm chúng KHÔNG bị giấu."""
-    tools, route = [], {}
-    for fn in sorted(mcp_hub.CORE_TOOL_FNS):
-        spec, ent = _builtin(fn, f'tool hạt nhân {fn}')
-        tools.append(spec)
-        route[fn] = ent
-    for spec, ent in [_mcp_tool('pos__pos_order', 'pos', 'pos_order', 'Đơn hàng POS')]:
-        tools.append(spec)
-        route[spec['fn']] = ent
-    return tools, route
+# CORE tools, and the threshold measured by SIZE.
+def core_fixture():
+    """A small pool that still holds every core tool, to show those are never hidden."""
+    pairs = [builtin_tool(fn, f'tool hạt nhân {fn}') for fn in sorted(mcp_hub.CORE_TOOL_FNS)]
+    pairs.append(mcp_tool('pos__pos_order', 'pos', 'pos_order', 'Đơn hàng POS'))
+    return collect(pairs)
 
 
 set_lazy({'lazy_tools': True})
-ct, cr = mcp_hub._apply_lazy(*_core_fixture())
-cfns = {t['fn'] for t in ct}
-verify('tool hạt nhân KHÔNG bao giờ bị giấu', mcp_hub.CORE_TOOL_FNS <= cfns)
-verify('tool ngoài nhóm hạt nhân vẫn bị giấu', 'pos__pos_order' not in cfns)
+core_tools, _core_route = mcp_hub._apply_lazy(*core_fixture())
+core_visible = fns_of(core_tools)
+check('core tools are NEVER hidden', mcp_hub.CORE_TOOL_FNS <= core_visible)
+check('a tool outside the core set is still hidden', 'pos__pos_order' not in core_visible)
 
-# Rào khoá hai chiều: tên trong CORE_TOOL_FNS phải là builtin CÓ THẬT. Gõ sai
-# hoặc đổi tên builtin mà quên sửa danh sách thì tool đó âm thầm rơi vào pool
-# - hỏng câm, không ai biết.
-_vault = tempfile.mkdtemp(prefix='naota-corecheck-')
-os.makedirs(os.path.join(_vault, 'skills'), exist_ok=True)
-_bt, _br = mcp_hub._builtin_tools('full', _vault)
-_real = {t['fn'] for t in _bt}
-# Một số builtin CHỈ tồn tại trong phiên có thư mục làm việc
-# (`naota_run_command`, 0.64). Dựng thêm một bộ có workspace để
-# rào hai chiều vẫn phủ được chúng: bỏ qua là mất đúng cái bảo
-# vệ chống gõ sai tên mà rào này sinh ra.
+# Two-way lock: every name in CORE_TOOL_FNS must be a real builtin. A typo, or a builtin renamed
+# without updating the list, would quietly drop that tool into the pool and nobody would notice.
+scratch_vault = tempfile.mkdtemp(prefix='naota-corecheck-')
+os.makedirs(os.path.join(scratch_vault, 'skills'), exist_ok=True)
+plain_builtins, _ = mcp_hub._builtin_tools('full', scratch_vault)
+real_builtins = fns_of(plain_builtins)
+# Some builtins exist only in a session with a working folder (`naota_run_command`, 0.64), and
+# the real terminal only at the session's Full access level. Build both variants so the lock
+# still covers them; skipping them would lose the very typo guard this lock is for.
 import coding_ctx as _cc  # noqa: E402
 
-_bt_ws, _ = mcp_hub._builtin_tools(
-    'full',
-    _vault,
-    workspace_root=_vault,
-    coding_ctx_cua_phien=_cc.CodingToolContext(
-        session_id='s', workspace_root=_vault, permission_mode='auto'
-    ),
-)
-_real |= {t['fn'] for t in _bt_ws}
-# terminal thật chỉ có ở mức Toàn quyền của phiên Coding.
-_bt_full, _ = mcp_hub._builtin_tools(
-    'full',
-    _vault,
-    workspace_root=_vault,
-    coding_ctx_cua_phien=_cc.CodingToolContext(
-        session_id='s', workspace_root=_vault, permission_mode='full'
-    ),
-)
-_real |= {t['fn'] for t in _bt_full}
-for _fn in sorted(mcp_hub.CORE_TOOL_FNS):
-    verify(f"CORE_TOOL_FNS '{_fn}' là builtin có thật", _fn in _real)
+for permission in ('auto', 'full'):
+    session_ctx = _cc.CodingToolContext(
+        session_id='s', workspace_root=scratch_vault, permission_mode=permission
+    )
+    workspace_builtins, _ = mcp_hub._builtin_tools(
+        'full', scratch_vault, workspace_root=scratch_vault, coding_ctx_cua_phien=session_ctx
+    )
+    real_builtins |= fns_of(workspace_builtins)
+for core_fn in sorted(mcp_hub.CORE_TOOL_FNS):
+    check(f"CORE_TOOL_FNS '{core_fn}' is a real builtin", core_fn in real_builtins)
 
-# Ngưỡng theo KÍCH THƯỚC: ít tool nhưng schema nặng vẫn phải bật
-# lazy. Đây chính là tình huống thật đã bỏ lọt - 26 tool nặng
-# 17k ký tự nằm dưới ngưỡng đếm 40 nên lazy chưa từng chạy lần
-# nào.
-set_lazy({})  # về mặc định 'auto'
-verify('auto: ít tool + schema nhẹ → KHÔNG bật lazy', mcp_hub._lazy_on(5, 1000) is False)
-verify(
-    'auto: ít tool nhưng schema NẶNG → BẬT lazy',
+# Threshold by SIZE: few tools with heavy schemas must still turn lazy on. This is the real case
+# that slipped through: 26 tools weighing 17k characters sat under the count threshold of 40,
+# so lazy never ran once.
+set_lazy({})  # back to the default 'auto'
+check('auto: few tools and light schemas -> lazy stays off', mcp_hub._lazy_on(5, 1000) is False)
+check(
+    'auto: few tools but HEAVY schemas -> lazy turns on',
     mcp_hub._lazy_on(5, mcp_hub._lazy_char_budget() + 1) is True,
 )
-verify(
-    'auto: đông tool tuy schema nhẹ → vẫn bật (điều kiện cũ còn nguyên)',
+check(
+    'auto: many tools with light schemas -> still on (the old rule is intact)',
     mcp_hub._lazy_on(500, 0) is True,
 )
 set_lazy({'lazy_tools': False})
-verify('ép tắt: schema nặng vẫn KHÔNG bật', mcp_hub._lazy_on(500, 10**9) is False)
+check('forced off: heavy schemas still do NOT turn it on', mcp_hub._lazy_on(500, 10**9) is False)
 
+# _pool_chars decides the size rule, so it must measure for real.
 set_lazy({})
-_p = [{'fn': 'x', 'description': 'y' * 500, 'schema': {}}]
-verify('_pool_chars đếm theo ký tự schema thật', mcp_hub._pool_chars(_p) > 500)
-verify('_pool_chars không nổ với dữ liệu lạ', mcp_hub._pool_chars([{'fn': object()}]) == 0)
+heavy_pool = [{'fn': 'x', 'description': 'y' * 500, 'schema': {}}]
+check('_pool_chars counts the real schema characters', mcp_hub._pool_chars(heavy_pool) > 500)
+check('_pool_chars survives odd data', mcp_hub._pool_chars([{'fn': object()}]) == 0)
 
-# Skill bị giấu vẫn phải TÌM LẠI được, nếu không thì tiết kiệm token bằng cách làm hỏng Naota.
-_vs = tempfile.mkdtemp(prefix='naota-skillfind-')
-for _slug, _desc in [('viet-email', 'Soạn email bán hàng theo giọng thương hiệu')]:
-    _d = os.path.join(_vs, 'skills', _slug)
-    os.makedirs(_d, exist_ok=True)
-    with open(os.path.join(_d, 'SKILL.md'), 'w', encoding='utf-8') as _fh:
-        _fh.write(f'---\nname: {_slug}\ndescription: {_desc}\ngroup: Test\n---\nnội dung\n')
+# A hidden skill must still be FINDABLE, or the token saving comes from breaking Naota.
+skill_vault = tempfile.mkdtemp(prefix='naota-skillfind-')
+SAMPLE_SKILLS = [('viet-email', 'Soạn email bán hàng theo giọng thương hiệu')]
+for slug, summary in SAMPLE_SKILLS:
+    skill_dir = os.path.join(skill_vault, 'skills', slug)
+    os.makedirs(skill_dir, exist_ok=True)
+    with open(os.path.join(skill_dir, 'SKILL.md'), 'w', encoding='utf-8') as handle:
+        handle.write(f'---\nname: {slug}\ndescription: {summary}\ngroup: Test\n---\nnội dung\n')
 set_lazy({'lazy_tools': True})
-_st, _sr = mcp_hub._apply_lazy(*mcp_hub._builtin_tools('full', _vs))
+_skill_tools, skill_route = mcp_hub._apply_lazy(*mcp_hub._builtin_tools('full', skill_vault))
 
 
-async def _skill_findable():
-    unparsed = await _sr[mcp_hub._LAZY_SEARCH]['call']({'query': 'viết email cho khách'})
+async def hidden_skill_is_findable():
+    reply = await skill_route[mcp_hub._LAZY_SEARCH]['call']({'query': 'viết email cho khách'})
     try:
-        names = [t['name'] for t in json.loads(unparsed).get('tools', [])]
+        names = tool_names_in(reply)
     except (ValueError, TypeError):
         names = []
-    verify(
-        'giấu naota_use_skill rồi vẫn tìm lại được bằng từ khoá skill', 'naota_use_skill' in names
-    )
+    check('with naota_use_skill hidden, a skill keyword still finds it', 'naota_use_skill' in names)
 
 
-asyncio.run(_skill_findable())
+asyncio.run(hidden_skill_is_findable())
 
 
-# ------------------------------------ THỰC ĐƠN PHẢI GỌI TÊN TỪNG PLUGIN Vụ
-# thật: người dùng cài gói TTS Dropship (20 tool), plugin nạp đủ, hub phục vụ
-# đủ, `naota_run_tool` gọi tới nơi. Nhưng lazy đang bật, và tool plugin không
-# mang `namespace` nên cả 20 tool rơi vào nhóm "naota" cùng builtin. Model đọc
-# thực đơn chỉ thấy đúng một dòng "naota (naota, 45 tool): skill của brain,
-# danh sách nguồn đang đấu, tiện ích nội bộ" - KHÔNG một chữ nào nhắc TTS,
-# dropship, sàn hay đơn hàng. Nó kết luận gói chưa kết nối và báo là không lên
-# đơn được. Không có lỗi nào ở đâu cả: hub đúng, plugin đúng, quyền đúng. Chỉ
-# là thứ DUY NHẤT model đọc được về năng lực của mình lại không nói ra năng
-# lực đó có tồn tại. Nên đây là canary về NỘI DUNG thực đơn, không phải về
-# việc tool có nằm trong pool. Tool nằm trong pool mà không ai biết đường tìm
-# thì đúng bằng không có. ------------------------------------
-_pl_tools = [
-    {
-        'fn': 'tts_create_order',
-        'server': 'naota',
-        'namespace': 'tts-dropship',
-        'label': 'TTS Dropship',
-        'group_desc': 'Bán dropship trên sàn thitruongsi.com - lên đơn, '
-        'theo dõi vận đơn, xem tiền về',
-        'description': 'TẠO ĐƠN HÀNG THẬT trên sàn',
-        'schema': {'type': 'object', 'properties': {}},
-    },
-    {
-        'fn': 'tts_orders',
-        'server': 'naota',
-        'namespace': 'tts-dropship',
-        'label': 'TTS Dropship',
-        'group_desc': 'Bán dropship trên sàn thitruongsi.com - lên đơn, '
-        'theo dõi vận đơn, xem tiền về',
-        'description': 'Đọc đơn hàng',
-        'schema': {'type': 'object', 'properties': {}},
-    },
-    {
-        'fn': 'naota_use_skill',
-        'server': 'naota',
-        'description': 'Chạy skill của brain',
-        'schema': {'type': 'object', 'properties': {}},
-    },
-]
-_menu = mcp_hub._connector_menu(_pl_tools)
-verify("thực đơn GỌI TÊN plugin, không gộp hết vào 'naota'", 'tts-dropship' in _menu)
-verify('thực đơn nêu tên hiển thị của plugin', 'TTS Dropship' in _menu)
-verify('thực đơn nói plugin đó LÀM GÌ (mô tả từ manifest)', 'dropship' in _menu.lower())
-verify('đếm đúng số tool của riêng plugin đó', '2 tool' in _menu)
-verify(
-    'builtin vẫn ở nhóm naota với mô tả nội bộ',
-    'naota (' in _menu and 'skill của brain' in _menu and 'nhóm chat' in _menu,
+# THE MENU MUST NAME EVERY PLUGIN.
+#
+# The incident: a user installed the TTS Dropship pack (20 tools). The plugin loaded, the hub
+# served it and `naota_run_tool` reached it. But lazy was on, and plugin tools had no
+# `namespace`, so all 20 fell into the "naota" group with the builtins. The only menu line the
+# model saw was "naota (naota, 45 tool): skill của brain, danh sách nguồn đang đấu, tiện ích nội
+# bộ", not a word about TTS, dropship, a marketplace or orders.
+#
+# So it decided the pack was not connected and said it could not place orders. Nothing was
+# broken: hub, plugin and permissions were all right. The one thing the model could read about
+# its own abilities simply never said that ability existed.
+#
+# This canary is therefore about what the menu SAYS, not about the tool being in the pool. A
+# tool in the pool that nobody knows how to find is as good as missing.
+TTS_GROUP = {
+    'server': 'naota',
+    'namespace': 'tts-dropship',
+    'label': 'TTS Dropship',
+    'group_desc': 'Bán dropship trên sàn thitruongsi.com - lên đơn, theo dõi vận đơn, xem tiền về',
+    'schema': {'type': 'object', 'properties': {}},
+}
+plugin_menu = mcp_hub._connector_menu(
+    [
+        dict(TTS_GROUP, fn='tts_create_order', description='TẠO ĐƠN HÀNG THẬT trên sàn'),
+        dict(TTS_GROUP, fn='tts_orders', description='Đọc đơn hàng'),
+        {
+            'fn': 'naota_use_skill',
+            'server': 'naota',
+            'description': 'Chạy skill của brain',
+            'schema': {'type': 'object', 'properties': {}},
+        },
+    ]
+)
+check("the menu NAMES the plugin instead of folding it into 'naota'", 'tts-dropship' in plugin_menu)
+check("the menu shows the plugin's display name", 'TTS Dropship' in plugin_menu)
+check(
+    'the menu says what the plugin DOES (manifest description)', 'dropship' in plugin_menu.lower()
+)
+check("the count covers only that plugin's tools", '2 tool' in plugin_menu)
+check(
+    'builtins stay in the naota group with the internal description',
+    'naota (' in plugin_menu and 'skill của brain' in plugin_menu and 'nhóm chat' in plugin_menu,
 )
 
-# Không có `group_desc` (plugin đời cũ) thì vẫn phải gọi tên
-# nhóm, chỉ là thiếu mô tả - suy biến nghiêng về "nói được tên"
-# chứ không quay lại gộp chung.
-_menu2 = mcp_hub._connector_menu(
+# Without `group_desc` (an older plugin) the group must still be named, just without a summary.
+# The fallback leans towards "say the name", never back to lumping everything together.
+legacy_menu = mcp_hub._connector_menu(
     [
         {
             'fn': 'x_a',
@@ -556,36 +566,30 @@ _menu2 = mcp_hub._connector_menu(
         }
     ]
 )
-verify('plugin thiếu mô tả vẫn hiện thành nhóm riêng', 'goi-cu' in _menu2 and 'Gói cũ' in _menu2)
+check(
+    'a plugin with no description still gets its own group',
+    'goi-cu' in legacy_menu and 'Gói cũ' in legacy_menu,
+)
 
 
-# `plugins_host.plugin_tools` phải THẬT SỰ gắn ba trường đó, nếu
-# không thì canary trên chỉ canh một fixture do chính test dựng
-# ra.
-def _plugin_gan_nhan():
-    import plugins_host
+# `plugins_host.plugin_tools` must REALLY attach those three fields, otherwise the canary above
+# only guards a fixture this test built itself.
+def plugin_tools_attach_labels():
+    import plugins_host  # noqa: F401  - the module must still import cleanly
 
-    src = os.path.join(SERVER, 'plugins_host.py')
-    with open(src, encoding='utf-8') as fh:
-        s = fh.read()
-    body = s.split('\ndef plugin_tools(', 1)[1]
-    khoi = body.split("'server': 'naota',", 1)[1][:400]
-    for truong in (
-        "'namespace': plugin.slug",
-        "'label': plugin.name",
-        "'group_desc': plugin.description",
-    ):
-        verify(f'plugin_tools gắn {truong}', truong in khoi)
-    verify(
-        'LoadedPlugin mang description của manifest',
-        "'description'" in s.split('__slots__')[1][:200],
-    )
+    with open(os.path.join(SERVER, 'plugins_host.py'), encoding='utf-8') as handle:
+        host_source = handle.read()
+    append_block = host_source.split("'server': 'naota',")[-1][:400]
+    for field in ("'namespace': plugin.slug", "'label': plugin.name", "'group_desc': plugin.description"):
+        check(f'plugin_tools attaches {field}', field in append_block)
+    slots = host_source.split('__slots__')[1][:200]
+    check('LoadedPlugin carries the manifest description', "'description'" in slots)
 
 
-_plugin_gan_nhan()
+plugin_tools_attach_labels()
 
 print()
-if _fails:
-    print('FAILED (%d): %s' % (len(_fails), ', '.join(_fails)))
+if failures:
+    print('FAILED (%d): %s' % (len(failures), ', '.join(failures)))
     sys.exit(1)
 print('ALL PASS')

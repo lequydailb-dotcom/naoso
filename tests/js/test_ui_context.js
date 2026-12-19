@@ -1,65 +1,79 @@
-/* Khối [NGỮ CẢNH GIAO DIỆN: ...] (dashboard/ui-context.js) và việc lột nó khỏi bong bóng.
-
-       node tests/js/test_ui_context.js
-
-   Voice V1 spec mục 5. Khối rỗng khi không có gì; trang chat/home không tính; đoạn chọn cắt
-   600 ký tự; ngoặc vuông trong dữ liệu không được phá ranh giới khối; app.js lột khối này
-   cùng cách với FILE ĐANG MỞ (nếu quên, mỗi bong bóng người dùng sẽ mở đầu bằng chữ máy). */
+/*
+ * The [NGỮ CẢNH GIAO DIỆN: ...] block (dashboard/ui-context.js) and stripping it from bubbles.
+ *
+ *   node tests/js/test_ui_context.js
+ *
+ * From section 5 of the Voice V1 spec. The block is empty when there is nothing to say, the chat
+ * and home pages do not count, a selection is cut at 600 characters, square brackets in the data
+ * cannot break the block's edges, and app.js strips the block the same way it strips FILE ĐANG
+ * MỞ. Forgetting that would start every user bubble with machine text.
+ */
 const fs = require('fs');
 const path = require('path');
-const U = require('../../dashboard/ui-context.js');
-const app = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'app.js'), 'utf8');
-const sessions = fs.readFileSync(path.join(__dirname, '..', '..', 'server', 'sessions.py'), 'utf8');
+const uiContext = require('../../dashboard/ui-context.js');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const ROOT = path.join(__dirname, '..', '..');
+const appSource = fs.readFileSync(path.join(ROOT, 'dashboard', 'app.js'), 'utf8');
+const sessionsPy = fs.readFileSync(path.join(ROOT, 'server', 'sessions.py'), 'utf8');
+
+const failures = [];
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failures.push(label);
 }
 
-check('không có gì -> rỗng', U.build({}) === '');
-check('trang chat -> rỗng', U.build({ page: 'chat' }) === '');
-check('trang home -> rỗng', U.build({ page: 'home' }) === '');
+const block = (fields) => uiContext.build(fields);
+const wrapped = (inner) => `[NGỮ CẢNH GIAO DIỆN: ${inner}]`;
+
+// Nothing worth saying gives an empty string.
+check('no fields -> empty', block({}) === '');
+check('chat page -> empty', block({ page: 'chat' }) === '');
+check('home page -> empty', block({ page: 'home' }) === '');
+
+// Each field on its own.
+check('kanban page -> trang=', block({ page: 'kanban' }) === wrapped('trang=kanban'));
+const withSelection = block({ page: 'files', selection: 'Doanh thu tháng 9 tăng 12%' });
+check('a selection gives chọn=', withSelection.indexOf('chọn="Doanh thu tháng 9 tăng 12%"') > 0);
+const longSelection = block({ selection: 'x'.repeat(700) });
+check('a selection is cut at 600', longSelection.length < 640 && longSelection.indexOf('…') > 0);
+const awkwardSelection = block({ selection: 'a [b] c\nd' });
 check(
-  'trang kanban -> có trang=',
-  U.build({ page: 'kanban' }) === '[NGỮ CẢNH GIAO DIỆN: trang=kanban]',
+  'square brackets and newlines are replaced',
+  awkwardSelection.indexOf('[b]') < 0 &&
+    awkwardSelection.indexOf('\n') < 0 &&
+    /^\[NGỮ CẢNH GIAO DIỆN: .*\]$/.test(awkwardSelection),
 );
-let s = U.build({ page: 'files', selection: 'Doanh thu tháng 9 tăng 12%' });
-check('có chọn=', s.indexOf('chọn="Doanh thu tháng 9 tăng 12%"') > 0);
-s = U.build({ selection: 'x'.repeat(700) });
-check('chọn cắt 600', s.length < 640 && s.indexOf('…') > 0);
-s = U.build({ selection: 'a [b] c\nd' });
 check(
-  'ngoặc vuông và xuống dòng bị thay',
-  s.indexOf('[b]') < 0 && s.indexOf('\n') < 0 && /^\[NGỮ CẢNH GIAO DIỆN: .*\]$/.test(s),
+  'an interruption gives ngắt_lời=',
+  block({ interruptedAt: 'Doanh thu tháng này' }) === wrapped('ngắt_lời="Doanh thu tháng này"'),
 );
-s = U.build({ interruptedAt: 'Doanh thu tháng này' });
-check('ngắt_lời=', s === '[NGỮ CẢNH GIAO DIỆN: ngắt_lời="Doanh thu tháng này"]');
-s = U.build({ page: 'kanban', selection: 'abc', interruptedAt: 'xyz' });
 check(
-  'ba phần nối bằng dấu chấm phẩy',
-  s === '[NGỮ CẢNH GIAO DIỆN: trang=kanban; chọn="abc"; ngắt_lời="xyz"]',
+  'three parts are joined with semicolons',
+  block({ page: 'kanban', selection: 'abc', interruptedAt: 'xyz' }) ===
+    wrapped('trang=kanban; chọn="abc"; ngắt_lời="xyz"'),
 );
 
-check('V3: voice -> kênh=giọng', U.build({ voice: true }) === '[NGỮ CẢNH GIAO DIỆN: kênh=giọng]');
-check('V3: voice false -> không có gì', U.build({ voice: false }) === '');
+// V3: the voice channel.
+check('V3: voice -> kênh=giọng', block({ voice: true }) === wrapped('kênh=giọng'));
+check('V3: voice false adds nothing', block({ voice: false }) === '');
 check(
-  'V3: kênh=giọng đứng cuối, sau ngắt_lời',
-  U.build({ page: 'kanban', voice: true }) === '[NGỮ CẢNH GIAO DIỆN: trang=kanban; kênh=giọng]',
+  'V3: kênh=giọng comes last, after ngắt_lời',
+  block({ page: 'kanban', voice: true }) === wrapped('trang=kanban; kênh=giọng'),
 );
 
+// The consumers of the block.
 check(
-  'app.js lột khối này khỏi bong bóng (CONTEXT_BLOCKS)',
-  /CONTEXT_BLOCKS = \[[^\]]*'\[NGỮ CẢNH GIAO DIỆN:'/.test(app),
+  'app.js strips the block from bubbles (CONTEXT_BLOCKS)',
+  /CONTEXT_BLOCKS = \[[^\]]*'\[NGỮ CẢNH GIAO DIỆN:'/.test(appSource),
 );
 check(
-  'app.js chèn khối trước khi gửi qua NaotaUiContext.build',
-  /NaotaUiContext\.build\(/.test(app),
+  'app.js adds the block before sending, via NaotaUiContext.build',
+  /NaotaUiContext\.build\(/.test(appSource),
 );
-check('sessions.py lột khối khỏi tiêu đề', /_KHOI_NGU_CANH_UI/.test(sessions));
+check('sessions.py strips the block from titles', /_KHOI_NGU_CANH_UI/.test(sessionsPy));
 
-if (fails.length) {
-  console.log('\nFAIL:', fails.length, fails);
+if (failures.length) {
+  console.log('\nFAIL:', failures.length, failures);
   process.exit(1);
 }
 console.log('\nOK - ui-context');

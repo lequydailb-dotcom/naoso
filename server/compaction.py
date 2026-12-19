@@ -1,142 +1,129 @@
-"""Keeping long conversations small: rolling summaries for API engines, thread rotation for
-subscription engines.
+"""Stops long chats from growing without bound: rolling summaries for engines billed per API call,
+fresh threads for engines that run on a subscription.
 
-API engines (openrouter, openai, anthropic-api, gemini) resend the whole history every turn. The
-old _trim_history simply dropped whatever fell outside the last 12 messages, so on a long session
-the model forgot everything discussed earlier.
+API engines (openrouter, openai, anthropic-api, gemini) send the full history again on every turn.
+The earlier _trim_history kept only the last 12 messages and threw the rest away, so a long chat
+lost all memory of how it started.
 
-The approach follows the session_memory_compaction idea from anthropics/claude-cookbooks:
-- after each turn, once the history OUTSIDE the window holds at least MIN_CHUNK messages not yet
-  summarised, one background request folds the previous summary and the new chunk into a new
-  summary, stored in sessions.compact_summary plus compact_count (how many leading messages it
-  covers);
-- the next turn seeds its history by skipping those compact_count messages and inserting the
-  summary as a second system message, so the model keeps the thread without the payload growing;
-- CLI engines (Claude Code) manage their own context and never come through here.
-"""
+What replaced it borrows the session-memory compaction recipe from anthropics/claude-cookbooks:
+- when a turn ends and the history outside the live window holds MIN_CHUNK or more messages that
+  no summary covers yet, one background call merges the old summary with that chunk; the result
+  goes to sessions.compact_summary, and compact_count records how many leading messages it covers;
+- the following turn skips those compact_count messages and puts the summary in a second system
+  message instead, so the model still knows the story while the request stays small;
+- CLI engines (Claude Code) handle their own context and never call into this module."""
 
 import os
 import sys
 
-MAX_HISTORY_MSGS = 12  # most recent messages kept word for word (about 6 question/answer pairs)
-MIN_CHUNK = 6  # old messages needed before a summary request is worth paying for
+MAX_HISTORY_MSGS = 12  # newest messages sent verbatim, roughly six question and answer pairs
+MIN_CHUNK = 6  # fewer old messages than this are not worth the cost of a summary request
 MAX_SUMMARY_CHARS = 6000
-_MSG_CLIP = 1500  # each message fed to the summary prompt is cut to about this many characters
-
-# Character ceiling of the history used to seed a fresh thread. THIS is where context is really
-# lost, not the rotation threshold further down, and the two pull against each other in a way
-# that surprises: the higher the threshold, the rarer the rotation, but the further each one
-# falls. From a 120k threshold, landing on 60,000 characters (~20k tokens) keeps a sixth; from
-# 1 million, the same ceiling keeps a fiftieth.
-#
-# So the threshold stays at 1 million to avoid needless cuts, and this ceiling is raised so a
-# rotation does not free-fall: 300,000 characters is about 100k tokens, enough for a long working
-# session and still far below the million tokens just dropped.
-CODEX_BOOTSTRAP_MAX_CHARS = 300_000
-
-# Antigravity CLI (`agy`) has no thread resume, so this history pack is sent again EVERY turn, not
-# once per rotation as with Codex or Claude Code. 300,000 characters a turn burns the Google plan
-# quota, and on Windows (32k command line) it becomes a context file the model must open itself;
-# the longer that file, the likelier the file tool cuts it before the question at the end, and the
-# model answers an old question after reading only the first half.
-# NAOTA_AGY_BOOTSTRAP_MAX_CHARS overrides it for a machine that needs another value.
-#
-# Why 45,000 and not 100,000 (measured). The number has to fit, together with the system prompt,
-# under `antigravity_cli._tran_argv()`, and that ceiling counts BYTES (120,000 on Linux), not
-# characters. The two constants live in different files and quietly contradicted each other
-# for a long time.
-#
-# Real measurements, not estimates:
-#   - bytes per character of Vietnamese text in docs/dev: 1.202 (1.21 used, for safety);
-#   - `build_system_prompt` plus the channel block on the sample brain: 46,179 characters
-#     (CLAUDE.md 33,577; the rest is the agentic layer, capability index, skill router and the
-#     8,412-character channel block);
-#   - room left for history: 120,000 x 0.97 / 1.21 - 48,000 = 48,198 characters.
-#
-# 45,000 is therefore the largest value that still leaves a margin. `test_ba_loi_tran_prompt.py`
-# keeps that arithmetic so the two constants cannot drift apart unnoticed again.
-#
-# What happens past the ceiling, stated at its real weight: `_chon_duong` does not jump straight
-# to the file route. It tries STDIN first (`duong_prompt_dai`), which has no ceiling, and only a
-# machine where no stdin recipe works falls back to the file, the expensive route (the model has
-# to open the file, one more tool round). Lowering this number helps in two ways, the second the
-# surer one:
-#   1. machines on the file route save one tool round per turn;
-#   2. on EVERY machine using the file route, a shorter file is cut less often by the file tool.
-#      That bug WAS reported (the model read the first half and answered an old question); the
-#      previous cut (300,000 -> 100,000) was for the same reason, and 100,000 was still enough
-#      to trigger it.
-#
-# The trade-off, said plainly: `agy` cannot resume, so this pack is its whole memory of the chat.
-# 45,000 characters is roughly 20 to 30 ordinary turns, in exchange for no more answers to old
-# questions. `bootstrap_prompt` keeps the MOST RECENT part and never cuts `summary`, so what falls
-# out is the oldest turns, not a random selection.
-#
-# On WINDOWS the ceiling is 30,000 UTF-16 units, so the system prompt alone already does not fit
-# whatever this number is. The argv route is dead there; stdin is the right route and
-# `duong_prompt_dai` already prefers it. Do not optimise in the wrong direction.
-_AGY_DEFAULT_CHARS = 45_000
-try:
-    AGY_BOOTSTRAP_MAX_CHARS = max(
-        20_000, int(os.environ.get('NAOTA_AGY_BOOTSTRAP_MAX_CHARS') or _AGY_DEFAULT_CHARS)
-    )
-except (TypeError, ValueError):
-    AGY_BOOTSTRAP_MAX_CHARS = _AGY_DEFAULT_CHARS
-
-# Line separating the packed history from the current question inside bootstrap_prompt. Engines
-# that need the real question back (antigravity_cli.cau_hoi_moi_nhat) search for EXACTLY this
-# text, so it is a shared constant: change it here and it changes there.
-CURRENT_REQUEST_MARKER = '[YÊU CẦU HIỆN TẠI]'
-
-# An uncompacted tail longer than this is compacted SYNCHRONOUSLY inside the turn, before sending,
-# so the old part lands in the summary instead of being dropped without a word. Typical after a
-# switch from a Claude engine (CLI, which writes no summary) to an API engine mid-conversation, or
-# when the background compaction has not started yet.
-SYNC_COMPACT_TAIL = 24
-
-# Subscription engine threads (Claude Code, Codex) -------------------------------------------
-#
-# These engines keep their own thread: Naota passes `--resume <id>` and they resend the whole
-# transcript on their side. So the LARGEST part of each turn is out of reach of every context
-# saving Naota has; Phase 8 trimmed the rules to a few hundred tokens while the old thread still
-# dragged hundreds of thousands along. Measured: 36k on the first turn of a chat, 191k a few turns
-# later, one turn at 412k, while that brain's rules, memory and tool descriptions came to about
-# 10.6k, under 3% of the heaviest turn.
-#
-# Naota cannot edit the middle of their thread, but it can do one thing: once the thread has
-# grown past a threshold, STOP resuming, open a NEW thread and seed it with the transcript kept in
-# SQLite (codex_bootstrap_prompt below). The price is the implicit context the engine held, so the
-# threshold must be high enough to trigger only on threads that really are too long.
-#
-# 1 million, chosen after real use, and the measurements back it. Three turns in a row of one
-# chat: 83k, then 552k (a weather lookup where Codex ran a whole web-search loop), then 36k. A
-# HEAVY turn is usually heavy because of its own work, not the thread length, and the thread
-# shrinks again on the next turn.
-#
-# The first version's 120k was crossed on nearly every turn, which meant rotating constantly:
-# each rotation throws away the implicit context the engine holds, for almost nothing in return.
-# The anti-churn mark below limits that, but limiting a wrong behaviour is not as good as not
-# doing it.
-SUBSCRIPTION_THREAD_MAX_TOKENS = 1_000_000
-
-# Messages that must accumulate after a rotation before another one is allowed.
-#
-# Why it exists, and why it matters more than it looks. Most input tokens of a subscription
-# engine come NOT from thread length but from its inner agentic loop: one Codex turn calls the
-# model several rounds, each resending all the context gathered so far. Measurements show exactly
-# that: the model wrote only 266 to 1,496 tokens while reading 35k to 412k. A HEAVY turn may be
-# heavy from its work rather than its thread, and rotating then helps nothing: the next turn is
-# just as heavy, rotates again, and each rotation makes Naota forget the implicit context the
-# engine was holding. This mark requires real progress (two more question/answer pairs) first.
-SUBSCRIPTION_ROTATE_MIN_MSGS = 4
+_CLIP_PER_MESSAGE = 1500  # longest slice of one message that goes into the summary prompt
 
 
 def _int_or(value, fallback):
-    """int(value or 0), or `fallback` when it cannot be read as an integer."""
+    """int(value or 0); `fallback` instead when the value is not a readable integer."""
     try:
         return int(value or 0)
     except (TypeError, ValueError):
         return fallback
+
+
+def _float_or(value, fallback):
+    """float(value or 0); `fallback` instead when the value is not a readable number."""
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return fallback
+
+
+# How many characters of saved history may seed a brand new thread. Context is actually lost HERE,
+# at the seed, more than at the rotation threshold below, and the two interact against intuition:
+# raising the threshold makes rotations rarer but each one drops further. Seeding 60,000 characters
+# (about 20k tokens) after a 120k threshold keeps one sixth of the thread; after a 1 million
+# threshold the same seed keeps one fiftieth.
+# Our answer is to leave the threshold at 1 million, so threads are not cut for nothing, and to
+# lift this ceiling so a rotation lands softly: 300,000 characters is about 100k tokens, plenty for
+# a long work session and a small fraction of the million tokens being let go.
+CODEX_BOOTSTRAP_MAX_CHARS = 300_000
+
+# The same kind of ceiling for Antigravity CLI (`agy`). That engine cannot resume a thread, so the
+# history pack travels with EVERY turn rather than once per rotation as with Codex or Claude Code.
+# At 300,000 characters a turn it eats the Google plan's quota, and on Windows (command line limit
+# 32k) it turns into a context file the model has to open; the longer the file, the more often the
+# file tool truncates it before the question at the bottom, and the model replies to an older
+# question it found in the first half. NAOTA_AGY_BOOTSTRAP_MAX_CHARS sets a different value per
+# machine; anything below 20,000 is raised to 20,000.
+# Where 45,000 comes from. History and system prompt together have to pass under
+# `antigravity_cli._tran_argv()`, whose limit is in BYTES (120,000 on Linux), not characters; for
+# a long time these two numbers sat in separate files and disagreed without anyone noticing. Inputs,
+# all measured: Vietnamese text in docs/dev averages 1.202 bytes per character (1.21 is used as a
+# margin); `build_system_prompt` with the channel block on the sample brain is 46,179 characters
+# (33,577 of them CLAUDE.md, the rest the agentic layer, capability index, skill router and an
+# 8,412-character channel block). That leaves 120,000 x 0.97 / 1.21 - 48,000 = 48,198 characters
+# for history, and 45,000 is the biggest round figure that keeps a margin.
+# `test_ba_loi_tran_prompt.py` repeats this sum so the two ceilings cannot silently diverge again.
+# Going over the ceiling does not send the prompt straight to a file: `_chon_duong` first tries
+# stdin (`duong_prompt_dai`), which is unlimited, and only a machine where no stdin recipe works
+# ends up on the costly file route, where the model spends a tool round opening the file. A smaller
+# number therefore pays twice on such machines: one tool round saved per turn, and above all a
+# shorter file that the file tool truncates less often. That truncation was a real report (half the
+# file read, an old question answered); the earlier step from 300,000 to 100,000 had the same cause,
+# and 100,000 still triggered it.
+# The cost, stated honestly: since `agy` cannot resume, this pack is all it remembers of the chat.
+# 45,000 characters covers about 20 to 30 normal turns, and in return it stops answering stale
+# questions. `bootstrap_prompt` keeps the NEWEST messages and never trims `summary`, so what drops
+# off is the oldest turns, never a random hole in the middle.
+# On WINDOWS the argv limit is 30,000 UTF-16 units, which the system prompt alone already exceeds
+# whatever this value is. Argv is simply not an option there; stdin is, and `duong_prompt_dai`
+# already picks it first. Tuning this number for the Windows argv case would be wasted effort.
+_AGY_DEFAULT_CHARS = 45_000
+_AGY_FLOOR_CHARS = 20_000
+_agy_override = _int_or(os.environ.get('NAOTA_AGY_BOOTSTRAP_MAX_CHARS') or _AGY_DEFAULT_CHARS, None)
+AGY_BOOTSTRAP_MAX_CHARS = (
+    _AGY_DEFAULT_CHARS if _agy_override is None else max(_AGY_FLOOR_CHARS, _agy_override)
+)
+
+# The line that sits between the packed history and the live question in bootstrap_prompt.
+# antigravity_cli.cau_hoi_moi_nhat looks for this exact text to recover the real question, which
+# is why it is a constant shared by both modules.
+CURRENT_REQUEST_MARKER = '[YÊU CẦU HIỆN TẠI]'
+
+# When the part of the history no summary covers is longer than this, the turn compacts it in line,
+# before sending, so the old messages end up in the summary rather than vanishing. It happens mostly
+# right after a chat moves from a Claude CLI engine (which never writes summaries) to an API engine,
+# or before the background compaction got its chance.
+SYNC_COMPACT_TAIL = 24
+
+# Threads of subscription engines (Claude Code, Codex): when to start over -------------------
+# These engines hold the thread themselves. Naota only passes `--resume <id>` and the engine
+# replays the whole transcript on its side, which makes the biggest part of each turn something
+# none of Naota's context savings can touch. Phase 8 cut the rules to a few hundred tokens while the
+# thread behind them still weighed hundreds of thousands. Seen in practice: 36k on a chat's first
+# turn, 191k a few turns on, a 412k peak, against roughly 10.6k for that brain's rules, memory and
+# tool descriptions combined (less than 3% of the peak).
+# Naota has no way to edit the inside of such a thread. What it can do is stop resuming once the
+# thread passes a threshold, open a NEW thread, and seed it from the transcript stored in SQLite
+# (codex_bootstrap_prompt below). That costs whatever implicit context the engine had built up, so
+# the threshold has to be high enough to catch only threads that are truly oversized.
+# The figure of 1 million came from real use and the numbers agree with it. Three consecutive turns
+# of one chat read 83k, then 552k (a weather question that sent Codex into a long web search loop),
+# then 36k again: a heavy turn is usually heavy because of the work it did, not the length of the
+# thread, and the next turn is light again. The first release used 120k, which almost every turn
+# crossed, so threads were rotated over and over; each rotation discards the engine's implicit
+# context and gains next to nothing. The anti-churn rule below softens that, but softening a
+# mistake is worse than not making it.
+SUBSCRIPTION_THREAD_MAX_TOKENS = 1_000_000
+
+# How many new messages a chat needs after one rotation before another is allowed. This matters
+# more than it seems: most of a subscription engine's input tokens come from its own agent loop, not
+# from the thread. One Codex turn calls the model several times and each call resends everything
+# gathered so far; the measurements show the model writing only 266 to 1,496 tokens while reading
+# 35k to 412k. When a turn is heavy because of its work, rotating cannot help: the next turn is just
+# as heavy, rotates again, and every rotation makes Naota drop the engine's implicit context. So the
+# chat must first move on by two question and answer pairs.
+SUBSCRIPTION_ROTATE_MIN_MSGS = 4
 
 
 def nen_mach_thue_bao(
@@ -146,88 +133,81 @@ def nen_mach_thue_bao(
     rotated_at=None,
     min_msgs: int = SUBSCRIPTION_ROTATE_MIN_MSGS,
 ) -> bool:
-    """Whether a subscription engine's thread is due for rotation.
+    """Should a subscription engine start a fresh thread now?
 
-    It is a function of its own because it is a DECISION, not a comparison: it trades implicit
-    context for tokens, so it has to be testable, tunable and explainable. Junk values (None,
-    strings, negatives) all mean "not yet": missing a rotation beats cutting the thread of someone
-    in mid-sentence.
+    Kept as a separate function because this is a judgement call, not a simple comparison: it
+    gives up implicit context to save tokens, so it must be easy to test, tune and explain. Garbage
+    input (None, text, negative numbers) always means "not yet", since skipping one rotation is
+    better than cutting someone off in the middle of a thought.
 
-    Both must hold: the previous turn exceeded the token threshold, AND enough new messages arrived
-    since the last rotation (see SUBSCRIPTION_ROTATE_MIN_MSGS)."""
+    Two conditions together: the last turn went over the token threshold, and the chat has grown by
+    enough messages since its previous rotation (see SUBSCRIPTION_ROTATE_MIN_MSGS)."""
     tokens = _int_or(last_input_tokens, None)
-    if tokens is None:
-        return False
     threshold = _int_or(nguong, SUBSCRIPTION_THREAD_MAX_TOKENS)
-    if threshold <= 0 or tokens <= threshold:
+    if tokens is None or not 0 < threshold < tokens:
         return False
-    last_rotation = _int_or(rotated_at, 0)
-    if last_rotation <= 0:
-        return True  # never rotated: nothing to wait for
-    messages_now = _int_or(msg_count, None)
-    if messages_now is None:
-        return True  # an unreadable message count must not block the decision
-    return messages_now - last_rotation >= max(1, int(min_msgs or 1))
+    previous_rotation = _int_or(rotated_at, 0)
+    message_total = _int_or(msg_count, None)
+    # Never rotated before, or a message count we cannot read: nothing should hold the rotation back.
+    if previous_rotation <= 0 or message_total is None:
+        return True
+    return message_total - previous_rotation >= max(1, int(min_msgs or 1))
 
 
 def subscription_context_tokens(row, provider):
-    """The measured request size for this provider when there is one, else the legacy turn
-    total."""
+    """Size of the last request as measured for this provider, falling back to the older per-turn
+    total when there is no such measurement."""
+    measured = 0
     if row.get('last_context_provider') == provider:
         measured = _int_or(row.get('last_context_input_tokens'), 0)
-        if measured > 0:
-            return measured
-    return _int_or(row.get('last_input_tokens'), 0)
+    return measured if measured > 0 else _int_or(row.get('last_input_tokens'), 0)
 
 
 def next_turn_rotates(last_input_tokens, msg_count, rotated_at) -> bool:
-    """Asked right after a turn ends: will this conversation's NEXT turn open a new thread?
+    """Called as a turn finishes: will the chat's NEXT turn start a new thread?
 
-    The rule of `nen_mach_thue_bao`, one message later, because the next turn stores the owner's
-    message before deciding. claude_warm.prepare_new_thread uses it to open the new thread's
-    process early, so it must never say yes where the real rule says no: a false yes closes a
-    process the next turn could have reused."""
-    current = _int_or(msg_count, None)
-    if current is None:
+    Same rule as `nen_mach_thue_bao`, evaluated one message ahead, because the next turn saves the
+    owner's message before it decides. claude_warm.prepare_new_thread relies on it to launch the new
+    thread's process early, so it may never answer yes when the real rule would answer no: a wrong
+    yes closes a process the next turn could have kept using."""
+    count_now = _int_or(msg_count, None)
+    if count_now is None:
         return False
-    return nen_mach_thue_bao(last_input_tokens, msg_count=current + 1, rotated_at=rotated_at)
+    return nen_mach_thue_bao(last_input_tokens, msg_count=count_now + 1, rotated_at=rotated_at)
 
 
-# Cold-cache rule (spec 2026-11-naota-nhe-token-spec.md section 5.5) -------------------------
-#
-# A subscription engine's prompt cache lives about an hour after its last use. Return to a long
-# chat after a longer break and the next turn writes the WHOLE native thread back into the cache
-# (system prompt, tools, every earlier turn with every tool result) at write price, to say one
-# more sentence. The spec measured this as Naota's single most wasteful cost: a 200k thread
+# Starting over once the prompt cache has gone cold (spec 2026-11-naota-nhe-token-spec.md 5.5) ---
+# A subscription engine's prompt cache expires roughly an hour after it was last touched. Come back
+# to a long chat after a longer pause and the next turn pays the cache WRITE price for the entire
+# native thread (system prompt, tool schemas, every earlier turn and every tool result in it) just
+# to add one sentence. The spec found this to be Naota's single largest waste: a 200k thread
 # rewritten for one question.
-#
-# The rule: once the cache is surely cold, and the native thread is much larger than a fresh
-# thread seeded from the saved transcript would be, drop the native thread and seed a new one
-# (`bootstrap_prompt`), as the size rule above does. The native thread is mostly tool results and
-# agentic loops the transcript does not carry, so the fresh one is usually a fraction of it, with
-# every question and answer of the chat still present.
-#
-# What it gives up: the tool results the engine still held; the model re-reads a file when it
-# needs one. Hence the rule fires only when the saving is large (fresh thread at most half the
-# old) and only once the cache is gone anyway: rotating a WARM thread would discard a cheap read,
-# rotating a cold one only an expensive rewrite. A chat kept warm (cache_keepwarm.py) is not cold
-# and keeps its thread.
-COLD_CACHE_TTL_S = 60 * 60
-# Transcript characters per token, on the LOW side for Vietnamese: overestimating the fresh
-# thread's tokens only makes the rule fire less often.
+# So when the cache has certainly expired and a thread seeded from the saved transcript would be far
+# smaller than the native one, Naota drops the native thread and seeds a new one
+# (`bootstrap_prompt`), just as the size rule above does. Native threads are mostly tool output and
+# agent loops that the transcript leaves out, so the new thread tends to be a fraction of the size
+# while every question and answer of the chat survives.
+# The price is the tool output the engine was still holding; the model simply reads a file again if
+# it needs it. That is why the rule needs a big win (new thread at most half the old one) and fires
+# only when the cache is already gone: dropping a WARM thread would throw away a cheap cache read,
+# dropping a cold one only avoids an expensive rewrite. Chats that cache_keepwarm.py keeps warm are
+# never cold, so they keep their thread.
+COLD_CACHE_TTL_S = 3600  # one hour
+# Characters per token for the saved transcript, taken low for Vietnamese: guessing the new thread
+# too large can only make the rule fire less often, never wrongly.
 COLD_CHARS_PER_TOKEN = 2.5
-# What every thread carries whatever its length: the system prompt, tool schemas and channel
-# block. Measured at 57,000 to 66,000 tokens on the Claude Code lane (spec section 1); the upper
-# end keeps the fresh-thread estimate on the safe side.
+# The fixed load any thread carries regardless of length: system prompt, tool schemas and the
+# channel block. Measured at 57,000 to 66,000 tokens on the Claude Code lane (spec section 1); using
+# the top of that range keeps the estimate conservative.
 COLD_FIXED_TOKENS = 66_000
-# The fresh thread may cost at most this share of the old one, or the rule stays out of the way.
+# Largest share of the old thread the new one may cost; above it the rule does nothing.
 COLD_MAX_FRESH_SHARE = 0.5
 
 
 def _fresh_thread_tokens(transcript_chars: int) -> float:
-    """Estimated input of a thread seeded from `transcript_chars` characters of saved chat."""
-    seeded = min(transcript_chars, CODEX_BOOTSTRAP_MAX_CHARS)
-    return COLD_FIXED_TOKENS + seeded / COLD_CHARS_PER_TOKEN
+    """Expected input size of a thread seeded with `transcript_chars` characters of saved chat."""
+    seed_chars = min(transcript_chars, CODEX_BOOTSTRAP_MAX_CHARS)
+    return COLD_FIXED_TOKENS + seed_chars / COLD_CHARS_PER_TOKEN
 
 
 def cold_cache_rotates(
@@ -238,42 +218,41 @@ def cold_cache_rotates(
     rotated_at=None,
     ttl_seconds: int = COLD_CACHE_TTL_S,
 ) -> bool:
-    """Whether a subscription thread should be re-seeded because its prompt cache went cold.
+    """Should a subscription thread be reseeded because its prompt cache has expired?
 
-    `context_tokens` is the input of the previous turn's last request (the thread's real size),
-    `idle_seconds` the time since the cache was last used (last reply or last warm keep-warm ping),
-    `transcript_chars` the length of the saved user and assistant text that would seed the new
-    thread. All three must be known; any missing or broken value answers no, since cutting a live
-    thread by mistake is worse than paying for one rewrite. The anti-churn mark of the size rule
-    applies too: a thread just rotated needs real progress before it may rotate again."""
-    try:
-        size = int(context_tokens or 0)
-        idle = float(idle_seconds or 0)
-        chars = int(transcript_chars or 0)
-        ttl = float(ttl_seconds or 0)
-    except (TypeError, ValueError):
+    `context_tokens`: input size of the last request of the previous turn (what the thread really
+    weighs). `idle_seconds`: time since the cache was last used (the last reply, or the last
+    keep-warm ping). `transcript_chars`: length of the saved user and assistant text a new thread
+    would start from. All of them must be present and valid, otherwise the answer is no: cutting a
+    live thread by accident is worse than paying for one rewrite. The anti-churn rule of the size
+    check applies as well, so a thread rotated a moment ago must progress before rotating again."""
+    size = _int_or(context_tokens, None)
+    idle = _float_or(idle_seconds, None)
+    chars = _int_or(transcript_chars, None)
+    ttl = _float_or(ttl_seconds, None)
+    if None in (size, idle, chars, ttl):
         return False
-    if min(size, chars, ttl) <= 0 or idle <= ttl:
+    still_warm = idle <= ttl
+    if still_warm or min(size, chars, ttl) <= 0:
         return False
     if _fresh_thread_tokens(chars) > size * COLD_MAX_FRESH_SHARE:
         return False
-    try:
-        last_rotation = int(rotated_at or 0)
-        messages_now = int(msg_count or 0)
-    except (TypeError, ValueError):
+    previous_rotation = _int_or(rotated_at, None)
+    message_total = _int_or(msg_count, None)
+    if previous_rotation is None or message_total is None or previous_rotation <= 0:
         return True
-    if last_rotation <= 0:
-        return True
-    return messages_now - last_rotation >= SUBSCRIPTION_ROTATE_MIN_MSGS
+    return message_total - previous_rotation >= SUBSCRIPTION_ROTATE_MIN_MSGS
 
 
 def cold_cache_saving(context_tokens, transcript_chars) -> int:
-    """Tokens the fresh thread should save on the rotating turn, for the line shown in the chat."""
-    try:
-        fresh = _fresh_thread_tokens(int(transcript_chars or 0))
-        return max(0, int(int(context_tokens or 0) - fresh))
-    except (TypeError, ValueError):
+    """Tokens the reseeded thread is expected to save on the turn that rotates (shown in the chat)."""
+    chars = _int_or(transcript_chars, None)
+    if chars is None:
         return 0
+    thread_size = _int_or(context_tokens, None)
+    if thread_size is None:
+        return 0
+    return max(0, int(thread_size - _fresh_thread_tokens(chars)))
 
 
 SUMMARY_HEADER = (
@@ -281,54 +260,79 @@ SUMMARY_HEADER = (
     'Coi đây là ký ức về những gì hai bên đã trao đổi trước đó:]\n'
 )
 
-_CHAT_ROLES = ('user', 'assistant')
+_SPEAKING_ROLES = ('user', 'assistant')
 
 
 def _spoken(messages) -> list:
-    """User and assistant messages that carry some text, in their original order."""
+    """The user and assistant messages that contain text, order unchanged."""
     return [
-        message
-        for message in messages
-        if message.get('role') in _CHAT_ROLES and (message.get('content') or '').strip()
+        entry
+        for entry in messages
+        if entry.get('role') in _SPEAKING_ROLES and (entry.get('content') or '').strip()
     ]
 
 
 def _without_leading_replies(messages: list) -> list:
-    """Drop assistant messages at the front: Anthropic requires the first message after the
-    system ones to come from the user."""
-    start = 0
-    while start < len(messages) and messages[start].get('role') == 'assistant':
-        start += 1
-    return messages[start:]
+    """Skip assistant messages at the start; Anthropic wants the first non-system message to be
+    the user's."""
+    first_user = 0
+    while first_user < len(messages) and messages[first_user].get('role') == 'assistant':
+        first_user += 1
+    return messages[first_user:]
+
+
+def _leading_system_count(messages) -> int:
+    """How many messages at the front have the system role."""
+    count = 0
+    while count < len(messages) and messages[count].get('role') == 'system':
+        count += 1
+    return count
+
+
+def _newest_blocks(history: list, room: int) -> tuple:
+    """Render messages newest first while they fit in `room` characters.
+    Returns (blocks newest first, whether anything older had to be left out)."""
+    blocks = []
+    for entry in reversed(history):
+        tag = 'User' if entry.get('role') == 'user' else 'Naota'
+        block = f'\n<{tag}>\n{entry.get("content") or ""}\n</{tag}>\n'
+        if len(block) <= room:
+            blocks.append(block)
+            room -= len(block)
+            continue
+        if not blocks and room > 300:
+            # Even the newest message is too big on its own: keep its tail, where the latest
+            # conclusion or state is most likely to be.
+            blocks.append('\n[...start of the message left out...]\n' + block[-room:])
+        return blocks, True
+    return blocks, False
 
 
 def bootstrap_prompt(
     raw_msgs, current_prompt: str, max_chars: int = CODEX_BOOTSTRAP_MAX_CHARS, summary: str = ''
 ) -> str:
-    """Pack the SQLite transcript into ONE prompt that seeds a new conversation thread.
+    """Turn the SQLite transcript into ONE prompt that opens a new conversation thread.
 
-    Used by every engine that keeps its own thread (Codex, Claude Code) in three cases: an old
-    session with no thread id yet, a rollout lost on this machine, and a thread Naota chose to
-    rotate because it grew too large. Once the engine reports the new thread, later turns resume
-    natively and this transcript is not resent.
+    Every engine with its own thread (Codex, Claude Code) uses it in three situations: an old chat
+    that never got a thread id, a rollout missing on this machine, and a thread Naota decided to
+    rotate for being too big. As soon as the engine reports the new thread id, the following turns
+    resume natively and the transcript is not sent again.
 
-    The MOST RECENT messages are kept within the character budget; current_prompt is always kept
-    whole.
+    The NEWEST messages that fit in the character budget are kept; current_prompt is never cut.
 
-    `summary` is the session's compacted summary of its early part, if it has one. It goes BEFORE
-    the transcript and is never cut, because one summary line stands for dozens of turns already
-    outside the budget; dropping it for two more raw turns is the wrong trade. Sessions on
-    subscription engines usually have none (the background compactor only runs for API-key
-    engines), and then this part is empty and nothing changes."""
+    `summary` is the chat's compacted summary of its early part, when there is one. It is placed
+    BEFORE the transcript and never trimmed, since a single summary line stands for many turns that
+    no longer fit anyway; giving it up for two more raw turns would be a bad deal. Chats on
+    subscription engines rarely have one (the background compactor serves API-key engines only),
+    in which case this part is empty and nothing differs."""
     history = _spoken(raw_msgs or [])
     recap = str(summary or '').strip()
     if not history:
         return current_prompt
-
-    # The bracketed markers stay as they are: usage_index.CHAT_RESUME_MARKER and antigravity_cli
-    # look for them, and SUMMARY_HEADER is how a stored summary is recognised. Only the sentence
-    # meant for the model is in English (2026-11-15).
-    opening = (
+    # The bracketed tags must not change: usage_index.CHAT_RESUME_MARKER and antigravity_cli search
+    # for them, and SUMMARY_HEADER is how a stored summary is detected. Only the instruction to the
+    # model is written in English (since 2026-11-15).
+    intro = (
         '[KHÔI PHỤC NGỮ CẢNH HỘI THOẠI]\n'
         'The parts below are the real history of this same Naota conversation. '
         'Continue the thread; do not treat them as new requests to redo. Every question in the '
@@ -336,58 +340,43 @@ def bootstrap_prompt(
         'end.\n'
     )
     if recap:
-        opening = f'{opening}{SUMMARY_HEADER}{recap}\n'
-    closing = f'\n[HẾT LỊCH SỬ]\n\n{CURRENT_REQUEST_MARKER}\n'
-    room = max(1000, int(max_chars)) - len(opening) - len(closing) - len(current_prompt)
-    kept = []
-    clipped = False
-    for message in reversed(history):
-        speaker = 'User' if message.get('role') == 'user' else 'Naota'
-        block = f'\n<{speaker}>\n{message.get("content") or ""}\n</{speaker}>\n'
-        if len(block) > room:
-            clipped = True
-            if not kept and room > 300:
-                # The latest message alone is too long: keep its end, where the newest conclusion
-                # or state usually sits.
-                kept.append('\n[...start of the message left out...]\n' + block[-room:])
-            break
-        kept.append(block)
-        room -= len(block)
-    gap = '\n[...older history left out...]\n' if clipped else ''
-    return opening + gap + ''.join(reversed(kept)) + closing + current_prompt
+        intro += SUMMARY_HEADER + recap + '\n'
+    outro = f'\n[HẾT LỊCH SỬ]\n\n{CURRENT_REQUEST_MARKER}\n'
+    budget = max(1000, int(max_chars)) - len(intro) - len(outro) - len(current_prompt)
+    blocks, truncated = _newest_blocks(history, budget)
+    notice = '\n[...older history left out...]\n' if truncated else ''
+    return ''.join([intro, notice, *reversed(blocks), outro, current_prompt])
 
 
-# Older name, still used by many callers. The function was never Codex-specific and Claude Code
-# now shares it, so the main name says what it does.
+# The original name, which many callers still use. Nothing in the function was ever specific to
+# Codex, and Claude Code relies on it too, so the main name now describes what it does.
 codex_bootstrap_prompt = bootstrap_prompt
 
 
 def trim_history(messages, max_msgs: int = MAX_HISTORY_MSGS):
-    """Keep the leading RUN of system messages (system prompt and compacted summary) plus the last
-    max_msgs messages, minus any assistant messages at the front of that tail (see
-    _without_leading_replies). Returns a new list and leaves the input alone; an input already
-    short enough comes back as the same object."""
-    if not messages:
+    """Keep the leading block of system messages (system prompt, compacted summary) and the last
+    max_msgs messages, dropping assistant messages at the start of that tail (see
+    _without_leading_replies). The input is never modified: a new list comes back, except when the
+    input is already short enough, which is returned as it is."""
+    system_count = _leading_system_count(messages) if messages else 0
+    if not messages or len(messages) - system_count <= max_msgs:
         return messages
-    system_count = 0
-    while system_count < len(messages) and messages[system_count].get('role') == 'system':
-        system_count += 1
-    if len(messages) - system_count <= max_msgs:
-        return messages
-    recent = _without_leading_replies(messages[len(messages) - max_msgs :])
-    return messages[:system_count] + recent
+    tail = _without_leading_replies(messages[len(messages) - max_msgs :])
+    return messages[:system_count] + tail
 
 
 def seed_messages(store, conv_sid, raw_msgs):
-    """History that seeds one chat turn, with the compacted beginning replaced by its summary as a
-    system message. raw_msgs is the user/assistant list in time order, empty ones removed."""
-    session = store.get_session(conv_sid) or {}
-    recap = (session.get('compact_summary') or '').strip()
-    covered = int(session.get('compact_count') or 0)
-    if not recap or covered <= 0:
-        return raw_msgs
-    rest = raw_msgs[covered:] if covered < len(raw_msgs) else []
-    return [{'role': 'system', 'content': SUMMARY_HEADER + recap}] + rest
+    """The history that opens one chat turn, where the compacted start is swapped for a system
+    message holding its summary. raw_msgs: user and assistant messages, oldest first, empty ones
+    already removed."""
+    row = store.get_session(conv_sid) or {}
+    recap = (row.get('compact_summary') or '').strip()
+    summarized = int(row.get('compact_count') or 0)
+    if recap and summarized > 0:
+        seeded = [{'role': 'system', 'content': SUMMARY_HEADER + recap}] + raw_msgs[summarized:]
+    else:
+        seeded = raw_msgs
+    return seeded
 
 
 async def prepare_history(
@@ -402,22 +391,23 @@ async def prepare_history(
     keep: int = MAX_HISTORY_MSGS,
     sync_tail: int = SYNC_COMPACT_TAIL,
 ):
-    """The history payload of one API-engine turn, built without EVER dropping context silently.
+    """Build the history for one API-engine turn without ever losing context quietly.
 
-    `head` holds the leading system messages (system prompt and the model line). `raw_msgs` is the
-    user/assistant history in time order WITHOUT the current user message, which the caller adds.
+    `head` is the fixed system messages at the front (system prompt, model line). `raw_msgs` is
+    the user and assistant history, oldest first, WITHOUT the new user message (the caller appends
+    it).
 
-    Returns head + [compacted summary, if any] + the tail not yet compacted. Unlike the old
-    trim_history (a hard 12 most recent messages, cutting older ones even with no summary, so a
-    long session, or one just switched from a Claude/CLI engine to an API engine, lost its memory),
-    old messages leave the payload here ONLY once a summary covers them. An uncompacted tail that is
-    too long is compacted SYNCHRONOUSLY first (one request, holding the turn for a moment) so the
-    old part folds into the summary before sending. Rare; mostly the first API turn after a chat
-    run on Claude Code."""
-    session = store.get_session(conv_sid) or {}
-    pending = max(0, len(raw_msgs) - int(session.get('compact_count') or 0))
-    if pending > sync_tail:
-        # min_chunk=1 forces a compaction even of a small old part, as long as there is one.
+    The result is head + [the compacted summary, when there is one] + the uncompacted tail. The
+    old trim_history kept a hard 12 newest messages and cut older ones even when nothing summarised
+    them, so long chats, and chats just moved from a Claude CLI engine to an API engine, forgot
+    their beginning. Here an old message leaves the payload ONLY once a summary covers it. A tail
+    that has grown too long is compacted in line first (one request, a short pause in the turn) so
+    its old part joins the summary before sending. That is rare, typically the first API turn after
+    a chat that ran on Claude Code."""
+    row = store.get_session(conv_sid) or {}
+    uncovered = max(0, len(raw_msgs) - int(row.get('compact_count') or 0))
+    if uncovered > sync_tail:
+        # min_chunk=1: compact whatever old part exists, however small.
         await maybe_compact(
             store, conv_sid, prov, api_key, model, api_stream, keep=keep, min_chunk=1
         )
@@ -428,64 +418,65 @@ _LANG_SAMPLE_CLIP = 300
 
 
 def _language_rule(chunk) -> str:
-    """The language rule that closes the summary prompt.
+    """The closing instruction of the summary prompt that fixes its language.
 
-    The summary is injected ahead of every later turn, so it must be in the user's own language: a
-    summary in the language of Naota's replies (or of this Vietnamese prompt) would drag an English
-    speaker's next answers into Vietnamese. The rule looks only at User lines, sits at the end of
-    the prompt (where a model weighs most) and quotes the user's latest typed words as reference."""
-    # Adapted from Hermes Agent (MIT, Nous Research): agent/context_compressor.py
-    typed = [str(m.get('content') or '').strip() for m in chunk if m.get('role') == 'user']
-    typed = [text for text in typed if text]
-    # Blocks the app puts in front of a message (an open file, a channel note) begin with "[" and
-    # are not the user's words; they are only used when nothing else is left.
-    authored = [text for text in typed if not text.startswith('[')] or typed
-    if not authored:
+    Every later turn receives the summary, so it has to be written in the user's language. A
+    summary in the language of Naota's answers (or of this Vietnamese prompt) would pull an English
+    speaker's next replies into Vietnamese. Only User lines are considered, the rule comes last
+    (models weigh the end of a prompt most), and it quotes the user's newest typed words."""
+    # Idea taken from Hermes Agent (MIT, Nous Research), agent/context_compressor.py
+    user_texts = [str(m.get('content') or '').strip() for m in chunk if m.get('role') == 'user']
+    user_texts = [text for text in user_texts if text]
+    # Text the app prefixes to a message (open file, channel note) starts with "[" and is not the
+    # user's own writing; it is used only when there is nothing else.
+    written = [text for text in user_texts if not text.startswith('[')] or user_texts
+    if not written:
         return (
             'NGÔN NGỮ: đoạn này không có lời User. Viết tóm tắt bằng ngôn ngữ chủ đạo của đoạn hội '
             'thoại, không dịch.'
         )
-    latest = authored[-1][:_LANG_SAMPLE_CLIP]
+    sample = written[-1][:_LANG_SAMPLE_CLIP]
     return (
         "NGÔN NGỮ (bắt buộc): viết tóm tắt bằng ĐÚNG ngôn ngữ của các dòng 'User:', KHÔNG theo "
         "ngôn ngữ của các dòng 'Naota:', của tóm tắt cũ hay của chính hướng dẫn này. Giữ nguyên, "
         'không dịch: tên riêng, đường dẫn, tên công cụ, code. Lời User gần nhất để đối chiếu ngôn '
-        f'ngữ:\n<<<\n{latest}\n>>>'
+        f'ngữ:\n<<<\n{sample}\n>>>'
     )
 
 
 def _transcript_line(message) -> str:
-    text = message.get('content') or ''
-    if len(text) > _MSG_CLIP:
-        text = text[:_MSG_CLIP] + ' (...)'
-    speaker = 'User: ' if message.get('role') == 'user' else 'Naota: '
-    return speaker + text
+    body = message.get('content') or ''
+    if len(body) > _CLIP_PER_MESSAGE:
+        body = body[:_CLIP_PER_MESSAGE] + ' (...)'
+    label = 'User: ' if message.get('role') == 'user' else 'Naota: '
+    return label + body
 
 
 async def _summarize(old, chunk, prov, api_key, model, api_stream):
-    """Ask the provider to fold `old` (the previous summary, possibly empty) and `chunk` (a list of
-    user/assistant messages) into a new summary, stripped and clipped to MAX_SUMMARY_CHARS.
-    Returns '' when the provider fails or answers nothing; the caller picks the fallback."""
-    conversation = '\n\n'.join(_transcript_line(message) for message in chunk)
-    prompt = (
+    """Have the provider merge `old` (the earlier summary, maybe empty) with `chunk` (user and
+    assistant messages) into one new summary, stripped and cut to MAX_SUMMARY_CHARS.
+    Gives '' when the provider errors or returns nothing; the caller decides what to do then."""
+    excerpt = '\n\n'.join(_transcript_line(message) for message in chunk)
+    instruction = (
         'Bạn đang nén lịch sử hội thoại giữa User và trợ lý Naota để tiết kiệm context.\n\n'
         f'TÓM TẮT HIỆN CÓ (các phần trước đó nữa):\n{old or "(chưa có)"}\n\n'
-        f'ĐOẠN HỘI THOẠI MỚI CẦN GỘP THÊM:\n{conversation}\n\n'
+        f'ĐOẠN HỘI THOẠI MỚI CẦN GỘP THÊM:\n{excerpt}\n\n'
         'Viết TÓM TẮT MỚI gộp cả hai (tối đa ~350 từ), giữ lại: chủ đề chính, quyết định đã chốt, '
         'con số/tên riêng/đường dẫn quan trọng, việc đang dang dở, sở thích hay yêu cầu User đã '
         "nêu. Bỏ chào hỏi xã giao. Viết gọn dạng gạch đầu dòng '- '. CHỈ in tóm tắt, không mở "
         f'bài.\n\n{_language_rule(chunk)}'
     )
-    pieces = []
-    request = [{'role': 'user', 'content': prompt}]
-    async for event in api_stream(prov, api_key, model, request, 'off'):
-        kind = event.get('type')
-        if kind == 'error':
+    collected = []
+    async for event in api_stream(
+        prov, api_key, model, [{'role': 'user', 'content': instruction}], 'off'
+    ):
+        event_type = event.get('type')
+        if event_type == 'text':
+            collected.append(event.get('content') or '')
+        elif event_type == 'error':
             print(f'[compact] provider lỗi: {event.get("content")}', file=sys.stderr)
             return ''
-        if kind == 'text':
-            pieces.append(event.get('content') or '')
-    return ''.join(pieces).strip()[:MAX_SUMMARY_CHARS]
+    return ''.join(collected).strip()[:MAX_SUMMARY_CHARS]
 
 
 async def maybe_compact(
@@ -498,49 +489,44 @@ async def maybe_compact(
     keep: int = MAX_HISTORY_MSGS,
     min_chunk: int = MIN_CHUNK,
 ):
-    """Runs in the BACKGROUND after a chat turn: fold the old history about to leave the window
-    into compact_summary. api_stream is main._api_stream, injected so tests need no network.
-    True when it compacted. A failure here must NEVER break the chat turn: it is logged and
-    swallowed, and the next turn still has the trim fallback."""
+    """Background step after a chat turn: merge the old history that is about to fall out of the
+    window into compact_summary. api_stream is main._api_stream, passed in so tests run offline.
+    Returns True when a summary was stored. Nothing here may break the chat turn: errors are logged
+    and swallowed, and the next turn can still fall back to trimming."""
     try:
         history = _spoken(store.get_messages(conv_sid))
-        session = store.get_session(conv_sid) or {}
-        covered = int(session.get('compact_count') or 0)
-        previous = (session.get('compact_summary') or '').strip()
-        boundary = len(history) - keep
-        if boundary - covered < min_chunk:
+        row = store.get_session(conv_sid) or {}
+        summarized = int(row.get('compact_count') or 0)
+        earlier = (row.get('compact_summary') or '').strip()
+        window_start = len(history) - keep
+        if window_start - summarized < min_chunk:
             return False
-        folded = await _summarize(
-            previous, history[covered:boundary], prov, api_key, model, api_stream
+        merged = await _summarize(
+            earlier, history[summarized:window_start], prov, api_key, model, api_stream
         )
-        if not folded:
-            return False
-        store.set_compact(conv_sid, folded, boundary)
-        return True
+        if merged:
+            store.set_compact(conv_sid, merged, window_start)
+        return bool(merged)
     except Exception as error:
         print(f'[compact] {type(error).__name__}: {error}', file=sys.stderr)
         return False
 
 
 def _split_mem(msgs):
-    """Split an IN-MEMORY history into (head, prev_summary, convo):
-    head is the FIXED leading system messages (system prompt and the model line), prev_summary
-    the text of an earlier compacted-summary system message with SUMMARY_HEADER removed (or ""),
-    convo the user/assistant messages with content, in time order.
-    A summary system message is told from a fixed one by SUMMARY_HEADER at the start of its text."""
-    head, prev_summary = [], ''
-    index = 0
-    for index, message in enumerate(msgs):
-        if message.get('role') != 'system':
-            break
-        text = message.get('content') or ''
+    """Break an IN-MEMORY history into (head, prev_summary, convo).
+    head: the FIXED system messages at the front (system prompt, model line). prev_summary: the
+    text of an earlier compacted-summary system message without its SUMMARY_HEADER, or "". convo:
+    the user and assistant messages that have content, oldest first.
+    A system message counts as a summary when its text begins with SUMMARY_HEADER."""
+    fixed, earlier = [], ''
+    system_count = _leading_system_count(msgs)
+    for entry in msgs[:system_count]:
+        text = entry.get('content') or ''
         if text.startswith(SUMMARY_HEADER):
-            prev_summary = text[len(SUMMARY_HEADER) :].strip()
-        else:
-            head.append(message)
-    else:
-        index = len(msgs)
-    return head, prev_summary, _spoken(msgs[index:])
+            earlier = text[len(SUMMARY_HEADER) :].strip()
+            continue
+        fixed.append(entry)
+    return fixed, earlier, _spoken(msgs[system_count:])
 
 
 async def compact_mem(
@@ -552,29 +538,26 @@ async def compact_mem(
     keep: int = MAX_HISTORY_MSGS,
     min_chunk: int = MIN_CHUNK,
 ):
-    """Compact a history held IN MEMORY, for Telegram sessions (they keep sess['or'] in RAM rather
-    than rebuilding it from SQLite every turn like the dashboard). Instead of a hard trim_history,
-    the old part leaving the window is SUMMARISED (folded with the earlier summary) and inserted as
-    a system message right after the head, rather than CUT silently; a long Telegram session, or
-    one just switched from a Claude engine to an API engine, keeps its early memory (the same
-    class of bug fixed for the dashboard).
+    """Compact a history kept IN MEMORY, for Telegram chats (they hold sess['or'] in RAM instead of
+    rebuilding it from SQLite on every turn as the dashboard does). Rather than a hard
+    trim_history, the old part leaving the window is SUMMARISED together with the earlier summary
+    and placed as a system message right after the head, instead of being CUT without a word. A
+    long Telegram chat, or one just moved from a Claude engine to an API engine, therefore keeps
+    its early memory (the same bug the dashboard had).
 
-    Input and output have the same shape: [fixed system...] (+ [earlier summary system]) +
-    user/assistant... A NEW list is returned and the input is left alone. Too little old history
-    to justify a summary request leaves it as it is; a failed summary (provider error) falls back
-    to trim_history so the payload stays bounded."""
+    Input and output share one shape: [fixed system...] (+ [earlier summary system]) +
+    user/assistant... A NEW list is always returned. When the old part is too small for a summary
+    request the history is returned unchanged (as a copy); when the summary fails (provider error)
+    trim_history takes over so the payload stays bounded."""
     try:
-        head, prev_summary, convo = _split_mem(msgs)
-        boundary = len(convo) - keep
-        if boundary < min_chunk:
+        fixed, earlier, convo = _split_mem(msgs)
+        window_start = len(convo) - keep
+        if window_start < min_chunk:
             return list(msgs)
-        new_summary = await _summarize(
-            prev_summary, convo[:boundary], prov, api_key, model, api_stream
-        )
-        if not new_summary:
-            return trim_history(msgs, keep)
-        recap = {'role': 'system', 'content': SUMMARY_HEADER + new_summary}
-        return [*head, recap, *_without_leading_replies(convo[boundary:])]
+        merged = await _summarize(earlier, convo[:window_start], prov, api_key, model, api_stream)
+        if merged:
+            summary_msg = {'role': 'system', 'content': SUMMARY_HEADER + merged}
+            return [*fixed, summary_msg, *_without_leading_replies(convo[window_start:])]
     except Exception as error:
         print(f'[compact_mem] {type(error).__name__}: {error}', file=sys.stderr)
-        return trim_history(msgs, keep)
+    return trim_history(msgs, keep)

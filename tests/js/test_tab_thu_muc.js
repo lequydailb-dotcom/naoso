@@ -1,435 +1,496 @@
-/* Tab "Thư mục" trong cột trái khung chat phải MƯỢN cây Vault có sẵn, không dựng cây thứ hai.
+/* The "Folders" tab in the chat page's left column must BORROW the existing Vault tree, not
+   build a second tree of its own.
 
        node tests/js/test_tab_thu_muc.js
 
-   Bản đầu của tính năng này viết hẳn một module cây riêng (dashboard/file-tree.js). Có góp ý
-   ngay: "sao cái phần thư mục em không bê nguyên cái cây y hệt bên Naota sang mà phải
-   dựng lại phức tạp thế, lại còn lỗi nữa chứ".
+   History: the first version of this feature shipped its own tree module (dashboard/file-tree.js).
+   Feedback came right away: why not reuse the tree Naota already has instead of rebuilding a more
+   complicated one that also had bugs?
 
-   Đúng. Naota đã có cây Vault ở cột trái màn chính, kèm tìm theo tên và theo nội dung, tạo
-   file, tạo thư mục, làm mới, tô sáng file đang mở. Dựng bản thứ hai là chép lại từng đó thứ
-   rồi để hai bản trôi lệch nhau - và bản mới thì chưa ai dùng thật nên lỗi nằm im ở đó.
+   Fair point. The main screen already has a Vault tree in its left column, with search by name
+   and by content, new file, new folder, refresh and highlight of the open file. A second copy
+   means redoing all of that and watching the two drift apart, and since nobody really used the
+   copy its bugs just sat there.
 
-   Nay tab Thư mục mượn ĐÚNG node đó, y như cách trang Trò chuyện vẫn mượn #chatArea. Node chỉ
-   có MỘT, nên hai luật dưới đây là sống còn:
-     - bấm sang tab Hội thoại  -> trả về, nếu không màn chính mất hẳn panel Vault;
-     - rời trang Trò chuyện    -> cũng phải trả về.
-   Quên một trong hai là panel biến mất và người dùng tưởng app hỏng. Đó là thứ file này canh. */
+   So the Folders tab now borrows THAT node, the same way the chat page borrows #chatArea. There
+   is only ONE node, which makes two rules critical:
+     - switching back to the Conversations tab must return it, or the main screen loses its
+       Vault panel for good;
+     - leaving the chat page must return it as well.
+   Forget either one and the panel vanishes and the app looks broken. This file guards both. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('node:vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
+const REPO = path.join(__dirname, '..', '..');
+const DASHBOARD = path.join(REPO, 'dashboard');
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
+const sourceCache = {};
+function source(fileName) {
+  if (!(fileName in sourceCache)) {
+    sourceCache[fileName] = fs.readFileSync(path.join(DASHBOARD, fileName), 'utf8');
+  }
+  return sourceCache[fileName];
+}
 
-// ============================================================
-// 1. Không còn cây thứ hai trong mã nguồn
-// ============================================================
-check('module cây tự dựng đã bị gỡ', !fs.existsSync(path.join(ROOT, 'dashboard', 'file-tree.js')));
-const HTML = D('index.html');
-check('trang không còn nạp module đó', HTML.indexOf('file-tree.js') === -1);
-const SESS = D('sessions-ui.js');
-check('cột trái không còn gọi module đó', SESS.indexOf('NaotaFileTree') === -1);
-const CSS = D('style.css');
-check('CSS của module đó cũng dọn theo', CSS.indexOf('ftree') === -1);
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
 
-// ============================================================
-// 2. Cây Vault cho mượn, và trả lại đúng chỗ cũ
-// ============================================================
-const CON = D('console.js');
-check('có đường cho mượn panel Vault', /window\.NaotaVaultPanel\s*=\s*\{[^}]*borrow/.test(CON));
-// Nhớ chỗ cũ bằng parentNode + nextSibling: trả về cuối danh sách là panel Vault nhảy xuống
-// dưới cột trái, khác hẳn chỗ nó vốn đứng.
-check(
-  'mượn thì nhớ đúng chỗ cũ để trả',
-  /_vaultSlot = \{ node: (\w+), parent: \1\.parentNode, next: \1\.nextSibling \}/.test(CON),
-);
-check(
-  'CANARY: rời trang Trò chuyện thì trả panel Vault về',
-  /function _returnChatNodes\(\)[\s\S]{0,700}_returnVaultPanel\(\)/.test(CON),
-);
+// A rule is a small predicate over one dashboard file. Strings are plain substring lookups,
+// regexes are tested as written. A table row passes only when every rule in it holds.
+function has(fileName, pattern) {
+  return () =>
+    typeof pattern === 'string'
+      ? source(fileName).indexOf(pattern) !== -1
+      : pattern.test(source(fileName));
+}
+function lacks(fileName, pattern) {
+  const found = has(fileName, pattern);
+  return () => !found();
+}
+function runTable(rows) {
+  for (const [label, ...rules] of rows)
+    check(
+      label,
+      rules.every((rule) => rule()),
+    );
+}
 
-// ============================================================
-// 2b. Mở file từ tab Thư mục: trình sửa CHIẾM CHỖ khung chat
-// ============================================================
-// Ở màn chính trình sửa là lớp nổi đè lên visual não - chỗ đó rỗng nên đè là hợp lý. Ở trang
-// Trò chuyện thì bên dưới là khung chat đang có nội dung, đè lên vừa chật vừa rối. Yêu cầu:
-// mở file thì khung chat biến mất hẳn, chỉ còn trình sửa.
-check('có chỗ đứng riêng cho trình sửa trong trang Trò chuyện', /id="chatPageEdit"/.test(CON));
-check(
-  'mở file khi đang ở trang Trò chuyện thì trình sửa dọn sang đó',
-  /document\.body\.classList\.contains\(['"]on-chat['"]\)\) _borrowNoteEditor\(\)/.test(CON),
-);
-check(
-  'CANARY: đóng trình sửa thì trả chỗ lại cho khung chat',
-  /function closeNote\(\)[\s\S]{0,400}_returnNoteEditor\(\)/.test(CON),
-);
-// Rời trang mà không trả thì node trình sửa bị xoá theo khung, và mở file ở màn chính sau đó
-// sẽ trắng trơn - hỏng ở MỘT NƠI KHÁC hẳn nơi gây ra, kiểu khó lần nhất.
-check(
-  'CANARY: rời trang Trò chuyện cũng trả trình sửa về',
-  /function _returnChatNodes\(\)[\s\S]{0,700}_returnNoteEditor\(\)/.test(CON),
-);
-check(
-  'trình sửa mượn chính #noteEditor, không dựng bản thứ hai',
-  /_borrowNoteEditor[\s\S]{0,300}getElementById\(['"]noteEditor['"]\)/.test(CON),
-);
-check(
-  'nhớ đúng chỗ cũ của trình sửa để trả',
-  /_neSlot = \{ node: (\w+), parent: \1\.parentNode, next: \1\.nextSibling \}/.test(CON),
-);
-check(
-  'khung chat bị ẩn khi trình sửa đang chiếm chỗ',
-  /\.chatpage-main\.edit-on > \.chatpage-slot\{ display:none/.test(CON),
-);
-// Ẩn bằng display:none chứ không xoá: đóng trình sửa ra phải còn nguyên đoạn chat đang dở.
-check(
-  'CANARY: khung chat chỉ bị ẩn chứ không bị dựng lại',
-  !/edit-on[\s\S]{0,200}innerHTML\s*=\s*(""|'')/.test(CON),
-);
-// Nút phóng to trình sửa (.ne-full) phải còn tác dụng: hai selector cùng độ ưu tiên, khối CSS
-// của trang chat nạp sau nên sẽ THẮNG và vô hiệu hoá nút đó nếu quên :not().
-check(
-  'CANARY: không vô hiệu hoá nút phóng to trình sửa',
-  /\.chatpage-edit > \.note-editor:not\(\.ne-full\)/.test(CON),
-);
+// ---- 1. The home-made tree is gone from the source -----------------------------------------
 
-// ============================================================
-// 2c. Trang Cộng sự cũng mượn được trình sửa VÀ cây Vault
-// ============================================================
-// Trang Cộng sự mang CÙNG lớp body.on-chat với trang Trò chuyện, nhưng khung sửa của nó tên
-// khác (#wsEdit). Trước đây _borrowNoteEditor() tra cứng #chatPageEdit, nên ở trang Cộng sự
-// `into` là null: bấm một file .md trong chat với trợ lý thì KHÔNG CÓ GÌ xảy ra - không lỗi,
-// không toast, chỉ là im lặng. Đó là loại hỏng tệ nhất vì không để lại dấu vết nào.
-const WS = D('workspace.js');
-check('trang Cộng sự có chỗ đứng riêng cho trình sửa', /id="wsEdit"/.test(WS));
-// cùng lỗi đó tái diễn ở trang Coding, vì danh sách id viết cứng lại thiếu một tên.
-// Nên bỏ danh sách: khung nào nhận trình sửa thì TỰ KHAI `data-ne-host`. Canary giữ nguyên ý
-// cũ (khung mặc định phải nhận mọi trang mượn khung chat) nhưng canh theo cơ chế mới, và canh
-// thêm rằng danh sách cứng không quay lại.
-check(
-  'CANARY: _borrowNoteEditor dò khung bằng dấu khai, không bằng danh sách id',
-  /function _borrowNoteEditor\((\w+)\) \{[^}]*\1 = \1 \|\| document\.querySelector\(['"]\[data-ne-host\]['"]\)/.test(
-    CON,
-  ) &&
-    !/getElementById\(['"]chatPageEdit['"]\) \|\| document\.getElementById\(['"]wsEdit['"]\)/.test(
-      CON,
+check('module cây tự dựng đã bị gỡ', !fs.existsSync(path.join(DASHBOARD, 'file-tree.js')));
+runTable([
+  ['trang không còn nạp module đó', lacks('index.html', 'file-tree.js')],
+  ['cột trái không còn gọi module đó', lacks('sessions-ui.js', 'NaotaFileTree')],
+  ['CSS của module đó cũng dọn theo', lacks('style.css', 'ftree')],
+]);
+
+// ---- 2. The Vault tree is lent out and goes back to its exact old spot ----------------------
+
+runTable([
+  [
+    'có đường cho mượn panel Vault',
+    has('console.js', /window\.NaotaVaultPanel\s*=\s*\{[^}]*borrow/),
+  ],
+  // parentNode + nextSibling pins the old position. Appending at the end instead would drop
+  // the Vault panel to the bottom of the left column, not where it used to sit.
+  [
+    'mượn thì nhớ đúng chỗ cũ để trả',
+    has(
+      'console.js',
+      /_vaultSlot = \{ node: (\w+), parent: \1\.parentNode, next: \1\.nextSibling \}/,
     ),
-);
-check(
-  'CANARY: mọi trang mượn khung chat đều khai khung trình sửa của mình',
-  /id="chatPageEdit" data-ne-host/.test(CON) &&
-    /id="wsEdit" data-ne-host/.test(WS) &&
-    /id="cdEdit" data-ne-host/.test(D('coding.js')),
-);
-// Ở trang Cộng sự, mở file là TẮT HẲN khung chat và trình sửa chiếm trọn khoang giữa (chủ dự
-// án đã chốt). Khác trang Trò chuyện, nơi hai bên vẫn đứng cạnh nhau: khoang giữa trang
-// Cộng sự đã bị cột danh sách và cột phải ăn mất ~570px, chia đôi thì bên nào cũng hẹp.
-const CCSS = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.css'), 'utf8');
-check(
-  'khung sửa của trang Cộng sự chỉ hiện khi có file mở',
-  /\.ws-main\.edit-on > \.ws-edit \{ display: flex; \}/.test(CCSS),
-);
-check(
-  'CANARY: không vô hiệu hoá nút phóng to trình sửa ở trang Cộng sự',
-  /\.ws-edit > \.note-editor:not\(\.ne-full\)/.test(CCSS),
-);
-check(
-  'mở file là trình sửa chiếm chỗ khung chat, ở MỌI khổ màn',
-  /\.ws-main\.edit-on > \.ws-slot \{ display: none; \}/.test(CCSS),
-);
-// Khung chat ẩn bằng display:none nên node chat còn nguyên: đoạn hội thoại, chữ đang gõ dở và
-// phiên đang mở đều không mất, đóng file ra là thấy lại y như lúc rời đi.
-check(
-  'CANARY: ẩn bằng display:none chứ không gỡ node chat khỏi khung',
-  /\.ws-main\.edit-on > \.ws-slot \{ display: none; \}/.test(CCSS) && /id="wsSlot"/.test(WS),
-);
-check(
-  'trang Trò chuyện vẫn giữ chốt tương ứng',
-  /\.chatpage-slot \.transcript\{ flex:1 1 auto; min-height:0;/.test(CON),
-);
-// tab Thư mục của trang Cộng sự nhường chỗ cho tab Công việc. Cây thư mục chỉ còn ở màn chính và trang Trò
-// chuyện; trang Cộng sự không mượn nó nữa, nhưng vẫn trả về phòng phiên cũ còn giữ.
-check(
-  'cột phải trang Cộng sự có tab Công việc thay Thư mục',
-  /data-rtab="\$\{name\}"/.test(WS) &&
-    /tab\('cai', /.test(WS) &&
-    /tab\('viec', /.test(WS) &&
-    !/tab\('files', /.test(WS) &&
-    !/data-rtab="files"/.test(WS),
-);
-check('trang Cộng sự không còn mượn panel Vault', !/NaotaVaultPanel\.borrow\(/.test(WS));
-check(
-  'CANARY: rời tab / rời trang Cộng sự đều trả cây Vault về',
-  /function returnVaultTree\(\) \{[\s\S]{0,160}NaotaVaultPanel\.giveBack\(\)/.test(WS) &&
-    /function leavePage\(\)[\s\S]{0,200}returnVaultTree\(\)/.test(WS),
-);
-check(
-  'CANARY: vẽ lại cột phải cũng trả cây về trước khi ghi đè',
-  /function drawRight\(entry\)[\s\S]{0,600}returnVaultTree\(\)/.test(WS),
-);
+  ],
+  [
+    'CANARY: rời trang Trò chuyện thì trả panel Vault về',
+    has('console.js', /function _returnChatNodes\(\)[\s\S]{0,700}_returnVaultPanel\(\)/),
+  ],
+]);
 
-// ============================================================
-// 3. Nút "Vị trí" ở kết quả tìm kiếm
-// ============================================================
-check('kết quả tìm kiếm có nút Vị trí', /class="vr-loc"/.test(CON));
-// stopPropagation là bắt buộc: thiếu nó thì bấm Vị trí cũng kích luôn onclick của cả dòng và
-// note bị mở ra - đúng thứ người dùng KHÔNG muốn khi họ chỉ hỏi "file này nằm đâu".
-check(
-  'CANARY: bấm Vị trí không mở luôn note',
-  /vr-loc['"]\)\.onclick = \((\w+)\) => \{\s*\1\.stopPropagation\(\);\s*_vtRevealInTree/.test(CON),
-);
-check(
-  'Vị trí xổ cây bằng cơ chế sẵn có, không đẻ cơ chế thứ hai',
-  /_vtRevealInTree\(\w+, \w+ = false\) \{\s*const \w+ = [^;]+;\s*const (\w+) =[\s\S]{0,900}await _vtRebuildReExpand\(\1\)/.test(
-    CON,
-  ),
-);
-check(
-  'và tô sáng đúng file đó',
-  /_vtRevealInTree\(\w+, \w+ = false\) \{\s*const (\w+) =[\s\S]{0,1000}_vtMarkActive\(\1\)/.test(
-    CON,
-  ),
-);
-check(
-  'xổ xong thì tắt khung kết quả để thấy cây',
-  /_vtRevealInTree[\s\S]{0,600}(\w+) = document\.getElementById\(['"]vaultResults['"]\);\s*if \(\1\) \1\.hidden = true/.test(
-    CON,
-  ),
-);
-check('có style cho nút Vị trí', /\.vr-loc \{/.test(CSS));
-check(
-  'panel Vault được gỡ bề rộng cột khi nằm trong cột chat',
-  /\.cside-pane > \.hud-left \{[^}]*width: auto/.test(CSS),
-);
+// ---- 2b. Opening a file from the Folders tab: the editor TAKES OVER the chat area ----------
+// On the main screen the editor floats over the brain visual, which is empty space, so an
+// overlay is fine. On the chat page the space below is a live conversation, and an overlay
+// there is cramped and confusing. The ask: opening a file hides the chat, only the editor shows.
 
-// ============================================================
-// 4. Chạy THẬT hàm đổi tab: mượn khi sang Thư mục, trả khi về Hội thoại
-// ============================================================
-// Bộ phân tích HTML tí hon - cần thật, không né được: module gán innerHTML bằng CHUỖI rồi mới
-// querySelector ra node con. Mock nào giữ nguyên chuỗi thì querySelector trả null và test chết
-// ngay ở mount, tức là không đo được gì.
-function parseHtml(html, tao) {
-  const goc = [],
-    ngan = [goc];
-  const re = /<(\/?)([a-zA-Z][\w-]*)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*(\/?)>|([^<]+)/g;
-  let m;
-  while ((m = re.exec(html))) {
-    if (m[5] != null) {
-      const owner = ngan[ngan.length - 1].owner;
-      if (owner) owner._text = (owner._text || '') + m[5];
+runTable([
+  [
+    'có chỗ đứng riêng cho trình sửa trong trang Trò chuyện',
+    has('console.js', /id="chatPageEdit"/),
+  ],
+  [
+    'mở file khi đang ở trang Trò chuyện thì trình sửa dọn sang đó',
+    has('console.js', /document\.body\.classList\.contains\(['"]on-chat['"]\)\) _borrowNoteEditor\(\)/),
+  ],
+  [
+    'CANARY: đóng trình sửa thì trả chỗ lại cho khung chat',
+    has('console.js', /function closeNote\(\)[\s\S]{0,400}_returnNoteEditor\(\)/),
+  ],
+  // If leaving the page skips the return, the editor node is thrown away with the page, and
+  // the next file opened on the main screen shows up blank. The failure surfaces far from its
+  // cause, which is the hardest kind to trace.
+  [
+    'CANARY: rời trang Trò chuyện cũng trả trình sửa về',
+    has('console.js', /function _returnChatNodes\(\)[\s\S]{0,700}_returnNoteEditor\(\)/),
+  ],
+  [
+    'trình sửa mượn chính #noteEditor, không dựng bản thứ hai',
+    has('console.js', /_borrowNoteEditor[\s\S]{0,300}getElementById\(['"]noteEditor['"]\)/),
+  ],
+  [
+    'nhớ đúng chỗ cũ của trình sửa để trả',
+    has('console.js', /_neSlot = \{ node: (\w+), parent: \1\.parentNode, next: \1\.nextSibling \}/),
+  ],
+  [
+    'khung chat bị ẩn khi trình sửa đang chiếm chỗ',
+    has('console.js', /\.chatpage-main\.edit-on > \.chatpage-slot\{ display:none/),
+  ],
+  // Hidden with display:none, never wiped: closing the editor must bring back the chat as it was.
+  [
+    'CANARY: khung chat chỉ bị ẩn chứ không bị dựng lại',
+    lacks('console.js', /edit-on[\s\S]{0,200}innerHTML\s*=\s*(""|'')/),
+  ],
+  // The editor's maximise button (.ne-full) has to keep working. Both selectors weigh the same,
+  // and the chat page CSS loads later, so without :not() it would win and kill that button.
+  [
+    'CANARY: không vô hiệu hoá nút phóng to trình sửa',
+    has('console.js', /\.chatpage-edit > \.note-editor:not\(\.ne-full\)/),
+  ],
+]);
+
+// ---- 2c. The Workspace page can borrow the editor too --------------------------------------
+// Workspace shares body.on-chat with the chat page but names its editor slot #wsEdit. An older
+// _borrowNoteEditor() looked up #chatPageEdit only, so on Workspace the target was null and
+// clicking a .md file in the assistant chat did NOTHING: no error, no toast, just silence. The
+// worst kind of bug, since it leaves no trace. The same thing came back on the Coding page
+// because a hard-coded id list missed one name. The fix: drop the list and let every slot that
+// accepts the editor declare `data-ne-host`. The canaries below keep the old intent (the
+// default slot must serve every page that borrows the chat area) on the new mechanism, and
+// make sure the hard-coded list does not return.
+
+runTable([
+  ['trang Cộng sự có chỗ đứng riêng cho trình sửa', has('workspace.js', /id="wsEdit"/)],
+  [
+    'CANARY: _borrowNoteEditor dò khung bằng dấu khai, không bằng danh sách id',
+    has(
+      'console.js',
+      /function _borrowNoteEditor\((\w+)\) \{[^}]*\1 = \1 \|\| document\.querySelector\(['"]\[data-ne-host\]['"]\)/,
+    ),
+    lacks(
+      'console.js',
+      /getElementById\(['"]chatPageEdit['"]\) \|\| document\.getElementById\(['"]wsEdit['"]\)/,
+    ),
+  ],
+  [
+    'CANARY: mọi trang mượn khung chat đều khai khung trình sửa của mình',
+    has('console.js', /id="chatPageEdit" data-ne-host/),
+    has('workspace.js', /id="wsEdit" data-ne-host/),
+    has('coding.js', /id="cdEdit" data-ne-host/),
+  ],
+  // On Workspace, opening a file hides the chat entirely and the editor fills the middle (the
+  // owner decided this). Unlike the chat page, where both stand side by side: the Workspace
+  // middle has already lost about 570px to the list column and the right column, so splitting
+  // it would leave both halves too narrow.
+  [
+    'khung sửa của trang Cộng sự chỉ hiện khi có file mở',
+    has('console.css', /\.ws-main\.edit-on > \.ws-edit \{ display: flex; \}/),
+  ],
+  [
+    'CANARY: không vô hiệu hoá nút phóng to trình sửa ở trang Cộng sự',
+    has('console.css', /\.ws-edit > \.note-editor:not\(\.ne-full\)/),
+  ],
+  [
+    'mở file là trình sửa chiếm chỗ khung chat, ở MỌI khổ màn',
+    has('console.css', /\.ws-main\.edit-on > \.ws-slot \{ display: none; \}/),
+  ],
+  // display:none keeps the chat node alive: the conversation, a half-typed message and the open
+  // session all survive, and closing the file shows everything exactly as it was left.
+  [
+    'CANARY: ẩn bằng display:none chứ không gỡ node chat khỏi khung',
+    has('console.css', /\.ws-main\.edit-on > \.ws-slot \{ display: none; \}/),
+    has('workspace.js', /id="wsSlot"/),
+  ],
+  [
+    'trang Trò chuyện vẫn giữ chốt tương ứng',
+    has('console.js', /\.chatpage-slot \.transcript\{ flex:1 1 auto; min-height:0;/),
+  ],
+  // Workspace's Folders tab gave way to a Tasks tab. The tree now lives only on the main screen
+  // and the chat page; Workspace no longer borrows it, but still returns it in case an older
+  // session is holding on to it.
+  [
+    'cột phải trang Cộng sự có tab Công việc thay Thư mục',
+    has('workspace.js', /data-rtab="\$\{name\}"/),
+    has('workspace.js', /tab\('cai', /),
+    has('workspace.js', /tab\('viec', /),
+    lacks('workspace.js', /tab\('files', /),
+    lacks('workspace.js', /data-rtab="files"/),
+  ],
+  ['trang Cộng sự không còn mượn panel Vault', lacks('workspace.js', /NaotaVaultPanel\.borrow\(/)],
+  [
+    'CANARY: rời tab / rời trang Cộng sự đều trả cây Vault về',
+    has('workspace.js', /function returnVaultTree\(\) \{[\s\S]{0,160}NaotaVaultPanel\.giveBack\(\)/),
+    has('workspace.js', /function leavePage\(\)[\s\S]{0,200}returnVaultTree\(\)/),
+  ],
+  [
+    'CANARY: vẽ lại cột phải cũng trả cây về trước khi ghi đè',
+    has('workspace.js', /function drawRight\(entry\)[\s\S]{0,600}returnVaultTree\(\)/),
+  ],
+]);
+
+// ---- 3. The "Location" button on search results -------------------------------------------
+
+runTable([
+  ['kết quả tìm kiếm có nút Vị trí', has('console.js', /class="vr-loc"/)],
+  // stopPropagation is required: without it the click also fires the whole row's onclick and
+  // opens the note, the opposite of what someone asking "where is this file" wants.
+  [
+    'CANARY: bấm Vị trí không mở luôn note',
+    has(
+      'console.js',
+      /vr-loc['"]\)\.onclick = \((\w+)\) => \{\s*\1\.stopPropagation\(\);\s*_vtRevealInTree/,
+    ),
+  ],
+  [
+    'Vị trí xổ cây bằng cơ chế sẵn có, không đẻ cơ chế thứ hai',
+    has(
+      'console.js',
+      /_vtRevealInTree\(\w+, \w+ = false\) \{\s*const \w+ = [^;]+;\s*const (\w+) =[\s\S]{0,900}await _vtRebuildReExpand\(\1\)/,
+    ),
+  ],
+  [
+    'và tô sáng đúng file đó',
+    has(
+      'console.js',
+      /_vtRevealInTree\(\w+, \w+ = false\) \{\s*const (\w+) =[\s\S]{0,1000}_vtMarkActive\(\1\)/,
+    ),
+  ],
+  [
+    'xổ xong thì tắt khung kết quả để thấy cây',
+    has(
+      'console.js',
+      /_vtRevealInTree[\s\S]{0,600}(\w+) = document\.getElementById\(['"]vaultResults['"]\);\s*if \(\1\) \1\.hidden = true/,
+    ),
+  ],
+  ['có style cho nút Vị trí', has('style.css', /\.vr-loc \{/)],
+  [
+    'panel Vault được gỡ bề rộng cột khi nằm trong cột chat',
+    has('style.css', /\.cside-pane > \.hud-left \{[^}]*width: auto/),
+  ],
+]);
+
+// ---- 4. Run the real tab switcher: borrow on Folders, give back on Conversations -----------
+// The module writes innerHTML as a STRING and then querySelector()s its children out of it, so
+// a tiny HTML reader is unavoidable. A mock that only stores the string makes querySelector
+// return null, mount() dies straight away and nothing gets measured.
+
+const VOID_TAGS = /^(input|img|br|hr)$/i;
+const TAG_OR_TEXT = /<(\/?)([a-zA-Z][\w-]*)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*(\/?)>|([^<]+)/g;
+
+// Turn an HTML string into a list of fake elements. Text is appended to the element that is
+// currently open; stray closing tags at the top level are ignored.
+function readHtml(html, makeElement) {
+  const topLevel = [];
+  const openLists = [topLevel];
+  const pattern = new RegExp(TAG_OR_TEXT.source, 'g');
+  let token;
+  while ((token = pattern.exec(html))) {
+    const [, closing, tagName, attributes = '', selfClosing, text] = token;
+    const currentList = openLists[openLists.length - 1];
+    if (text != null) {
+      if (currentList.owner) currentList.owner.text += text;
       continue;
     }
-    if (m[1]) {
-      if (ngan.length > 1) ngan.pop();
+    if (closing) {
+      if (openLists.length > 1) openLists.pop();
       continue;
     }
-    const el = tao(m[2]);
-    const attrs = m[3] || '';
-    const cls = /class="([^"]*)"/.exec(attrs);
-    if (cls) el.className = cls[1];
-    let a;
-    const re2 = /data-([\w-]+)="([^"]*)"/g;
-    while ((a = re2.exec(attrs))) el.dataset[a[1]] = a[2];
-    ngan[ngan.length - 1].push(el);
-    const tuDong = m[4] === '/' || /^(input|img|br|hr)$/i.test(m[2]);
-    if (!tuDong) {
-      const k = [];
-      k.owner = el;
-      ngan.push(k);
-      el._parsedKids = k;
+    const element = makeElement(tagName);
+    const classAttr = /class="([^"]*)"/.exec(attributes);
+    if (classAttr) element.className = classAttr[1];
+    for (const [, key, value] of attributes.matchAll(/data-([\w-]+)="([^"]*)"/g)) {
+      element.dataset[key] = value;
+    }
+    currentList.push(element);
+    if (selfClosing !== '/' && !VOID_TAGS.test(tagName)) {
+      const childList = [];
+      childList.owner = element;
+      element.kids = childList;
+      openLists.push(childList);
     }
   }
-  (function gan(ds) {
-    ds.forEach((n) => {
-      if (n._parsedKids) {
-        n._kids = n._parsedKids;
-        gan(n._parsedKids);
-      }
-    });
-  })(goc);
-  return goc;
+  return topLevel;
 }
 
-function fakeEl(tag) {
-  const el = {
-    tagName: String(tag || 'div').toUpperCase(),
-    _kids: [],
-    _text: '',
-    style: {},
-    dataset: {},
-    _cls: [],
-    value: '',
-    classList: {
-      add: (c) => {
-        if (el._cls.indexOf(c) < 0) el._cls.push(c);
+class FakeElement {
+  constructor(tag) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.kids = [];
+    this.text = '';
+    this.classes = [];
+    this.style = {};
+    this.dataset = {};
+    this.value = '';
+    const self = this;
+    this.classList = {
+      add(name) {
+        if (!self.classes.includes(name)) self.classes.push(name);
       },
-      remove: (c) => {
-        el._cls = el._cls.filter((x) => x !== c);
+      remove(name) {
+        self.classes = self.classes.filter((existing) => existing !== name);
       },
-      toggle: (c, on) => {
-        on ? el.classList.add(c) : el.classList.remove(c);
+      toggle(name, on) {
+        if (on) self.classList.add(name);
+        else self.classList.remove(name);
       },
-      contains: (c) => el._cls.indexOf(c) >= 0,
-    },
-    get className() {
-      return el._cls.join(' ');
-    },
-    set className(v) {
-      el._cls = String(v || '')
-        .split(/\s+/)
-        .filter(Boolean);
-    },
-    get innerHTML() {
-      return el._kids.map((k) => k.outerHTML).join('');
-    },
-    set innerHTML(v) {
-      el._text = '';
-      el._kids = parseHtml(String(v || ''), fakeEl);
-    },
-    get outerHTML() {
-      return '<' + el.tagName + '>' + el.innerHTML + '</' + el.tagName + '>';
-    },
-    get firstChild() {
-      return el._kids[0] || null;
-    },
-    appendChild(c) {
-      el._kids.push(c);
-      return c;
-    },
-    _all() {
-      return el._kids.reduce((a, k) => a.concat([k], k._all ? k._all() : []), []);
-    },
-    querySelector(sel) {
-      return el.querySelectorAll(sel)[0] || null;
-    },
-    querySelectorAll(sel) {
-      const attr = /^\[([\w-]+)="([^"]*)"\]$/.exec(sel.trim());
-      if (attr) {
-        const key = attr[1].replace(/^data-/, '');
-        return el._all().filter((k) => k.dataset[key] === attr[2]);
-      }
-      const cls = sel.replace(/^\./, '').split('.');
-      return el._all().filter((k) => cls.every((c) => k._cls.indexOf(c) >= 0));
-    },
-    addEventListener() {},
-    focus() {},
-  };
-  return el;
+      contains: (name) => self.classes.includes(name),
+    };
+  }
+  get className() {
+    return this.classes.join(' ');
+  }
+  set className(value) {
+    this.classes = String(value || '')
+      .split(/\s+/)
+      .filter(Boolean);
+  }
+  get innerHTML() {
+    return this.kids.map((kid) => kid.outerHTML).join('');
+  }
+  set innerHTML(html) {
+    this.text = '';
+    this.kids = readHtml(String(html || ''), makeElement);
+  }
+  get outerHTML() {
+    return '<' + this.tagName + '>' + this.innerHTML + '</' + this.tagName + '>';
+  }
+  get firstChild() {
+    return this.kids[0] || null;
+  }
+  appendChild(child) {
+    this.kids.push(child);
+    return child;
+  }
+  // Every descendant, depth first, parent before its children.
+  descendants() {
+    const found = [];
+    for (const kid of this.kids) {
+      found.push(kid);
+      if (kid.descendants) found.push(...kid.descendants());
+    }
+    return found;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+  // Two selector shapes are enough here: [data-x="y"] and one or more class names.
+  querySelectorAll(selector) {
+    const byData = /^\[([\w-]+)="([^"]*)"\]$/.exec(selector.trim());
+    if (byData) {
+      const key = byData[1].replace(/^data-/, '');
+      return this.descendants().filter((node) => node.dataset[key] === byData[2]);
+    }
+    const wanted = selector.replace(/^\./, '').split('.');
+    return this.descendants().filter((node) => wanted.every((name) => node.classes.includes(name)));
+  }
+  addEventListener() {}
+  focus() {}
 }
 
-const luuTru = {};
-const goi = [];
-// chữ tiếng Việt của sessions-ui.js đã dời vào từ điển i18n, nên module gọi
-// window.t() ngay lúc nạp (drawLabelBtn). Trong app thật i18n/index.js nạp TRƯỚC sessions-ui.js
-// (index.html), nên sandbox phải dựng t() y như thật: tra vi.json, có nội suy {bien} và
-// dạng số nhiều .one/.other, thiếu khoá thì trả về chính khoá.
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/vi.json'), 'utf8'));
-function tGia(key, bien) {
-  const k = String(key || '');
-  let val = null;
-  if (bien && typeof bien.count === 'number') val = VI[k + (bien.count === 1 ? '.one' : '.other')];
-  if (val == null) val = VI[k];
-  if (val == null) val = VI[k + '.other'];
-  if (val == null) return k;
-  return String(val).replace(/\{(\w+)\}/g, (m, ten) =>
-    bien && bien[ten] != null ? String(bien[ten]) : m,
+function makeElement(tag) {
+  return new FakeElement(tag);
+}
+
+// sessions-ui.js keeps its Vietnamese text in the i18n dictionary and calls window.t() while it
+// loads (drawLabelBtn). In the real app i18n/index.js is loaded before it (see index.html), so
+// the sandbox needs a t() that behaves the same: look the key up in vi.json, fill {name}
+// placeholders, handle the .one/.other plural forms, and echo the key when it is missing.
+const VI_DICTIONARY = JSON.parse(fs.readFileSync(path.join(DASHBOARD, 'i18n', 'vi.json'), 'utf8'));
+function translate(key, params) {
+  const base = String(key || '');
+  const hasCount = params && typeof params.count === 'number';
+  const candidates = [];
+  if (hasCount) candidates.push(base + (params.count === 1 ? '.one' : '.other'));
+  candidates.push(base, base + '.other');
+  const template = candidates.map((candidate) => VI_DICTIONARY[candidate]).find((v) => v != null);
+  if (template == null) return base;
+  return String(template).replace(/\{(\w+)\}/g, (placeholder, name) =>
+    params && params[name] != null ? String(params[name]) : placeholder,
   );
 }
+
+// What the module did with the Vault panel, in call order, plus where it last borrowed it into.
+const vaultCalls = [];
+let lastBorrowTarget = null;
+const storedValues = {};
+
+const sandboxWindow = {
+  innerWidth: 1400,
+  ic: () => '<svg></svg>',
+  t: translate,
+  addEventListener() {},
+  NaotaSessions: { brain: () => 'My Second Brain', current: () => null },
+  NaotaVaultPanel: {
+    borrow(into) {
+      vaultCalls.push('borrow');
+      lastBorrowTarget = into;
+      return true;
+    },
+    giveBack() {
+      vaultCalls.push('giveBack');
+    },
+  },
+};
 const sandbox = {
   console,
   setTimeout,
   clearTimeout,
   ic: () => '<svg></svg>',
   localStorage: {
-    getItem: (k) => (k in luuTru ? luuTru[k] : null),
-    setItem: (k, v) => {
-      luuTru[k] = String(v);
+    getItem: (key) => (key in storedValues ? storedValues[key] : null),
+    setItem(key, value) {
+      storedValues[key] = String(value);
     },
   },
   document: {
     readyState: 'complete',
-    createElement: fakeEl,
+    createElement: makeElement,
     getElementById: () => null,
     querySelector: () => null,
-    // Chip project (sessions-ui.js renderProjChip) tìm chỗ đứng của nó bằng hàm này. Thiếu
-    // nó thì module ném lỗi trong một microtask SAU khi test đã in "pass", và node chết -
-    // trông như test hỏng ngẫu nhiên chứ không chỉ ra được gì.
+    // The project chip (renderProjChip in sessions-ui.js) uses this to find its spot. Without
+    // it the module throws in a microtask AFTER the test has already printed its result, and
+    // node dies in a way that looks random and points at nothing.
     querySelectorAll: () => [],
     addEventListener() {},
-    body: fakeEl('body'),
+    body: makeElement('body'),
   },
   fetch: async () => ({ json: async () => ({ sessions: [] }) }),
-  window: {
-    innerWidth: 1400,
-    ic: () => '<svg></svg>',
-    t: tGia,
-    addEventListener() {},
-    NaotaSessions: { brain: () => 'My Second Brain', current: () => null },
-    NaotaVaultPanel: {
-      borrow: (into) => {
-        goi.push('borrow');
-        sandbox.window._into = into;
-        return true;
-      },
-      giveBack: () => {
-        goi.push('giveBack');
-      },
-    },
-  },
+  window: sandboxWindow,
 };
-sandbox.window.window = sandbox.window;
-sandbox.window.document = sandbox.document;
-sandbox.window.localStorage = sandbox.localStorage;
+sandboxWindow.window = sandboxWindow;
+sandboxWindow.document = sandbox.document;
+sandboxWindow.localStorage = sandbox.localStorage;
 vm.createContext(sandbox);
-vm.runInContext(SESS, sandbox);
+vm.runInContext(source('sessions-ui.js'), sandbox);
 
-check('module phơi được hàm đổi tab', typeof sandbox.window.NaotaChatSide.tab === 'function');
+const chatSide = () => sandboxWindow.NaotaChatSide;
+const pane = (column, name) => column.querySelectorAll('[data-pane="' + name + '"]')[0];
+const isOn = (node) => node.classes.includes('on');
+const lastVaultCall = () => vaultCalls[vaultCalls.length - 1];
 
-const cot = fakeEl('aside');
-sandbox.window.NaotaChatSide.mount(cot);
+check('module phơi được hàm đổi tab', typeof chatSide().tab === 'function');
 
-check('cột trái có đủ hai tab', cot.querySelectorAll('cside-tab').length === 2);
-check(
-  'mặc định đứng ở tab Hội thoại',
-  cot.querySelectorAll('[data-pane="chat"]')[0]._cls.indexOf('on') >= 0,
-);
-// Chưa bấm sang thì KHÔNG được mượn: mượn sớm là màn chính mất panel dù người dùng chưa cần.
-check('CANARY: chưa bấm sang thì chưa mượn panel', goi.indexOf('borrow') < 0);
+const column = makeElement('aside');
+chatSide().mount(column);
 
-sandbox.window.NaotaChatSide.tab('files');
-check('bấm sang Thư mục thì mượn panel Vault', goi[goi.length - 1] === 'borrow');
-check(
-  'mượn vào đúng khung của tab đó',
-  sandbox.window._into === cot.querySelectorAll('[data-pane="files"]')[0],
-);
+check('cột trái có đủ hai tab', column.querySelectorAll('cside-tab').length === 2);
+check('mặc định đứng ở tab Hội thoại', isOn(pane(column, 'chat')));
+// No borrowing before the user switches: borrowing early strips the main screen of its panel
+// while nobody even asked for it.
+check('CANARY: chưa bấm sang thì chưa mượn panel', !vaultCalls.includes('borrow'));
+
+chatSide().tab('files');
+check('bấm sang Thư mục thì mượn panel Vault', lastVaultCall() === 'borrow');
+check('mượn vào đúng khung của tab đó', lastBorrowTarget === pane(column, 'files'));
 check(
   'khung Thư mục được bật, khung Hội thoại tắt',
-  cot.querySelectorAll('[data-pane="files"]')[0]._cls.indexOf('on') >= 0 &&
-    cot.querySelectorAll('[data-pane="chat"]')[0]._cls.indexOf('on') < 0,
+  isOn(pane(column, 'files')) && !isOn(pane(column, 'chat')),
 );
 
-sandbox.window.NaotaChatSide.tab('chat');
-check('CANARY: quay về Hội thoại thì TRẢ panel Vault', goi[goi.length - 1] === 'giveBack');
+chatSide().tab('chat');
+check('CANARY: quay về Hội thoại thì TRẢ panel Vault', lastVaultCall() === 'giveBack');
 
-// Nhớ lựa chọn: dựng lại cột (đổi trang rồi quay lại) phải về đúng tab cũ.
-sandbox.window.NaotaChatSide.tab('files');
-const cot2 = fakeEl('aside');
-sandbox.window.NaotaChatSide.mount(cot2);
-check(
-  'dựng lại cột thì về đúng tab đang dùng',
-  cot2.querySelectorAll('[data-pane="files"]')[0]._cls.indexOf('on') >= 0,
-);
+// The choice is remembered: rebuilding the column (leave the page, come back) lands on the
+// same tab as before.
+chatSide().tab('files');
+const rebuiltColumn = makeElement('aside');
+chatSide().mount(rebuiltColumn);
+check('dựng lại cột thì về đúng tab đang dùng', isOn(pane(rebuiltColumn, 'files')));
 
 console.log('');
-if (fails.length) {
-  console.log('THẤT BẠI ' + fails.length + ': ' + fails.join(', '));
+if (failed.length) {
+  console.log('THẤT BẠI ' + failed.length + ': ' + failed.join(', '));
   process.exit(1);
 }
 console.log('OK - test_tab_thu_muc: tất cả pass');

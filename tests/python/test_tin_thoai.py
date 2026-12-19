@@ -381,7 +381,7 @@ check(
     'ảnh Zalo vẫn dùng _lay_url với bộ khoá của ảnh',
     "_PHOTO_FIELDS = ('photo_url', 'photo', 'image_url', 'url', 'file_url')"
     in (ROOT / 'server' / 'zalo_bot.py').read_text(encoding='utf-8')
-    and '_lay_url(msg, _PHOTO_FIELDS)' in (ROOT / 'server' / 'zalo_bot.py').read_text(encoding='utf-8'),
+    and '_lay_url(message, _PHOTO_FIELDS)' in (ROOT / 'server' / 'zalo_bot.py').read_text(encoding='utf-8'),
 )
 
 # Stickers behave as before.

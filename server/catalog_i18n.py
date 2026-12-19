@@ -1,100 +1,113 @@
-"""Bản dịch chữ HIỂN THỊ của kho Kết nối, phủ lên lúc trả cho giao diện.
+"""Translations of the Connections catalog's DISPLAY text, laid over it when the UI asks.
 
-`system/mcp-catalog.json` viết bằng tiếng Việt và là nguồn gốc. Bản cho thứ tiếng khác nằm
-trong `system/mcp-catalog.<mã>.json`, khoá theo id connector, chỉ chứa chữ hiển thị: tên, mô tả,
-dòng nhóm, cảnh báo quyền, hướng dẫn, nhãn và placeholder của ô nhập, các bước wizard, nhãn link
-cài đặt. Thêm một ngôn ngữ = thêm một file dữ liệu, không sửa mã.
+`system/mcp-catalog.json` is written in Vietnamese and is the source of truth. Each other language
+lives in `system/mcp-catalog.<code>.json`, keyed by connector id and holding display text only:
+name, description, group line, permission warning, guide, input labels and placeholders, wizard
+steps, setup link labels. A new language is one more data file, no code change.
 
-Vì sao là lớp phủ chứ không đổi các trường trong catalog gốc thành map {"vi":…, "en":…}: những
-trường đó còn được nhiều chỗ khác đọc dưới dạng chuỗi (mô tả đi vào prompt của model, `category`
-làm khoá lọc). Phủ đúng ở MỘT chỗ, lúc dựng bản cho UI (`mcp_catalog.public_catalog`), thì không
-chỗ nào khác phải biết là có bản dịch.
+Why an overlay rather than turning the catalog's own fields into {"vi": ..., "en": ...} maps: other
+code reads those fields as plain strings (the description goes into the model's prompt, `category`
+is a filter key). Overlaying in ONE place, while the UI copy is built (`mcp_catalog.public_catalog`),
+means nothing else has to know translations exist.
 
-Bước và link cài đặt khớp với bản gốc theo VỊ TRÍ. Lệch số lượng (ai đó thêm bước vào bản gốc mà
-quên bản dịch) thì bước đó giữ chữ gốc, không bao giờ lệch nghĩa sang bước khác; test
-`test_catalog_ban_dich.py` canh chuyện số lượng.
-"""
-
-from __future__ import annotations
+Steps and setup links pair with the source by POSITION. When the counts differ (a step added to the
+source but not to a translation), the unmatched step keeps its source text and never borrows the
+meaning of a neighbouring one; `test_catalog_ban_dich.py` watches the counts."""
 
 import copy
 import json
+from contextlib import suppress
 from pathlib import Path
 
 import lang_registry
 import localefmt
 
-_THU_MUC = Path(__file__).resolve().parent.parent / 'system'
-_CACHE: dict = {}  # mã -> (mtime, dữ liệu)
+_SYSTEM_DIR = Path(__file__).resolve().parent.parent / 'system'
+_overlays: dict = {}  # language code -> (mtime, connectors map)
+
+_TEXT_KEYS = ('name', 'description', 'group_line', 'guide', 'risk')
+_FIELD_KEYS = ('label', 'placeholder')
+_STEP_KEYS = ('text', 'link_label')
 
 
 def _doc_lop_phu(ma: str) -> dict:
-    p = _THU_MUC / f'mcp-catalog.{ma}.json'
-    try:
-        mt = p.stat().st_mtime
-    except OSError:
-        return {}
-    cu = _CACHE.get(ma)
-    if cu and cu[0] == mt:
-        return cu[1]
-    try:
-        data = (json.loads(p.read_text(encoding='utf-8')) or {}).get('connectors') or {}
-    except Exception:
-        data = {}  # file dịch hỏng thì hiện chữ gốc, không làm sập trang Kết nối
-    _CACHE[ma] = (mt, data)
-    return data
+    """The connectors map of `mcp-catalog.<ma>.json`, reread only when the file changes."""
+    source = _SYSTEM_DIR / f'mcp-catalog.{ma}.json'
+    stamp = None
+    with suppress(OSError):
+        stamp = source.stat().st_mtime
+    if stamp is None:
+        return {}  # no translation file for this language
+    cached = _overlays.get(ma)
+    if cached is None or cached[0] != stamp:
+        _overlays[ma] = cached = (stamp, _read_connectors(source))
+    return cached[1]
+
+
+def _read_connectors(source: Path) -> dict:
+    # A broken translation file shows the source text instead of taking the page down.
+    connectors: dict = {}
+    with suppress(Exception):
+        connectors = (json.loads(source.read_text(encoding='utf-8')) or {}).get('connectors') or {}
+    return connectors
 
 
 def lop_phu(ma: str) -> dict:
-    """Bản dịch cho ngôn ngữ `ma`. Ngôn ngữ gốc của catalog thì không cần gì. Thứ tiếng chưa có
-    file riêng thì dùng của DU_PHONG_GIAO_DIEN, cùng luật suy biến với chữ trên dashboard."""
-    ma = lang_registry.chuan_hoa(ma) or lang_registry.MAC_DINH
-    if ma == lang_registry.MAC_DINH:
-        return {}
-    du_phong = (
-        {}
-        if lang_registry.DU_PHONG_GIAO_DIEN == lang_registry.MAC_DINH
-        else _doc_lop_phu(lang_registry.DU_PHONG_GIAO_DIEN)
-    )
-    rieng = _doc_lop_phu(ma)
-    if not rieng or rieng is du_phong:
-        return du_phong
-    # Suy biến THEO TỪNG connector: file tiếng Thái dịch dở thì connector chưa dịch hiện bản
-    # tiếng Anh, không rơi thẳng về tiếng Việt gốc.
-    return {**du_phong, **rieng}
+    """The translation overlay for language `ma`. The catalog's own language needs none. A language
+    without a file of its own uses DU_PHONG_GIAO_DIEN's, the same fallback the dashboard text uses."""
+    code = lang_registry.chuan_hoa(ma) or lang_registry.MAC_DINH
+    if code == lang_registry.MAC_DINH:
+        return {}  # the catalog is already written in this language
+    fallback_code = lang_registry.DU_PHONG_GIAO_DIEN
+    fallback = {} if fallback_code == lang_registry.MAC_DINH else _doc_lop_phu(fallback_code)
+    own = _doc_lop_phu(code)
+    if own and own is not fallback:
+        # Fall back PER connector: a half-done Thai file shows the English text for what it has
+        # not translated yet, not the Vietnamese source.
+        return {**fallback, **own}
+    return fallback
 
 
-def _dat(dich: dict, goc: dict, khoa: str) -> None:
-    v = dich.get(khoa)
-    if isinstance(v, str) and v:
-        goc[khoa] = v
+def _take(translated: dict, target: dict, key: str) -> None:
+    """Copy `key` from the translation onto `target` when it holds non-empty text."""
+    text = translated.get(key)
+    if text and isinstance(text, str):
+        target[key] = text
+
+
+def _take_all(translated, target: dict, keys) -> None:
+    for key in keys:
+        _take(translated, target, key)
+
+
+def _overlay_links(entry: dict, links: list) -> None:
+    setup = entry.get('setup')
+    if not (links and isinstance(setup, dict) and setup.get('links')):
+        return
+    # `setup` points straight into the cached source catalog: copy it before writing, or the
+    # English text sticks to the catalog and the next Vietnamese request comes out in English.
+    entry['setup'] = copy.deepcopy(setup)
+    for link, translated in zip(entry['setup']['links'], links):
+        if isinstance(link, dict) and isinstance(translated, dict):
+            _take(translated, link, 'label')
+
+
+def _overlay_entry(entry: dict, translated: dict) -> None:
+    _take_all(translated, entry, _TEXT_KEYS)
+    by_field = translated.get('fields') or {}
+    for field in entry.get('fields') or []:
+        _take_all(by_field.get(field.get('key')) or {}, field, _FIELD_KEYS)
+    for step, step_text in zip(entry.get('steps') or [], translated.get('steps') or []):
+        if isinstance(step_text, dict):
+            _take_all(step_text, step, _STEP_KEYS)
+    _overlay_links(entry, ((translated.get('setup') or {}).get('links')) or [])
 
 
 def phu(muc: list, ma: str | None = None) -> list:
-    """Phủ bản dịch lên danh sách connector đã dựng cho UI. Không đụng tới dữ liệu gốc."""
-    ban = lop_phu(ma if ma is not None else localefmt.ngon_ngu_giao_dien())
-    if not ban:
-        return muc
-    for c in muc:
-        d = ban.get(c.get('id'))
-        if not isinstance(d, dict):
-            continue
-        for k in ('name', 'description', 'group_line', 'guide', 'risk'):
-            _dat(d, c, k)
-        fd = d.get('fields') or {}
-        for f in c.get('fields') or []:
-            _dat(fd.get(f.get('key')) or {}, f, 'label')
-            _dat(fd.get(f.get('key')) or {}, f, 'placeholder')
-        for s, sd in zip(c.get('steps') or [], d.get('steps') or []):
-            if isinstance(sd, dict):
-                _dat(sd, s, 'text')
-                _dat(sd, s, 'link_label')
-        links_dich = ((d.get('setup') or {}).get('links')) or []
-        if links_dich and isinstance(c.get('setup'), dict) and c['setup'].get('links'):
-            # `setup` là tham chiếu thẳng vào catalog gốc đang cache: chép ra trước khi sửa,
-            # nếu không bản tiếng Anh dính vào catalog và lần sau tiếng Việt cũng ra tiếng Anh.
-            c['setup'] = copy.deepcopy(c['setup'])
-            for l, ld in zip(c['setup']['links'], links_dich):
-                if isinstance(l, dict) and isinstance(ld, dict):
-                    _dat(ld, l, 'label')
-    return muc
+    """Lay the translation over the connector list built for the UI. The source data is untouched."""
+    overlay = lop_phu(localefmt.ngon_ngu_giao_dien() if ma is None else ma)
+    for entry in muc if overlay else ():
+        translated = overlay.get(entry.get('id'))
+        if isinstance(translated, dict):
+            _overlay_entry(entry, translated)
+    return muc  # the same list, entries rewritten in place

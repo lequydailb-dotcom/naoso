@@ -1,176 +1,179 @@
-"""Luật quyền thuần của Resonance A4 (thiết kế resonance-a4-handoff-grants).
+"""Pure permission rules of Resonance A4 (design resonance-a4-handoff-grants).
 
-Không đọc kho, không gọi model. Kho (`resonance_store`) và hợp đồng nộp (`resonance`) gọi các hàm ở đây trong giao dịch
-của chúng:
-- `path_key`: khoá đường chuẩn hoá của MỘT đích sản phẩm (mục 4.3 bước 2, D15). Từ chối đoạn `.` hay `..` trước khi
-  resolve; không mở alias. Khoá là đường tương đối POSIX, chữ thường trên Windows.
-- `narrow`: quyền con chỉ là PHẦN GIAO của quyền cha và cái con xin (mục 5.4). Xin trường lạ hay thiếu: phần giao rỗng.
-- `allows`: một quyền có cho thao tác trên đúng đích không.
-- `fingerprint`: dấu vân tay của MỘT lời nộp (mục 4.3 bước 5).
-- `ENGINE_CAPS`: khả năng thật của từng engine do host khai (mục 6.1).
+Nothing here reads the store or calls a model. The store (`resonance_store`) and the submit
+contract (`resonance`) call these inside their own transactions:
+- `path_key`: the normalised path key of ONE deliverable target (section 4.3 step 2, D15). A `.` or
+  `..` segment is refused before resolving and no alias is opened. The key is a relative POSIX
+  path, lower case on Windows.
+- `narrow`: a child grant is only the INTERSECTION of the parent grant and what the child asks
+  for (section 5.4). An unknown or missing field intersects to nothing.
+- `allows`: whether a grant permits an action on exactly that target.
+- `fingerprint`: the fingerprint of ONE submission (section 4.3 step 5).
+- `ENGINE_CAPS`: what each engine can really do, as declared by the host (section 6.1).
 
-A4 KHÔNG cấp quyền từ lời chat (D1): không có hàm nào ở đây đọc lời người dùng.
-"""
+A4 never grants anything from chat words (D1): no function here reads what the user wrote."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
+from contextlib import suppress
+from hashlib import sha256 as _sha256
+from json import dumps
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 POLICY_VERSION = 'grants.v1'
 ACTIONS = ('read_deliverable', 'submit', 'publish')
-# Thao tác của quyền gốc A4. `communicate` không có trong A4 (D8): không đường nào trong hợp đồng giao việc cho trợ lý khác.
+# Actions of an A4 root grant. A4 has no `communicate` (D8): nothing in the contract hands work to
+# another assistant.
 ROOT_ACTIONS = ('read_deliverable', 'submit', 'publish')
 SOURCES = ('owner_approved', 'legacy_frozen')
 
 
-def path_key(brain_root: str, rel: Any) -> Optional[str]:
-    """Khoá đường của một đích sản phẩm, hay None khi đường không được nhận.
+def _plainly_relative(raw: str) -> bool:
+    """No drive, no leading slash, no control character, no empty, `.` or `..` segment."""
+    rooted = raw.startswith(('/', '\\')) or Path(raw).is_absolute() or raw[1:2] == ':'
+    return not (any(ord(ch) < 32 for ch in raw) or rooted) and all(
+        segment not in ('', '.', '..') for segment in raw.replace('\\', '/').split('/')
+    )
 
-    Từ chối trước khi resolve: rỗng, đường tuyệt đối, bắt đầu bằng gạch chéo, ký tự điều khiển, đoạn `.` hay `..`
-    (kể cả `a/../a/x.md` mà `_brain_file` nhận vì nó resolve vẫn trong brain). Rồi qua `_brain_file` (resolve thật,
-    chặn symlink trỏ ra ngoài), đuôi `.md`/`.txt`, thư mục cấm. Khoá là đường tương đối POSIX của file đã resolve,
-    chữ thường trên Windows."""
-    import resonance as R
 
-    raw = str(rel if rel is not None else '').strip()
-    if not raw or not brain_root or any(ord(ch) < 32 for ch in raw):
-        return None
-    if raw.startswith(('/', '\\')) or Path(raw).is_absolute() or (len(raw) > 1 and raw[1] == ':'):
-        return None
-    parts = raw.replace('\\', '/').split('/')
-    if any(p in ('', '.', '..') for p in parts):
-        return None
-    f = R._brain_file(brain_root, raw)
-    if (
-        f is None
-        or f.suffix.lower() not in R.PUBLISH_SUFFIXES
-        or not R._publish_allowed(brain_root, f)
-    ):
-        return None
-    try:
-        key = f.relative_to(Path(brain_root).resolve()).as_posix()
-    except Exception:  # noqa: BLE001
-        return None
-    return key.lower() if os.name == 'nt' else key
+def path_key(brain_root: str, rel: Any) -> str | None:
+    """The path key of a deliverable target, or None when the path is not accepted.
+
+    Refused before resolving: empty, absolute, starting with a slash, holding a control character,
+    or with a `.` or `..` segment (even `a/../a/x.md`, which `_brain_file` would take because it
+    still resolves inside the brain). Then `_brain_file` (real resolve, symlinks pointing outside
+    blocked), the `.md`/`.txt` suffix and the forbidden folders. The key is the relative POSIX
+    path of the resolved file, lower case on Windows."""
+    import resonance
+
+    raw = str('' if rel is None else rel).strip()
+    if raw and brain_root and _plainly_relative(raw):
+        target = resonance._brain_file(brain_root, raw)
+        accepted = (
+            target is not None
+            and target.suffix.lower() in resonance.PUBLISH_SUFFIXES
+            and resonance._publish_allowed(brain_root, target)
+        )
+        if accepted:
+            return _key_of(target, brain_root)
+    return None
+
+
+def _key_of(target: Path, brain_root: str) -> str | None:
+    """The resolved file relative to the brain root, as POSIX (lower case on Windows)."""
+    with suppress(Exception):
+        relative = target.relative_to(Path(brain_root).resolve()).as_posix()
+        return relative.lower() if os.name == 'nt' else relative
+
+
+def _first_artifact_path(criteria):
+    """The `path` of the first `artifact_contract` criterion that has one, else None."""
+    for item in criteria or ():
+        is_contract = isinstance(item, dict) and item.get('evaluator') == 'artifact_contract'
+        if is_contract and (item.get('params') or {}).get('path'):
+            return item['params']['path']
+    return None
 
 
 def deliverable_raw(criteria) -> str:
-    """Đường sản phẩm THÔ của revision (đường `artifact_contract` đầu tiên), chưa chuẩn hoá. Có đường thô mà không có
-    khoá đường nghĩa là đích không được nhận: mục tiêu vẫn CẦN phạm vi và bị chặn, không phải "không cần phạm vi"."""
-    for c in criteria or ():
-        if (
-            isinstance(c, dict)
-            and c.get('evaluator') == 'artifact_contract'
-            and (c.get('params') or {}).get('path')
-        ):
-            return str(c['params']['path'])
-    return ''
+    """The revision's RAW deliverable path (the first `artifact_contract` path), not normalised.
+    A raw path without a path key means the target was refused: the goal still NEEDS a scope and
+    is blocked, it does not become "no scope needed"."""
+    found = _first_artifact_path(criteria)
+    return '' if found is None else str(found)
 
 
 def deliverable_key(brain_root: str, criteria) -> str:
-    """Khoá đường của sản phẩm DUY NHẤT một revision cần: đường `artifact_contract` đầu tiên (`_deliverable_rel`).
-    Rỗng khi revision không có đường hay đường không được nhận."""
-    for c in criteria or ():
-        if (
-            isinstance(c, dict)
-            and c.get('evaluator') == 'artifact_contract'
-            and (c.get('params') or {}).get('path')
-        ):
-            return path_key(brain_root, c['params']['path']) or ''
-    return ''
+    """The path key of the ONE deliverable a revision needs: the first `artifact_contract` path
+    (`_deliverable_rel`). Empty when there is no path or it is refused."""
+    found = _first_artifact_path(criteria)
+    return '' if found is None else (path_key(brain_root, found) or '')
 
 
-def _set(v) -> list:
-    if not isinstance(v, (list, tuple)):
-        return []
-    return sorted({str(x) for x in v if isinstance(x, str) and x})
+def _set(value) -> list:
+    """Sorted, de-duplicated non-empty strings of a list or tuple; [] for anything else."""
+    items = value if isinstance(value, (list, tuple)) else ()
+    return sorted({str(entry) for entry in items if isinstance(entry, str) and entry})
+
+
+def _same(parent: dict, request: dict, field: str) -> bool:
+    return str(parent.get(field) or '') == str(request.get(field) or '')
 
 
 def narrow(parent: dict, request: dict) -> tuple:
-    """Quyền con = phần giao của cha và cái con xin. Trả (grant dict, "") hay (None, lý do).
+    """The child grant = the intersection of the parent and the child's request. Returns
+    (grant dict, "") or (None, reason).
 
-    `goal_id` và `brain_id` phải trùng. Thao tác lạ hay trường không phải danh sách: phần giao rỗng ở trường đó.
-    `recipients` (communicate) chỉ có khi cha có; A4 không cấp nên luôn rỗng."""
-    if not isinstance(parent, dict) or not isinstance(request, dict):
+    `goal_id` and `brain_id` must match. An unknown action, or a field that is not a list, gives
+    an empty intersection for that field. `recipients` (communicate) exists only when the parent
+    has it; A4 never grants it, so it is always empty."""
+    if not (isinstance(parent, dict) and isinstance(request, dict)):
         return None, 'invalid'
-    if str(parent.get('goal_id') or '') != str(request.get('goal_id') or '') or str(
-        parent.get('brain_id') or ''
-    ) != str(request.get('brain_id') or ''):
+    if not (_same(parent, request, 'goal_id') and _same(parent, request, 'brain_id')):
         return None, 'scope_mismatch'
-    want_actions = request.get('actions')
-    acts = [a for a in _set(want_actions) if a in ACTIONS and a in _set(parent.get('actions'))]
-    if isinstance(want_actions, (list, tuple)) and any(
-        a not in ACTIONS for a in _set(want_actions)
-    ):
-        acts = []
-    out = {
-        'goal_id': str(parent.get('goal_id') or ''),
-        'brain_id': str(parent.get('brain_id') or ''),
-        'actions': acts,
-        'write_paths': [
-            x for x in _set(request.get('write_paths')) if x in _set(parent.get('write_paths'))
-        ],
-        'read_paths': [
-            x for x in _set(request.get('read_paths')) if x in _set(parent.get('read_paths'))
-        ],
-        'recipients': [
-            x for x in _set(request.get('recipients')) if x in _set(parent.get('recipients'))
-        ],
-    }
-    return out, ''
 
+    def shared(field: str) -> list:
+        allowed = _set(parent.get(field))
+        return [entry for entry in _set(request.get(field)) if entry in allowed]
 
-def allows(grant: Optional[dict], action: str, key: str) -> bool:
-    """Quyền `grant` có cho `action` trên đích `key` (khoá đường) không. Thiếu gì cũng là không."""
-    if not grant or action not in ACTIONS or not key:
-        return False
-    if action not in _set(grant.get('actions')):
-        return False
-    paths = _set(
-        grant.get('read_paths') if action == 'read_deliverable' else grant.get('write_paths')
+    asked = _set(request.get('actions'))
+    # Asking for any action outside ACTIONS voids the whole action list.
+    unknown = isinstance(request.get('actions'), (list, tuple)) and not set(asked) <= set(ACTIONS)
+    actions = [] if unknown else [name for name in shared('actions') if name in ACTIONS]
+    grant = dict(
+        goal_id=str(parent.get('goal_id') or ''),
+        brain_id=str(parent.get('brain_id') or ''),
+        actions=actions,
+        write_paths=shared('write_paths'),
+        read_paths=shared('read_paths'),
+        recipients=shared('recipients'),
     )
-    return key in paths
+    return grant, ''
+
+
+def allows(grant: dict | None, action: str, key: str) -> bool:
+    """Whether `grant` permits `action` on the target `key` (a path key); anything missing is no."""
+    if not (grant and key and action in ACTIONS and action in _set(grant.get('actions'))):
+        return False
+    field = 'read_paths' if action == 'read_deliverable' else 'write_paths'
+    return key in _set(grant.get(field))
 
 
 def fingerprint(binding_id: str, key: str, sha256: str, source: str) -> str:
-    """Dấu vân tay toàn thao tác của một lời nộp: liên kết, đích, nội dung, nguồn."""
-    return hashlib.sha256(
-        json.dumps(
-            [str(binding_id), str(key), str(sha256), str(source)], ensure_ascii=False
-        ).encode('utf-8')
-    ).hexdigest()
+    """The whole-operation fingerprint of a submission: binding, target, content, source."""
+    fields = [str(binding_id), str(key), str(sha256), str(source)]
+    return _sha256(dumps(fields, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
-# Khả năng thật của từng engine (mục 6.1). `turn_key`: mang được khoá lượt tới hub; `submit_tool`: nộp qua
-# `naota_submit_deliverable`; `observed_write`: biên nhận Write có id (chỉ Claude Code). Việc nền giữ nguyên danh sách
-# của A1 tới A3 (D5). Grok và Antigravity không truyền khoá lượt nên không nhận bàn giao chat (D4).
+def _caps(turn_key: bool, submit_tool: bool, observed_write: bool) -> dict:
+    return {'turn_key': turn_key, 'submit_tool': submit_tool, 'observed_write': observed_write}
+
+
+# What each engine really supports (section 6.1). `turn_key`: can carry the turn key to the hub;
+# `submit_tool`: submits through `naota_submit_deliverable`; `observed_write`: Write receipts with
+# an id (Claude Code only). Background work keeps the A1 to A3 lists (D5). Grok and Antigravity do
+# not pass the turn key, so they take no chat handoff (D4).
 ENGINE_CAPS = {
-    'anthropic-cli': {'turn_key': True, 'submit_tool': True, 'observed_write': True},
-    'openai-oauth': {'turn_key': True, 'submit_tool': True, 'observed_write': False},
-    'grok-cli': {'turn_key': False, 'submit_tool': False, 'observed_write': False},
-    'antigravity-cli': {'turn_key': False, 'submit_tool': False, 'observed_write': False},
+    engine: _caps(*flags)
+    for engine, flags in (
+        ('anthropic-cli', (True, True, True)),
+        ('openai-oauth', (True, True, False)),
+        ('grok-cli', (False, False, False)),
+        ('antigravity-cli', (False, False, False)),
+    )
 }
-API_PROVIDERS = (
-    'openrouter',
-    'anthropic-api',
-    'openai',
-    'gemini',
-    'groq',
-    'deepseek',
-    'ollama',
-    'ollama-local',
-    'openai-compat',
-    'anthropic-compat',
+API_PROVIDERS = tuple(
+    'openrouter anthropic-api openai gemini groq deepseek ollama ollama-local openai-compat '
+    'anthropic-compat'.split()
 )
 
 
 def engine_caps(provider: str) -> dict:
-    p = str(provider or '').strip()
-    if p in ENGINE_CAPS:
-        return dict(ENGINE_CAPS[p])
-    api = p in API_PROVIDERS
-    return {'turn_key': api, 'submit_tool': api, 'observed_write': False}
+    name = str(provider or '').strip()
+    known = ENGINE_CAPS.get(name)
+    if known is not None:
+        return dict(known)
+    by_api = name in API_PROVIDERS
+    return _caps(by_api, by_api, False)

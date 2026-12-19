@@ -1,24 +1,24 @@
-"""Keeps engine processes alive between the owner's chat turns, under a memory ceiling.
+"""A bounded pool of engine processes that stay open between the owner's chat turns.
 
-Spec: toc-do-luot-chat-spec. A turn that has to start a fresh `claude` process was measured at
-3.4 to 4.9 s for a one-word reply; the same turn on a process left running took 1.3 to 1.6 s, and
-every MCP the turn connects adds to the cold figure. One idle process per conversation forever
-would make RAM grow with the number of chats (an idle `claude` is about 228 MB, an idle
-`codex app-server` about 57 MB), so the pool is bounded:
+Why (spec toc-do-luot-chat-spec): a turn that must launch `claude` from scratch took 3.4 to 4.9 s
+for a one-word answer in our measurements, while a turn on an already running process took 1.3 to
+1.6 s, and every MCP server the turn attaches makes the cold case slower still. Keeping one process
+per chat forever is not an option either, because memory would grow with the chat count (about
+228 MB for an idle `claude`, about 57 MB for an idle `codex app-server`). The rules:
 
-- each conversation has at most one slot, tagged with a fingerprint of the engine configuration
-  that opened it. A turn with a different fingerprint closes the slot and runs cold.
-- the pool holds at most a quarter of free RAM (or of the container's own limit), capped at
-  1,200 MB, unless NAOTA_WARM_BUDGET_MB says otherwise (0 switches the pool off). When it is full
-  the idle slot used longest ago is evicted, never a busy one; if nothing is idle the new turn
-  runs cold and its process is closed as before.
-- an idle slot is closed after NAOTA_WARM_IDLE_S (300 s by default, the provider's prompt cache
-  lifetime: after that the next turn reloads the context anyway and only start-up is saved).
-- a slot that closed while idle leaves its recipe behind, so `prewarm` (the owner began typing)
-  can reopen the process before the message arrives.
+- A chat owns at most one slot. The slot remembers a fingerprint of the engine settings it was
+  opened with; a turn whose fingerprint differs throws the slot away and starts cold.
+- All slots together may use a quarter of the free memory (or of the container limit), never more
+  than 1,200 MB. NAOTA_WARM_BUDGET_MB overrides that, and 0 turns the pool off. To make room the
+  pool evicts the idle slot that has waited longest; busy slots are never touched. If no idle slot
+  can go, the new process is simply not kept and is closed after its turn, as it always was.
+- An idle slot is closed after NAOTA_WARM_IDLE_S seconds (default 300, the lifetime of the
+  provider's prompt cache; after that only the start-up time would still be saved).
+- When an idle slot closes, the instructions for reopening it ("recipe") are kept, so `prewarm`
+  can start the process again as soon as the owner starts typing.
 
-Only owner chat turns use the pool. Background work and customer bots keep one process per run,
-since they need parallel runs more than seconds. A miss always means: run exactly as before."""
+Background jobs and customer bots never come here: they want parallel runs, not a few seconds.
+Whenever the pool cannot help, the turn behaves exactly as it would without a pool."""
 
 from __future__ import annotations
 
@@ -30,141 +30,149 @@ import sys
 import threading
 import time
 
-SLOT_MB = {'claude': 300, 'codex': 80, 'agy': 300}  # agy measured at 248-271 MB RSS on 1.5.15
-DEFAULT_IDLE_S = 300.0
+# Expected resident size of one warm process, per engine (agy measured at 248-271 MB on 1.5.15).
+ENGINE_MB = {'claude': 300, 'codex': 80, 'agy': 300}
+UNKNOWN_ENGINE_MB = 300
+_IDLE_DEFAULT_S = 300.0
 MAX_BUDGET_MB = 1200
-# Past this age a recipe is not worth a speculative start. 12 hours (it was 1) so a chat left over
-# lunch or most of a night still reopens warm. Recipes live only in memory, and a stale one costs
-# at most one start that is thrown away (its fingerprint no longer matches), inside the same budget.
+# A recipe older than this is not worth a speculative launch. Twelve hours (once one) so a chat left
+# over lunch or overnight still comes back warm; recipes are only held in memory, and a stale one
+# wastes at most a single launch whose fingerprint no longer fits, paid from the same budget.
 RECIPE_TTL_S = 12 * 3600.0
-REAP_EVERY_S = 30.0
-MAX_RECIPES = 200  # one recipe holds a chat's engine options and prompt text, tens of KB
+_SWEEP_PERIOD_S = 30.0
+# Upper bound for the per-chat tables; one recipe carries engine options plus prompt text (tens of KB).
+MAX_RECIPES = 200
 
-_FALLBACK_FREE_MB = 2048.0
-_MIB = 2**20
-# (limit file, usage file) for cgroup v2, then v1.
-_CGROUP_FILES = (
+_UNKNOWN_FREE_MB = 2048.0
+_BYTES_PER_MB = 1024 * 1024
+# cgroup v1 writes "unlimited" as a number near 2**63; anything this large means no limit.
+_NO_LIMIT_FLOOR = 1 << 60
+# Pairs of (limit, current usage) files: cgroup v2 first, v1 as the fallback.
+_CGROUP_PATHS = (
     ('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory.current'),
     ('/sys/fs/cgroup/memory/memory.limit_in_bytes', '/sys/fs/cgroup/memory/memory.usage_in_bytes'),
 )
+_POOL_OFF = 'pool_off'
 
 
-def _env_number(name: str, fallback: float) -> float:
-    value = os.getenv(name)
-    if value in (None, ''):
-        return fallback
-    try:
-        return float(value)
-    except ValueError:
-        return fallback
+def _float_setting(variable: str, default: float) -> float:
+    """A number from the environment; unset, empty or unparsable means `default`."""
+    text = os.getenv(variable)
+    parsed = default
+    if text not in (None, ''):
+        with contextlib.suppress(ValueError):
+            parsed = float(text)
+    return parsed
 
 
 def idle_s() -> float:
-    return max(10.0, _env_number('NAOTA_WARM_IDLE_S', DEFAULT_IDLE_S))
+    return max(10.0, _float_setting('NAOTA_WARM_IDLE_S', _IDLE_DEFAULT_S))
 
 
-def _read_int(path: str) -> int:
-    with open(path) as handle:
-        return int(handle.read().strip())
+def _first_line(path: str) -> str:
+    with open(path) as source:
+        return source.read().strip()
 
 
-def _cgroup_free_mb() -> float | None:
-    """Room left under the container's memory limit, or None when no limit is set."""
-    for limit_file, usage_file in _CGROUP_FILES:
-        try:
-            with open(limit_file) as handle:
-                limit_text = handle.read().strip()
-            if limit_text == 'max':
-                return None
-            limit = int(limit_text)
-            # cgroup v1 reports "no limit" as an enormous number.
-            if limit <= 0 or limit >= 1 << 60:
-                return None
-            return max(0.0, (limit - _read_int(usage_file)) / _MIB)
-        except (OSError, ValueError):
-            continue
+def _headroom_under(limit_path: str, usage_path: str) -> float | None:
+    """MB left below one cgroup memory limit; None when that limit says "unlimited"."""
+    limit_text = _first_line(limit_path)
+    limit = None if limit_text == 'max' else int(limit_text)
+    unlimited = limit is None or not 0 < limit < _NO_LIMIT_FLOOR
+    # The usage file is only read when there is a real limit to compare it with.
+    return None if unlimited else max(0.0, (limit - int(_first_line(usage_path))) / _BYTES_PER_MB)
+
+
+def _container_room_mb() -> float | None:
+    """Memory still free inside the container, or None when the container sets no limit.
+    The first cgroup layout that can be read decides; an unreadable one passes to the next."""
+    for limit_path, usage_path in _CGROUP_PATHS:
+        with contextlib.suppress(OSError, ValueError):
+            return _headroom_under(limit_path, usage_path)
     return None
 
 
-def _linux_free_mb() -> float | None:
-    available = None
+def _available_on_linux() -> float | None:
     with open('/proc/meminfo') as meminfo:
-        for line in meminfo:
-            if line.startswith('MemAvailable:'):
-                available = int(line.split()[1]) / 1024
-                break
-    container = _cgroup_free_mb()
-    if container is None:
-        return available
-    return container if available is None else min(available, container)
+        host = next(
+            (int(row.split()[1]) / 1024 for row in meminfo if row.startswith('MemAvailable:')),
+            None,
+        )
+    readings = [value for value in (host, _container_room_mb()) if value is not None]
+    return min(readings) if readings else None
 
 
-def _windows_free_mb() -> float | None:
-    class MemoryStatus(ctypes.Structure):
-        _fields_ = [
-            ('dwLength', ctypes.c_ulong),
-            ('dwMemoryLoad', ctypes.c_ulong),
-            ('ullTotalPhys', ctypes.c_ulonglong),
-            ('ullAvailPhys', ctypes.c_ulonglong),
-            ('ullTotalPageFile', ctypes.c_ulonglong),
-            ('ullAvailPageFile', ctypes.c_ulonglong),
-            ('ullTotalVirtual', ctypes.c_ulonglong),
-            ('ullAvailVirtual', ctypes.c_ulonglong),
-            ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
-        ]
+class _MemoryStatusEx(ctypes.Structure):
+    _fields_ = [
+        ('dwLength', ctypes.c_ulong),
+        ('dwMemoryLoad', ctypes.c_ulong),
+        ('ullTotalPhys', ctypes.c_ulonglong),
+        ('ullAvailPhys', ctypes.c_ulonglong),
+        ('ullTotalPageFile', ctypes.c_ulonglong),
+        ('ullAvailPageFile', ctypes.c_ulonglong),
+        ('ullTotalVirtual', ctypes.c_ulonglong),
+        ('ullAvailVirtual', ctypes.c_ulonglong),
+        ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
+    ]
 
-    status = MemoryStatus()
-    status.dwLength = ctypes.sizeof(MemoryStatus)
-    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-        return None
-    return status.ullAvailPhys / _MIB
+
+def _available_on_windows() -> float | None:
+    report = _MemoryStatusEx()
+    report.dwLength = ctypes.sizeof(_MemoryStatusEx)
+    filled = ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(report))
+    return report.ullAvailPhys / _BYTES_PER_MB if filled else None
+
+
+def _memory_probe():
+    """The function that reads free memory on this platform, None when there is none."""
+    if sys.platform.startswith('linux'):
+        return _available_on_linux
+    return _available_on_windows if os.name == 'nt' else None
 
 
 def free_ram_mb() -> float:
-    """Free RAM in MB; 2048 when the platform cannot tell. Never raises."""
-    try:
-        if sys.platform.startswith('linux'):
-            measured = _linux_free_mb()
-        elif os.name == 'nt':
-            measured = _windows_free_mb()
-        else:
-            measured = None
-    except Exception:  # noqa: BLE001 - a bad guess only sizes the pool; a turn must never break
-        measured = None
-    return _FALLBACK_FREE_MB if measured is None else float(measured)
+    """Free memory in MB, or 2048 when it cannot be read here. Never raises: a wrong figure only
+    changes how big the pool gets, and a chat turn must not fail because of it."""
+    reading = None
+    with contextlib.suppress(Exception):
+        probe = _memory_probe()
+        reading = probe() if probe is not None else None
+    return _UNKNOWN_FREE_MB if reading is None else float(reading)
 
 
 def budget_mb(in_use_mb: float = 0.0) -> float:
-    """How many MB the pool may hold. Free RAM already leaves out the pool's own processes, so their
-    share is added back before taking a quarter."""
-    if os.getenv('NAOTA_WARM_BUDGET_MB') not in (None, ''):
-        return max(0.0, _env_number('NAOTA_WARM_BUDGET_MB', 0.0))
-    return min(float(MAX_BUDGET_MB), (free_ram_mb() + in_use_mb) * 0.25)
+    """The pool's memory allowance in MB. Free memory is measured with the pool's own processes
+    already running, so `in_use_mb` (what they hold) is counted back in before the quarter."""
+    if os.getenv('NAOTA_WARM_BUDGET_MB') in (None, ''):
+        quarter = (free_ram_mb() + in_use_mb) / 4
+        return min(float(MAX_BUDGET_MB), quarter)
+    return max(0.0, _float_setting('NAOTA_WARM_BUDGET_MB', 0.0))
 
 
-def _weight_of(kind: str) -> int:
-    return SLOT_MB.get(kind, 300)
+def _cost_mb(kind: str) -> int:
+    return ENGINE_MB.get(kind, UNKNOWN_ENGINE_MB)
 
 
-def _log(message: str) -> None:
-    print(f'[warm pool] {message}', file=sys.stderr)
+def _say(text: str) -> None:
+    print(f'[warm pool] {text}', file=sys.stderr)
 
 
-def _failure(error: Exception) -> str:
+def _describe(error: Exception) -> str:
     return f'{type(error).__name__}: {error}'
 
 
 class Handle:
-    """What an engine leaves in a slot. Implemented by claude_warm.ClaudeHandle,
+    """The engine-specific object stored in a slot. Engines subclass it: claude_warm.ClaudeHandle,
     codex_steer.CodexHandle and agy_warm.AgyHandle."""
 
     kind = ''
 
     def alive(self) -> bool:
+        """Whether the process can still take a turn; the base class has no process."""
         return False
 
     async def close(self) -> None:
-        return None
+        """Stop the process. The base class has nothing to stop."""
 
 
 class Slot:
@@ -181,146 +189,148 @@ class Slot:
     )
 
     def __init__(self, key: str, kind: str, fingerprint: str, handle: Handle, recipe=None):
-        self.key, self.kind, self.fingerprint, self.handle = key, kind, fingerprint, handle
-        # Coroutine factory returning a Handle: reopens the same process later (prewarm).
+        self.key, self.kind = key, kind
+        self.fingerprint, self.handle = fingerprint, handle
+        # `recipe` is an async factory that builds an equivalent Handle, used to reopen later.
         self.recipe = recipe
-        # A new slot belongs to the turn that opened it, so it starts out busy, with no reuse yet.
-        self.busy, self.turns = True, 0
-        self.last_used, self.loop = time.monotonic(), asyncio.get_running_loop()
+        # The turn that created the slot is still running on it, and nothing reused it yet.
+        self.turns, self.busy = 0, True
+        self.last_used = time.monotonic()
+        self.loop = asyncio.get_running_loop()
 
     @property
     def weight(self) -> int:
-        return _weight_of(self.kind)
+        return _cost_mb(self.kind)
 
 
-def _running_loop():
-    """The loop of the calling coroutine, or None when called from plain sync code or a thread."""
+def _current_loop():
+    """The event loop running the caller, or None from synchronous code or another thread."""
     with contextlib.suppress(RuntimeError):
         return asyncio.get_running_loop()
     return None
 
 
-def _mismatch(slot: Slot, kind: str, fingerprint: str, same_loop: bool) -> str:
-    """Why an idle slot cannot serve this turn, "" when it can."""
-    if slot.kind != kind:
-        return 'engine_changed'
-    if slot.fingerprint != fingerprint:
-        return 'config_changed'
-    if not same_loop:
-        return 'other_loop'
-    if not slot.handle.alive():
-        return 'process_died'
-    return ''
+def _unfit_reason(slot: Slot, kind: str, fingerprint: str, loop) -> str:
+    """Empty when this idle slot can serve the turn, otherwise one word saying why not."""
+    checks = (
+        (slot.kind == kind, 'engine_changed'),
+        (slot.fingerprint == fingerprint, 'config_changed'),
+        (loop is not None and slot.loop is loop, 'other_loop'),
+    )
+    for passed, reason in checks:
+        if not passed:
+            return reason
+    return '' if slot.handle.alive() else 'process_died'
 
 
-def _push_capped(table: dict, key, value) -> None:
-    """Store `value` as the newest entry and drop the oldest ones past MAX_RECIPES (dicts keep
-    insertion order)."""
-    table.pop(key, None)
+def _store_newest(table: dict, key, value) -> None:
+    """Put `value` at the end of `table` (insertion order) and trim the oldest entries so that at
+    most MAX_RECIPES remain."""
+    if key in table:
+        del table[key]
     table[key] = value
-    while len(table) > MAX_RECIPES:
-        table.pop(next(iter(table)))
+    surplus = len(table) - MAX_RECIPES
+    for old_key in list(table)[: max(0, surplus)]:
+        del table[old_key]
 
 
-# Strong references to fire-and-forget tasks until they finish; asyncio keeps only weak ones.
-_PENDING: set = set()
+# asyncio only keeps weak references to tasks; this set keeps detached ones alive until done.
+_BACKGROUND: set = set()
 
 
-async def _close_logged(slot: Slot) -> None:
-    """Close a slot's process; a failure is logged, never raised."""
+def _keep_alive(task) -> None:
+    _BACKGROUND.add(task)
+    task.add_done_callback(_BACKGROUND.discard)
+
+
+async def _shut(slot: Slot) -> None:
+    """Close the process held by `slot`, logging (not raising) any failure."""
     try:
         await slot.handle.close()
     except Exception as error:  # noqa: BLE001
-        _log(f'close {slot.kind} {_failure(error)}')
-
-
-def _hold(task) -> None:
-    _PENDING.add(task)
-    task.add_done_callback(_PENDING.discard)
+        _say(f'close {slot.kind} {_describe(error)}')
 
 
 class Pool:
     def __init__(self):
         self._slots: dict[str, Slot] = {}
-        # key -> (kind, fingerprint, recipe, saved_at)
+        # chat key -> (kind, fingerprint, recipe, monotonic time it was saved)
         self._recipes: dict[str, tuple] = {}
-        self._guard = threading.Lock()
-        self._reaper: asyncio.Task | None = None
-        self._opening: set = set()
-        # key -> counter raised by every turn that looks up its slot, so a prewarm started earlier
-        # can tell that a turn came in after it.
-        self._looked_up: dict[str, int] = {}
-        # key -> one word on why that conversation's process last left the pool. take() reports it
-        # when a turn runs cold (65% of Claude turns once ran cold with no reason recorded).
+        self._mutex = threading.Lock()
+        self._sweeper: asyncio.Task | None = None
+        # Chats whose process is being started ahead of their next turn.
+        self._starting: set = set()
+        # chat key -> how many turns have looked up the chat. A prewarm notes the value when it
+        # begins and compares later, so it knows a turn overtook it.
+        self._lookups: dict[str, int] = {}
+        # chat key -> short reason the chat's process last left the pool; take() hands it out when
+        # a turn has to run cold (once 65% of Claude turns went cold with no reason on record).
         self._gone: dict[str, str] = {}
-        self.stats = {
-            'hits': 0,
-            'misses': 0,
-            'admitted': 0,
-            'refused': 0,
-            'evicted': 0,
-            'expired': 0,
-            'prewarmed': 0,
-        }
+        self.stats = dict.fromkeys(
+            ('hits', 'misses', 'admitted', 'refused', 'evicted', 'expired', 'prewarmed'), 0
+        )
 
-    def _held_mb(self) -> int:
-        return sum(slot.weight for slot in self._slots.values())
+    def _total_mb(self) -> int:
+        return sum(held.weight for held in self._slots.values())
 
     @staticmethod
-    def _enabled_for(key: str) -> bool:
-        """A conversation key was given and the budget leaves the pool switched on."""
+    def _active(key: str) -> bool:
+        """True for a real chat key while the memory allowance is above zero."""
         return bool(key) and budget_mb() > 0
 
-    # Turns ---------------------------------------------------------------------------------
+    def _forget_reason(self, key: str) -> None:
+        if key in self._gone:
+            del self._gone[key]
+
+    # A chat turn picks up or hands back its process ----------------------------------------
 
     def take(self, key: str, kind: str, fingerprint: str, why: dict | None = None) -> Slot | None:
-        """This conversation's warm slot, marked busy, when it fits the turn; None means run cold.
-        A slot that no longer fits (other config, dead process, other event loop) is closed.
-        A `why` dict, when given, gets why["cold"]: one word naming the reason for a miss."""
-        found, cause, discarded = None, 'pool_off', None
-        if self._enabled_for(key):
-            found, cause, discarded = self._claim(key, kind, fingerprint)
-        if found is None and why is not None:
-            why['cold'] = cause
-        if discarded is not None:
-            self._close_soon(discarded)
-        return found
+        """Hand this chat's warm slot to the turn (now marked busy) if it fits; None means start
+        cold. A slot that cannot fit any more (settings changed, process gone, other event loop)
+        is closed. When `why` is given, a miss writes the one-word reason to why["cold"]."""
+        hit, reason, unfit = (
+            self._lookup(key, kind, fingerprint) if self._active(key) else (None, _POOL_OFF, None)
+        )
+        if why is not None and hit is None:
+            why['cold'] = reason
+        if unfit is not None:
+            self._close_soon(unfit)
+        return hit
 
-    def _claim(self, key: str, kind: str, fingerprint: str) -> tuple:
-        """(slot, "", None) on a hit; on a miss (None, cause, slot to close or None)."""
-        discarded = None
-        with self._guard:
-            # Counted before anything else: a prewarm begun before this turn must not land after it.
-            self._looked_up[key] = self._looked_up.get(key, 0) + 1
-            slot = self._slots.get(key)
-            if slot is None:
-                cause = 'prewarm_not_ready' if key in self._opening else self._gone.get(key)
-                cause = cause or 'not_held'
-            elif slot.busy:
-                cause = 'busy'
-            else:
-                current = _running_loop()
-                cause = _mismatch(
-                    slot, kind, fingerprint, current is not None and slot.loop is current
-                )
-                if not cause:
-                    slot.busy, slot.turns = True, slot.turns + 1
+    def _lookup(self, key: str, kind: str, fingerprint: str) -> tuple:
+        """Returns (slot, '', None) for a hit, or (None, reason, slot that must be closed or None)."""
+        unfit = None
+        with self._mutex:
+            # Bumped first, so a prewarm that started earlier sees this turn and stands down.
+            self._lookups[key] = self._lookups.get(key, 0) + 1
+            current = self._slots.get(key)
+            if current is not None and not current.busy:
+                reason = _unfit_reason(current, kind, fingerprint, _current_loop())
+                if reason == '':
+                    current.busy = True
+                    current.turns += 1
                     self.stats['hits'] += 1
-                    return slot, '', None
-                discarded = self._slots.pop(key)
-            # A later miss must not repeat a cause that no longer applies.
-            self._gone.pop(key, None)
+                    return current, '', None
+                unfit = self._slots.pop(key)
+            elif current is not None:
+                reason = 'busy'
+            elif key in self._starting:
+                reason = 'prewarm_not_ready'
+            else:
+                reason = self._gone.get(key) or 'not_held'
+            # The reason has now been reported once; a later miss must find its own.
+            self._forget_reason(key)
             self.stats['misses'] += 1
-        return None, cause, discarded
+        return None, reason, unfit
 
     def _note_gone(self, key: str, reason: str) -> None:
-        """Record why this conversation's process left the pool; the caller holds no lock."""
-        with self._guard:
-            _push_capped(self._gone, key, reason)
+        """Remember why the chat's process left the pool. Takes the lock itself."""
+        with self._mutex:
+            _store_newest(self._gone, key, reason)
 
     def peek(self, key: str) -> Slot | None:
-        """This conversation's slot, left as it is (used to explain a miss)."""
-        with self._guard:
+        """The chat's slot without changing anything (callers use it to explain a miss)."""
+        with self._mutex:
             return self._slots.get(key)
 
     def admit(
@@ -333,276 +343,320 @@ class Pool:
         may_evict: bool = True,
         gen: int | None = None,
     ) -> Slot | None:
-        """Keep the `handle` a cold turn just opened for the next turn, if the budget allows (idle
-        slots may be evicted for it). Returns the new slot, busy, or None when it did not fit; the
-        caller then closes the handle as before.
+        """Offer the process a cold turn just started so the next turn can reuse it. Idle slots
+        may be evicted to make room. The result is the new (busy) slot, or None when it does not
+        fit, in which case the caller closes the handle itself as usual.
 
-        A prewarm passes may_evict=False plus the lookup count it started at: it pushes nobody out,
-        replaces no slot, and gives up when a turn looked for this conversation in the meantime
-        (that turn's own process is the newer one)."""
-        if not key or not handle.alive():
+        Prewarms call this with may_evict=False and `gen`, the lookup count seen when they began:
+        they never push another chat out, never replace an existing slot, and back off when a turn
+        has looked this chat up since (that turn already has the newer process)."""
+        if not (key and handle.alive()):
             return None
-        needed = _weight_of(kind)
-        to_close = []
-        with self._guard:
-            existing = self._slots.get(key)
-            late = gen is not None and (existing is not None or self._looked_up.get(key, 0) != gen)
-            # A busy slot means the conversation is running elsewhere: never two warm processes.
-            if late or (existing is not None and existing.busy):
+        closing: list = []
+        with self._mutex:
+            previous = self._slots.get(key)
+            overtaken = gen is not None and (
+                previous is not None or self._lookups.get(key, 0) != gen
+            )
+            # A busy slot means the chat is mid-turn elsewhere; it may never hold two processes.
+            if overtaken or (previous is not None and previous.busy):
                 self.stats['refused'] += 1
-                return None
-            if existing is not None:
-                to_close.append(self._slots.pop(key))
-            held = self._held_mb()
-            ceiling = budget_mb(held)
-            if may_evict:
-                idle = sorted(
-                    (slot for slot in self._slots.values() if not slot.busy),
-                    key=lambda slot: slot.last_used,
-                )
-                for victim in idle:
-                    if held + needed <= ceiling:
-                        break
-                    self._slots.pop(victim.key, None)
-                    to_close.append(victim)
-                    held -= victim.weight
-                    self.stats['evicted'] += 1
-                    _push_capped(self._gone, victim.key, 'evicted')
-            if held + needed > ceiling:
-                self.stats['refused'] += 1
-                kept = None
-                _push_capped(self._gone, key, 'no_room' if gen is None else 'prewarm_no_room')
+                placed = None
             else:
-                kept = Slot(key, kind, fingerprint, handle, recipe)
-                self._slots[key] = kept
-                self._gone.pop(key, None)
-                self.stats['admitted'] += 1
-        for slot in to_close:
-            self._keep_recipe(slot)
-            self._close_soon(slot)
-        if kept is not None:
-            self._ensure_reaper()
-        return kept
+                if previous is not None:
+                    closing.append(self._slots.pop(key))
+                placed = self._place(
+                    key, kind, fingerprint, handle, recipe, may_evict, gen, closing
+                )
+        for victim in closing:
+            self._save_recipe(victim)
+            self._close_soon(victim)
+        if placed is not None:
+            self._start_sweeper()
+        return placed
+
+    def _place(
+        self, key, kind, fingerprint, handle, recipe, may_evict, gen, closing
+    ) -> Slot | None:
+        """The budget part of admit(), run under the lock with the chat's old slot already out.
+        Evicted slots are appended to `closing`; returns the new slot or None when it won't fit."""
+        cost = _cost_mb(kind)
+        total = self._total_mb()
+        allowance = budget_mb(total)
+        if may_evict:
+            total = self._evict_until(total + cost, allowance, closing) - cost
+        if total + cost > allowance:
+            self.stats['refused'] += 1
+            _store_newest(self._gone, key, 'no_room' if gen is None else 'prewarm_no_room')
+            return None
+        fresh_slot = Slot(key, kind, fingerprint, handle, recipe)
+        self._slots[key] = fresh_slot
+        self._forget_reason(key)
+        self.stats['admitted'] += 1
+        return fresh_slot
+
+    def _evict_until(self, wanted: int, allowance: float, closing: list) -> int:
+        """Evict idle slots, least recently used first, until `wanted` MB fits in `allowance` or
+        no idle slot is left. Returns `wanted` reduced by what was freed. Caller holds the lock."""
+        idle = [held for held in self._slots.values() if not held.busy]
+        idle.sort(key=lambda held: held.last_used)
+        for victim in idle:
+            # Once enough is free nothing more is evicted; the rest of the loop is a no-op.
+            if wanted <= allowance:
+                continue
+            del self._slots[victim.key]
+            closing.append(victim)
+            wanted -= victim.weight
+            self.stats['evicted'] += 1
+            _store_newest(self._gone, victim.key, 'evicted')
+        return wanted
 
     def release(self, slot: Slot, keep: bool = True, fingerprint: str | None = None) -> None:
-        """The turn is over. keep=False (an error, a process that has to exit) closes the slot.
-        `fingerprint` replaces what the slot now is (a Claude slot's session id advances each turn)."""
+        """Called when the turn ends. keep=False (the turn failed, or the process must exit)
+        closes the slot. A new `fingerprint` describes what the slot is now; a Claude slot moves to
+        a new session id on every turn."""
         slot.fingerprint = fingerprint or slot.fingerprint
         slot.last_used = time.monotonic()
-        with self._guard:
-            listed = self._slots.get(slot.key) is slot
-            if listed and keep and slot.handle.alive():
+        with self._mutex:
+            owned = self._slots.get(slot.key) is slot
+            stays = owned and keep and slot.handle.alive()
+            if stays:
                 slot.busy = False
-                return
-            if listed:
-                self._slots.pop(slot.key, None)
-                _push_capped(self._gone, slot.key, 'process_died' if keep else 'turn_not_clean')
-        self._keep_recipe(slot)
-        self._close_soon(slot)
+            elif owned:
+                del self._slots[slot.key]
+                cause = 'turn_not_clean' if not keep else 'process_died'
+                _store_newest(self._gone, slot.key, cause)
+        if not stays:
+            self._save_recipe(slot)
+            self._close_soon(slot)
 
     def detach(self, slot: Slot) -> None:
-        """Remove a busy slot from the pool WITHOUT closing its process; the caller now owns the
-        handle (a Claude process kept alive for its background tasks, see claude_warm._linger).
-        The next turn starts a new process."""
-        with self._guard:
+        """Take a busy slot out of the pool and leave its process running: the caller owns the
+        handle from now on (claude_warm._linger keeps a Claude process for its background tasks).
+        The chat's next turn starts a fresh process."""
+        with self._mutex:
             if self._slots.get(slot.key) is slot:
-                del self._slots[slot.key]
-                _push_capped(self._gone, slot.key, 'background_tasks')
+                self._slots.pop(slot.key)
+                _store_newest(self._gone, slot.key, 'background_tasks')
 
-    # Prewarm -------------------------------------------------------------------------------
+    # Reopening a chat's process before its turn arrives -------------------------------------
 
     def remember(self, key: str, kind: str, fingerprint: str, recipe) -> None:
-        if recipe is None or not key:
-            return
-        with self._guard:
-            _push_capped(self._recipes, key, (kind, fingerprint, recipe, time.monotonic()))
+        if recipe is not None and key:
+            saved = (kind, fingerprint, recipe, time.monotonic())
+            with self._mutex:
+                _store_newest(self._recipes, key, saved)
 
-    def _keep_recipe(self, slot: Slot) -> None:
-        if slot.recipe is not None:
-            self.remember(slot.key, slot.kind, slot.fingerprint, slot.recipe)
+    def _save_recipe(self, slot: Slot) -> None:
+        factory = slot.recipe
+        if factory is not None:
+            self.remember(slot.key, slot.kind, slot.fingerprint, factory)
 
     def prewarm(self, key: str) -> bool:
-        """The owner began typing in this conversation: reopen its last process in the background
-        when it has none. True when a start was scheduled. Never raises."""
+        """The owner started typing in this chat: if it has no process, start its last one in the
+        background. True when a start was scheduled. Never raises."""
+        scheduled = False
         try:
-            reserved = self._reserve_recipe(key) if self._enabled_for(key) else None
-            if reserved is not None:
-                _hold(asyncio.get_running_loop().create_task(self._open_ahead(key, *reserved)))
-            return reserved is not None
+            claim = self._claim_recipe(key) if self._active(key) else None
+            if claim is not None:
+                entry, seen = claim
+                task = asyncio.get_running_loop().create_task(self._start_early(key, entry, seen))
+                _keep_alive(task)
+                scheduled = True
         except Exception as error:  # noqa: BLE001
-            _log(f'prewarm {_failure(error)}')
-            return False
+            _say(f'prewarm {_describe(error)}')
+            scheduled = False
+        return scheduled
 
-    def _reserve_recipe(self, key: str) -> tuple | None:
-        """(recipe entry, lookup count) for a prewarm, the key marked as opening; None when the
-        conversation already has a process, one is opening, or its recipe is missing or stale."""
-        with self._guard:
-            if key in self._slots or key in self._opening:
-                return None
-            saved = self._recipes.get(key)
-            if saved is None or time.monotonic() - saved[3] > RECIPE_TTL_S:
-                self._recipes.pop(key, None)
-                return None
-            self._opening.add(key)
-            return saved, self._looked_up.get(key, 0)
+    def _claim_recipe(self, key: str) -> tuple | None:
+        """For a prewarm: (saved recipe, current lookup count), with the chat marked as starting.
+        None when the chat already has a process, one is starting, or there is no fresh recipe."""
+        with self._mutex:
+            blocked = key in self._starting or key in self._slots
+            entry = None if blocked else self._recipes.get(key)
+            if entry is not None and time.monotonic() - entry[3] <= RECIPE_TTL_S:
+                self._starting.add(key)
+                return entry, self._lookups.get(key, 0)
+            if not blocked and key in self._recipes:
+                # Too old to be worth a launch: drop it now rather than at the next lookup.
+                del self._recipes[key]
+        return None
 
     def swap_recipe(self, key: str, kind: str, fingerprint: str, recipe) -> bool:
-        """This conversation's idle process cannot serve its next turn (the thread is about to be
-        replaced): close it and open `recipe` instead, ahead of that turn. The old process is
-        closed BEFORE the new one starts, so the conversation never holds two. True when the swap
-        was scheduled; a busy or missing slot is left alone. As with any prewarm, the new process
-        yields if a turn arrives before it is ready."""
+        """The chat's idle process will not fit its next turn (its thread is about to change), so
+        close it and start `recipe` in its place ahead of time. The old process is closed first,
+        so the chat never has two at once. True when scheduled; a busy or absent slot is left as
+        it is. Like any prewarm, the new process yields to a turn that arrives first."""
+        scheduled = False
         try:
-            if recipe is None or not self._enabled_for(key):
-                return False
-            with self._guard:
-                current = self._slots.get(key)
-                movable = current is not None and not current.busy and current.kind == kind
-                if not movable or key in self._opening:
-                    return False
-                del self._slots[key]
-                # Replaced in place, newest last; unlike remember() this does not trim the table.
-                entry = (kind, fingerprint, recipe, time.monotonic())
-                self._recipes.pop(key, None)
-                self._recipes[key] = entry
-                self._opening.add(key)
-                seen = self._looked_up.get(key, 0)
-            opening = self._open_ahead(key, entry, seen, close_first=current)
-            _hold(asyncio.get_running_loop().create_task(opening))
-            return True
+            replaced = (
+                self._swap_out(key, kind, fingerprint, recipe) if recipe is not None else None
+            )
+            if replaced is not None:
+                idle_slot, entry, seen = replaced
+                starter = self._start_early(key, entry, seen, close_first=idle_slot)
+                _keep_alive(asyncio.get_running_loop().create_task(starter))
+                scheduled = True
         except Exception as error:  # noqa: BLE001
-            _log(f'swap {_failure(error)}')
-            with self._guard:
-                self._opening.discard(key)
-            return False
+            _say(f'swap {_describe(error)}')
+            with self._mutex:
+                self._starting.discard(key)
+        return scheduled
 
-    async def _open_ahead(
-        self, key: str, saved: tuple, seen: int, close_first: Slot | None = None
+    def _swap_out(self, key: str, kind: str, fingerprint: str, recipe) -> tuple | None:
+        """First half of swap_recipe(): take the idle slot out and store the new recipe.
+        Returns (old slot, recipe entry, lookup count), or None when no swap applies."""
+        if not self._active(key):
+            return None
+        with self._mutex:
+            idle_slot = self._slots.get(key)
+            usable = idle_slot is not None and not idle_slot.busy and idle_slot.kind == kind
+            if not usable or key in self._starting:
+                return None
+            del self._slots[key]
+            # Overwritten in place as the newest entry; deliberately not trimmed like remember().
+            entry = (kind, fingerprint, recipe, time.monotonic())
+            if key in self._recipes:
+                del self._recipes[key]
+            self._recipes[key] = entry
+            self._starting.add(key)
+            return idle_slot, entry, self._lookups.get(key, 0)
+
+    async def _start_early(
+        self, key: str, entry: tuple, seen: int, close_first: Slot | None = None
     ) -> None:
-        kind, fingerprint, recipe = saved[:3]
-        handle = None
+        kind, fingerprint, recipe = entry[0], entry[1], entry[2]
+        started = None
         try:
-            if close_first is not None:
-                await _close_logged(close_first)
-            with self._guard:
-                held = self._held_mb()
-            if held + _weight_of(kind) > budget_mb(held):
-                # Making room would evict someone who used the pool recently: not worth a guess.
+            if close_first:
+                await _shut(close_first)
+            with self._mutex:
+                total = self._total_mb()
+            if total + _cost_mb(kind) > budget_mb(total):
+                # Room would cost an eviction of a chat used recently: a guess is not worth that.
                 self._note_gone(key, 'prewarm_no_room')
                 return
-            handle = await recipe()
-            slot = self.admit(key, kind, fingerprint, handle, recipe, may_evict=False, gen=seen)
-            if slot is None:
-                await handle.close()
-                return
-            self.stats['prewarmed'] += 1
-            _log(f'prewarmed {kind} {key[:12]}')
-            self.release(slot)
-        except Exception as error:  # noqa: BLE001 - a failed guess costs only the attempt
-            _log(f'prewarm {key[:12]} failed: {_failure(error)}')
+            started = await recipe()
+            placed = self.admit(key, kind, fingerprint, started, recipe, may_evict=False, gen=seen)
+            if placed is not None:
+                self.stats['prewarmed'] += 1
+                _say(f'prewarmed {kind} {key[:12]}')
+                self.release(placed)
+            else:
+                await started.close()
+        except Exception as error:  # noqa: BLE001 - a wrong guess only wastes this one launch
+            _say(f'prewarm {key[:12]} failed: {_describe(error)}')
             self._note_gone(key, 'prewarm_failed')
-            if handle is not None:
+            if started is not None:
                 with contextlib.suppress(Exception):
-                    await handle.close()
+                    await started.close()
         finally:
-            with self._guard:
-                self._opening.discard(key)
+            with self._mutex:
+                self._starting.discard(key)
 
-    # Housekeeping --------------------------------------------------------------------------
+    # Upkeep: closing processes, sweeping idle ones, clearing tables -------------------------
 
     def _close_soon(self, slot: Slot) -> None:
-        """Close the slot's process on the loop that owns it, without waiting for it."""
-        here = _running_loop()
-        if here is not None and here is slot.loop:
-            _hold(here.create_task(_close_logged(slot)))
-        elif slot.loop is not None and not slot.loop.is_closed():
+        """Schedule the close on the event loop that owns the slot, without waiting for it."""
+        here, owner = _current_loop(), slot.loop
+        if here is not None and here is owner:
+            _keep_alive(here.create_task(_shut(slot)))
+        elif owner is not None and not owner.is_closed():
+            # Another thread or loop: hand the coroutine over; a loop that just stopped is ignored.
             with contextlib.suppress(RuntimeError):
-                asyncio.run_coroutine_threadsafe(_close_logged(slot), slot.loop)
+                asyncio.run_coroutine_threadsafe(_shut(slot), owner)
 
-    def _ensure_reaper(self) -> None:
-        if self._reaper is not None and not self._reaper.done():
+    def _start_sweeper(self) -> None:
+        running = self._sweeper is not None and not self._sweeper.done()
+        if running:
             return
-        loop = _running_loop()
-        self._reaper = loop.create_task(self._reap_periodically()) if loop else None
+        loop = _current_loop()
+        self._sweeper = None if loop is None else loop.create_task(self._sweep_forever())
 
-    async def _reap_periodically(self) -> None:
-        while True:
-            await asyncio.sleep(REAP_EVERY_S)
+    async def _sweep_forever(self) -> None:
+        empty = False
+        while not empty:
+            await asyncio.sleep(_SWEEP_PERIOD_S)
             self.reap()
-            with self._guard:
-                if not self._slots:
-                    return
+            with self._mutex:
+                empty = not self._slots
 
     def reap(self, now: float | None = None) -> int:
-        """Close idle slots that waited too long and slots whose process died. Returns the count."""
-        moment = time.monotonic() if now is None else now
-        max_idle = idle_s()
-        closed = []
-        with self._guard:
-            for key, slot in list(self._slots.items()):
-                if slot.busy:
-                    continue
-                if moment - slot.last_used > max_idle or not slot.handle.alive():
-                    closed.append(self._slots.pop(key))
-                    self.stats['expired'] += 1
-                    reason = 'idle_expired' if slot.handle.alive() else 'process_died'
-                    _push_capped(self._gone, key, reason)
-        for slot in closed:
-            _log(f'closed idle {slot.kind} {slot.key[:12]} after {slot.turns + 1} turn(s)')
-            self._keep_recipe(slot)
-            self._close_soon(slot)
-        return len(closed)
+        """Close idle slots that waited past the idle limit and slots whose process died.
+        Returns how many were closed."""
+        clock = time.monotonic() if now is None else now
+        max_wait = idle_s()
+        with self._mutex:
+            expired = [
+                held
+                for held in self._slots.values()
+                if not held.busy and (clock - held.last_used > max_wait or not held.handle.alive())
+            ]
+            for held in expired:
+                del self._slots[held.key]
+                self.stats['expired'] += 1
+                cause = 'idle_expired' if held.handle.alive() else 'process_died'
+                _store_newest(self._gone, held.key, cause)
+        for held in expired:
+            _say(f'closed idle {held.kind} {held.key[:12]} after {held.turns + 1} turn(s)')
+            self._save_recipe(held)
+            self._close_soon(held)
+        return len(expired)
 
     def drop_kind(self, kind: str) -> int:
-        """Close every slot of one engine and forget its recipes (a sign-in or sign-out changed the
-        account it runs as). A busy slot is only removed from the table, so the release() of its
-        turn closes it. Safe to call from a worker thread."""
-        with self._guard:
-            removed = [slot for slot in self._slots.values() if slot.kind == kind]
-            for slot in removed:
-                self._slots.pop(slot.key, None)
-                _push_capped(self._gone, slot.key, 'account_changed')
-            for key in [key for key, saved in self._recipes.items() if saved[0] == kind]:
+        """Close all slots of one engine and drop its recipes, because a sign-in or sign-out
+        changed the account behind it. A busy slot only leaves the table; its turn's release()
+        then closes it. Safe from a worker thread."""
+        with self._mutex:
+            dropped = [held for held in self._slots.values() if held.kind == kind]
+            for held in dropped:
+                del self._slots[held.key]
+                _store_newest(self._gone, held.key, 'account_changed')
+            stale_keys = [key for key, entry in self._recipes.items() if entry[0] == kind]
+            for key in stale_keys:
                 del self._recipes[key]
-        for slot in removed:
-            if not slot.busy:
-                self._close_soon(slot)
-        return len(removed)
+        for held in dropped:
+            if not held.busy:
+                self._close_soon(held)
+        return len(dropped)
 
     def forget(self, key: str) -> None:
-        """The conversation was deleted or reset: close its slot and drop its recipe. A busy slot
-        is already out of the table, so its turn's release() closes it."""
-        with self._guard:
-            slot = self._slots.pop(key, None)
+        """The chat was deleted or reset: close its slot and drop what is remembered for it. A busy
+        slot already left the table here, so release() at the end of its turn closes it."""
+        with self._mutex:
+            held = self._slots.pop(key, None)
             for table in (self._recipes, self._gone):
                 table.pop(key, None)
-        if slot and not slot.busy:
-            self._close_soon(slot)
+        if held is not None and not held.busy:
+            self._close_soon(held)
 
     async def close_all(self) -> None:
-        with self._guard:
-            remaining = list(self._slots.values())
+        with self._mutex:
+            leftovers = list(self._slots.values())
             for table in (self._slots, self._recipes, self._gone):
                 table.clear()
-        for slot in remaining:
+        for held in leftovers:
             with contextlib.suppress(Exception):
-                await slot.handle.close()
+                await held.handle.close()
 
     def status(self) -> dict:
-        with self._guard:
-            now = time.monotonic()
-            listing = [
-                {
-                    'kind': slot.kind,
-                    'busy': slot.busy,
-                    'turns': slot.turns,
-                    'idle_s': round(now - slot.last_used, 1),
-                }
-                for slot in self._slots.values()
-            ]
-            held = self._held_mb()
-        summary = {'slots': listing, 'used_mb': held, 'budget_mb': round(budget_mb(held))}
-        return {**summary, 'idle_s': idle_s(), **self.stats}
+        with self._mutex:
+            moment = time.monotonic()
+            rows = []
+            for held in self._slots.values():
+                rows.append(
+                    {
+                        'kind': held.kind,
+                        'busy': held.busy,
+                        'turns': held.turns,
+                        'idle_s': round(moment - held.last_used, 1),
+                    }
+                )
+            total = self._total_mb()
+        report = {'slots': rows, 'used_mb': total, 'budget_mb': round(budget_mb(total))}
+        report['idle_s'] = idle_s()
+        report.update(self.stats)
+        return report
 
 
 POOL = Pool()

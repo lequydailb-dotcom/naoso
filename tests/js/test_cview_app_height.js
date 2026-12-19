@@ -1,44 +1,58 @@
-// Bug (Teams on an iPhone app, a long empty band under the input): the page layer (.cview) was pinned with
-// bottom: 0, which in an app installed on iPhone can sit well above the real bottom of the screen. On a phone it now
-// takes the measured height the main chat uses (--app-h from mobile-chat.js), and the keyboard rule still wins.
-//
-//     node tests/js/test_cview_app_height.js
+/*
+ * Teams inside the iPhone app showed a long empty band under the input.
+ *
+ *   node tests/js/test_cview_app_height.js
+ *
+ * The page layer (.cview) was pinned with bottom: 0, and in an app installed on an iPhone that
+ * edge can sit well above the real bottom of the screen. On a phone the layer now takes the same
+ * measured height as the main chat (--app-h, set by mobile-chat.js), while the keyboard rule
+ * still takes precedence.
+ */
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const ROOT = path.join(__dirname, '..', '..');
-const css = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.css'), 'utf8');
-const mc = fs.readFileSync(path.join(ROOT, 'dashboard', 'mobile-chat.js'), 'utf8');
 
-let fails = 0;
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails++;
+const DASHBOARD = path.join(__dirname, '..', '..', 'dashboard');
+const consoleCss = fs.readFileSync(path.join(DASHBOARD, 'console.css'), 'utf8');
+const mobileChat = fs.readFileSync(path.join(DASHBOARD, 'mobile-chat.js'), 'utf8');
+
+let failureCount = 0;
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failureCount++;
 }
 
-// The phone block that holds the page layer rule (several "max-width: 860px" blocks exist).
-const at = css.search(/\n\s+\.cview \{ left: 0;/);
-const phone = css.lastIndexOf('@media (max-width: 860px) {', at);
-const block = at >= 0 && phone >= 0 ? css.slice(phone, css.indexOf('\n@media', at)) : '';
-const rule = (block.match(/\n\s*\.cview \{([^}]*)\}/) || [])[1] || '';
-check(
-  'phone: .cview is sized by the measured height, not pinned to the bottom edge',
-  /bottom:\s*auto/.test(rule) &&
-    /height:\s*calc\(var\(--app-h,\s*100dvh\)\s*-\s*var\(--topbar-h\)\)/.test(rule),
-  rule,
-);
-check(
-  'the main chat uses the same measured height',
-  /\.hud \{[^}]*height:\s*var\(--app-h, 100dvh\)/.test(block),
-);
-check(
-  'the keyboard rule still sets the page layer to the visible part',
-  /body\.kb-open \.cview \{[^}]*height:\s*calc\(var\(--vv-h/.test(css),
-);
-check('mobile-chat.js still measures --app-h', mc.includes("rootStyle.setProperty('--app-h'"));
+// The phone media block that holds the page layer rule; there are several 860px blocks, so the
+// search walks back from the rule itself to the nearest opening.
+function phoneBlockWithPageLayer() {
+  const ruleAt = consoleCss.search(/\n\s+\.cview \{ left: 0;/);
+  const blockStart = consoleCss.lastIndexOf('@media (max-width: 860px) {', ruleAt);
+  if (ruleAt < 0 || blockStart < 0) return '';
+  return consoleCss.slice(blockStart, consoleCss.indexOf('\n@media', ruleAt));
+}
+const phoneBlock = phoneBlockWithPageLayer();
+const pageLayerRule = (phoneBlock.match(/\n\s*\.cview \{([^}]*)\}/) || [])[1] || '';
 
-if (fails) {
-  console.log(fails + ' FAIL');
+check(
+  'on a phone .cview takes the measured height instead of pinning the bottom edge',
+  /bottom:\s*auto/.test(pageLayerRule) &&
+    /height:\s*calc\(var\(--app-h,\s*100dvh\)\s*-\s*var\(--topbar-h\)\)/.test(pageLayerRule),
+);
+check(
+  'the main chat uses that same measured height',
+  /\.hud \{[^}]*height:\s*var\(--app-h, 100dvh\)/.test(phoneBlock),
+);
+check(
+  'the keyboard rule still sizes the page layer to the visible area',
+  /body\.kb-open \.cview \{[^}]*height:\s*calc\(var\(--vv-h/.test(consoleCss),
+);
+check(
+  'mobile-chat.js still measures --app-h',
+  mobileChat.includes("rootStyle.setProperty('--app-h'"),
+);
+
+if (failureCount) {
+  console.log(`${failureCount} FAIL`);
   process.exit(1);
 }
 console.log('all ok');

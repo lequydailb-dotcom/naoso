@@ -1,58 +1,60 @@
-/* Khung "response" thứ hai (bản sửa lại sau khi bóc NAOTA_LESSON của phiên trợ lý ở trang
-   Cộng sự) KHÔNG được làm loa đọc lại lần hai.
-
-       node tests/js/test_response_tts_resend.js
-
-   Bối cảnh (fix round 2, task 5 cộng sự): server gửi khung "response" đầu tiên với text THÔ
-   (còn dòng NAOTA_LESSON), rồi gửi thêm một khung "response" thứ hai với text đã sạch kèm
-   "tts": false để ép vẽ lại đúng chữ trên bong bóng. Nhưng nhánh xử lý "response" trong
-   app.js có một lối gọi voice.speak() DỰ PHÒNG ở cuối cho engine chỉ đọc một lần (API-key,
-   phiên trợ lý...), và cờ `t.spoke` trước đó CHỈ được set từ nhánh "stream" (docCum), không
-   phải từ chính lối gọi dự phòng đó. Nên khung thứ hai gọi speak() lại lần nữa, cắt ngang rồi
-   đọc lại từ đầu. Hai luật phải có trong app.js:
-     1. Sau lần gọi voice.speak() dự phòng, PHẢI set t.spoke = true ngay, để khung sau của
-        CÙNG lượt không đọc lại nữa.
-     2. Cả khối TTS (docCum + speak) phải bị bỏ qua khi data.tts === false, giống hệt cách
-        nhánh "stream" đã tôn trọng data.tts !== false. */
+/*
+ * A second "response" frame must NOT make the speaker read the answer a second time.
+ *
+ *   node tests/js/test_response_tts_resend.js
+ *
+ * The second frame is the corrected copy sent after the NAOTA_LESSON line of an assistant session
+ * on the Cộng sự page is stripped. The server first sends a "response" frame with the RAW text
+ * (lesson line included), then another one with the clean text and "tts": false so the bubble is
+ * redrawn with the right words.
+ *
+ * The "response" branch of app.js ends with a FALLBACK voice.speak() for engines that only speak
+ * once (API keys, assistant sessions...). The `t.spoke` flag was only set from the "stream"
+ * branch (docCum), never by that fallback, so the second frame called speak() again: the speech
+ * was cut off and restarted from the top. app.js must therefore:
+ *   1. set t.spoke = true right after the fallback voice.speak(), so later frames of the SAME
+ *      turn stay silent;
+ *   2. skip the whole TTS block (docCum and speak) when data.tts === false, the same way the
+ *      "stream" branch already honours data.tts !== false.
+ */
 const fs = require('fs');
 const path = require('path');
 
-// app.js có byte NUL (icon SVG nhúng) - đọc "utf8" thường vẫn ra text được (Node bỏ qua NUL
-// trong so sánh chuỗi/regex), đúng cách các test khác trong tests/js/ đang làm.
-const APP = fs.readFileSync(path.join(__dirname, '../../dashboard/app.js'), 'utf8');
+// app.js contains NUL bytes (inlined SVG icons). Reading it as utf8 still yields text that string
+// search and regexes handle, which is how the other tests in tests/js/ read it too.
+const appSource = fs.readFileSync(path.join(__dirname, '../../dashboard/app.js'), 'utf8');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failures = [];
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failures.push(label);
 }
 
-const iResp = APP.indexOf("else if (pkt.type === 'response')");
-check('tìm được nhánh xử lý data.type === "response"', iResp !== -1);
-const iErr = APP.indexOf("else if (pkt.type === 'error')", iResp);
-check('tìm được điểm kết thúc nhánh (nhánh error kế tiếp)', iErr !== -1 && iErr > iResp);
-const than = APP.slice(iResp, iErr);
+// Locate the "response" branch: from its own else-if to the "error" branch that follows it.
+const branchStart = appSource.indexOf("else if (pkt.type === 'response')");
+check('the data.type === "response" branch was found', branchStart !== -1);
+const branchEnd = appSource.indexOf("else if (pkt.type === 'error')", branchStart);
+check('its end (the next "error" branch) was found', branchEnd !== -1 && branchEnd > branchStart);
+const responseBranch = appSource.slice(branchStart, branchEnd);
 
-// ---- 1. Khối TTS phải bỏ qua khi data.tts === false, như nhánh "stream" đã làm ----
+// Rule 2 above: data.tts === false turns the TTS block off, as in the "stream" branch.
 check(
-  'CANARY: khối TTS của nhánh response bị chặn bởi data.tts === false',
-  /voice\.ttsEnabled\s*&&\s*run\s*&&\s*pkt\.tts\s*!==\s*false/.test(than),
+  'CANARY: the TTS block of the response branch is gated on data.tts !== false',
+  /voice\.ttsEnabled\s*&&\s*run\s*&&\s*pkt\.tts\s*!==\s*false/.test(responseBranch),
 );
 
-// ---- 2. Sau lần gọi voice.speak() dự phòng phải set t.spoke = true ngay ----
-// Bắt đúng câu if (!t.spoke && finalText) ... voice.speak(finalText) ... t.spoke = true,
-// không quan tâm nó nằm trong khối {..} hay nối bằng "&&" - chỉ cần t.spoke = true đứng
-// SAU lời gọi voice.speak(finalText) trong đúng câu lệnh đó.
-const mSpeak = than.match(
-  /if\s*\(!run\.spoke\s*&&\s*answerText\)\s*\{?\s*voice\.speak\(answerText\);\s*run\.spoke\s*=\s*true;/,
-);
+// Rule 1 above. The pattern matches `if (!t.spoke && finalText) ... voice.speak(finalText) ...
+// t.spoke = true` whether the body is braced or chained with &&; all that matters is that the
+// flag is set AFTER the call within that one statement.
+const fallbackSpeak =
+  /if\s*\(!run\.spoke\s*&&\s*answerText\)\s*\{?\s*voice\.speak\(answerText\);\s*run\.spoke\s*=\s*true;/;
 check(
-  'CANARY: sau voice.speak(finalText) dự phòng có set t.spoke = true ngay trong câu đó',
-  mSpeak !== null,
+  'CANARY: the fallback voice.speak(finalText) sets t.spoke = true in the same statement',
+  fallbackSpeak.test(responseBranch),
 );
 
-if (fails.length) {
-  console.log('\nFAIL - test_response_tts_resend: ' + fails.length + ' lỗi: ' + fails.join(', '));
+if (failures.length) {
+  console.log(`\nFAIL - test_response_tts_resend: ${failures.length} lỗi: ${failures.join(', ')}`);
   process.exit(1);
 }
 console.log('\nOK - test_response_tts_resend: tất cả pass');
