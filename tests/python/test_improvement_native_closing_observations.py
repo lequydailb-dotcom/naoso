@@ -1,6 +1,6 @@
-"""Packets refused for arriving in the wrong phase are still kept as closing evidence.
+"""A packet turned away for arriving out of phase must still survive as closing evidence.
 
-Uses a real private socket pair; there is no native process, account or authority claim.
+Runs over a real private socket pair. No native process, account or authority is involved.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -9,82 +9,90 @@ import asyncio
 import socket
 import unittest
 
-from improvement_private_channel import PrivateWorkerChannelV2
 import test_improvement_native_transport_v2 as transport_fixture
+from improvement_private_channel import PrivateWorkerChannelV2
 
-TRIAL_IDENTITY = {'trial_id': 'closing-trial', 'attempt': 1, 'input_hash': 'b' * 64}
-INVOCATION_PURPOSES = ('adapter_version', 'auth_status', 'sdk_version', 'query')
+TRIAL = {'trial_id': 'closing-trial', 'attempt': 1, 'input_hash': 'b' * 64}
+PURPOSES = ('adapter_version', 'auth_status', 'sdk_version', 'query')
 WORKER = {'worker_pid': 123, 'worker_birth': 456}
+CHANNEL_LIFETIME = 5
 
 
-def _usage_packet():
-    usage_event = {'type': 'usage', 'usage': {'input_tokens': 7, 'output_tokens': None}}
-    return {'type': 'engine_event', **TRIAL_IDENTITY, 'event': usage_event}
+def early_usage_packet():
+    """An engine usage event, sent before the accounting receipt has been acknowledged."""
+    tokens = {'input_tokens': 7, 'output_tokens': None}
+    return {'type': 'engine_event', **TRIAL, 'event': {'type': 'usage', 'usage': tokens}}
+
+
+def planned_invocations():
+    # One nonce per expected invocation: '2'*64 for the first, '3'*64 next, and so on.
+    return [
+        {'purpose': purpose, 'nonce': str(index) * 64} for index, purpose in enumerate(PURPOSES, 2)
+    ]
 
 
 class ClosingObservationTests(unittest.IsolatedAsyncioTestCase):
-    _guardian_tests = transport_fixture.HostGuardianFlowTests
-    owner = _guardian_tests.owner
-    local_owner = _guardian_tests.local_owner
+    _guardian = transport_fixture.HostGuardianFlowTests
+    owner = _guardian.owner
+    local_owner = _guardian.local_owner
 
-    def owner_with_live_worker(self):
-        """A local owner that already believes its worker is up and its endpoint ready."""
-        owner = self.local_owner()
-        # Nonces '2'*64, '3'*64, ... one per expected invocation.
-        owner._invocations = [
-            {'purpose': purpose, 'nonce': str(position + 2) * 64}
-            for position, purpose in enumerate(INVOCATION_PURPOSES)
-        ]
-        owner._worker_identity = dict(WORKER)
-        owner._endpoint_event = asyncio.Event()
-        owner._endpoint_event.set()
-        return owner
+    def ready_owner(self):
+        """A local owner that already thinks its worker is running and its endpoint is up."""
+        guardian = self.local_owner()
+        guardian._invocations = planned_invocations()
+        guardian._worker_identity = dict(WORKER)
+        endpoint_ready = asyncio.Event()
+        endpoint_ready.set()
+        guardian._endpoint_event = endpoint_ready
+        return guardian
 
-    def channel_pair(self, owner):
-        binding = {
-            'kind': 'trial',
-            'launch_nonce': owner._nonce,
+    def connected_channels(self, guardian):
+        binding = dict(
+            kind='trial',
+            launch_nonce=guardian._nonce,
             **WORKER,
-            'identity': TRIAL_IDENTITY,
-            'invocations': owner._invocations,
-        }
-        host_socket, worker_socket = socket.socketpair()
-        host = PrivateWorkerChannelV2(host_socket, binding=binding, role='host', lifetime_timeout=5)
-        worker = PrivateWorkerChannelV2(
-            worker_socket, binding=binding, role='worker', lifetime_timeout=5
+            identity=TRIAL,
+            invocations=guardian._invocations,
         )
-        return host, worker
+        host_end, worker_end = socket.socketpair()
 
-    async def test_validated_usage_rejected_before_account_receipt_stays_in_closing_evidence(self):
-        owner = self.owner_with_live_worker()
-        host, worker = self.channel_pair(owner)
-        owner._private = host
-        packet = _usage_packet()
-        try:
-            # Usage before the accounting receipt is out of phase, so the loop stops.
-            owner._worker_task = owner._task(owner._worker_loop())
-            await worker.send(packet)
-            await asyncio.wait_for(asyncio.shield(owner._worker_task), 1)
-            self.assertTrue(owner._stopped)
-            self.assertFalse(owner._accounting_acknowledged)
-            self.assertIsNotNone(owner._failure)
-            self.assertFalse(owner._packets, 'rejected phase must not enter live delivery')
-
-            kept = owner.closing_observations
-            self.assertEqual(len(kept), 1, 'received usage was discarded by phase rejection')
-            self.assertEqual(kept[0]['body'], packet)
-            self.assertEqual((kept[0]['source'], kept[0]['source_sequence']), ('worker', 1))
-
-            # What the property hands out is a copy.
-            kept[0]['body']['event']['usage']['input_tokens'] = 999
-            self.assertEqual(
-                owner.closing_observations[0]['body']['event']['usage']['input_tokens'], 7
+        def open_side(sock, role):
+            return PrivateWorkerChannelV2(
+                sock, binding=binding, role=role, lifetime_timeout=CHANNEL_LIFETIME
             )
-            await owner.aclose()
-            self.assertEqual(len(owner.closing_observations), 1)
+
+        return open_side(host_end, 'host'), open_side(worker_end, 'worker')
+
+    async def test_usage_refused_before_the_receipt_is_still_kept_for_closing(self):
+        guardian = self.ready_owner()
+        host_channel, worker_channel = self.connected_channels(guardian)
+        guardian._private = host_channel
+        sent = early_usage_packet()
+        try:
+            # Usage ahead of the accounting receipt is out of phase and ends the loop.
+            guardian._worker_task = guardian._task(guardian._worker_loop())
+            await worker_channel.send(sent)
+            await asyncio.wait_for(asyncio.shield(guardian._worker_task), 1)
+            self.assertTrue(guardian._stopped)
+            self.assertFalse(guardian._accounting_acknowledged)
+            self.assertIsNotNone(guardian._failure)
+            self.assertFalse(guardian._packets, 'rejected phase must not enter live delivery')
+
+            evidence = guardian.closing_observations
+            self.assertEqual(len(evidence), 1, 'received usage was discarded by phase rejection')
+            first = evidence[0]
+            self.assertEqual(first['body'], sent)
+            self.assertEqual((first['source'], first['source_sequence']), ('worker', 1))
+
+            # The property returns a copy, so editing it changes nothing inside the owner.
+            first['body']['event']['usage']['input_tokens'] = 999
+            fresh = guardian.closing_observations[0]
+            self.assertEqual(fresh['body']['event']['usage']['input_tokens'], 7)
+            await guardian.aclose()
+            self.assertEqual(len(guardian.closing_observations), 1)
         finally:
-            await owner.aclose()
-            await worker.aclose()
+            await guardian.aclose()
+            await worker_channel.aclose()
 
 
 if __name__ == '__main__':

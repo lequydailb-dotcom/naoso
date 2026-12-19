@@ -1,16 +1,16 @@
-"""Bộ não giọng nói riêng (server/voice_brain.py) - Voice V2 làn nhanh.
+"""Checks for the fast voice lane brain in server/voice_brain.py.
 
-    python tests/run.py voice_brain
+Run alone or through `python tests/run.py voice_brain`.
 
-Không chạm mạng, không mở agy thật: tiến trình Antigravity được tiêm giả qua `spawn`, còn
-bộ não API nhận `stream_fn` giả. Khoá:
-  1. parse_marker: có/không marker, câu chờ đứng trước, marker giữa dòng thừa vẫn bắt được.
-  2. build_messages: system trước, cắt HISTORY_N lượt gần nhất, role lạ thành user.
-  3. Antigravity: khuôn stdin `{"event":"user","message":{"role","content"}}` đúng từng byte, lượt
-     đầu ghép hướng dẫn + lịch sử, lượt sau chỉ câu; stream text_delta; result ERROR ném lỗi;
-     tiến trình chết giữa chừng -> lỗi rõ và lần sau tự mở lại.
-  4. Sổ phiên: cùng sid dùng lại, đổi model thì dựng lại; thiếu key API -> lỗi câu người hiểu.
-  5. main.py có nhánh voice: payload.voice + mode fast -> run_voice_turn; /stt; /ws/voice-live.
+Nothing here reaches the network or starts a real `agy`: the Antigravity process is a scripted
+stand-in handed over through `spawn`, the API brain gets a fake `stream_fn`, and the Codex,
+Claude and Grok brains get fake credentials, clients and CLIs. What is covered:
+  - the ASK marker, the UI marker and the heard-text line are parsed out and never spoken;
+  - message lists start with the system prompt and keep only the newest HISTORY_N turns;
+  - each brain primes the first turn with history and sends only the new sentence after that;
+  - errors from a brain become a RuntimeError a person can read;
+  - the per-call brain registry reuses, rebuilds and cleans up brains;
+  - main.py, config.py and app.js still carry the wiring the voice lane depends on.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -23,78 +23,288 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-vbrain-'
 
 import voice_brain as vb  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-# ---- 1. marker ----
-f, a = vb.parse_marker('Để mình xem.\nNAOTA_ASK_MAIN: doanh thu hôm nay bao nhiêu\n')
-check('marker: câu chờ + yêu cầu', f == 'Để mình xem.' and a == 'doanh thu hôm nay bao nhiêu')
-f, a = vb.parse_marker('Hai cộng hai bằng bốn.')
-check('không marker: yêu cầu None, chữ giữ nguyên', a is None and f == 'Hai cộng hai bằng bốn.')
-f, a = vb.parse_marker('NAOTA_ASK_MAIN: mở Chrome')
-check('marker không câu chờ: filler rỗng', f == '' and a == 'mở Chrome')
-f, a = vb.parse_marker('  NAOTA_ASK_MAIN:   có khoảng trắng  \nchữ thừa sau')
-check('marker có khoảng trắng: vẫn bắt, cắt gọn', a == 'có khoảng trắng')
+def speakable(text, start=0, final=False):
+    return vb.split_speakable(text, start, final)
 
-# ---- 2. build_messages ----
-hist = [{'role': 'user', 'content': f'u{i}'} for i in range(30)]
-msgs = vb.build_messages(hist, 'câu mới')
+
+async def collect(stream):
+    """Join every piece a brain yields into one string."""
+    pieces = []
+    async for piece in stream:
+        pieces.append(piece)
+    return ''.join(pieces)
+
+
+async def runtime_error_of(awaitable):
+    """Await something that should fail and hand back the RuntimeError text ('' if it did not)."""
+    try:
+        await awaitable
+    except RuntimeError as exc:
+        return str(exc)
+    return ''
+
+
+# Marker parsing and message building run first, at import time.
+filler, request = vb.parse_marker('Để mình xem.\nNAOTA_ASK_MAIN: doanh thu hôm nay bao nhiêu\n')
 check(
-    'build_messages: system đầu, câu mới cuối',
-    msgs[0]['role'] == 'system' and msgs[-1] == {'role': 'user', 'content': 'câu mới'},
+    'marker: waiting line plus request',
+    filler == 'Để mình xem.' and request == 'doanh thu hôm nay bao nhiêu',
 )
-check('build_messages: cắt còn HISTORY_N lượt', len(msgs) == vb.HISTORY_N + 2)
-msgs = vb.build_messages(
-    [{'role': 'tool', 'content': 'x'}, {'role': 'assistant', 'content': ''}], 'q'
-)
+filler, request = vb.parse_marker('Hai cộng hai bằng bốn.')
 check(
-    'build_messages: role lạ -> user, nội dung rỗng bị bỏ',
-    len(msgs) == 3 and msgs[1]['role'] == 'user',
+    'no marker: request is None and the text stays as it was',
+    request is None and filler == 'Hai cộng hai bằng bốn.',
+)
+filler, request = vb.parse_marker('NAOTA_ASK_MAIN: mở Chrome')
+check('marker with no waiting line: empty filler', filler == '' and request == 'mở Chrome')
+filler, request = vb.parse_marker('  NAOTA_ASK_MAIN:   có khoảng trắng  \nchữ thừa sau')
+check('marker padded with spaces: still caught and trimmed', request == 'có khoảng trắng')
+
+thirty_turns = [{'role': 'user', 'content': f'u{i}'} for i in range(30)]
+built = vb.build_messages(thirty_turns, 'câu mới')
+check(
+    'build_messages: system first, new sentence last',
+    built[0]['role'] == 'system' and built[-1] == {'role': 'user', 'content': 'câu mới'},
+)
+check('build_messages: history trimmed to HISTORY_N turns', len(built) == vb.HISTORY_N + 2)
+odd_history = [{'role': 'tool', 'content': 'x'}, {'role': 'assistant', 'content': ''}]
+built = vb.build_messages(odd_history, 'q')
+check(
+    'build_messages: unknown role becomes user, empty content is dropped',
+    len(built) == 3 and built[1]['role'] == 'user',
 )
 
 
-# ---- 3. Antigravity với tiến trình giả ----
-class FakeStdin:
+def check_split_speakable():
+    check(
+        'split: a few words with no stop yet -> nothing spoken',
+        speakable('Xin lỗi Nam nhé, chắc') == ([], 0),
+    )
+    check(
+        'split: a closed sentence is spoken, the open tail is kept',
+        speakable('Xin lỗi Nam nhé. Chắc là do mạng')
+        == (['Xin lỗi Nam nhé.'], len('Xin lỗi Nam nhé.')),
+    )
+    check(
+        'split: two closed sentences at once -> one chunk holding both (fewer TTS calls)',
+        speakable('Câu một. Câu hai! Câu ba đang')
+        == (['Câu một. Câu hai!'], len('Câu một. Câu hai!')),
+    )
+    check(
+        'split: the dot inside a decimal number does not end a sentence',
+        speakable('Doanh thu 1.5 tỷ đang tăng') == ([], 0),
+    )
+    check(
+        'split: a newline closes a chunk',
+        speakable('Dòng một\nDòng hai đang') == (['Dòng một\n'], len('Dòng một\n')),
+    )
+    check(
+        'split: final flushes the tail as ONE chunk',
+        speakable('Câu một. đuôi dở', final=True)
+        == (['Câu một. đuôi dở'], len('Câu một. đuôi dở')),
+    )
+    run_on = 'a' * 100 + ', ' + 'b' * 150
+    chunks, upto = speakable(run_on)
+    check(
+        'split: an open tail longer than SPEAK_MAX is cut after the comma',
+        chunks == ['a' * 100 + ', '] and upto == 102,
+    )
+    check(
+        'split: a line that starts like a marker is held back',
+        speakable('Để mình xem.\nNAOTA_ASK') == (['Để mình xem.\n'], len('Để mình xem.\n')),
+    )
+    marker_tail = 'Để mình xem.\nNAOTA_ASK_MAIN: doanh thu tháng này'
+    check(
+        'split: the marker line is dropped even on final',
+        speakable(marker_tail, final=True) == (['Để mình xem.\n'], len(marker_tail)),
+    )
+    marker_middle = 'Để mình xem.\nNAOTA_ASK_MAIN: x\nXong rồi.\n'
+    check(
+        'split: a marker line in the middle is dropped, the next line is still spoken',
+        speakable(marker_middle) == (['Để mình xem.\n', 'Xong rồi.\n'], len(marker_middle)),
+    )
+    check(
+        'split: resumes from the earlier position',
+        speakable('Câu một. Câu hai.', start=len('Câu một.'))
+        == ([' Câu hai.'], len('Câu một. Câu hai.')),
+    )
+
+
+def check_ui_shortcut():
+    # The UI line drives the dashboard straight away, without waking the main brain.
+    check(
+        'ui: open a page -> (spoken text, action, target)',
+        vb.parse_ui('Mở ngay.\nNAOTA_UI: open_page models')
+        == ('Mở ngay.', ('open_page', 'models')),
+    )
+    check(
+        'ui: expand a sidebar group',
+        vb.parse_ui('Bung mục Năng lực nhé.\nNAOTA_UI: open_group nang_luc')
+        == ('Bung mục Năng lực nhé.', ('open_group', 'nang_luc')),
+    )
+    check(
+        'ui: no spoken text means an empty string',
+        vb.parse_ui('NAOTA_UI: sidebar close') == ('', ('sidebar', 'close')),
+    )
+    check(
+        'ui: an action the model made up is IGNORED, text kept and nothing runs',
+        vb.parse_ui('NAOTA_UI: rm -rf /') == ('NAOTA_UI: rm -rf /', None),
+    )
+    check(
+        'ui: an ordinary sentence is left alone',
+        vb.parse_ui('Doanh thu hôm nay bao nhiêu?') == ('Doanh thu hôm nay bao nhiêu?', None),
+    )
+    check(
+        'ui: the NAOTA_UI line never reaches the speaker',
+        speakable('Mở ngay.\nNAOTA_UI: open_page models', final=True)[0] == ['Mở ngay.\n'],
+    )
+    check(
+        'ui: a half streamed word matching the marker start is held, not spoken',
+        speakable('Mở ngay.\nNAOTA_U') == (['Mở ngay.\n'], len('Mở ngay.\n')),
+    )
+    check(
+        'voice prompt teaches the NAOTA_UI format',
+        vb.UI_MARKER in vb.SYSTEM_PROMPT and 'open_group' in vb.SYSTEM_PROMPT,
+    )
+    # The voice model is small: it only writes the right page id when the prompt pairs each id
+    # with the Vietnamese label people say out loud.
+    check(
+        'prompt pairs page ids with their Vietnamese labels',
+        'plugins (công cụ)' in vb.SYSTEM_PROMPT
+        and 'skills (kỹ năng)' in vb.SYSTEM_PROMPT
+        and 'workspace (cộng sự, trợ lý, quy trình)' in vb.SYSTEM_PROMPT,
+    )
+
+
+def check_heard_line():
+    # The speech recogniser may write "Nauta" while the brain understood "Naota". The brain puts
+    # what it understood on a first NAOTA_NGHE line; the server swaps it into the user bubble and
+    # never reads it aloud, so the person can see how they were understood.
+    check('voice prompt teaches the NAOTA_NGHE first line', vb.NGHE_MARKER in vb.SYSTEM_PROMPT)
+    rest, heard = vb.parse_nghe(
+        'NAOTA_NGHE: Naota ơi mở lịch\nỪ, để xem ngay.\nNAOTA_ASK_MAIN: mở lịch'
+    )
+    check(
+        'parse_nghe: peels the first line and keeps the rest intact',
+        heard == 'Naota ơi mở lịch' and rest == 'Ừ, để xem ngay.\nNAOTA_ASK_MAIN: mở lịch',
+    )
+    rest, heard = vb.parse_nghe('Ừ.\n  NAOTA_NGHE:   hey Naota  ')
+    check(
+        'parse_nghe: a marker past the first line is still caught and trimmed',
+        heard == 'hey Naota' and rest == 'Ừ.\n',
+    )
+    check(
+        'parse_nghe: no marker -> unchanged text and None',
+        vb.parse_nghe('Hai cộng hai bằng bốn.') == ('Hai cộng hai bằng bốn.', None),
+    )
+    check('parse_nghe: an empty marker counts as none', vb.parse_nghe('NAOTA_NGHE:\nỪ')[1] is None)
+    check(
+        'tach_nghe_dau: only looks at a first line that is already closed',
+        vb.tach_nghe_dau('NAOTA_NGHE: Naota ơi\nỪ') == ('Ừ', 'Naota ơi')
+        and vb.tach_nghe_dau('Ừ.\nNAOTA_NGHE: x') == ('Ừ.\nNAOTA_NGHE: x', None)
+        and vb.tach_nghe_dau('NAOTA_NGHE: chưa khép') == ('NAOTA_NGHE: chưa khép', None),
+    )
+    check(
+        'split_speakable: an open NAOTA_NGHE line is held, not read',
+        vb.split_speakable('NAOTA_NGHE: Naota ơi mở lịch.', 0, False) == ([], 0),
+    )
+    check(
+        'split_speakable: on final the NAOTA_NGHE line is dropped',
+        vb.split_speakable('NAOTA_NGHE: Naota ơi mở lịch.', 0, True)[0] == [],
+    )
+    check(
+        'split_speakable: a closed NAOTA_NGHE line is dropped, the next sentence is read',
+        vb.split_speakable('NAOTA_NGHE: Naota ơi.\nỪ, để xem.\n', 0, False)[0] == ['Ừ, để xem.\n'],
+    )
+
+
+def check_replace_last_message():
+    from pathlib import Path
+    from sessions import SessionStore
+
+    store = SessionStore(Path(os.environ['NAOTA_STATE_DIR']) / 'nghe.db')
+    sid = store.create_session(brain='b', engine='e', model='m')
+    store.append_message(sid, 'user', 'hey Nauta mở lịch')
+    check(
+        'replace_last_message: swaps the last user message',
+        store.replace_last_message(sid, 'user', 'hey Naota mở lịch') is True
+        and store.get_messages(sid)[-1]['content'] == 'hey Naota mở lịch',
+    )
+    store.append_message(sid, 'assistant', 'Rồi.')
+    check(
+        'replace_last_message: leaves it alone when the last message has another role',
+        store.replace_last_message(sid, 'user', 'x') is False
+        and store.get_messages(sid)[-1]['content'] == 'Rồi.',
+    )
+
+
+def check_heard_line_wiring():
+    main_src = (SERVER / 'main.py').read_text(encoding='utf-8', errors='replace')
+    check(
+        'main: the fast lane peels NAOTA_NGHE while streaming and again at the end',
+        'voice_brain.tach_nghe_dau(reply)' in main_src
+        and 'voice_brain.parse_nghe(reply)' in main_src,
+    )
+    # Writing the fixed text and the destructive rewrites are exercised in
+    # test_voice_turn_integrity.py; here only the dashboard hooks are looked up.
+    app_src = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8', errors='replace')
+    check(
+        'app.js: takes user_text and replaces the last user bubble and convo entry',
+        "pkt.type === 'user_text'" in app_src and 'function updateUserMsg' in app_src,
+    )
+    # The bubble shows only the understood sentence, with no raw recogniser line under it.
+    check(
+        'app.js: does NOT show the raw recogniser text under the bubble',
+        'app.nghe_tho' not in app_src and 'nghe-tho' not in app_src,
+    )
+
+
+class ScriptedStdin:
     def __init__(self):
-        self.lines = []
+        self.sent = []
         self.closed = False
 
-    def write(self, b):
-        self.lines.append(b.decode('utf-8'))
+    def write(self, data):
+        self.sent.append(data.decode('utf-8'))
 
     async def drain(self):
-        pass
+        return None
 
     def close(self):
         self.closed = True
 
 
-class FakeStdout:
-    def __init__(self, script):
-        self.script = list(script)  # list of lists of lines per turn
+class ScriptedStdout:
+    """Plays back one list of JSON events per turn, then reports end of stream."""
+
+    def __init__(self, turns):
+        self.turns = list(turns)
 
     async def readline(self):
-        if not self.script:
+        while self.turns and not self.turns[0]:
+            self.turns.pop(0)
+        if not self.turns:
             return b''
-        cur = self.script[0]
-        if not cur:
-            self.script.pop(0)
-            return b'' if not self.script else await self.readline()
-        return (json.dumps(cur.pop(0), ensure_ascii=False) + '\n').encode('utf-8')
+        event = self.turns[0].pop(0)
+        return (json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8')
 
 
-class FakeProc:
-    def __init__(self, script):
-        self.stdin = FakeStdin()
-        self.stdout = FakeStdout(script)
+class ScriptedAgyProcess:
+    def __init__(self, turns):
+        self.stdin = ScriptedStdin()
+        self.stdout = ScriptedStdout(turns)
         self.returncode = None
         self.killed = False
+        self.args = None
 
     def kill(self):
         self.killed = True
@@ -104,137 +314,120 @@ class FakeProc:
         return self.returncode
 
 
-def _turn(deltas, status='SUCCESS', response='', error=''):
-    ev = [
-        {
-            'event': 'step_update',
-            'step_update': {'step_type': 'agent_response', 'state': 'ACTIVE', 'text_delta': d},
-        }
-        for d in deltas
-    ]
-    ev.append(
-        {'event': 'result', 'result': {'status': status, 'response': response, 'error': error}}
-    )
-    return ev
+def agy_turn(deltas, status='SUCCESS', response='', error=''):
+    """The events agy prints for one turn: text deltas, then a closing result."""
+    events = []
+    for delta in deltas:
+        step = {'step_type': 'agent_response', 'state': 'ACTIVE', 'text_delta': delta}
+        events.append({'event': 'step_update', 'step_update': step})
+    result = {'status': status, 'response': response, 'error': error}
+    events.append({'event': 'result', 'result': result})
+    return events
 
 
-async def main():
-    procs = []
+def sent_prompt(process, index):
+    return json.loads(process.stdin.sent[index])
+
+
+async def check_antigravity():
+    started = []
 
     async def spawn(args):
-        p = FakeProc(
+        process = ScriptedAgyProcess(
             [
-                _turn(['Xin ', 'chào.']),
-                _turn([], response='Trả nguyên câu.'),
-                _turn([], status='ERROR', error='hết hạn mức'),
+                agy_turn(['Xin ', 'chào.']),
+                agy_turn([], response='Trả nguyên câu.'),
+                agy_turn([], status='ERROR', error='hết hạn mức'),
             ]
         )
-        p.args = args
-        procs.append(p)
-        return p
+        process.args = args
+        started.append(process)
+        return process
 
-    b = vb.AntigravityVoiceBrain(model='gemini-3.8-flash-low', spawn=spawn)
-    out = ''
-    async for d in b.stream(
-        'Chào Naota',
-        [{'role': 'user', 'content': 'trước đó'}, {'role': 'assistant', 'content': 'ừ'}],
-    ):
-        out += d
-    check('agy: stream ghép text_delta', out == 'Xin chào.')
+    brain = vb.AntigravityVoiceBrain(model='gemini-3.8-flash-low', spawn=spawn)
+    earlier = [{'role': 'user', 'content': 'trước đó'}, {'role': 'assistant', 'content': 'ừ'}]
+    reply = await collect(brain.stream('Chào Naota', earlier))
+    check('agy: stream joins the text deltas', reply == 'Xin chào.')
     check(
-        'agy: args có --input-format stream-json + model',
-        '--input-format' in procs[0].args and 'gemini-3.8-flash-low' in procs[0].args,
+        'agy: command line has --input-format stream-json and the model',
+        '--input-format' in started[0].args and 'gemini-3.8-flash-low' in started[0].args,
     )
-    first = json.loads(procs[0].stdin.lines[0])
+    opening = sent_prompt(started[0], 0)
+    opening_text = opening['message']['content']
     check(
-        'agy: khuôn stdin event=user, message.role=user',
-        first['event'] == 'user' and first['message']['role'] == 'user',
+        'agy: stdin shape is event=user with message.role=user',
+        opening['event'] == 'user' and opening['message']['role'] == 'user',
     )
     check(
-        'agy: lượt đầu ghép hướng dẫn + lịch sử + câu',
-        'HƯỚNG DẪN' in first['message']['content']
-        and 'trước đó' in first['message']['content']
-        and first['message']['content'].endswith('Chào Naota'),
+        'agy: first turn carries the instructions, the history and the sentence',
+        'HƯỚNG DẪN' in opening_text
+        and 'trước đó' in opening_text
+        and opening_text.endswith('Chào Naota'),
     )
-    out = ''
-    async for d in b.stream('Câu hai', []):
-        out += d
-    second = json.loads(procs[0].stdin.lines[1])
-    check('agy: lượt sau chỉ gửi câu', second['message']['content'] == 'Câu hai')
-    check('agy: không có text_delta thì lấy result.response', out == 'Trả nguyên câu.')
-    err = ''
-    try:
-        async for d in b.stream('Câu ba', []):
-            pass
-    except RuntimeError as e:
-        err = str(e)
-    check('agy: result ERROR -> RuntimeError mang lý do', 'hết hạn mức' in err)
-    # tiến trình chết (stdout hết) -> lỗi rõ, lần sau spawn lại
-    err = ''
-    try:
-        async for d in b.stream('Câu bốn', []):
-            pass
-    except RuntimeError as e:
-        err = str(e)
-    check('agy: tiến trình đóng giữa chừng -> lỗi rõ', 'đóng tiến trình' in err and procs[0].killed)
-    out = ''
-    async for d in b.stream('Câu năm', []):
-        out += d
-    check(
-        'agy: sau khi chết tự mở tiến trình mới và mồi lại',
-        len(procs) == 2
-        and 'HƯỚNG DẪN' in json.loads(procs[1].stdin.lines[0])['message']['content'],
-    )
-    await b.close()
 
-    # ---- bộ não API với stream giả ----
-    async def fake_stream(key, model, messages, reasoning='off'):
-        assert key == 'k' and model == 'm' and messages[0]['role'] == 'system'
+    reply = await collect(brain.stream('Câu hai', []))
+    check(
+        'agy: later turns send only the sentence',
+        sent_prompt(started[0], 1)['message']['content'] == 'Câu hai',
+    )
+    check('agy: with no text_delta the result.response is used', reply == 'Trả nguyên câu.')
+
+    problem = await runtime_error_of(collect(brain.stream('Câu ba', [])))
+    check('agy: result ERROR -> RuntimeError carrying the reason', 'hết hạn mức' in problem)
+    # The script is used up now, so stdout ends as if the process died mid turn.
+    problem = await runtime_error_of(collect(brain.stream('Câu bốn', [])))
+    check(
+        'agy: process closing mid turn -> a clear error',
+        'đóng tiến trình' in problem and started[0].killed,
+    )
+    await collect(brain.stream('Câu năm', []))
+    check(
+        'agy: after dying it starts a new process and primes it again',
+        len(started) == 2 and 'HƯỚNG DẪN' in sent_prompt(started[1], 0)['message']['content'],
+    )
+    await brain.close()
+
+
+async def check_api_brain():
+    async def text_stream(api_key, model, messages, reasoning='off'):
+        assert api_key == 'k' and model == 'm' and messages[0]['role'] == 'system'
         yield {'type': 'text', 'content': 'A'}
         yield {'type': 'usage', 'input': 1, 'output': 1}
         yield {'type': 'text', 'content': 'B'}
 
-    api = vb.ApiVoiceBrain('groq', 'k', 'm', stream_fn=fake_stream)
-    out = ''.join([d async for d in api.stream('q', [])])
-    check('api: chỉ lấy sự kiện text', out == 'AB')
-
-    async def err_stream(key, model, messages, reasoning='off'):
+    async def failing_stream(api_key, model, messages, reasoning='off'):
         yield {'type': 'error', 'content': 'Groq 429'}
 
-    api2 = vb.ApiVoiceBrain('groq', 'k', 'm', stream_fn=err_stream)
-    err = ''
-    try:
-        [d async for d in api2.stream('q', [])]
-    except RuntimeError as e:
-        err = str(e)
-    check('api: sự kiện error -> RuntimeError', '429' in err)
+    reply = await collect(vb.ApiVoiceBrain('groq', 'k', 'm', stream_fn=text_stream).stream('q', []))
+    check('api: only text events are kept', reply == 'AB')
+    failing = vb.ApiVoiceBrain('groq', 'k', 'm', stream_fn=failing_stream)
+    problem = await runtime_error_of(collect(failing.stream('q', [])))
+    check('api: an error event -> RuntimeError', '429' in problem)
 
-    # ---- 4. sổ phiên ----
-    conf = vb.config_from_settings(
-        {
-            'voice': {
-                'mode': 'fast',
-                'brain_provider': 'groq',
-                'brain_models': {'groq': 'm1', 'antigravity': 'gemini-x'},
-            },
-            'model': {'groq_api_key': 'gk'},
-        }
-    )
-    # Legacy text-only noise filtering is retired; accepted speech is preserved.
-    check(
-        'config_from_settings: lấy đúng key và model theo provider',
-        conf
-        == {
+
+async def check_registry():
+    settings = {
+        'voice': {
             'mode': 'fast',
-            'provider': 'groq',
-            'model': 'm1',
-            'api_key': 'gk',
-            'loc_tap_am': False,
+            'brain_provider': 'groq',
+            'brain_models': {'groq': 'm1', 'antigravity': 'gemini-x'},
         },
-    )
-    # khoá cũ brain_model là một chuỗi chung cho mọi bộ não, đổi bộ não là thành tên model
-    # của hãng khác (Antigravity nhận "--model gpt-6-luna"). Bỏ qua nó, dùng mặc định của hãng.
-    c2 = vb.config_from_settings(
+        'model': {'groq_api_key': 'gk'},
+    }
+    conf = vb.config_from_settings(settings)
+    # The old text-only noise filter is gone, so loc_tap_am is always off.
+    expected = {
+        'mode': 'fast',
+        'provider': 'groq',
+        'model': 'm1',
+        'api_key': 'gk',
+        'loc_tap_am': False,
+    }
+    check('config_from_settings: picks the key and model of the chosen provider', conf == expected)
+    # The legacy brain_model key was one string shared by every brain; switching brains would
+    # pass another vendor's model name along (Antigravity receiving "--model gpt-6-luna").
+    # It is ignored and the vendor default is used instead.
+    legacy = vb.config_from_settings(
         {
             'voice': {
                 'mode': 'fast',
@@ -245,133 +438,125 @@ async def main():
         }
     )
     check(
-        'config_from_settings: model của bộ não khác và khoá cũ brain_model không lọt sang',
-        c2['model'] == '',
+        "config_from_settings: neither another brain's model nor the legacy brain_model leaks in",
+        legacy['model'] == '',
     )
-    b1 = await vb.get_brain('s1', conf)
-    b2 = await vb.get_brain('s1', conf)
-    check('get_brain: cùng phiên dùng lại', b1 is b2 and vb.active_count() == 1)
-    b3 = await vb.get_brain('s1', dict(conf, model='m2'))
-    check('get_brain: đổi model thì dựng lại', b3 is not b1 and b3.model == 'm2')
-    err = ''
-    try:
-        await vb.get_brain('s2', {'provider': 'gemini', 'model': '', 'api_key': ''})
-    except RuntimeError as e:
-        err = str(e)
-    check('get_brain: thiếu key -> câu lỗi nhắc trang Models', 'Models' in err)
-    err = ''
-    try:
-        await vb.get_brain('s3', {'provider': '', 'model': '', 'api_key': ''})
-    except RuntimeError as e:
-        err = str(e)
-    check('get_brain: chưa chọn provider -> lỗi rõ', 'Chưa chọn' in err)
+
+    first = await vb.get_brain('s1', conf)
+    again = await vb.get_brain('s1', conf)
+    check('get_brain: the same call reuses its brain', first is again and vb.active_count() == 1)
+    rebuilt = await vb.get_brain('s1', dict(conf, model='m2'))
+    check(
+        'get_brain: a new model rebuilds the brain', rebuilt is not first and rebuilt.model == 'm2'
+    )
+    problem = await runtime_error_of(
+        vb.get_brain('s2', {'provider': 'gemini', 'model': '', 'api_key': ''})
+    )
+    check('get_brain: missing key -> error pointing at the Models page', 'Models' in problem)
+    problem = await runtime_error_of(
+        vb.get_brain('s3', {'provider': '', 'model': '', 'api_key': ''})
+    )
+    check('get_brain: no provider chosen -> clear error', 'Chưa chọn' in problem)
     await vb.close_all()
-    check('close_all dọn sạch', vb.active_count() == 0)
+    check('close_all empties the registry', vb.active_count() == 0)
 
-    # ---- 4b. Ba bộ não trên gói (Voice V3, spec mục 13) ----
-    for k in ('codex', 'claude', 'grok'):
+
+async def check_codex():
+    for name in ('codex', 'claude', 'grok'):
         check(
-            f'BRAIN_PROVIDERS có {k} chạy trên gói (key_field rỗng)',
-            k in vb.BRAIN_PROVIDERS
-            and vb.BRAIN_PROVIDERS[k]['key_field'] == ''
-            and k not in vb.PROVIDERS,
+            f'BRAIN_PROVIDERS lists {name} as a plan brain (empty key_field)',
+            name in vb.BRAIN_PROVIDERS
+            and vb.BRAIN_PROVIDERS[name]['key_field'] == ''
+            and name not in vb.PROVIDERS,
         )
 
-    # Codex: creds giả + stream giả, kiểm đúng token/account/model/messages đi xuống
-    seen = {}
+    received = {}
 
-    async def fake_codex(token, account, model, messages, reasoning='off'):
-        seen.update(
-            token=token,
-            account=account,
-            model=model,
-            system=messages[0]['content'],
-            last=messages[-1]['content'],
-        )
+    async def codex_stream(token, account, model, messages, reasoning='off'):
+        received['token'] = token
+        received['account'] = account
+        received['model'] = model
+        received['system'] = messages[0]['content']
+        received['last'] = messages[-1]['content']
         yield {'type': 'meta', 'model': model}
         yield {'type': 'text', 'content': 'Ừ, '}
         yield {'type': 'text', 'content': 'được.'}
 
-    cx = vb.CodexVoiceBrain(
-        model='gpt-x',
-        creds_fn=lambda: {'access_token': 'tk', 'account_id': 'acc'},
-        stream_fn=fake_codex,
-    )
-    out = ''.join([d async for d in cx.stream('chào', [{'role': 'user', 'content': 'trước đó'}])])
-    check('codex: gom text delta', out == 'Ừ, được.')
-    check(
-        'codex: token, account, model, system prompt giọng và câu cuối đi đúng',
-        seen['token'] == 'tk'
-        and seen['account'] == 'acc'
-        and seen['model'] == 'gpt-x'
-        and seen['system'] == vb.SYSTEM_PROMPT
-        and seen['last'] == 'chào',
-    )
-    cx2 = vb.CodexVoiceBrain(creds_fn=lambda: None, stream_fn=fake_codex)
-    err = ''
-    try:
-        [d async for d in cx2.stream('q', [])]
-    except RuntimeError as e:
-        err = str(e)
-    check('codex: chưa kết nối OAuth -> lỗi nhắc trang Models', 'Models' in err)
-
-    async def codex_limit(token, account, model, messages, reasoning='off'):
+    async def codex_over_limit(token, account, model, messages, reasoning='off'):
         yield {'type': 'limit_exceeded', 'provider': 'ChatGPT'}
 
-    err = ''
-    try:
-        [
-            d
-            async for d in vb.CodexVoiceBrain(
-                creds_fn=lambda: {'access_token': 't'}, stream_fn=codex_limit
-            ).stream('q', [])
-        ]
-    except RuntimeError as e:
-        err = str(e)
-    check('codex: hết hạn mức -> RuntimeError rõ', 'hạn mức' in err)
+    signed_in = vb.CodexVoiceBrain(
+        model='gpt-x',
+        creds_fn=lambda: {'access_token': 'tk', 'account_id': 'acc'},
+        stream_fn=codex_stream,
+    )
+    reply = await collect(signed_in.stream('chào', [{'role': 'user', 'content': 'trước đó'}]))
+    check('codex: text deltas are joined', reply == 'Ừ, được.')
+    check(
+        'codex: token, account, model, voice system prompt and last sentence go through',
+        received['token'] == 'tk'
+        and received['account'] == 'acc'
+        and received['model'] == 'gpt-x'
+        and received['system'] == vb.SYSTEM_PROMPT
+        and received['last'] == 'chào',
+    )
+    signed_out = vb.CodexVoiceBrain(creds_fn=lambda: None, stream_fn=codex_stream)
+    problem = await runtime_error_of(collect(signed_out.stream('q', [])))
+    check('codex: OAuth not connected -> error pointing at the Models page', 'Models' in problem)
+    over_limit = vb.CodexVoiceBrain(
+        creds_fn=lambda: {'access_token': 't'}, stream_fn=codex_over_limit
+    )
+    problem = await runtime_error_of(collect(over_limit.stream('q', [])))
+    check('codex: plan limit reached -> clear RuntimeError', 'hạn mức' in problem)
 
-    # Claude: client giả cùng khuôn ClaudeSDKClient (query/receive_response/disconnect), message giả
-    # nhận diện bằng TÊN LỚP như claude_pieces.
-    class StreamEvent:
-        def __init__(self, text):
-            self.event = {
-                'type': 'content_block_delta',
-                'delta': {'type': 'text_delta', 'text': text},
-            }
 
-    class TextBlock:
-        def __init__(self, text):
-            self.text = text
+# claude_pieces recognises SDK messages by CLASS NAME, so these stand-ins keep the SDK names.
+class StreamEvent:
+    def __init__(self, text):
+        delta = {'type': 'text_delta', 'text': text}
+        self.event = {'type': 'content_block_delta', 'delta': delta}
 
-    class AssistantMessage:
-        def __init__(self, text):
-            self.content = [TextBlock(text)]
 
-    class ResultMessage:
-        def __init__(self, is_error=False, result=''):
-            self.is_error = is_error
-            self.result = result
+class TextBlock:
+    def __init__(self, text):
+        self.text = text
 
-    class FakeClient:
-        def __init__(self, script):
-            self.script = list(script)
-            self.queries = []
-            self.disconnected = False
 
-        async def query(self, text):
-            self.queries.append(text)
+class AssistantMessage:
+    def __init__(self, text):
+        self.content = [TextBlock(text)]
 
-        async def receive_response(self):
-            for m in self.script.pop(0):
-                yield m
 
-        async def disconnect(self):
-            self.disconnected = True
+class ResultMessage:
+    def __init__(self, is_error=False, result=''):
+        self.is_error = is_error
+        self.result = result
 
-    made = []
 
-    async def factory():
-        c = FakeClient(
+class ScriptedClaudeClient:
+    """Same calls as ClaudeSDKClient: query, receive_response, disconnect."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.queries = []
+        self.disconnected = False
+
+    async def query(self, text):
+        self.queries.append(text)
+
+    async def receive_response(self):
+        for message in self.replies.pop(0):
+            yield message
+
+    async def disconnect(self):
+        self.disconnected = True
+
+
+async def check_claude():
+    clients = []
+
+    async def client_factory():
+        client = ScriptedClaudeClient(
             [
                 [
                     StreamEvent('Xin '),
@@ -383,314 +568,175 @@ async def main():
                 [ResultMessage(is_error=True, result='hết hạn mức')],
             ]
         )
-        made.append(c)
-        return c
+        clients.append(client)
+        return client
 
-    cl = vb.ClaudeVoiceBrain(model='haiku', client_factory=factory)
-    out = ''.join(
-        [d async for d in cl.stream('chào', [{'role': 'assistant', 'content': 'trước đó'}])]
-    )
-    check('claude: stream delta, KHÔNG lặp lại AssistantMessage', out == 'Xin chào.')
+    brain = vb.ClaudeVoiceBrain(model='haiku', client_factory=client_factory)
+    reply = await collect(brain.stream('chào', [{'role': 'assistant', 'content': 'trước đó'}]))
     check(
-        'claude: lượt đầu mồi lịch sử, không mồi hướng dẫn (đã đi system_prompt)',
-        'trước đó' in made[0].queries[0]
-        and 'HƯỚNG DẪN' not in made[0].queries[0]
-        and made[0].queries[0].endswith('chào'),
+        'claude: deltas are streamed and the AssistantMessage is NOT repeated', reply == 'Xin chào.'
     )
-    out = ''.join([d async for d in cl.stream('câu hai', [])])
+    opening = clients[0].queries[0]
     check(
-        'claude: lượt sau chỉ gửi câu, cùng client; không delta thì lấy AssistantMessage',
-        made[0].queries[1] == 'câu hai' and out == 'Không stream.' and len(made) == 1,
+        'claude: first turn primes history but not instructions (they go in system_prompt)',
+        'trước đó' in opening and 'HƯỚNG DẪN' not in opening and opening.endswith('chào'),
     )
-    err = ''
-    try:
-        [d async for d in cl.stream('câu ba', [])]
-    except RuntimeError as e:
-        err = str(e)
-    check('claude: ResultMessage lỗi -> RuntimeError mang lý do', 'hết hạn mức' in err)
-    await cl.close()
-    check('claude: close ngắt client', made[0].disconnected and cl.client is None)
-    check('claude_pieces: bỏ qua message lạ', vb.claude_pieces(object()) == [])
-
-    # Grok: CLI giả cùng khuôn GrokCLI.query (chỉ final), session_id nhớ sau lượt đầu
-    class FakeGrok:
-        def __init__(self):
-            self.session_id = None
-            self.prompts = []
-
-        async def query(self, prompt):
-            self.prompts.append(prompt)
-            self.session_id = 's-1'
-            yield {'type': 'usage', 'input': 1, 'output': 1}
-            yield {'type': 'final', 'content': 'Trả một cục.'}
-
-    g = vb.GrokVoiceBrain(cli_factory=FakeGrok)
-    out = ''.join([d async for d in g.stream('chào', [{'role': 'user', 'content': 'trước đó'}])])
-    check('grok: lấy final khi không có text', out == 'Trả một cục.')
-    check('grok: lượt đầu mồi lịch sử (chưa có mạch)', 'trước đó' in g.cli.prompts[0])
-    out = ''.join([d async for d in g.stream('câu hai', [])])
-    check('grok: có mạch rồi thì chỉ gửi câu', g.cli.prompts[1] == 'câu hai')
-
-    # _make chọn đúng lớp
+    reply = await collect(brain.stream('câu hai', []))
     check(
-        '_make: codex/claude/grok ra đúng lớp',
+        'claude: later turn sends only the sentence on the same client; no delta uses AssistantMessage',
+        clients[0].queries[1] == 'câu hai' and reply == 'Không stream.' and len(clients) == 1,
+    )
+    problem = await runtime_error_of(collect(brain.stream('câu ba', [])))
+    check(
+        'claude: an error ResultMessage -> RuntimeError carrying the reason',
+        'hết hạn mức' in problem,
+    )
+    await brain.close()
+    check('claude: close disconnects the client', clients[0].disconnected and brain.client is None)
+    check('claude_pieces: unknown messages are skipped', vb.claude_pieces(object()) == [])
+
+
+class ScriptedGrokCli:
+    """Shaped like GrokCLI.query: only a final answer, and a session id after the first turn."""
+
+    def __init__(self):
+        self.session_id = None
+        self.prompts = []
+
+    async def query(self, prompt):
+        self.prompts.append(prompt)
+        self.session_id = 's-1'
+        yield {'type': 'usage', 'input': 1, 'output': 1}
+        yield {'type': 'final', 'content': 'Trả một cục.'}
+
+
+async def check_grok_and_factory():
+    brain = vb.GrokVoiceBrain(cli_factory=ScriptedGrokCli)
+    reply = await collect(brain.stream('chào', [{'role': 'user', 'content': 'trước đó'}]))
+    check('grok: uses final when there is no text', reply == 'Trả một cục.')
+    check('grok: first turn primes the history (no thread yet)', 'trước đó' in brain.cli.prompts[0])
+    await collect(brain.stream('câu hai', []))
+    check('grok: once a thread exists only the sentence is sent', brain.cli.prompts[1] == 'câu hai')
+
+    check(
+        '_make: codex, claude and grok build the right classes',
         isinstance(vb._make({'provider': 'codex', 'model': ''}), vb.CodexVoiceBrain)
         and isinstance(vb._make({'provider': 'claude', 'model': ''}), vb.ClaudeVoiceBrain)
         and vb._make({'provider': 'claude', 'model': ''}).model == 'haiku'
         and isinstance(vb._make({'provider': 'grok', 'model': 'grok-4.6'}), vb.GrokVoiceBrain),
     )
 
-    # ---- 4c. Sổ việc nền của phiên nói (V3, spec mục 14) ----
-    check('pending: chưa có việc -> ghi chú rỗng', vb.pending_note('p1') == '')
-    n = vb.note_task_start('p1', 'xem doanh thu hôm nay')
+
+def check_pending_tasks():
+    check('pending: no work yet -> empty note', vb.pending_note('p1') == '')
+    position = vb.note_task_start('p1', 'xem doanh thu hôm nay')
     vb.note_task_start('p1', 'gửi mail cho Lan')
-    ghi = vb.pending_note('p1', now=vb.pending_tasks('p1')[0]['at'] + 12)
+    note = vb.pending_note('p1', now=vb.pending_tasks('p1')[0]['at'] + 12)
     check(
-        'pending: hai việc, ghi chú kể cả hai kèm số giây, dặn đừng bịa',
-        n == 1
-        and 'doanh thu' in ghi
-        and 'gửi mail' in ghi
-        and '12 giây' in ghi
-        and 'đừng bịa' in ghi,
+        'pending: two jobs, the note names both with seconds and says not to make things up',
+        position == 1
+        and 'doanh thu' in note
+        and 'gửi mail' in note
+        and '12 giây' in note
+        and 'đừng bịa' in note,
     )
     vb.note_task_done('p1', 'xem doanh thu hôm nay')
     check(
-        'pending: xong một việc thì còn một',
+        'pending: finishing one leaves one',
         len(vb.pending_tasks('p1')) == 1 and 'gửi mail' in vb.pending_note('p1'),
     )
     vb.note_task_done('p1', 'gửi mail cho Lan')
     check(
-        'pending: xong hết thì sổ rỗng',
+        'pending: finishing all empties the list',
         vb.pending_note('p1') == '' and vb.pending_tasks('p1') == [],
     )
-    vb.note_task_done('p1', 'không có')  # không nổ
+    vb.note_task_done('p1', 'không có')  # finishing an unknown job must not raise
     check(
-        'prompt: bắt buộc câu xác nhận + việc chạy nền + yêu cầu tự đứng được',
+        'prompt: demands one confirming sentence, background work and a self-contained request',
         'MỘT câu xác nhận' in vb.SYSTEM_PROMPT
         and 'chạy NỀN' in vb.SYSTEM_PROMPT
         and 'tự đứng được' in vb.SYSTEM_PROMPT,
     )
 
-    # ---- 5. dây nối main.py ----
-    src5 = (SERVER / 'main.py').read_text(encoding='utf-8')
-    check(
-        'main: gặp NAOTA_ASK_MAIN thì kết thúc lượt giọng ngay và giao việc nền, không await run_turn',
-        'asyncio.create_task(_voice_bg_task(ask, conv_sid, brain, call_lang=call_lang))' in src5
-        and 'close_turn(answer, engine_label, engine_model, background=ask)' in src5
-        and 'await run_turn(conv_sid, user_message, brain, turn_tag, runtime_trace)\n\n        async def _voice_bg_task'
-        not in src5,
-    )
-    # Khoá dùng một lần là khoá của MẠCH ENGINE (để hai việc chạy song song không xếp hàng
-    # chung một mạch), KHÔNG phải khoá của cuộc trò chuyện - lượt vẫn ghim vào khung chat đang
-    # nói qua `phien_kho` (xem test_viec_nen_giong_dung_khung_chat).
-    check(
-        'main: việc nền có khoá phiên riêng để chạy song song, xong thì push_to_chat',
-        'f"voice:{conv_sid}:{uuid.uuid4().hex[:8]}"' in src5
-        and '_voice_ask_naota(request, conv_sid, brain, key=engine_key, call_lang=call_lang)' in src5
-        and 'await push_to_chat(conv_sid, result' in src5
-        and 'meta={"chat_id": circuit, "call_lang": call_lang}' in src5,
+
+def check_main_wiring():
+    main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+    blocking_handoff = (
+        'await run_turn(conv_sid, user_message, brain, turn_tag, runtime_trace)\n\n'
+        '        async def _voice_bg_task'
     )
     check(
-        'main: câu gửi bộ não giọng ghép pending_note', 'voice_brain.pending_note(conv_sid)' in src5
+        'main: NAOTA_ASK_MAIN ends the voice turn at once and hands off, no awaited run_turn',
+        'asyncio.create_task(_voice_bg_task(ask, conv_sid, brain, call_lang=call_lang))' in main_src
+        and 'close_turn(answer, engine_label, engine_model, background=ask)' in main_src
+        and blocking_handoff not in main_src,
+    )
+    # The one-off key belongs to the ENGINE thread, so two background jobs run side by side
+    # instead of queueing on one thread. It is not the conversation key: the turn still lands in
+    # the chat being spoken to through `phien_kho` (see test_viec_nen_giong_dung_khung_chat).
+    check(
+        'main: background job gets its own session key to run in parallel, then push_to_chat',
+        'f"voice:{conv_sid}:{uuid.uuid4().hex[:8]}"' in main_src
+        and '_voice_ask_naota(request, conv_sid, brain, key=engine_key, call_lang=call_lang)'
+        in main_src
+        and 'await push_to_chat(conv_sid, result' in main_src
+        and 'meta={"chat_id": circuit, "call_lang": call_lang}' in main_src,
     )
     check(
-        'main: /voice/options báo sẵn/chưa sẵn cho codex, claude, grok',
-        'elif pid == "codex":' in src5
-        and 'elif pid == "claude":' in src5
-        and 'elif pid == "grok":' in src5,
-    )
-    src = (SERVER / 'main.py').read_text(encoding='utf-8')
-    check('main: nhánh voice trong WS', 'payload.get("voice")' in src and 'run_voice_turn(' in src)
-    check(
-        'main: làn nhanh chỉ đẩy phần đọc được qua split_speakable (marker không ra loa)',
-        'voice_brain.split_speakable(reply, spoken_upto, final)' in src,
-    )
-    check('main: bộ não giọng hỏng thì rơi về run_turn', 'rơi về bộ não chính' in src)
-    check(
-        'main: lệnh giao diện gọi THẲNG dashboard, không qua bộ não chính',
-        'voice_brain.parse_ui(reply)' in src
-        and src.index('voice_brain.parse_ui(reply)') < src.index('voice_brain.parse_marker(reply)'),
+        'main: the sentence sent to the voice brain includes pending_note',
+        'voice_brain.pending_note(conv_sid)' in main_src,
     )
     check(
-        'main: có POST /stt và GET /voice/options',
-        '@app.post("/stt")' in src and '@app.get("/voice/options")' in src,
+        'main: /voice/options reports readiness for codex, claude and grok',
+        'elif pid == "codex":' in main_src
+        and 'elif pid == "claude":' in main_src
+        and 'elif pid == "grok":' in main_src,
     )
-    check('main: có WS /ws/voice-live', '@app.websocket("/ws/voice-live")' in src)
-    cfg_src = (SERVER / 'config.py').read_text(encoding='utf-8')
-    # Mặc định là Làn nhanh.
-    for k in ('brain_provider', 'stt_provider', 'live_provider', "'mode': 'fast'"):
-        check(f'config mặc định có {k}', k in cfg_src)
+    main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+    check(
+        'main: voice branch in the WS handler',
+        'payload.get("voice")' in main_src and 'run_voice_turn(' in main_src,
+    )
+    check(
+        'main: fast lane only pushes speakable text through split_speakable (marker stays silent)',
+        'voice_brain.split_speakable(reply, spoken_upto, final)' in main_src,
+    )
+    check('main: a broken voice brain falls back to run_turn', 'rơi về bộ não chính' in main_src)
+    ui_call = 'voice_brain.parse_ui(reply)'
+    check(
+        'main: UI commands go STRAIGHT to the dashboard, not through the main brain',
+        ui_call in main_src
+        and main_src.index(ui_call) < main_src.index('voice_brain.parse_marker(reply)'),
+    )
+    check(
+        'main: has POST /stt and GET /voice/options',
+        '@app.post("/stt")' in main_src and '@app.get("/voice/options")' in main_src,
+    )
+    check('main: has WS /ws/voice-live', '@app.websocket("/ws/voice-live")' in main_src)
+    config_src = (SERVER / 'config.py').read_text(encoding='utf-8')
+    # The fast lane is the default mode.
+    for needle in ('brain_provider', 'stt_provider', 'live_provider', "'mode': 'fast'"):
+        check(f'config defaults include {needle}', needle in config_src)
 
 
-# ---- split_speakable: chỉ phát câu đã khép ----
-def _ss(text, start=0, final=False):
-    return vb.split_speakable(text, start, final)
+async def run_brain_checks():
+    await check_antigravity()
+    await check_api_brain()
+    await check_registry()
+    await check_codex()
+    await check_claude()
+    await check_grok_and_factory()
+    check_pending_tasks()
+    check_main_wiring()
 
 
-check('split: delta vài từ chưa có dấu -> KHÔNG phát gì', _ss('Xin lỗi Nam nhé, chắc') == ([], 0))
-check(
-    'split: câu khép -> phát câu, giữ phần dở',
-    _ss('Xin lỗi Nam nhé. Chắc là do mạng') == (['Xin lỗi Nam nhé.'], len('Xin lỗi Nam nhé.')),
-)
-check(
-    'split: hai câu khép trong một lần -> một mẩu gồm cả hai (ít yêu cầu TTS hơn)',
-    _ss('Câu một. Câu hai! Câu ba đang') == (['Câu một. Câu hai!'], len('Câu một. Câu hai!')),
-)
-check(
-    'split: dấu chấm trong số thập phân không phải kết câu',
-    _ss('Doanh thu 1.5 tỷ đang tăng') == ([], 0),
-)
-check(
-    'split: xuống dòng là khép',
-    _ss('Dòng một\nDòng hai đang') == (['Dòng một\n'], len('Dòng một\n')),
-)
-check(
-    'split: final đẩy nốt phần đuôi thành MỘT mẩu',
-    _ss('Câu một. đuôi dở', final=True) == (['Câu một. đuôi dở'], len('Câu một. đuôi dở')),
-)
-long = 'a' * 100 + ', ' + 'b' * 150
-ch, pos = _ss(long)
-check(
-    'split: đoạn dở dài quá SPEAK_MAX thì cắt sau dấu phẩy', ch == ['a' * 100 + ', '] and pos == 102
-)
-check(
-    'split: dòng bắt đầu bằng đầu marker thì giữ lại',
-    _ss('Để mình xem.\nNAOTA_ASK') == (['Để mình xem.\n'], len('Để mình xem.\n')),
-)
-check(
-    'split: dòng marker bị bỏ cả khi final',
-    _ss('Để mình xem.\nNAOTA_ASK_MAIN: doanh thu tháng này', final=True)
-    == (['Để mình xem.\n'], len('Để mình xem.\nNAOTA_ASK_MAIN: doanh thu tháng này')),
-)
-check(
-    'split: dòng marker giữa chừng bị bỏ, dòng sau vẫn phát',
-    _ss('Để mình xem.\nNAOTA_ASK_MAIN: x\nXong rồi.\n')
-    == (['Để mình xem.\n', 'Xong rồi.\n'], len('Để mình xem.\nNAOTA_ASK_MAIN: x\nXong rồi.\n')),
-)
-check(
-    'split: gọi nối tiếp từ vị trí cũ',
-    _ss('Câu một. Câu hai.', start=len('Câu một.')) == ([' Câu hai.'], len('Câu một. Câu hai.')),
-)
-
-# ---- parse_ui: đường tắt giao diện, không đánh thức bộ não chính ----
-check(
-    'ui: mở trang -> (câu nói, action, target)',
-    vb.parse_ui('Mở ngay.\nNAOTA_UI: open_page models') == ('Mở ngay.', ('open_page', 'models')),
-)
-check(
-    'ui: bung nhóm thanh bên',
-    vb.parse_ui('Bung mục Năng lực nhé.\nNAOTA_UI: open_group nang_luc')
-    == ('Bung mục Năng lực nhé.', ('open_group', 'nang_luc')),
-)
-check(
-    'ui: không có câu nói kèm thì câu nói rỗng',
-    vb.parse_ui('NAOTA_UI: sidebar close') == ('', ('sidebar', 'close')),
-)
-check(
-    'ui: action model tự bịa thì BỎ QUA, không nuốt câu và không chạy gì',
-    vb.parse_ui('NAOTA_UI: rm -rf /') == ('NAOTA_UI: rm -rf /', None),
-)
-check(
-    'ui: câu thường không dính',
-    vb.parse_ui('Doanh thu hôm nay bao nhiêu?') == ('Doanh thu hôm nay bao nhiêu?', None),
-)
-check(
-    'ui: dòng NAOTA_UI không bao giờ ra loa',
-    _ss('Mở ngay.\nNAOTA_UI: open_page models', final=True)[0] == ['Mở ngay.\n'],
-)
-check(
-    'ui: đang stream dở chữ đầu trùng marker thì giữ lại, chưa phát',
-    _ss('Mở ngay.\nNAOTA_U') == (['Mở ngay.\n'], len('Mở ngay.\n')),
-)
-check(
-    'prompt bộ não giọng có dạy khuôn NAOTA_UI',
-    vb.UI_MARKER in vb.SYSTEM_PROMPT and 'open_group' in vb.SYSTEM_PROMPT,
-)
-# Model giọng là model NHỎ: nó chỉ viết đúng id khi prompt nói rõ id nào ứng với nhãn tiếng
-# Việt người dùng đọc lên ("mở trang công cụ" -> plugins).
-check(
-    'prompt kèm nhãn tiếng Việt của trang',
-    'plugins (công cụ)' in vb.SYSTEM_PROMPT
-    and 'skills (kỹ năng)' in vb.SYSTEM_PROMPT
-    and 'workspace (cộng sự, trợ lý, quy trình)' in vb.SYSTEM_PROMPT,
-)
-
-# ---- 7. Dòng NAOTA_NGHE: câu người dùng đã diễn giải ----
-# Vì sao: bong bóng người dùng hiện chữ thô của máy nghe ("Nauta"), Naota lại trả lời như đã
-# hiểu "Naota"; người dùng không biết đã diễn giải hay chưa. Bộ não giọng viết dòng đầu
-# NAOTA_NGHE, server bóc ra thay tin người dùng, không bao giờ đọc ra loa.
-check('prompt bộ não giọng dạy dòng NAOTA_NGHE ở dòng đầu', vb.NGHE_MARKER in vb.SYSTEM_PROMPT)
-r, n = vb.parse_nghe('NAOTA_NGHE: Naota ơi mở lịch\nỪ, để xem ngay.\nNAOTA_ASK_MAIN: mở lịch')
-check(
-    'parse_nghe: bóc dòng đầu, giữ phần còn lại nguyên vẹn',
-    n == 'Naota ơi mở lịch' and r == 'Ừ, để xem ngay.\nNAOTA_ASK_MAIN: mở lịch',
-)
-r, n = vb.parse_nghe('Ừ.\n  NAOTA_NGHE:   hey Naota  ')
-check(
-    'parse_nghe: marker không ở dòng đầu vẫn bắt, cắt khoảng trắng',
-    n == 'hey Naota' and r == 'Ừ.\n',
-)
-check(
-    'parse_nghe: không marker -> y nguyên, None',
-    vb.parse_nghe('Hai cộng hai bằng bốn.') == ('Hai cộng hai bằng bốn.', None),
-)
-check('parse_nghe: marker rỗng coi như không có', vb.parse_nghe('NAOTA_NGHE:\nỪ')[1] is None)
-check(
-    'tach_nghe_dau: chỉ xét dòng đầu đã khép',
-    vb.tach_nghe_dau('NAOTA_NGHE: Naota ơi\nỪ') == ('Ừ', 'Naota ơi')
-    and vb.tach_nghe_dau('Ừ.\nNAOTA_NGHE: x') == ('Ừ.\nNAOTA_NGHE: x', None)
-    and vb.tach_nghe_dau('NAOTA_NGHE: chưa khép') == ('NAOTA_NGHE: chưa khép', None),
-)
-check(
-    'split_speakable: dòng NAOTA_NGHE đang dở thì giữ lại, không đọc',
-    vb.split_speakable('NAOTA_NGHE: Naota ơi mở lịch.', 0, False) == ([], 0),
-)
-check(
-    'split_speakable: final thì bỏ hẳn dòng NAOTA_NGHE',
-    vb.split_speakable('NAOTA_NGHE: Naota ơi mở lịch.', 0, True)[0] == [],
-)
-check(
-    'split_speakable: dòng NAOTA_NGHE đã khép bị bỏ, câu sau vẫn đọc',
-    vb.split_speakable('NAOTA_NGHE: Naota ơi.\nỪ, để xem.\n', 0, False)[0] == ['Ừ, để xem.\n'],
-)
-
-from pathlib import Path as _P  # noqa: E402
-from sessions import SessionStore  # noqa: E402
-
-_st = SessionStore(_P(os.environ['NAOTA_STATE_DIR']) / 'nghe.db')
-_sid = _st.create_session(brain='b', engine='e', model='m')
-_st.append_message(_sid, 'user', 'hey Nauta mở lịch')
-check(
-    'replace_last_message: thay tin người dùng cuối',
-    _st.replace_last_message(_sid, 'user', 'hey Naota mở lịch') is True
-    and _st.get_messages(_sid)[-1]['content'] == 'hey Naota mở lịch',
-)
-_st.append_message(_sid, 'assistant', 'Rồi.')
-check(
-    'replace_last_message: tin cuối sai vai thì không đụng',
-    _st.replace_last_message(_sid, 'user', 'x') is False
-    and _st.get_messages(_sid)[-1]['content'] == 'Rồi.',
-)
-
-_src_main = (SERVER / 'main.py').read_text(encoding='utf-8', errors='replace')
-check(
-    'main: làn nhanh bóc NAOTA_NGHE giữa lúc stream và ở lưới sau',
-    'voice_brain.tach_nghe_dau(reply)' in _src_main and 'voice_brain.parse_nghe(reply)' in _src_main,
-)
-# Storage/UI correction and destructive rewrites are executed by test_voice_turn_integrity.py.
-_src_app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8', errors='replace')
-check(
-    'app.js: nhận user_text, thay bong bóng người dùng cuối và convo',
-    "pkt.type === 'user_text'" in _src_app and 'function updateUserMsg' in _src_app,
-)
-# Bong bóng chỉ hiện câu đã nhận diện, không kèm dòng "Máy nghe: ..." bên dưới.
-check(
-    'app.js: KHÔNG hiện chữ thô của máy nghe dưới bong bóng',
-    'app.nghe_tho' not in _src_app and 'nghe-tho' not in _src_app,
-)
-
-asyncio.run(main())
-if _fails:
-    print('\nFAIL:', len(_fails), _fails)
+check_split_speakable()
+check_ui_shortcut()
+check_heard_line()
+check_replace_last_message()
+check_heard_line_wiring()
+asyncio.run(run_brain_checks())
+if failed_labels:
+    print('\nFAIL:', len(failed_labels), failed_labels)
     raise SystemExit(1)
 print('\nOK - voice_brain')

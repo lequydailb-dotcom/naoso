@@ -1,14 +1,13 @@
-"""Test usage_parsers (parse thuan, khong I/O ngoai path duoc truyen). Chay tay:
+"""usage_parsers: pure parsing, no I/O beyond the path it is handed. Run by hand:
 
     python tests/run.py usage_parsers
 
-Khong pytest, khong cham mang. Exit code != 0 neu fail. Tu co lap temp dir cho phan
-co doc file (Codex).
+No pytest, no network. Exits non-zero when a check fails. The Codex part, which reads a file,
+gets its own temp folder.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import json
-import os
 import sys
 import tempfile
 from pathlib import Path
@@ -19,25 +18,55 @@ _fails = []
 
 
 def check(name, cond):
-    print(('OK   ' if cond else 'FAIL ') + name)
-    if not cond:
+    if cond:
+        print('OK   ' + name)
+    else:
+        print('FAIL ' + name)
         _fails.append(name)
 
 
-# ============================================================
-# Task 1: parse_claude_line
-# ============================================================
-# Dong that dang assistant, entrypoint sdk-cli, co cache. Timestamp 18:30 UTC =
-# 01:30 (+7) NGAY HOM SAU (30) - de bat loi doi mui gio.
-line_bg = {
+def claude(line, chat_sessions=()):
+    return up.parse_claude_line(line, set(chat_sessions))
+
+
+def spend(model, tokens_in=0, tokens_out=0, cache_read=0, cache_create=0):
+    return {
+        'model': model,
+        'input': tokens_in,
+        'output': tokens_out,
+        'cache_read': cache_read,
+        'cache_create': cache_create,
+    }
+
+
+def token_count(stamp, tokens_in, cached, tokens_out):
+    totals = {
+        'input_tokens': tokens_in,
+        'cached_input_tokens': cached,
+        'output_tokens': tokens_out,
+        'total_tokens': tokens_in + tokens_out,
+    }
+    return {
+        'timestamp': f'2026-07-05T{stamp}.000Z',
+        'type': 'event_msg',
+        'payload': {'type': 'token_count', 'info': {'total_token_usage': totals}},
+    }
+
+
+# --- parse_claude_line ---
+# A real assistant line from sdk-cli with cache. 18:30 UTC is 01:30 (+7) on the NEXT day (the
+# 30th), which catches a time zone slip.
+STAMP = '2026-06-29T18:30:00.000Z'
+OPUS = 'claude-opus-4-8'
+bg_line = {
     'type': 'assistant',
     'entrypoint': 'sdk-cli',
     'isSidechain': False,
     'sessionId': 'sess-bg',
     'cwd': 'D:\\Project\\naota',
-    'timestamp': '2026-06-29T18:30:00.000Z',
+    'timestamp': STAMP,
     'message': {
-        'model': 'claude-opus-4-8',
+        'model': OPUS,
         'usage': {
             'input_tokens': 10,
             'output_tokens': 300,
@@ -46,64 +75,49 @@ line_bg = {
         },
     },
 }
-ev = up.parse_claude_line(line_bg, set())
-check('claude: provider=claude', bool(ev) and ev['provider'] == 'claude')
-check('claude: source=naota (sdk)', ev['source'] == 'naota')
-check('claude: activity=background (session ngoai chat set)', ev['activity'] == 'background')
+row = claude(bg_line)
+check('claude: provider=claude', bool(row) and row['provider'] == 'claude')
+check('claude: source=naota (sdk)', row['source'] == 'naota')
+check('claude: activity=background (session outside the chat set)', row['activity'] == 'background')
 check(
-    'claude: giu du input+cache',
-    ev['input'] == 10 and ev['cache_read'] == 14447 and ev['cache_create'] == 18184,
+    'claude: input and cache kept in full',
+    (row['input'], row['cache_read'], row['cache_create']) == (10, 14447, 18184),
 )
-check('claude: output', ev['output'] == 300)
-check('claude: day doi sang UTC+7 (hom sau)', ev['day'] == '2026-06-30')
-check('claude: project = basename cwd', ev['project'] == 'naota')
-check('claude: model giu nguyen', ev['model'] == 'claude-opus-4-8')
-
-ev_chat = up.parse_claude_line(line_bg, {'sess-bg'})
-check('claude: activity=chat khi session thuoc chat set', ev_chat['activity'] == 'chat')
-
-ev_sc = up.parse_claude_line({**line_bg, 'isSidechain': True}, {'sess-bg'})
-check('claude: activity=subagent khi isSidechain (uu tien)', ev_sc['activity'] == 'subagent')
-
-ev_man = up.parse_claude_line({**line_bg, 'entrypoint': 'claude-desktop'}, set())
-check('claude: entrypoint desktop -> source=manual', ev_man['source'] == 'manual')
-check('claude: manual -> activity=manual', ev_man['activity'] == 'manual')
+check('claude: output', row['output'] == 300)
+check('claude: day moved to UTC+7 (next day)', row['day'] == '2026-06-30')
+check('claude: project = basename of cwd', row['project'] == 'naota')
+check('claude: model kept as is', row['model'] == OPUS)
 
 check(
-    'claude: synthetic -> None',
-    up.parse_claude_line(
-        {**line_bg, 'message': {'model': '<synthetic>', 'usage': {'input_tokens': 5}}}, set()
-    )
-    is None,
-)
-check('claude: non-assistant -> None', up.parse_claude_line({'type': 'user'}, set()) is None)
-check(
-    'claude: khong co usage -> None',
-    up.parse_claude_line({'type': 'assistant', 'message': {'model': 'claude-opus-4-8'}}, set())
-    is None,
+    'claude: activity=chat when the session is in the chat set',
+    claude(bg_line, ['sess-bg'])['activity'] == 'chat',
 )
 check(
-    'claude: 0 token -> None',
-    up.parse_claude_line(
-        {
-            'type': 'assistant',
-            'entrypoint': 'sdk-cli',
-            'timestamp': '2026-06-29T18:30:00.000Z',
-            'message': {
-                'model': 'claude-opus-4-8',
-                'usage': {'input_tokens': 0, 'output_tokens': 0},
-            },
-        },
-        set(),
-    )
-    is None,
+    'claude: activity=subagent when isSidechain (takes priority)',
+    claude({**bg_line, 'isSidechain': True}, ['sess-bg'])['activity'] == 'subagent',
 )
+desktop = claude({**bg_line, 'entrypoint': 'claude-desktop'})
+check('claude: desktop entrypoint -> source=manual', desktop['source'] == 'manual')
+check('claude: manual -> activity=manual', desktop['activity'] == 'manual')
+
+synthetic = {**bg_line, 'message': {'model': '<synthetic>', 'usage': {'input_tokens': 5}}}
+check('claude: synthetic -> None', claude(synthetic) is None)
+check('claude: non-assistant -> None', claude({'type': 'user'}) is None)
+check(
+    'claude: no usage -> None',
+    claude({'type': 'assistant', 'message': {'model': OPUS}}) is None,
+)
+empty_usage = {
+    'type': 'assistant',
+    'entrypoint': 'sdk-cli',
+    'timestamp': STAMP,
+    'message': {'model': OPUS, 'usage': {'input_tokens': 0, 'output_tokens': 0}},
+}
+check('claude: 0 tokens -> None', claude(empty_usage) is None)
 
 
-# ============================================================
-# Task 2: parse_codex_file
-# ============================================================
-_CODEX_LINES = [
+# --- parse_codex_file ---
+rollout_rows = [
     {
         'timestamp': '2026-07-05T02:00:00.000Z',
         'type': 'session_meta',
@@ -114,96 +128,58 @@ _CODEX_LINES = [
         'type': 'turn_context',
         'payload': {'model': 'gpt-5.5'},
     },
-    # token_count CONG DON (cumulative) - lay dong CUOI lam tong phien, KHONG cong het.
-    {
-        'timestamp': '2026-07-05T02:01:00.000Z',
-        'type': 'event_msg',
-        'payload': {
-            'type': 'token_count',
-            'info': {
-                'total_token_usage': {
-                    'input_tokens': 1000,
-                    'cached_input_tokens': 200,
-                    'output_tokens': 50,
-                    'total_tokens': 1050,
-                }
-            },
-        },
-    },
-    {
-        'timestamp': '2026-07-05T18:30:00.000Z',
-        'type': 'event_msg',
-        'payload': {
-            'type': 'token_count',
-            'info': {
-                'total_token_usage': {
-                    'input_tokens': 3000,
-                    'cached_input_tokens': 800,
-                    'output_tokens': 150,
-                    'total_tokens': 3150,
-                }
-            },
-        },
-    },
+    # token_count is CUMULATIVE: the LAST line is the session total, the lines are not summed.
+    token_count('02:01:00', 1000, 200, 50),
+    token_count('18:30:00', 3000, 800, 150),
 ]
-_tmp = Path(tempfile.mkdtemp(prefix='naota-codextest-'))
-_rollout = _tmp / 'rollout-2026-07-05T02-00-00-abc.jsonl'
-_rollout.write_text('\n'.join(json.dumps(x) for x in _CODEX_LINES), encoding='utf-8')
+work = Path(tempfile.mkdtemp(prefix='naota-codextest-'))
+rollout = work / 'rollout-2026-07-05T02-00-00-abc.jsonl'
+rollout.write_text('\n'.join(json.dumps(r) for r in rollout_rows), encoding='utf-8')
 
-cev = up.parse_codex_file(str(_rollout))
-check('codex: provider=codex', bool(cev) and cev['provider'] == 'codex')
-check('codex: lay tong phien = dong cuoi (khong cong don)', cev['output'] == 150)
-check('codex: input moi = input - cached', cev['input'] == 2200)
-check('codex: cache_read = cached', cev['cache_read'] == 800)
-check('codex: cache_create = 0', cev['cache_create'] == 0)
-check('codex: model tu payload', cev['model'] == 'gpt-5.5')
-check('codex: project tu session_meta cwd', cev['project'] == 'Demo')
-check('codex: day UTC+7 (18:30Z -> hom sau)', cev['day'] == '2026-07-06')
-check('codex: source=naota', cev['source'] == 'naota')
+codex = up.parse_codex_file(str(rollout))
+check('codex: provider=codex', bool(codex) and codex['provider'] == 'codex')
+expected = [
+    ('codex: session total = the last line (not summed)', 'output', 150),
+    ('codex: fresh input = input - cached', 'input', 2200),
+    ('codex: cache_read = cached', 'cache_read', 800),
+    ('codex: cache_create = 0', 'cache_create', 0),
+    ('codex: model from the payload', 'model', 'gpt-5.5'),
+    ('codex: project from session_meta cwd', 'project', 'Demo'),
+    ('codex: day in UTC+7 (18:30Z -> next day)', 'day', '2026-07-06'),
+    ('codex: source=naota', 'source', 'naota'),
+]
+for label, field, value in expected:
+    check(label, codex[field] == value)
 
-_no = _tmp / 'rollout-empty.jsonl'
-_no.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': 'x'}}), encoding='utf-8')
-check('codex: khong co token_count -> None', up.parse_codex_file(str(_no)) is None)
+no_counts = work / 'rollout-empty.jsonl'
+no_counts.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': 'x'}}), encoding='utf-8')
+check('codex: no token_count -> None', up.parse_codex_file(str(no_counts)) is None)
 
 
-# ============================================================
-# Task 3: estimate_cost + load_prices
-# ============================================================
-_prices = {'claude-opus': {'in': 15.0, 'out': 75.0, 'cache_read': 1.5, 'cache_write': 18.75}}
-_ev_1m = {
-    'model': 'claude-opus-4-8',
-    'input': 1_000_000,
-    'output': 1_000_000,
-    'cache_read': 1_000_000,
-    'cache_create': 1_000_000,
-}
+# --- estimate_cost and load_prices ---
+opus_prices = {'claude-opus': {'in': 15.0, 'out': 75.0, 'cache_read': 1.5, 'cache_write': 18.75}}
+million = 1_000_000
 check(
-    'cost: 1M moi loai opus = 15+75+1.5+18.75',
-    abs(up.estimate_cost(_ev_1m, _prices) - 110.25) < 1e-6,
+    'cost: 1M of each kind on opus = 15+75+1.5+18.75',
+    abs(up.estimate_cost(spend(OPUS, million, million, million, million), opus_prices) - 110.25)
+    < 1e-6,
 )
 check(
-    'cost: model khong khop -> 0',
-    up.estimate_cost(
-        {'model': 'weird-model', 'input': 1000, 'output': 1000, 'cache_read': 0, 'cache_create': 0},
-        _prices,
-    )
-    == 0,
+    'cost: unmatched model -> 0',
+    up.estimate_cost(spend('weird-model', 1000, 1000), opus_prices) == 0,
 )
 
-_prices2 = {
-    'gpt': {'in': 1.0, 'out': 0, 'cache_read': 0, 'cache_write': 0},
-    'gpt-5': {'in': 2.0, 'out': 0, 'cache_read': 0, 'cache_write': 0},
-}
-_ev_g = {'model': 'gpt-5.5', 'input': 1_000_000, 'output': 0, 'cache_read': 0, 'cache_create': 0}
+free_parts = {'out': 0, 'cache_read': 0, 'cache_write': 0}
+prefix_prices = {'gpt': {'in': 1.0, **free_parts}, 'gpt-5': {'in': 2.0, **free_parts}}
 check(
-    'cost: khop tien to DAI NHAT (gpt-5 chu khong gpt)',
-    abs(up.estimate_cost(_ev_g, _prices2) - 2.0) < 1e-6,
+    'cost: LONGEST prefix wins (gpt-5, not gpt)',
+    abs(up.estimate_cost(spend('gpt-5.5', million), prefix_prices) - 2.0) < 1e-6,
 )
 
-_loaded = up.load_prices()
+table = up.load_prices()
 check(
-    'cost: load_prices doc duoc usage_pricing.json',
-    isinstance(_loaded, dict) and 'claude-opus' in _loaded,
+    'cost: load_prices reads usage_pricing.json',
+    isinstance(table, dict) and 'claude-opus' in table,
 )
 
 

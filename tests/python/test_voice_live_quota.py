@@ -1,17 +1,20 @@
-"""ChatGPT Live out of quota: the call moves to the next ChatGPT account, then to the next call path.
+"""When ChatGPT Live runs out of quota, a call hops to the next account, then to another path.
 
-    python tests/run.py voice_live_quota      (no network, no Codex)
+    python tests/run.py voice_live_quota      (offline, Codex is never started)
 
-ChatGPT ran out ("You've hit your usage limit ... try again at 8:42 AM") during a call. The
-call kept reopening ChatGPT Live and showed the same error twice, never moving to the plan's second account nor to
-another path, even after the owner had switched the main model to Claude Max. Pins:
-  - the ChatGPT error is read as "out of quota", with the reset time "try again at 8:42 AM";
-  - during the handshake the error is reported ONCE (start_webrtc raises, no extra error event); mid-call it carries
-    code "quota";
-  - the route rests the account the call ran on (same store as chat) and answers with a "quota" frame;
-  - with one account resting, a call runs on the next ChatGPT account, in that account's own CODEX_HOME;
-  - with every account resting, the call path is no longer ChatGPT Live (api with a key, else basic), detail "quota";
-  - one Codex app-server per account (the login lives in the CODEX_HOME it started with).
+The bug: mid-call ChatGPT answered "You've hit your usage limit ... try again at 8:42 AM". The
+call reopened ChatGPT Live over and over, showed the same red error twice, and never tried the
+plan's second account or a different call path, even with Claude Max already chosen as the main
+model. What this file holds in place:
+  - that ChatGPT text counts as out of quota, and "try again at 8:42 AM" becomes the reset time;
+  - a handshake failure is raised ONCE from start_webrtc with no extra error event, while a
+    failure in the middle of a call is an error event with code "quota";
+  - the websocket route rests the account the call used (the same store chat uses) and sends a
+    "quota" frame;
+  - one account resting means the call moves to the next ChatGPT account and its own CODEX_HOME;
+  - every account resting means the path is no longer ChatGPT Live (api with a key, otherwise
+    basic) and the detail says "quota";
+  - each account gets its own Codex app-server, because the login sits in its CODEX_HOME.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -23,12 +26,12 @@ import tempfile
 import time
 from pathlib import Path
 
-_TMP = Path(tempfile.mkdtemp(prefix='naota-live-quota-'))
-os.environ.setdefault('NAOTA_STATE_DIR', str(_TMP / 'state'))
-_FAKE_HOME = _TMP / 'home'
-(_FAKE_HOME / '.codex').mkdir(parents=True, exist_ok=True)
-os.environ['HOME'] = str(_FAKE_HOME)
-os.environ['USERPROFILE'] = str(_FAKE_HOME)
+SANDBOX = Path(tempfile.mkdtemp(prefix='naota-live-quota-'))
+os.environ.setdefault('NAOTA_STATE_DIR', str(SANDBOX / 'state'))
+FAKE_HOME = SANDBOX / 'home'
+(FAKE_HOME / '.codex').mkdir(parents=True, exist_ok=True)
+for home_var in ('HOME', 'USERPROFILE'):
+    os.environ[home_var] = str(FAKE_HOME)
 os.environ.pop('CODEX_HOME', None)
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -42,60 +45,71 @@ import plan_accounts  # noqa: E402
 import voice_call  # noqa: E402
 import voice_live  # noqa: E402
 
-_fails = []
+failed = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+    detail = f'  [{extra}]' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        _fails.append(name)
+        failed.append(name)
 
 
-MSG = (
+LIMIT_TEXT = (
     "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit "
     'https://chatgpt.com/settings/usage to purchase more credits or try again at 8:42 AM.'
 )
-PROV = 'openai-oauth'
+PROVIDER = 'openai-oauth'
+ONE_HOUR = 3600
 
-# ---- the error is "out of quota", with its reset time ----
-now = time.time()
-lim = limit_learner.parse_subscription_limit(MSG, 'codex', now=now)
-check(
-    "ChatGPT's usage-limit text is read as out of quota", lim is not None and lim.engine == 'codex'
-)
-check(
-    "'try again at 8:42 AM' gives the reset time",
-    bool(lim) and now < lim.reset_epoch <= now + 86400,
-    getattr(lim, 'reset_epoch', None),
-)
-check("'try again at' shows in the reset note", bool(lim) and '8:42' in (lim.reset_text or ''))
-check(
-    "'try again in 45 minutes' still reads as a delay",
-    abs(
-        limit_learner.parse_subscription_limit(
-            'usage limit reached, try again in 45 minutes', 'codex', now=now
-        ).reset_epoch
-        - (now + 2700)
+
+def realtime_error(message):
+    return {'method': 'thread/realtime/error', 'params': {'threadId': 'th-1', 'message': message}}
+
+
+def rest_for_an_hour(account):
+    model_routing.mark_rest(PROVIDER, account, until=time.time() + ONE_HOUR)
+
+
+# ---- reading the limit text ----
+def check_limit_parsing():
+    now = time.time()
+    parsed = limit_learner.parse_subscription_limit(LIMIT_TEXT, 'codex', now=now)
+    check(
+        'the ChatGPT usage-limit message counts as out of quota',
+        parsed is not None and parsed.engine == 'codex',
     )
-    < 1,
-)
-check(
-    'any other error is not a quota',
-    voice_live.quota_error('thread does not support realtime conversation') is None,
-)
+    check(
+        "'try again at 8:42 AM' turns into a reset time",
+        bool(parsed) and now < parsed.reset_epoch <= now + 86400,
+        getattr(parsed, 'reset_epoch', None),
+    )
+    check(
+        'the reset note keeps the 8:42 from the message',
+        bool(parsed) and '8:42' in (parsed.reset_text or ''),
+    )
+    in_minutes = limit_learner.parse_subscription_limit(
+        'usage limit reached, try again in 45 minutes', 'codex', now=now
+    )
+    check(
+        "'try again in 45 minutes' is still read as a delay",
+        abs(in_minutes.reset_epoch - (now + 2700)) < 1,
+    )
+    check(
+        'an unrelated realtime error is not taken for a quota',
+        voice_live.quota_error('thread does not support realtime conversation') is None,
+    )
 
 
-# ---- ChatGPTLive: handshake error reported once, mid-call error carries code quota ----
-class FakeServer:
+# ---- ChatGPTLive: one report on handshake, code quota mid-call ----
+class StubAppServer:
     def __init__(self):
         self.queue = None
 
     async def request(self, method, params=None, timeout=30.0):
-        return {'thread': {'id': 'th-1'}} if method == 'thread/start' else {}
+        if method == 'thread/start':
+            return {'thread': {'id': 'th-1'}}
+        return {}
 
     def subscribe(self, thread_id):
         self.queue = asyncio.Queue()
@@ -105,120 +119,136 @@ class FakeServer:
         pass
 
 
-async def provider_checks():
-    got = {}
+async def check_provider():
+    requested = {}
 
-    async def getter(home=None):
-        got['home'] = home
-        return FakeServer()
+    async def open_server(home=None):
+        requested['home'] = home
+        return StubAppServer()
 
-    p = voice_live.ChatGPTLive(app_server_getter=getter, account='acc2', codex_home='/x/acc2/codex')
-    await p.connect()
+    second = voice_live.ChatGPTLive(
+        app_server_getter=open_server, account='acc2', codex_home='/x/acc2/codex'
+    )
+    await second.connect()
     check(
-        "an extra account's call opens the app-server of its own CODEX_HOME",
-        got.get('home') == '/x/acc2/codex',
+        'a call on the extra account opens the app-server for that CODEX_HOME',
+        requested.get('home') == '/x/acc2/codex',
     )
-    loop = asyncio.get_running_loop()
-    p._sdp = loop.create_future()
-    evs = p.translate(
-        {'method': 'thread/realtime/error', 'params': {'threadId': 'th-1', 'message': MSG}}
+    second._sdp = asyncio.get_running_loop().create_future()
+    events = second.translate(realtime_error(LIMIT_TEXT))
+    check('handshake failure: no extra error event, so a single red box', events == [], events)
+    check(
+        'handshake failure: start_webrtc gets the exception',
+        second._sdp.done() and second._sdp.exception() is not None,
     )
-    check('handshake error: no second error event (one red box, not two)', evs == [], evs)
-    check('handshake error: start_webrtc raises', p._sdp.done() and p._sdp.exception() is not None)
-    check('handshake error: provider knows it is a quota', p.quota is not None)
-    p2 = voice_live.ChatGPTLive(app_server_getter=getter)
-    evs = p2.translate(
-        {'method': 'thread/realtime/error', 'params': {'threadId': 'th-1', 'message': MSG}}
+    check('handshake failure: the provider records it as quota', second.quota is not None)
+
+    default = voice_live.ChatGPTLive(app_server_getter=open_server)
+    events = default.translate(realtime_error(LIMIT_TEXT))
+    check(
+        'a quota error during the call is tagged with code quota',
+        len(events) == 1 and events[0].get('code') == 'quota',
+        events,
     )
     check(
-        'mid-call quota error carries code quota',
-        len(evs) == 1 and evs[0].get('code') == 'quota',
-        evs,
+        'without arguments the provider sits on account 1',
+        default.account == 'main' and default.codex_home == '',
     )
-    check('account 1 by default', p2.account == 'main' and p2.codex_home == '')
-    evs = p2.translate(
-        {'method': 'thread/realtime/error', 'params': {'threadId': 'th-1', 'message': 'boom'}}
+    events = default.translate(realtime_error('boom'))
+    check(
+        'any other error goes out without a code',
+        len(events) == 1 and 'code' not in events[0],
+        events,
     )
-    check('other errors carry no code', len(evs) == 1 and 'code' not in evs[0], evs)
-    await p.close()
-    await p2.close()
+    await second.close()
+    await default.close()
 
 
-asyncio.run(provider_checks())
+# ---- picking the account and the call path ----
+def check_rotation():
+    codex_realtime.realtime_available = lambda cfg: (True, '')
+    single = {'model': {'openai_oauth': {'refresh_token': 'r'}}, 'voice': {}}
+    model_routing.clear_rest(PROVIDER, plan_accounts.MAIN)
+    check(
+        'ChatGPT available: the call goes through ChatGPT Live',
+        voice_call.select_call_engine(single)['engine'] == 'chatgpt',
+    )
 
-# ---- account rotation and the call path ----
-codex_realtime.realtime_available = lambda cfg: (True, '')
-cfg1 = {'model': {'openai_oauth': {'refresh_token': 'r'}}, 'voice': {}}
-model_routing.clear_rest(PROV, plan_accounts.MAIN)
-check(
-    'ChatGPT ready: the call path is ChatGPT Live',
-    voice_call.select_call_engine(cfg1)['engine'] == 'chatgpt',
-)
+    rest_for_an_hour(plan_accounts.MAIN)
+    picked = voice_call.select_call_engine(single)
+    check(
+        'a single account out of quota: ChatGPT Live is dropped, detail quota',
+        picked['engine'] == 'basic' and picked['detail'] == 'quota',
+        picked,
+    )
+    with_gemini = {
+        'model': {'openai_oauth': {'refresh_token': 'r'}, 'gemini_api_key': 'g'},
+        'voice': {},
+    }
+    picked = voice_call.select_call_engine(with_gemini)
+    check(
+        'a single account out of quota plus a Gemini key: Live runs on the key',
+        picked['engine'] == 'api' and picked['live_provider'] == 'gemini',
+        picked,
+    )
 
-model_routing.mark_rest(PROV, plan_accounts.MAIN, until=time.time() + 3600)
-r = voice_call.select_call_engine(cfg1)
-check(
-    'one account, out of quota: no longer ChatGPT Live, detail quota',
-    r['engine'] == 'basic' and r['detail'] == 'quota',
-    r,
-)
-cfg_key = {'model': {'openai_oauth': {'refresh_token': 'r'}, 'gemini_api_key': 'g'}, 'voice': {}}
-r = voice_call.select_call_engine(cfg_key)
-check(
-    'one account, out of quota, a Gemini key: Live with the API key',
-    r['engine'] == 'api' and r['live_provider'] == 'gemini',
-    r,
-)
-
-# A second ChatGPT account, signed in, in its own folder.
-m2 = {
-    'openai_oauth': {'refresh_token': 'r'},
-    'accounts': {
-        PROV: [{'id': 'main', 'enabled': True}, {'id': 'acc2', 'label': 'Work', 'enabled': True}]
-    },
-}
-folder = plan_accounts.home(PROV, 'acc2')
-(folder / 'auth.json').write_text(json.dumps({'tokens': {'refresh_token': 'r2'}}), encoding='utf-8')
-cfg2 = {'model': m2, 'voice': {}}
-r = voice_call.select_call_engine(cfg2)
-check('account 1 out, account 2 ready: still ChatGPT Live', r['engine'] == 'chatgpt', r)
-acc = voice_live._chatgpt_account(cfg2)
-check(
-    'the call runs on account 2, in its own CODEX_HOME',
-    acc.get('account') == 'acc2' and acc.get('codex_home') == str(folder),
-    acc,
-)
-prov = voice_live._make_provider(dict(cfg2, voice={'live_provider': 'chatgpt'}), '', 'vi-VN', '')
-check(
-    'make_provider hands account 2 to ChatGPT Live',
-    prov.account == 'acc2' and prov.codex_home == str(folder),
-)
-model_routing.mark_rest(PROV, 'acc2', until=time.time() + 3600)
-r = voice_call.select_call_engine(cfg2)
-check(
-    'both accounts out: no longer ChatGPT Live',
-    r['engine'] != 'chatgpt' and r['detail'] == 'quota',
-    r,
-)
-model_routing.clear_rest(PROV, plan_accounts.MAIN)
-check(
-    'account 1 back after its reset: account 1 runs again', voice_live._chatgpt_account(cfg2) == {}
-)
-model_routing.clear_rest(PROV, 'acc2')
+    # Add a second signed-in ChatGPT account that keeps its login in its own folder.
+    accounts = [{'id': 'main', 'enabled': True}, {'id': 'acc2', 'label': 'Work', 'enabled': True}]
+    two_accounts = {
+        'model': {'openai_oauth': {'refresh_token': 'r'}, 'accounts': {PROVIDER: accounts}},
+        'voice': {},
+    }
+    folder = plan_accounts.home(PROVIDER, 'acc2')
+    login = json.dumps({'tokens': {'refresh_token': 'r2'}})
+    (folder / 'auth.json').write_text(login, encoding='utf-8')
+    picked = voice_call.select_call_engine(two_accounts)
+    check(
+        'account 1 out but account 2 ready: the call stays on ChatGPT Live',
+        picked['engine'] == 'chatgpt',
+        picked,
+    )
+    chosen = voice_live._chatgpt_account(two_accounts)
+    check(
+        'the call uses account 2 and its own CODEX_HOME',
+        chosen.get('account') == 'acc2' and chosen.get('codex_home') == str(folder),
+        chosen,
+    )
+    live_cfg = dict(two_accounts, voice={'live_provider': 'chatgpt'})
+    provider = voice_live._make_provider(live_cfg, '', 'vi-VN', '')
+    check(
+        'make_provider gives ChatGPT Live account 2',
+        provider.account == 'acc2' and provider.codex_home == str(folder),
+    )
+    rest_for_an_hour('acc2')
+    picked = voice_call.select_call_engine(two_accounts)
+    check(
+        'both accounts out: ChatGPT Live is not used',
+        picked['engine'] != 'chatgpt' and picked['detail'] == 'quota',
+        picked,
+    )
+    model_routing.clear_rest(PROVIDER, plan_accounts.MAIN)
+    check(
+        'account 1 recovered after its reset: the call goes back to account 1',
+        voice_live._chatgpt_account(two_accounts) == {},
+    )
+    model_routing.clear_rest(PROVIDER, 'acc2')
+    return single, folder
 
 
-# ---- one app-server per account ----
-class FakeProc:
+# ---- one Codex app-server per account ----
+class StubProcess:
+    """Answers each JSON-RPC request with an empty result, one line at a time."""
+
     def __init__(self, env):
         self.env = env
         self.stdin = self
         self.stdout = self
 
-    def write(self, s):
-        for line in s.splitlines():
-            msg = json.loads(line)
-            if 'id' in msg:
-                self._reply = {'id': msg['id'], 'result': {}}
+    def write(self, text):
+        for line in text.splitlines():
+            message = json.loads(line)
+            if 'id' in message:
+                self._reply = {'id': message['id'], 'result': {}}
 
     def flush(self):
         pass
@@ -226,8 +256,8 @@ class FakeProc:
     def readline(self):
         while not getattr(self, '_reply', None):
             time.sleep(0.01)
-        r, self._reply = self._reply, None
-        return json.dumps(r) + '\n'
+        reply, self._reply = self._reply, None
+        return json.dumps(reply) + '\n'
 
     def poll(self):
         return None
@@ -236,85 +266,108 @@ class FakeProc:
         pass
 
 
-spawned = []
+started = []
 
 
-def fake_popen(argv, **kw):
-    p = FakeProc(kw.get('env') or {})
-    spawned.append(p)
-    return p
+def spawn_stub(argv, **kwargs):
+    process = StubProcess(kwargs.get('env') or {})
+    started.append(process)
+    return process
 
 
-async def server_checks():
-    codex_realtime._popen_factory = fake_popen
+async def check_app_servers(folder):
+    codex_realtime._popen_factory = spawn_stub
     codex_realtime._find_cli = lambda: 'codex'
     codex_realtime._SERVER = None
     codex_realtime._EXTRA.clear()
-    a = await codex_realtime.get_app_server()
-    b = await codex_realtime.get_app_server(str(folder))
-    check('account 2 gets its own app-server', a is not b and len(spawned) == 2)
+    first = await codex_realtime.get_app_server()
+    second = await codex_realtime.get_app_server(str(folder))
+    check('account 2 has an app-server of its own', first is not second and len(started) == 2)
+    second_home = started[1].env.get('CODEX_HOME')
     check(
-        "account 2's app-server runs with its CODEX_HOME",
-        spawned[1].env.get('CODEX_HOME') == str(folder),
-        spawned[1].env.get('CODEX_HOME'),
+        'the account 2 app-server is started with its CODEX_HOME',
+        second_home == str(folder),
+        second_home,
     )
-    check("account 1's app-server keeps ~/.codex", spawned[0].env.get('CODEX_HOME') != str(folder))
     check(
-        'a live app-server is reused per account',
-        (await codex_realtime.get_app_server(str(folder))) is b,
+        'the account 1 app-server stays on ~/.codex',
+        started[0].env.get('CODEX_HOME') != str(folder),
+    )
+    again = await codex_realtime.get_app_server(str(folder))
+    check('a running app-server is reused for the same account', again is second)
+
+
+# ---- the Basic path's quick-reply brain ----
+def check_quick_reply_brain(single):
+    import voice_brain
+
+    model_routing.clear_rest(PROVIDER, plan_accounts.MAIN)
+    voice_brain._AUTO_CACHE['at'] = 0.0
+    check(
+        'ChatGPT available: the quick-reply brain is allowed to use it',
+        voice_brain.plan_brain_available('codex', single),
+    )
+    voice_brain._rest_chatgpt_main({'raw': 'context_length_exceeded: too many tokens'})
+    check(
+        'running out of context rests no account',
+        not model_routing.resting_until(PROVIDER, plan_accounts.MAIN),
+    )
+    voice_brain._rest_chatgpt_main({'content': LIMIT_TEXT})
+    check(
+        'hitting the plan limit rests account 1',
+        model_routing.resting_until(PROVIDER, plan_accounts.MAIN) > time.time(),
+    )
+    check(
+        'while account 1 rests the quick-reply brain leaves ChatGPT alone',
+        not voice_brain.plan_brain_available('codex', single),
+    )
+    model_routing.clear_rest(PROVIDER, plan_accounts.MAIN)
+
+
+# ---- the server route and the page ----
+def read_text(path):
+    return path.read_text(encoding='utf-8')
+
+
+def check_route_and_page():
+    main_src = read_text(SERVER / 'main.py')
+    frame_part = main_src[
+        main_src.index('def _voice_quota_frame') : main_src.index('async def voice_live_ws')
+    ]
+    check(
+        'the route rests the account via _note_pin_limit, like chat does',
+        '_note_pin_limit("codex"' in frame_part and 'account=' in frame_part,
+    )
+    route = main_src[main_src.index('async def voice_live_ws') :]
+    route = route[: route.index('\n@app.')]
+    check(
+        'both handshake and mid-call quota reply with the quota frame',
+        route.count('_voice_quota_frame(prov)') == 2,
+    )
+    check(
+        'with no Live path left the route sends the page to the Basic path',
+        '"code": "use_basic"' in route,
+    )
+    app_js = read_text(ROOT / 'dashboard' / 'app.js')
+    check(
+        'a quota frame makes the page switch path',
+        "errCode === 'quota'" in app_js and 'switchCallRoute(' in app_js,
+    )
+    voice_js = read_text(ROOT / 'dashboard' / 'voice-live.js')
+    check(
+        'voice-live.js forwards the error code',
+        "notify('onError', d.message || 'error', d.code || '')" in voice_js,
     )
 
 
-asyncio.run(server_checks())
+check_limit_parsing()
+asyncio.run(check_provider())
+single_account_cfg, second_folder = check_rotation()
+asyncio.run(check_app_servers(second_folder))
+check_quick_reply_brain(single_account_cfg)
+check_route_and_page()
 
-# ---- the Basic path's quick-reply brain does not pick an exhausted ChatGPT ----
-import voice_brain  # noqa: E402
-
-model_routing.clear_rest(PROV, plan_accounts.MAIN)
-voice_brain._AUTO_CACHE['at'] = 0.0
-check(
-    'ChatGPT ready: the quick-reply brain may use it',
-    voice_brain.plan_brain_available('codex', cfg1),
-)
-voice_brain._rest_chatgpt_main({'raw': 'context_length_exceeded: too many tokens'})
-check('a context limit rests nothing', not model_routing.resting_until(PROV, plan_accounts.MAIN))
-voice_brain._rest_chatgpt_main({'content': MSG})
-check(
-    'the plan limit rests account 1',
-    model_routing.resting_until(PROV, plan_accounts.MAIN) > time.time(),
-)
-check(
-    'account 1 resting: the quick-reply brain skips ChatGPT',
-    not voice_brain.plan_brain_available('codex', cfg1),
-)
-model_routing.clear_rest(PROV, plan_accounts.MAIN)
-
-# ---- the route rests the account that ran out ----
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-seg = src[src.index('def _voice_quota_frame') : src.index('async def voice_live_ws')]
-check(
-    "the route rests the account through the chat path's _note_pin_limit",
-    '_note_pin_limit("codex"' in seg and 'account=' in seg,
-)
-route = src[src.index('async def voice_live_ws') :]
-route = route[: route.index('\n@app.')]
-check(
-    'handshake and mid-call quota both answer with the quota frame',
-    route.count('_voice_quota_frame(prov)') == 2,
-)
-check(
-    'no Live path now: the route tells the page to use the Basic path',
-    '"code": "use_basic"' in route,
-)
-app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-check('the page changes path on a quota frame', "errCode === 'quota'" in app and 'switchCallRoute(' in app)
-vl = (ROOT / 'dashboard' / 'voice-live.js').read_text(encoding='utf-8')
-check(
-    'voice-live.js passes the error code on',
-    "notify('onError', d.message || 'error', d.code || '')" in vl,
-)
-
-if _fails:
-    print(f'\n{len(_fails)} FAIL')
+if failed:
+    print(f'\n{len(failed)} FAIL')
     sys.exit(1)
 print('\nall ok')

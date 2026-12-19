@@ -1,16 +1,15 @@
-"""agy and grok are found where their official Windows installers actually place them.
+"""The agy and grok finders look in the folders the official Windows installers really use.
 
     python tests/run.py windows_brain_paths
 
-Caught by the desktop installer smoke test on a clean windows-latest runner. The Antigravity
-installer drops %LOCALAPPDATA%\\agy\\bin\\agy.exe, the Grok installer drops
-%USERPROFILE%\\.grok\\bin\\grok.exe, and each one only adds its folder to the USER PATH in the
-registry. A Naota launched straight after installing (the wizard's "Open now", or from an Explorer
-that was already running) still carries the old PATH, and its finders checked neither folder, so
-the Models page reported two installed brains as "not installed".
+Found by the desktop installer smoke run on a fresh windows-latest machine. Antigravity installs
+to %LOCALAPPDATA%\\agy\\bin\\agy.exe and Grok to %USERPROFILE%\\.grok\\bin\\grok.exe; both only
+append their folder to the USER PATH in the registry. A Naota started right after setup (the
+"Open now" button, or an Explorer window opened earlier) still has the stale PATH, and since the
+finders never checked those folders, the Models page showed both brains as missing.
 
-This test recreates exactly those two files under a temporary home, blanks PATH, and asks the
-server's own finders.
+Here both files are placed under a throwaway home, PATH points nowhere, and the server's own
+finders are asked to locate them.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -19,75 +18,70 @@ import sys
 import tempfile
 from pathlib import Path
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond, extra=''):
-    note = '  [' + str(extra) + ']' if extra and not cond else ''
-    print(('ok   ' if cond else 'FAIL ') + name + note)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, shown=''):
+    suffix = f'  [{shown}]' if shown and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed_labels.append(label)
 
 
-def fake_windows_home(base: Path):
-    """Lay out the two installer outputs under `base` and point the environment at them."""
-    home = base / 'home'
-    local_appdata = home / 'AppData' / 'Local'
-    agy_exe = local_appdata / 'agy' / 'bin' / 'agy.exe'
-    grok_exe = home / '.grok' / 'bin' / 'grok.exe'
-    for executable in (agy_exe, grok_exe):
-        executable.parent.mkdir(parents=True, exist_ok=True)
-        executable.write_bytes(b'MZ')
+def stage_installed_brains(root: Path):
+    """Create the two installed executables under `root` and aim the environment at them."""
+    profile = root / 'home'
+    local_data = profile / 'AppData' / 'Local'
+    antigravity = local_data / 'agy' / 'bin' / 'agy.exe'
+    grok = profile / '.grok' / 'bin' / 'grok.exe'
+    for exe in (antigravity, grok):
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b'MZ')
 
-    state_dir = base / 'state'
-    os.environ.update(
-        {
-            'USERPROFILE': str(home),
-            'HOME': str(home),
-            'LOCALAPPDATA': str(local_appdata),
-            'PATH': str(base / 'empty'),  # a folder that does not even exist
-            'NAOTA_STATE_DIR': str(state_dir),
-        }
-    )
-    # Explicit overrides would short-circuit the search we want to exercise.
-    for override in ('NAOTA_AGY_BIN', 'NAOTA_GROK_BIN', 'APPDATA'):
-        os.environ.pop(override, None)
-    state_dir.mkdir()
-    return agy_exe, grok_exe
+    state = root / 'state'
+    state.mkdir()
+    os.environ['USERPROFILE'] = str(profile)
+    os.environ['HOME'] = str(profile)
+    os.environ['LOCALAPPDATA'] = str(local_data)
+    os.environ['PATH'] = str(root / 'empty')  # this folder is never created
+    os.environ['NAOTA_STATE_DIR'] = str(state)
+    # Pinned binaries or APPDATA would let the finders skip the folder search under test.
+    for name in ('NAOTA_AGY_BIN', 'NAOTA_GROK_BIN', 'APPDATA'):
+        os.environ.pop(name, None)
+    return antigravity, grok
 
 
-agy_exe, grok_exe = fake_windows_home(Path(tempfile.mkdtemp()))
+expected_agy, expected_grok = stage_installed_brains(Path(tempfile.mkdtemp()))
 
 import claude_cli  # noqa: E402
 from antigravity_cli import find_antigravity_cli  # noqa: E402
 from grok_cli import find_grok_cli  # noqa: E402
 
-found_agy = find_antigravity_cli()
-check(
-    'finds agy.exe in %LOCALAPPDATA%\\agy\\bin with that folder off PATH',
-    found_agy == str(agy_exe),
-    found_agy,
+located = find_antigravity_cli()
+expect(
+    'agy.exe is located under %LOCALAPPDATA%\\agy\\bin although PATH lacks it',
+    located == str(expected_agy),
+    located,
 )
-found_grok = find_grok_cli()
-check(
-    'finds grok.exe in %USERPROFILE%\\.grok\\bin with that folder off PATH',
-    found_grok == str(grok_exe),
-    found_grok,
+located = find_grok_cli()
+expect(
+    'grok.exe is located under %USERPROFILE%\\.grok\\bin although PATH lacks it',
+    located == str(expected_grok),
+    located,
 )
-shared_search_dirs = claude_cli._THU_MUC_BIN_WINDOWS
-check(
-    'both folders are in the shared Windows search list (every finder uses it)',
-    r'%LOCALAPPDATA%\agy\bin' in shared_search_dirs
-    and r'%USERPROFILE%\.grok\bin' in shared_search_dirs,
+windows_dirs = claude_cli._THU_MUC_BIN_WINDOWS
+expect(
+    'the common Windows folder list, used by every finder, holds both folders',
+    r'%LOCALAPPDATA%\agy\bin' in windows_dirs and r'%USERPROFILE%\.grok\bin' in windows_dirs,
 )
-install_script = (ROOT / 'install.ps1').read_text(encoding='utf-8')
-check(
-    'install.ps1 summary looks in the same two folders',
-    '"agy\\bin"' in install_script and '".grok\\bin"' in install_script,
+installer = (ROOT / 'install.ps1').read_text(encoding='utf-8')
+expect(
+    'the install.ps1 summary checks those same two folders',
+    '"agy\\bin"' in installer and '".grok\\bin"' in installer,
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAILED: ' + ', '.join(_fails))
+if failed_labels:
+    print(f'{len(failed_labels)} FAILED: ' + ', '.join(failed_labels))
     sys.exit(1)
 print('All windows_brain_paths checks passed.')

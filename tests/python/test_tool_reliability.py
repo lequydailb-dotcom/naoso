@@ -1,16 +1,17 @@
-"""Hồi quy: mọi provider phải dùng tool thật cho cron/dữ liệu đang chạy.
+"""Chống tái phát: provider nào cũng phải gọi tool thật khi hỏi cron hay dữ liệu đang chạy.
 
 Chạy:
     python tests/run.py tool_reliability
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  (đưa server/ vào sys.path, xem _paths.py)
 import asyncio
 import json
 import os
 
-# vòng tool mặc định gọi model dạng stream. File này thử logic vòng tool trên đường non-stream
-# (giả lập client.post / máy chủ trả JSON), đường đó vẫn là đường lui. Đường stream: test_api_stream_vong.py.
+# Vòng tool mặc định gọi model kiểu stream. File này thử logic vòng tool trên nhánh không stream
+# (client.post giả, máy chủ trả JSON), nhánh đó vẫn là đường lui. Nhánh stream có
+# test_api_stream_vong.py lo.
 os.environ['NAOTA_API_STREAM_TOOLS'] = '0'
 import sys
 import tempfile
@@ -23,206 +24,179 @@ import mcp_client  # noqa: E402
 import mcp_hub  # noqa: E402
 from claude_cli import CodexCLI  # noqa: E402
 
-fails = []
+loi = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def check(ten, dat):
+    print(('ok   ' if dat else 'FAIL ') + ten)
+    if not dat:
+        loi.append(ten)
+
+
+def noi(text):
+    return [{'role': 'user', 'content': text}]
 
 
 schedule_tool = [
     {
         'fn': 'naota_schedule',
         'description': 'lịch',
-        'schema': {
-            'type': 'object',
-            'properties': {'op': {'type': 'string'}},
-        },
+        'schema': {'type': 'object', 'properties': {'op': {'type': 'string'}}},
     }
 ]
+ROUTE = {'naota_schedule': {}}
 
-check(
-    'intent cron tiếng Việt -> ép đúng naota_schedule',
-    engine._tool_requirement(
-        [
-            {
-                'role': 'user',
-                'content': 'Kiểm tra toàn bộ cron/nhắc hẹn đang chạy và lịch thuốc hôm nay',
-            }
-        ],
-        schedule_tool,
-    )
-    == 'naota_schedule',
+HOI_DAT_LICH_TU_VAN = (
+    'Cái khung hơi xấu và giá trị ưu tiên hỏi đáp quá đắt, liệu thay bằng việc đặt lịch tư vấn '
+    '1-1 có ok không?'
 )
-check(
-    'chat kiến thức thuần -> không ép tool',
-    engine._tool_requirement([{'role': 'user', 'content': 'Cron expression là gì?'}], schedule_tool)
-    is None,
+BAI_DAI = 'Hãy biên tập bài dưới đây thành một bài viết tự nhiên hơn.\n\n' + (
+    'Nội dung nói về cách ứng dụng automation để nhắc hẹn khách hàng. ' * 20
 )
-check(
-    'dữ liệu Google hiện tại -> ép ít nhất một tool',
-    engine._tool_requirement(
-        [{'role': 'user', 'content': 'Xem Google Tasks hiện có giúp anh'}],
-        [{'fn': 'naota_search_tools'}],
-    )
-    == 'required',
+HUONG_DAN_HUY = 'Viết hướng dẫn về cách hủy reminder trong một ứng dụng'
+XOA_CRON_BRAINSTORM = 'Xóa cron brainstorm cách làm việc giúp anh'
+CO_FILE_DINH_KEM = (
+    '[File đính kèm để ĐỌC (đường dẫn):\n- /tmp/a.txt\n'
+    'Mặc định: chỉ đọc file rồi trả lời.]\n\nHuỷ lịch làm việc tại cafe giúp anh'
 )
-check(
-    'câu chỉ xem lịch -> nhận ra đường read-only',
-    engine._schedule_read_request(
-        [{'role': 'user', 'content': 'Kiểm tra cron đang chạy và lịch thuốc hôm nay'}]
+
+PHAN_LOAI = {
+    'can_tool': lambda text: engine._tool_requirement(noi(text), schedule_tool),
+    'can_tool_google': lambda text: engine._tool_requirement(
+        noi(text), [{'fn': 'naota_search_tools'}]
     ),
-)
-check(
-    'câu tạo lịch -> không dispatch nhầm thành read-only',
-    not engine._schedule_read_request([{'role': 'user', 'content': 'Tạo lịch nhắc thuốc lúc 8h'}]),
-)
-check(
-    'câu tạo reminder trực tiếp -> nhận đúng create',
-    engine._schedule_create_request([{'role': 'user', 'content': 'Tạo lịch nhắc thuốc lúc 8h'}]),
-)
-check(
-    'câu nhắc sau 30 phút -> nhận đúng create',
-    engine._schedule_create_request(
-        [{'role': 'user', 'content': '30 phút nữa nhắc anh gọi khách'}]
+    'xem': lambda text: bool(engine._schedule_read_request(noi(text))),
+    'tao': lambda text: bool(engine._schedule_create_request(noi(text))),
+    'huy': lambda text: bool(engine._schedule_cancel_request(noi(text))),
+    'cho_goi_list': lambda text: bool(
+        engine._schedule_tool_allowed(noi(text), 'naota_schedule', {'op': 'list'})
     ),
-)
-_booking_question = [
-    {
-        'role': 'user',
-        'content': 'Cái khung hơi xấu và giá trị ưu tiên hỏi đáp quá đắt, liệu thay bằng việc đặt lịch tư vấn 1-1 có ok không?',
-    }
+}
+# (nhãn, loại, câu người dùng, kết quả mong đợi), đúng thứ tự cũ
+CA_Y_DINH = [
+    (
+        'ý định cron tiếng Việt -> ép đúng naota_schedule',
+        'can_tool',
+        'Kiểm tra toàn bộ cron/nhắc hẹn đang chạy và lịch thuốc hôm nay',
+        'naota_schedule',
+    ),
+    ('hỏi kiến thức thuần -> không ép tool', 'can_tool', 'Cron expression là gì?', None),
+    (
+        'dữ liệu Google hiện tại -> ép gọi ít nhất một tool',
+        'can_tool_google',
+        'Xem Google Tasks hiện có giúp anh',
+        'required',
+    ),
+    (
+        'câu chỉ muốn xem lịch -> nhận ra nhánh chỉ đọc',
+        'xem',
+        'Kiểm tra cron đang chạy và lịch thuốc hôm nay',
+        True,
+    ),
+    (
+        'câu tạo lịch -> không bị đẩy nhầm sang nhánh chỉ đọc',
+        'xem',
+        'Tạo lịch nhắc thuốc lúc 8h',
+        False,
+    ),
+    ('câu tạo nhắc hẹn trực tiếp -> nhận là create', 'tao', 'Tạo lịch nhắc thuốc lúc 8h', True),
+    ('câu nhắc sau 30 phút -> nhận là create', 'tao', '30 phút nữa nhắc anh gọi khách', True),
+    (
+        'bàn chuyện đặt lịch tư vấn -> không phải lệnh tạo lịch Naota',
+        'tao',
+        HOI_DAT_LICH_TU_VAN,
+        False,
+    ),
+    (
+        'bàn chuyện đặt lịch tư vấn -> không ép naota_schedule',
+        'can_tool',
+        HOI_DAT_LICH_TU_VAN,
+        None,
+    ),
+    (
+        'model tự gọi list trong câu tư vấn -> cổng thực thi chặn lại',
+        'cho_goi_list',
+        HOI_DAT_LICH_TU_VAN,
+        False,
+    ),
+    (
+        'hỏi có nên xem lịch nhắc -> không tự đọc kho lịch',
+        'xem',
+        'Có nên xem lịch nhắc mỗi ngày để tối ưu quy trình không?',
+        False,
+    ),
+    (
+        'hỏi ý kiến về việc tạo reminder -> không tự tạo',
+        'tao',
+        'Tạo reminder như vậy có hợp lý không?',
+        False,
+    ),
+    ('câu XÓA cron -> ép đúng naota_schedule', 'can_tool', XOA_CRON_BRAINSTORM, 'naota_schedule'),
+    ('câu XÓA cron -> nhận là thao tác cancel', 'huy', XOA_CRON_BRAINSTORM, True),
+    ("câu nối tiếp 'xoá cái vừa báo' -> vẫn là huỷ lịch", 'huy', 'Xóa cái vừa báo đi em', True),
+    (
+        "câu tự nhiên 'huỷ lịch Làm việc tại cafe' -> đi vào cổng huỷ",
+        'huy',
+        'Huỷ lịch Làm việc tại cafe sáng nay giúp anh',
+        True,
+    ),
+    (
+        "câu 'tắt lịch' không cần chữ cron/reminder -> đi vào cổng huỷ",
+        'huy',
+        'Tắt lịch Làm việc tại cafe đi em',
+        True,
+    ),
+    (
+        'lịch Google Calendar -> cổng reminder không giành lấy',
+        'huy',
+        'Huỷ lịch họp trên Google Calendar giúp anh',
+        False,
+    ),
+    (
+        "bài dài có 'ứng dụng' + 'nhắc hẹn' -> chữ dụng không bị hiểu thành dừng",
+        'huy',
+        BAI_DAI,
+        False,
+    ),
+    ('câu mô tả ngắn về huỷ reminder -> không phải lệnh huỷ', 'huy', HUONG_DAN_HUY, False),
+    (
+        "'đừng huỷ lịch' -> không chạy thao tác huỷ",
+        'huy',
+        'Đừng hủy lịch uống thuốc của anh',
+        False,
+    ),
+    (
+        "'tất cả lịch nhắc' -> chữ tất không bị hiểu thành tắt",
+        'huy',
+        'Tất cả lịch nhắc hẹn hoạt động như thế nào?',
+        False,
+    ),
+    ('bài nội dung không bị ép gọi naota_schedule', 'can_tool', HUONG_DAN_HUY, None),
+    (
+        "lệnh không dấu 'dung lich' vẫn được nhận",
+        'huy',
+        'Dung lich lam viec tai cafe giup anh',
+        True,
+    ),
+    ('câu huỷ nằm sau dấu file của dashboard vẫn được nhận', 'huy', CO_FILE_DINH_KEM, True),
 ]
-check(
-    'bàn phương án đặt lịch tư vấn -> không phải lệnh tạo lịch Naota',
-    not engine._schedule_create_request(_booking_question),
-)
-check(
-    'bàn phương án đặt lịch tư vấn -> không ép naota_schedule',
-    engine._tool_requirement(_booking_question, schedule_tool) is None,
-)
-check(
-    'model tự xin list trong câu tư vấn -> cổng thực thi chặn',
-    not engine._schedule_tool_allowed(_booking_question, 'naota_schedule', {'op': 'list'}),
-)
-check(
-    'hỏi có nên xem lịch nhắc -> không tự đọc kho lịch',
-    not engine._schedule_read_request(
-        [{'role': 'user', 'content': 'Có nên xem lịch nhắc mỗi ngày để tối ưu quy trình không?'}]
-    ),
-)
-check(
-    'hỏi ý kiến về tạo reminder -> không tự tạo',
-    not engine._schedule_create_request(
-        [{'role': 'user', 'content': 'Tạo reminder như vậy có hợp lý không?'}]
-    ),
-)
-check(
-    'câu XÓA cron -> ép đúng naota_schedule',
-    engine._tool_requirement(
-        [{'role': 'user', 'content': 'Xóa cron brainstorm cách làm việc giúp anh'}], schedule_tool
-    )
-    == 'naota_schedule',
-)
-check(
-    'câu XÓA cron -> nhận đúng mutation cancel',
-    engine._schedule_cancel_request(
-        [{'role': 'user', 'content': 'Xóa cron brainstorm cách làm việc giúp anh'}]
-    ),
-)
-check(
-    "câu follow-up 'xoá cái vừa báo' -> vẫn nhận là cancel lịch",
-    engine._schedule_cancel_request([{'role': 'user', 'content': 'Xóa cái vừa báo đi em'}]),
-)
-check(
-    "câu tự nhiên 'huỷ lịch Làm việc tại cafe' -> vào gateway huỷ",
-    engine._schedule_cancel_request(
-        [{'role': 'user', 'content': 'Huỷ lịch Làm việc tại cafe sáng nay giúp anh'}]
-    ),
-)
-check(
-    "câu 'tắt lịch' không cần nói cron/reminder -> vào gateway huỷ",
-    engine._schedule_cancel_request(
-        [{'role': 'user', 'content': 'Tắt lịch Làm việc tại cafe đi em'}]
-    ),
-)
-check(
-    'lịch Google Calendar -> không bị gateway reminder cướp',
-    not engine._schedule_cancel_request(
-        [{'role': 'user', 'content': 'Huỷ lịch họp trên Google Calendar giúp anh'}]
-    ),
-)
-check(
-    "bài dài có 'ứng dụng' + 'nhắc hẹn' -> không bị hiểu chữ dụng thành dừng",
-    not engine._schedule_cancel_request(
-        [
-            {
-                'role': 'user',
-                'content': 'Hãy biên tập bài dưới đây thành một bài viết tự nhiên hơn.\n\n'
-                + ('Nội dung nói về cách ứng dụng automation để nhắc hẹn khách hàng. ' * 20),
-            }
-        ]
-    ),
-)
-check(
-    'câu mô tả ngắn về huỷ reminder -> không phải lệnh huỷ',
-    not engine._schedule_cancel_request(
-        [{'role': 'user', 'content': 'Viết hướng dẫn về cách hủy reminder trong một ứng dụng'}]
-    ),
-)
-check(
-    "'đừng huỷ lịch' -> không chạy mutation",
-    not engine._schedule_cancel_request(
-        [{'role': 'user', 'content': 'Đừng hủy lịch uống thuốc của anh'}]
-    ),
-)
-check(
-    "'tất cả lịch nhắc' không bị hiểu chữ tất thành tắt",
-    not engine._schedule_cancel_request(
-        [{'role': 'user', 'content': 'Tất cả lịch nhắc hẹn hoạt động như thế nào?'}]
-    ),
-)
-check(
-    'bài nội dung không bị ép gọi naota_schedule',
-    engine._tool_requirement(
-        [{'role': 'user', 'content': 'Viết hướng dẫn về cách hủy reminder trong một ứng dụng'}],
-        schedule_tool,
-    )
-    is None,
-)
-check(
-    "lệnh không dấu 'dung lich' vẫn được nhận",
-    engine._schedule_cancel_request(
-        [{'role': 'user', 'content': 'Dung lich lam viec tai cafe giup anh'}]
-    ),
-)
-check(
-    'caption huỷ sau marker file dashboard vẫn được nhận',
-    engine._schedule_cancel_request(
-        [
-            {
-                'role': 'user',
-                'content': '[File đính kèm để ĐỌC (đường dẫn):\n- /tmp/a.txt\n'
-                'Mặc định: chỉ đọc file rồi trả lời.]\n\nHuỷ lịch làm việc tại cafe giúp anh',
-            }
-        ]
-    ),
-)
+for nhan, loai, cau, mong_doi in CA_Y_DINH:
+    check(nhan, PHAN_LOAI[loai](cau) == mong_doi)
 
 
 class FakeResponse:
     def __init__(self, data, status=200):
-        self._data = data
         self.status_code = status
+        self.payload = data
         self.text = json.dumps(data)
 
     def json(self):
-        return self._data
+        return self.payload
 
 
 class FakeClient:
+    """Đứng thay httpx.AsyncClient: ghi lại từng payload gửi đi, trả lần lượt các câu soạn sẵn."""
+
     payloads = []
     responses = []
 
@@ -236,253 +210,187 @@ class FakeClient:
         return False
 
     async def post(self, url, headers=None, json=None):
-        self.__class__.payloads.append(json)
-        return self.__class__.responses.pop(0)
+        FakeClient.payloads.append(json)
+        return FakeClient.responses.pop(0)
 
 
-async def tool_loop_tests():
-    old_client = engine.httpx.AsyncClient
-    old_call = mcp_client.call_route
-    engine.httpx.AsyncClient = FakeClient
+def model_noi(*messages):
+    """Soạn sẵn các lượt trả lời của model, mỗi lượt một message."""
+    FakeClient.payloads = []
+    FakeClient.responses = [FakeResponse({'choices': [{'message': m}]}) for m in messages]
 
-    actual_calls = []
+
+async def vong_tool(messages):
+    chay = engine._cc_tool_loop(
+        'https://fake',
+        {},
+        'free-model',
+        messages,
+        schedule_tool,
+        ROUTE,
+        {},
+        'OpenRouter',
+    )
+    return [ev async for ev in chay]
+
+
+def co_su_kien(events, kieu, **dieu_kien):
+    return any(
+        ev.get('type') == kieu and all(chu in ev.get(k, '') for k, chu in dieu_kien.items())
+        for ev in events
+    )
+
+
+async def thu_vong_tool():
+    client_that, goi_that = engine.httpx.AsyncClient, mcp_client.call_route
+    da_goi = []
 
     async def fake_call(route, name, args):
-        actual_calls.append((name, dict(args)))
+        da_goi.append((name, dict(args)))
         return 'Lịch thật từ tool'
 
+    engine.httpx.AsyncClient = FakeClient
     mcp_client.call_route = fake_call
     try:
-        FakeClient.payloads = []
-        FakeClient.responses = [
-            FakeResponse({'choices': [{'message': {'content': 'Đã đọc lịch thật.'}}]}),
-        ]
-        events = [
-            e
-            async for e in engine._cc_tool_loop(
-                'https://fake',
-                {},
-                'free-model',
-                [{'role': 'user', 'content': 'Kiểm tra cron đang chạy và lịch thuốc hôm nay'}],
-                schedule_tool,
-                {'naota_schedule': {}},
-                {},
-                'OpenRouter',
-            )
-        ]
+        model_noi({'content': 'Đã đọc lịch thật.'})
+        events = await vong_tool(noi('Kiểm tra cron đang chạy và lịch thuốc hôm nay'))
         check(
-            'op=list được server dispatch trước khi gọi model',
-            any(e.get('type') == 'tool_call' and e.get('name') == 'naota_schedule' for e in events),
+            'server tự chạy op=list trước khi gọi model',
+            any(
+                ev.get('type') == 'tool_call' and ev.get('name') == 'naota_schedule'
+                for ev in events
+            ),
         )
         check(
-            'sau preflight list không còn ép model function-calling',
+            'sau lượt list chạy trước, không ép model function-calling nữa',
             'tool_choice' not in FakeClient.payloads[0],
         )
         check(
-            'sau tool model được trả kết quả',
-            any(e.get('content') == 'Đã đọc lịch thật.' for e in events),
+            'có kết quả tool thì model trả lời được',
+            any(ev.get('content') == 'Đã đọc lịch thật.' for ev in events),
         )
 
-        FakeClient.payloads = []
-        FakeClient.responses = [
-            FakeResponse({'choices': [{'message': {'content': 'Tôi đoán là đã tạo.'}}]}),
-            FakeResponse({'choices': [{'message': {'content': 'Vẫn không gọi tool.'}}]}),
-        ]
-        ignored = [
-            e
-            async for e in engine._cc_tool_loop(
-                'https://fake',
-                {},
-                'free-model',
-                [{'role': 'user', 'content': 'Tạo cron nhắc thuốc lúc 8h'}],
-                schedule_tool,
-                {'naota_schedule': {}},
-                {},
-                'OpenRouter',
-            )
-        ]
-        first_choice = FakeClient.payloads[0].get('tool_choice', {})
+        model_noi({'content': 'Tôi đoán là đã tạo.'}, {'content': 'Vẫn không gọi tool.'})
+        bo_qua = await vong_tool(noi('Tạo cron nhắc thuốc lúc 8h'))
+        lua_chon = FakeClient.payloads[0].get('tool_choice', {})
         check(
-            'thao tác tạo vẫn ép named tool_choice=naota_schedule',
-            first_choice.get('function', {}).get('name') == 'naota_schedule',
+            'thao tác tạo vẫn ép tool_choice đích danh naota_schedule',
+            lua_chon.get('function', {}).get('name') == 'naota_schedule',
         )
         check(
-            'model bỏ tool hai lần -> chặn câu trả lời bịa',
-            any(
-                e.get('type') == 'error' and 'bỏ qua tool bắt buộc' in e.get('content', '')
-                for e in ignored
-            ),
+            'model hai lần bỏ tool -> chặn câu trả lời bịa',
+            co_su_kien(bo_qua, 'error', content='bỏ qua tool bắt buộc'),
         )
         check(
-            'không phát nội dung đoán khi model bỏ tool',
-            not any(e.get('type') == 'text' for e in ignored),
+            'model bỏ tool thì không phát ra nội dung đoán mò',
+            not any(ev.get('type') == 'text' for ev in bo_qua),
         )
 
-        # Model vẫn có thể tự function-call dù gateway không ép. Cổng cuối phải trả tool-result
-        # "bị chặn" cho model tự sửa câu trả lời, nhưng tuyệt đối không chạm kho lịch thật.
-        actual_calls.clear()
-        FakeClient.payloads = []
-        FakeClient.responses = [
-            FakeResponse(
-                {
-                    'choices': [
-                        {
-                            'message': {
-                                'content': '',
-                                'tool_calls': [
-                                    {
-                                        'id': 'call_bad_schedule',
-                                        'type': 'function',
-                                        'function': {
-                                            'name': 'naota_schedule',
-                                            'arguments': '{"op":"list"}',
-                                        },
-                                    }
-                                ],
-                            }
-                        }
-                    ]
-                }
-            ),
-            FakeResponse(
-                {
-                    'choices': [
-                        {
-                            'message': {
-                                'content': 'Đây là một phương án offer hợp lý; mình nên cân đối biên lợi nhuận.'
-                            }
-                        }
-                    ]
-                }
-            ),
-        ]
-        blocked = [
-            e
-            async for e in engine._cc_tool_loop(
-                'https://fake',
-                {},
-                'free-model',
-                _booking_question,
-                schedule_tool,
-                {'naota_schedule': {}},
-                {},
-                'OpenRouter',
-            )
-        ]
-        check('function-call lịch sai ý định không được thực thi', actual_calls == [])
+        # Dù cổng không ép, model vẫn có thể tự function-call. Cổng cuối phải trả về tool-result
+        # "bị chặn" để model sửa lại câu trả lời, nhưng tuyệt đối không động vào kho lịch thật.
+        da_goi.clear()
+        goi_list = {
+            'id': 'call_bad_schedule',
+            'type': 'function',
+            'function': {'name': 'naota_schedule', 'arguments': '{"op":"list"}'},
+        }
+        model_noi(
+            {'content': '', 'tool_calls': [goi_list]},
+            {'content': 'Đây là một phương án offer hợp lý; mình nên cân đối biên lợi nhuận.'},
+        )
+        bi_chan = await vong_tool(noi(HOI_DAT_LICH_TU_VAN))
+        check('function-call lịch sai ý định không được chạy', da_goi == [])
         check(
-            'function-call lịch bị chặn không hiện như một tool đã chạy',
-            not any(e.get('type') == 'tool_call' for e in blocked),
+            'function-call lịch bị chặn không hiện ra như tool đã chạy',
+            not any(ev.get('type') == 'tool_call' for ev in bi_chan),
         )
         check(
-            'sau khi chặn, model quay lại trả lời đúng câu hỏi',
-            any(
-                e.get('type') == 'text' and 'phương án offer' in e.get('content', '')
-                for e in blocked
-            ),
+            'chặn xong, model quay lại trả lời đúng câu hỏi',
+            co_su_kien(bi_chan, 'text', content='phương án offer'),
         )
     finally:
-        engine.httpx.AsyncClient = old_client
-        mcp_client.call_route = old_call
+        engine.httpx.AsyncClient, mcp_client.call_route = client_that, goi_that
 
 
-asyncio.run(tool_loop_tests())
+asyncio.run(thu_vong_tool())
+
+DANH_SACH_LICH = (
+    'Nhắc hẹn / lịch (kho reminders):\n'
+    '- [rem_a] Uống thuốc buổi sáng - 08:00 (lặp cron 0 8 * * *)\n'
+    '- [rem_b] Brainstorm cách làm việc quan trọng hôm nay - 09:00 (lặp cron 0 9 * * *)'
+)
+LIST_ROI_HUY_B = [
+    ('naota_schedule', {'op': 'list'}),
+    ('naota_schedule', {'op': 'cancel', 'id': 'rem_b'}),
+]
 
 
-async def schedule_cancel_gateway_tests():
-    old_call = mcp_client.call_route
-    calls = []
+async def thu_cong_huy():
+    goi_that = mcp_client.call_route
+    da_goi = []
 
-    async def fake_call(route, name, args):
-        calls.append((name, dict(args)))
-        if args.get('op') == 'list':
-            return (
-                'Nhắc hẹn / lịch (kho reminders):\n'
-                '- [rem_a] Uống thuốc buổi sáng - 08:00 (lặp cron 0 8 * * *)\n'
-                '- [rem_b] Brainstorm cách làm việc quan trọng hôm nay - 09:00 (lặp cron 0 9 * * *)'
-            )
-        if args.get('op') == 'cancel':
-            return f"Đã huỷ nhắc hẹn {args.get('id')}."
+    async def kho_co_hai_lich(route, name, args):
+        da_goi.append((name, dict(args)))
+        op = args.get('op')
+        if op == 'list':
+            return DANH_SACH_LICH
+        if op == 'cancel':
+            return f'Đã huỷ nhắc hẹn {args.get("id")}.'
         return 'ERROR: op'
 
-    mcp_client.call_route = fake_call
+    async def kho_trong(route, name, args):
+        return 'Chưa có việc định kỳ hay nhắc hẹn nào.'
+
+    async def cong_huy(text):
+        da_goi.clear()
+        return await engine.schedule_cancel_gateway(noi(text), schedule_tool, ROUTE)
+
+    mcp_client.call_route = kho_co_hai_lich
     try:
-        action = await engine.schedule_cancel_gateway(
-            [{'role': 'user', 'content': 'Xóa cron brainstorm cách làm việc quan trọng hôm nay'}],
-            schedule_tool,
-            {'naota_schedule': {}},
+        ket_qua = await cong_huy('Xóa cron brainstorm cách làm việc quan trọng hôm nay')
+        check(
+            'cổng huỷ chọn đúng cron theo cái tên duy nhất',
+            ket_qua.get('handled') and ket_qua.get('id') == 'rem_b',
         )
         check(
-            'gateway chọn đúng cron theo tên duy nhất',
-            action.get('handled') and action.get('id') == 'rem_b',
-        )
-        check(
-            'gateway tự gọi list rồi cancel, không phụ thuộc function-calling',
-            calls
-            == [
-                ('naota_schedule', {'op': 'list'}),
-                ('naota_schedule', {'op': 'cancel', 'id': 'rem_b'}),
-            ],
+            'cổng tự gọi list rồi cancel, không trông vào function-calling',
+            da_goi == LIST_ROI_HUY_B,
         )
 
-        calls.clear()
-        natural = await engine.schedule_cancel_gateway(
-            [{'role': 'user', 'content': 'Huỷ lịch Brainstorm cách làm việc quan trọng hôm nay'}],
-            schedule_tool,
-            {'naota_schedule': {}},
-        )
+        ket_qua = await cong_huy('Huỷ lịch Brainstorm cách làm việc quan trọng hôm nay')
         check(
-            "gateway huỷ đúng lịch khi user chỉ nói 'huỷ lịch <tên>'",
-            natural.get('handled') and natural.get('id') == 'rem_b',
+            "cổng huỷ đúng lịch khi người dùng chỉ nói 'huỷ lịch <tên>'",
+            ket_qua.get('handled') and ket_qua.get('id') == 'rem_b',
         )
+        check('câu huỷ lịch tự nhiên cũng chỉ gọi list rồi cancel', da_goi == LIST_ROI_HUY_B)
+
+        ket_qua = await cong_huy('Xóa cron giúp anh')
         check(
-            'câu huỷ lịch tự nhiên vẫn chỉ gọi list rồi cancel',
-            calls
-            == [
-                ('naota_schedule', {'op': 'list'}),
-                ('naota_schedule', {'op': 'cancel', 'id': 'rem_b'}),
-            ],
+            'nhiều cron mà người dùng không nói rõ cái nào -> không xoá nhầm',
+            ket_qua.get('needs_choice')
+            and not any(args.get('op') == 'cancel' for _n, args in da_goi),
         )
 
-        calls.clear()
-        ambiguous = await engine.schedule_cancel_gateway(
-            [{'role': 'user', 'content': 'Xóa cron giúp anh'}],
-            schedule_tool,
-            {'naota_schedule': {}},
-        )
+        mcp_client.call_route = kho_trong
+        ket_qua = await cong_huy('Xóa cron giúp anh')
         check(
-            'nhiều cron mà user không chỉ rõ -> không xoá nhầm',
-            ambiguous.get('needs_choice')
-            and not any(args.get('op') == 'cancel' for _name, args in calls),
-        )
-
-        async def fake_empty(route, name, args):
-            return 'Chưa có việc định kỳ hay nhắc hẹn nào.'
-
-        mcp_client.call_route = fake_empty
-        empty = await engine.schedule_cancel_gateway(
-            [{'role': 'user', 'content': 'Xóa cron giúp anh'}],
-            schedule_tool,
-            {'naota_schedule': {}},
-        )
-        check(
-            'kho lịch trống -> báo không có, không nói mơ hồ/thiếu tool',
-            empty.get('not_found') and not empty.get('needs_choice'),
+            'kho lịch trống -> báo là không có, không nói mơ hồ hay thiếu tool',
+            ket_qua.get('not_found') and not ket_qua.get('needs_choice'),
         )
     finally:
-        mcp_client.call_route = old_call
+        mcp_client.call_route = goi_that
 
 
-asyncio.run(schedule_cancel_gateway_tests())
+asyncio.run(thu_cong_huy())
 
 
-async def hub_vault_test():
+async def thu_hub_nhan_vault():
     vault = tempfile.mkdtemp(prefix='naota-brain-')
-    seen = []
-    old_discover = mcp_hub.discover_all
+    vault_da_nhan = []
+    discover_that = mcp_hub.discover_all
 
     async def fake_discover(mode='full', vault_root=None, **kwargs):
-        seen.append(vault_root)
+        vault_da_nhan.append(vault_root)
         return [], {}
 
     class FakeRequest:
@@ -497,46 +405,45 @@ async def hub_vault_test():
 
     mcp_hub.discover_all = fake_discover
     try:
-        response = await mcp_hub.handle_http(FakeRequest())
-        check('hub HTTP tools/list thành công', response.status_code == 200)
+        tra_ve = await mcp_hub.handle_http(FakeRequest())
+        check('hub HTTP tools/list chạy được', tra_ve.status_code == 200)
         check(
-            'hub truyền X-Naota-Vault xuống plugin discovery',
-            seen and Path(seen[0]).resolve() == Path(vault).resolve(),
+            'hub chuyển X-Naota-Vault xuống bước tìm plugin',
+            vault_da_nhan and Path(vault_da_nhan[0]).resolve() == Path(vault).resolve(),
         )
     finally:
-        mcp_hub.discover_all = old_discover
+        mcp_hub.discover_all = discover_that
 
 
-asyncio.run(hub_vault_test())
+asyncio.run(thu_hub_nhan_vault())
 
-vault = tempfile.mkdtemp(prefix='naota-codex-brain-')
-override = mcp_hub.codex_vault_override(vault)
-cli = CodexCLI(cwd=vault)
-cli.cli_path = 'codex'
-cli.profile = 'naota'
-cli.extra_config.append(override)
-args = cli._build_args()
+codex_vault = tempfile.mkdtemp(prefix='naota-codex-brain-')
+ghi_de = mcp_hub.codex_vault_override(codex_vault)
+codex = CodexCLI(cwd=codex_vault)
+codex.cli_path, codex.profile = 'codex', 'naota'
+codex.extra_config.append(ghi_de)
+argv = codex._build_args()
 check(
-    'Codex argv mang override X-Naota-Vault theo từng phiên',
-    '-c' in args and override in args and 'X-Naota-Vault' in override,
+    'argv của Codex mang phần ghi đè X-Naota-Vault cho từng phiên',
+    '-c' in argv and ghi_de in argv and 'X-Naota-Vault' in ghi_de,
 )
 
-main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
-tg_src = main_src.split('async def _tg_answer', 1)[1].split('async def _tg_help_text', 1)[0]
+main_py = (SERVER / 'main.py').read_text(encoding='utf-8')
+doan_telegram = main_py.split('async def _tg_answer', 1)[1].split('async def _tg_help_text', 1)[0]
 check(
-    'Telegram ChatGPT đi qua CodexCLI thay vì chat-thuần',
-    'if prov == "openai-oauth":' in tg_src and 'CodexCLI(' in tg_src,
+    'ChatGPT trên Telegram đi qua CodexCLI chứ không chat thuần',
+    'if prov == "openai-oauth":' in doan_telegram and 'CodexCLI(' in doan_telegram,
 )
 check(
-    'Telegram ChatGPT được gắn MCP hub đúng brain',
-    'root = turn.root' in tg_src and '_apply_codex_hub(runner, root)' in tg_src,
+    'ChatGPT trên Telegram được gắn MCP hub của đúng brain',
+    'root = turn.root' in doan_telegram and '_apply_codex_hub(runner, root)' in doan_telegram,
 )
 check(
-    'lệnh /or không còn báo sai là không có MCP',
-    'chat thuần, không MCP' not in main_src and 'chat + MCP đa-model' in main_src,
+    'lệnh /or không còn báo sai là thiếu MCP',
+    'chat thuần, không MCP' not in main_py and 'chat + MCP đa-model' in main_py,
 )
 
-if fails:
-    print(f'\nFAIL - test_tool_reliability: {len(fails)} lỗi: {fails}')
+if loi:
+    print(f'\nFAIL - test_tool_reliability: {len(loi)} lỗi: {loi}')
     sys.exit(1)
 print('\nOK - test_tool_reliability: tất cả pass')

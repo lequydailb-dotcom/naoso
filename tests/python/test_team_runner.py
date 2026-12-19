@@ -1,12 +1,15 @@
-"""Nhóm chat team T1, nhiệm vụ 5: bộ chạy nhóm (spec team-chat-design mục 7, 8, 9, 11.2, 12).
+"""Bộ chạy nhóm chat (team T1, phần 5): định tuyến tin, giao việc, nhờ hỗ trợ, trần, khởi động lại.
 
-    python tests/run.py team_runner
+Chạy: python tests/run.py team_runner
 
-Chỉ engine giả, không gọi model. Ca TC6 tới TC13, TC17 tới TC23 và khối NAOTA_TEAM sai khuôn (Review Focus 5).
+Không gọi model thật: mọi câu trả lời lấy từ một engine dựng sẵn kịch bản. Phủ các ca TC6-TC13,
+TC17-TC23 của bản thiết kế team chat và các khối NAOTA_TEAM viết sai.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (đặt server/ vào sys.path, phải đứng trước tempfile)
 import asyncio
+import contextlib
+import json
 import os
 import tempfile
 import time
@@ -22,19 +25,7 @@ import team_runner as TR  # noqa: E402
 
 fails = []
 
-
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  {extra}' if extra and not cond else ''))
-    if not cond:
-        fails.append(name)
-
-
-def directive(**op):
-    import json
-
-    return f'\n<!-- NAOTA_TEAM: {json.dumps(op, ensure_ascii=False)} -->'
-
-
+# agent key -> (slug, tên hiển thị)
 AGENTS = {
     'ag_lan': ('lan', 'Lan'),
     'ag_minh': ('minh', 'Minh'),
@@ -43,1479 +34,1469 @@ AGENTS = {
 }
 
 
-class Fake:
-    """Engine giả theo kịch bản: (agent_key, role) -> danh sách câu trả lời (chuỗi hay hàm async nhận req)."""
-
-    def __init__(self):
-        self.script = {}
-        self.calls = []
-
-    def say(self, agent, role, *answers):
-        self.script.setdefault((agent, role), []).extend(answers)
-
-    def engine_for(self, team, agent_key, role):
-        if agent_key in getattr(self, 'boom', set()):
-            raise RuntimeError('database is locked')
-
-        async def run(req):
-            self.calls.append(req)
-            queue = self.script.get((agent_key, role)) or []
-            ans = queue.pop(0) if queue else f'{agent_key} {role} xong'
-            if isinstance(ans, Exception):
-                raise ans
-            if callable(ans):
-                ans = await ans(req)
-            return {'text': ans, 'tokens_in': 11, 'tokens_out': 7}
-
-        return 'fake', 'fake-model', run
-
-    def by(self, agent=None, role=None):
-        return [
-            c
-            for c in self.calls
-            if (agent is None or c['agent_key'] == agent) and (role is None or c['role'] == role)
-        ]
+def check(name, cond, extra=''):
+    print(('ok   ' if cond else 'FAIL ') + name + (f'  {extra}' if extra and not cond else ''))
+    if not cond:
+        fails.append(name)
 
 
-def world(name):
-    d = STATE / name
-    d.mkdir()
-    ss = sessions.SessionStore(db_path=d / 'sessions.db')
-    ts = task_store.TaskStore(d / 'kanban.sqlite3')
-    tm = team_store.TeamStore(d / 'team.sqlite3')
-    fake = Fake()
-    published, inbox = [], []
-    gone = set()
+def directive(**op):
+    """One NAOTA_TEAM block the way a model would append it to its answer."""
+    return f'\n<!-- NAOTA_TEAM: {json.dumps(op, ensure_ascii=False)} -->'
 
-    def agent_info(brain, key):
-        if key in gone or key not in AGENTS:
-            return None
-        slug, nm = AGENTS[key]
-        return {'slug': slug, 'name': nm, 'system': f'Bạn là {nm}.'}
 
-    r = TR.TeamRunner(
-        teams=tm,
-        tasks=ts,
-        sessions=ss,
-        engine_for=fake.engine_for,
-        agent_info=agent_info,
-        publish=published.append,
-        notify=lambda team_id, text: inbox.append((team_id, text)),
+def plan_text(lead, *assignments):
+    """A leader plan: the lead sentence, then one assign block per (agent, brief) pair."""
+    blocks = ''.join(
+        directive(op='assign', agent=agent, brief=brief) for agent, brief in assignments
     )
-    return ss, ts, tm, fake, r, published, inbox, gone
+    return lead + blocks
 
 
-def make_team(tm, ss, name, members=('ag_lan', 'ag_minh', 'ag_hoa'), leader='ag_lan'):
-    tid = team_store.new_team_id()
-    sid = ss.create_session(brain='B', channel=f'team:{tid}', title=name)
-    t = tm.create_team('B', name, 'mô tả ' + name, sid, team_id=tid)
-    for k in members:
-        tm.add_member(tid, k, AGENTS[k][0])
-    if leader:
-        tm.set_leader(tid, leader)
-    return tm.get(tid)
-
-
-def msgs(ss, team):
-    return ss.get_team_messages_page(team['session_id'], limit=200)['messages']
+def ask(lead, agent, question):
+    """A work or help answer that ends by asking a teammate."""
+    return lead + directive(op='request_help', agent=agent, question=question)
 
 
 def run(coro):
     return asyncio.run(coro)
 
 
-# ---------- TC6 tới TC9: định tuyến tin trò chuyện ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('route')
-T = make_team(tm, ss, 'Ra mắt')
-sub = r.submit(T['team_id'], 'Chào cả nhóm', client_msg_id='c1')
-check('TC6 tin không @: trưởng nhóm trả lời', sub['replies'] == ['ag_lan'] and sub['created'])
-run(r.run_replies(sub))
-check(
-    'TC6 đúng một lượt, của trưởng nhóm',
-    [c['agent_key'] for c in fake.calls] == ['ag_lan'] and fake.calls[0]['role'] == 'leader_reply',
-)
-last = msgs(ss, T)[-1]
-check(
-    'TC6 câu trả lời có tác giả là agent',
-    last['author_kind'] == 'agent'
-    and last['author_ref'] == 'ag_lan'
-    and last['reply_to'] == sub['message_id'],
-)
-check(
-    'lượt trò chuyện ghi sổ lượt có token, đã chốt',
-    [(t['role'], t['status'], t['tokens_in']) for t in tm.turns(T['team_id'])]
-    == [('leader_reply', 'ok', 11)],
-)
-check(
-    'đăng tin qua WS',
-    any(e.get('type') == 'team_message' and e.get('team_id') == T['team_id'] for e in pub),
-)
+async def wait_until(condition, attempts):
+    """Poll every 10 ms until condition() holds: a busy machine needs longer than any fixed sleep."""
+    for _ in range(attempts):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
 
-N = make_team(tm, ss, 'Không trưởng', leader=None)
-s2 = r.submit(N['team_id'], 'Có ai không', client_msg_id='c1')
-run(r.run_replies(s2))
-check(
-    'TC6 nhóm chưa có trưởng nhóm: 0 lượt, có ghi chú',
-    s2['replies'] == [] and 'no_leader' in s2['notes'] and len(fake.calls) == 1,
-)
 
-fake.calls.clear()
-s3 = r.submit(T['team_id'], 'Minh ơi', mentions=['ag_minh'], client_msg_id='c2')
-run(r.run_replies(s3))
-check(
-    'TC7 một @: chỉ người được @ trả lời',
-    [c['agent_key'] for c in fake.calls] == ['ag_minh'] and fake.calls[0]['role'] == 'member_reply',
-)
-fake.calls.clear()
-fake.say('ag_minh', 'member_reply', 'Minh nói: số liệu tuần là 42')
-# several @ answer at the same time by default; the team's `reply_parallel` 0 keeps the old order.
-tm.set_caps(T['team_id'], {'reply_parallel': 0})
-s4 = r.submit(T['team_id'], 'Hai bạn xem', mentions=['ag_minh', 'ag_hoa'], client_msg_id='c3')
-run(r.run_replies(s4))
-check('TC7 lần lượt: đúng thứ tự @', [c['agent_key'] for c in fake.calls] == ['ag_minh', 'ag_hoa'])
-check(
-    'TC7 lần lượt: người sau thấy câu trả lời của người trước',
-    'số liệu tuần là 42' in fake.calls[1]['prompt'],
-)
-tm.set_caps(T['team_id'], {'reply_parallel': 1})
-before = len(msgs(ss, T))
-try:
-    r.submit(
-        T['team_id'],
-        'Đông quá',
-        mentions=['ag_minh', 'ag_hoa', 'ag_lan', 'ag_tu'],
-        client_msg_id='c4',
-    )
-    check('TC7 quá trần @: từ chối gửi', False)
-except TR.TeamError as ex:
+class Gauge:
+    """How many scripted answers are in flight right now, and the most seen at once."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.now = 0
+        self.peak = 0
+
+    def enter(self):
+        self.now += 1
+        self.peak = max(self.peak, self.now)
+
+    def leave(self):
+        self.now -= 1
+
+    def __repr__(self):
+        return f'Gauge(now={self.now}, peak={self.peak})'
+
+
+class ScriptedEngine:
+    """Engine stand-in. Answers queue up per (agent, role); an answer is a string, an exception to
+    raise, or an async callable that gets the request and returns the text."""
+
+    def __init__(self):
+        self.queued = {}
+        self.calls = []
+        self.unreachable = set()
+
+    def say(self, agent, role, *answers):
+        self.queued.setdefault((agent, role), []).extend(answers)
+
+    def engine_for(self, team, agent_key, role):
+        if agent_key in self.unreachable:
+            raise RuntimeError('database is locked')
+
+        async def reply(req):
+            self.calls.append(req)
+            pending = self.queued.get((agent_key, role)) or []
+            answer = pending.pop(0) if pending else f'{agent_key} {role} xong'
+            if isinstance(answer, Exception):
+                raise answer
+            if callable(answer):
+                answer = await answer(req)
+            return {'text': answer, 'tokens_in': 11, 'tokens_out': 7}
+
+        return 'fake', 'fake-model', reply
+
+    def by(self, agent=None, role=None):
+        return [
+            call
+            for call in self.calls
+            if (agent is None or call['agent_key'] == agent)
+            and (role is None or call['role'] == role)
+        ]
+
+
+class World:
+    """A private set of stores in its own folder, plus a runner wired to a scripted engine."""
+
+    def __init__(self, name):
+        folder = STATE / name
+        folder.mkdir()
+        self.ss = sessions.SessionStore(db_path=folder / 'sessions.db')
+        self.ts = task_store.TaskStore(folder / 'kanban.sqlite3')
+        self.tm = team_store.TeamStore(folder / 'team.sqlite3')
+        self.fake = ScriptedEngine()
+        self.published = []
+        self.inbox = []
+        self.gone = set()
+        self.runner = TR.TeamRunner(
+            teams=self.tm,
+            tasks=self.ts,
+            sessions=self.ss,
+            engine_for=self.fake.engine_for,
+            agent_info=self._agent_info,
+            publish=self.published.append,
+            notify=lambda team_id, text: self.inbox.append((team_id, text)),
+        )
+
+    def _agent_info(self, brain, key):
+        if key in self.gone or key not in AGENTS:
+            return None
+        slug, display = AGENTS[key]
+        return {'slug': slug, 'name': display, 'system': f'Bạn là {display}.'}
+
+    def team(self, name, members=('ag_lan', 'ag_minh', 'ag_hoa'), leader='ag_lan'):
+        team_id = team_store.new_team_id()
+        session_id = self.ss.create_session(brain='B', channel=f'team:{team_id}', title=name)
+        self.tm.create_team('B', name, 'mô tả ' + name, session_id, team_id=team_id)
+        for key in members:
+            self.tm.add_member(team_id, key, AGENTS[key][0])
+        if leader:
+            self.tm.set_leader(team_id, leader)
+        return self.tm.get(team_id)
+
+    def messages(self, team):
+        return self.ss.get_team_messages_page(team['session_id'], limit=200)['messages']
+
+    def agent_messages(self, team):
+        return [m for m in self.messages(team) if m['author_kind'] == 'agent']
+
+    def job_messages(self, team, job, author=None):
+        return [
+            m
+            for m in self.messages(team)
+            if m['task_id'] == job['task_id'] and (author is None or m['author_ref'] == author)
+        ]
+
+    def job(self, team_id, text, key, mentions=None):
+        return self.runner.submit(team_id, text, mentions=mentions, as_job=True, client_msg_id=key)
+
+    def task(self, job):
+        return self.ts.get_task(job['task_id'])
+
+    def waiting(self, team_id):
+        return self.ts.team_queue(team_id)['waiting']
+
+    def drain(self):
+        """One dispatcher pass that waits for every job it started."""
+        return run(self.runner.dispatch_once(wait=True))
+
+    def reply(self, submitted):
+        return run(self.runner.run_replies(submitted))
+
+    def speakers(self):
+        return [call['agent_key'] for call in self.fake.calls]
+
+    def trail(self):
+        return [(call['agent_key'], call['role']) for call in self.fake.calls]
+
+    def forget_calls(self):
+        self.fake.calls.clear()
+
+
+def routing_cases():
+    """TC6-TC9 and D2: who answers a chat message, and what never turns into a job."""
+    w = World('route')
+    team = w.team('Ra mắt')
+    tid = team['team_id']
+
+    greeting = w.runner.submit(tid, 'Chào cả nhóm', client_msg_id='c1')
     check(
-        'TC7 quá trần @: từ chối gửi, nói rõ trần, không lưu tin',
-        '3' in str(ex) and len(msgs(ss, T)) == before,
+        'TC6 tin không @: trưởng nhóm trả lời',
+        greeting['replies'] == ['ag_lan'] and greeting['created'],
     )
-tm.remove_member(T['team_id'], 'ag_hoa')
-fake.calls.clear()
-s5 = r.submit(T['team_id'], 'Hai bạn', mentions=['ag_hoa', 'ag_minh'], client_msg_id='c5')
-run(r.run_replies(s5))
-# ghi chú là câu cho chủ đọc, KHÔNG kèm mã agent (mã có "_" làm khung soạn ẩn cả câu, chủ không thấy gì).
-check(
-    'TC7 @ người đã rời: bỏ qua người đó, có ghi chú bằng tên, người hợp lệ vẫn trả lời',
-    s5['replies'] == ['ag_minh']
-    and any('không còn trong nhóm' in n and 'ag_hoa' not in n for n in s5['notes']),
-    s5['notes'],
-)
-tm.add_member(T['team_id'], 'ag_hoa', 'hoa')
-
-fake.calls.clear()
-fake.say('ag_lan', 'leader_reply', 'Để @Hoa @ag_hoa làm nhé')
-run(r.run_replies(r.submit(T['team_id'], 'Ai làm?', client_msg_id='c6')))
-check(
-    'TC8 chữ @ trong câu trả lời của agent không đánh thức ai',
-    [c['agent_key'] for c in fake.calls] == ['ag_lan'],
-)
-
-n_tasks = len(ts.team_queue(T['team_id'])['waiting'])
-check('TC9 tin thường không tạo việc', n_tasks == 0)
-fake.calls.clear()
-dup = r.submit(T['team_id'], 'Chào cả nhóm', client_msg_id='c1')
-run(r.run_replies(dup))
-check(
-    'TC9 gửi lại cùng client_msg_id: không thêm tin, không thêm lượt',
-    dup['created'] is False and dup['replies'] == [] and fake.calls == [],
-)
-j1 = r.submit(T['team_id'], 'Soạn kế hoạch ra mắt', as_job=True, client_msg_id='j1')
-j1b = r.submit(T['team_id'], 'Soạn kế hoạch ra mắt', as_job=True, client_msg_id='j1')
-q = ts.team_queue(T['team_id'])
-check(
-    'TC9 Giao việc tạo đúng một việc; gửi lại không tạo thêm',
-    j1['task_id']
-    and j1b['task_id'] == j1['task_id']
-    and len(q['waiting']) == 1
-    and j1['replies'] == [],
-)
-
-# Đề xuất việc của trưởng nhóm (D2): chỉ là thẻ, chủ bấm mới có việc
-fake.say(
-    'ag_lan',
-    'leader_reply',
-    'Nên làm bản tin tuần.'
-    + directive(op='propose_job', title='Bản tin tuần', brief='Soạn bản tin tuần'),
-)
-sp = r.submit(T['team_id'], 'Tuần này làm gì?', client_msg_id='c7')
-run(r.run_replies(sp))
-card = msgs(ss, T)[-1]
-check(
-    'D2 đề xuất việc thành thẻ, chưa có việc',
-    card['meta'].get('proposal', {}).get('title') == 'Bản tin tuần'
-    and 'NAOTA_TEAM' not in card['content']
-    and len(ts.team_queue(T['team_id'])['waiting']) == 1,
-)
-tid_p = r.accept_proposal(T['team_id'], card['id'])
-check(
-    'D2 chủ bấm Tạo việc: một việc, bấm lại không thêm',
-    tid_p
-    and r.accept_proposal(T['team_id'], card['id']) == tid_p
-    and len(ts.team_queue(T['team_id'])['waiting']) == 2,
-)
-ts.team_cancel(tid_p)
-ts.team_cancel(j1['task_id'])
-
-# ---------- TC10: giao chung ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('general')
-T = make_team(tm, ss, 'Ra mắt')
-fake.say(
-    'ag_lan',
-    'plan',
-    'Chia việc.'
-    + directive(op='assign', agent='ag_minh', brief='Viết nội dung')
-    + directive(op='assign', agent='hoa', brief='Làm ảnh'),
-)
-fake.say('ag_minh', 'work', 'Nội dung xong')
-fake.say('ag_hoa', 'work', 'Ảnh xong')
-fake.say('ag_lan', 'synthesize', 'Tổng hợp: nội dung và ảnh đã xong')
-job = r.submit(T['team_id'], 'Soạn kế hoạch ra mắt', as_job=True, client_msg_id='j1')
-started = run(r.dispatch_once(wait=True))
-check('TC10 điều phối nhận đúng việc', started == [job['task_id']])
-# the two Work steps run side by side in one wave, so their order is free; plan first, synthesis last.
-calls = [(c['agent_key'], c['role']) for c in fake.calls]
-check(
-    'TC10 thứ tự lượt: plan, hai bước Làm (cùng đợt), synthesize',
-    len(calls) == 4
-    and calls[0] == ('ag_lan', 'plan')
-    and sorted(calls[1:3]) == [('ag_hoa', 'work'), ('ag_minh', 'work')]
-    and calls[3] == ('ag_lan', 'synthesize'),
-    calls,
-)
-task = ts.get_task(job['task_id'])
-check(
-    'TC10 việc xong, kết quả là bản tổng hợp',
-    task['status'] == 'done' and 'Tổng hợp' in task['result'],
-)
-agent_msgs = [m for m in msgs(ss, T) if m['author_kind'] == 'agent']
-check(
-    'TC10 mỗi tin có tác giả, nhãn việc, bước, vai',
-    all(
-        m['task_id'] == job['task_id'] and m['step_id'] and m['meta'].get('role')
-        for m in agent_msgs
+    w.reply(greeting)
+    check(
+        'TC6 đúng một lượt, của trưởng nhóm',
+        w.speakers() == ['ag_lan'] and w.fake.calls[0]['role'] == 'leader_reply',
     )
-    and [m['author_ref'] for m in agent_msgs][0] == 'ag_lan'
-    and [m['author_ref'] for m in agent_msgs][-1] == 'ag_lan'
-    and sorted(m['author_ref'] for m in agent_msgs[1:3]) == ['ag_hoa', 'ag_minh'],
-)
-check(
-    'TC10 bản tổng hợp gắn nhãn Kết quả việc',
-    agent_msgs[-1]['meta'].get('job_result') is True
-    and agent_msgs[-1]['meta'].get('applied') is True,
-)
-check(
-    'TC10 khối chỉ dẫn không lọt vào tin', all('NAOTA_TEAM' not in m['content'] for m in agent_msgs)
-)
-check(
-    'TC10 brief của bước đến đúng người làm',
-    'Viết nội dung' in fake.by('ag_minh', 'work')[0]['prompt']
-    and 'Làm ảnh' in fake.by('ag_hoa', 'work')[0]['prompt'],
-)
-check(
-    'TC10 bước cùng đợt được báo đồng đội đang làm song song',
-    'Hoa' in fake.by('ag_minh', 'work')[0]['prompt']
-    and 'CÙNG LÚC' in fake.by('ag_hoa', 'work')[0]['prompt'],
-)
-check(
-    'TC10 tổng hợp thấy kết quả các bước',
-    'Nội dung xong' in fake.calls[3]['prompt'] and 'Ảnh xong' in fake.calls[3]['prompt'],
-)
-check('TC10 lượt không cầm khoá bận sau khi xong', all(tm.busy_of(k) is None for k in AGENTS))
-
-# Kế hoạch không giao ai: trưởng nhóm tự làm, việc xong với kết quả kế hoạch
-fake.calls.clear()
-fake.say('ag_lan', 'plan', 'Việc nhỏ, em làm luôn: xong rồi')
-j2 = r.submit(T['team_id'], 'Đặt tên chiến dịch', as_job=True, client_msg_id='j2')
-run(r.dispatch_once(wait=True))
-check(
-    'kế hoạch không giao ai: một lượt, việc xong',
-    len(fake.calls) == 1 and ts.get_task(j2['task_id'])['status'] == 'done',
-)
-
-# ---------- TC11: giao trực tiếp ----------
-fake.calls.clear()
-j3 = r.submit(T['team_id'], 'Minh viết bài', mentions=['ag_minh'], as_job=True, client_msg_id='j3')
-check(
-    'TC11 việc @ vẫn vào hàng chung',
-    [t['id'] for t in ts.team_queue(T['team_id'])['waiting']] == [j3['task_id']],
-)
-run(r.dispatch_once(wait=True))
-check(
-    'TC11 bắt đầu bằng work của người được @, trưởng nhóm không làm lại',
-    [(c['agent_key'], c['role']) for c in fake.calls] == [('ag_minh', 'work')]
-    and ts.get_task(j3['task_id'])['status'] == 'done',
-)
-fake.calls.clear()
-j4 = r.submit(
-    T['team_id'], 'Hai bạn làm', mentions=['ag_minh', 'ag_hoa'], as_job=True, client_msg_id='j4'
-)
-run(r.dispatch_once(wait=True))
-calls = [(c['agent_key'], c['role']) for c in fake.calls]
-check(
-    'TC11 nhiều @: mỗi người một work (cùng đợt, thứ tự tự do) rồi trưởng nhóm tổng hợp',
-    len(calls) == 3
-    and sorted(calls[:2]) == [('ag_hoa', 'work'), ('ag_minh', 'work')]
-    and calls[2] == ('ag_lan', 'synthesize'),
-    calls,
-)
-
-# ---------- TC12: nhờ hỗ trợ, nhờ ngược, độ sâu, không tiến triển ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('help')
-T = make_team(tm, ss, 'Hỗ trợ', members=('ag_lan', 'ag_minh', 'ag_hoa', 'ag_tu'))
-fake.say(
-    'ag_minh',
-    'work',
-    'Cần số liệu.' + directive(op='request_help', agent='ag_hoa', question='Doanh thu tháng 9?'),
-    'Bài viết dùng doanh thu 120 triệu',
-)
-fake.say('ag_hoa', 'help', 'Doanh thu tháng 9 là 120 triệu')
-j = r.submit(
-    T['team_id'], 'Minh viết báo cáo', mentions=['ag_minh'], as_job=True, client_msg_id='h1'
-)
-run(r.dispatch_once(wait=True))
-check(
-    'TC12 A nhờ B, B trả lời, A làm tiếp',
-    [(c['agent_key'], c['role']) for c in fake.calls]
-    == [('ag_minh', 'work'), ('ag_hoa', 'help'), ('ag_minh', 'work')],
-)
-check(
-    'TC12 câu hỏi đến B, câu trả lời của B đến lượt tiếp của A',
-    'Doanh thu tháng 9?' in fake.calls[1]['prompt']
-    and '120 triệu' in fake.calls[2]['prompt']
-    and ts.get_task(j['task_id'])['status'] == 'done',
-)
-fake.calls.clear()
-fake.say(
-    'ag_minh',
-    'work',
-    'Hỏi Hoa.' + directive(op='request_help', agent='ag_hoa', question='Ảnh?'),
-    'Xong bài',
-)
-fake.say(
-    'ag_hoa',
-    'help',
-    'Hỏi lại Minh.' + directive(op='request_help', agent='ag_minh', question='Ảnh nào?'),
-)
-j = r.submit(T['team_id'], 'Minh làm bài 2', mentions=['ag_minh'], as_job=True, client_msg_id='h2')
-run(r.dispatch_once(wait=True))
-helpmsg = [
-    m for m in msgs(ss, T) if m['task_id'] == j['task_id'] and m['meta'].get('role') == 'help'
-][0]
-check(
-    'TC12 B nhờ ngược A bị chặn, có ghi chú, không thêm lượt',
-    [(c['agent_key'], c['role']) for c in fake.calls]
-    == [('ag_minh', 'work'), ('ag_hoa', 'help'), ('ag_minh', 'work')]
-    and any('ngược' in n for n in helpmsg['meta'].get('notes', [])),
-)
-fake.calls.clear()
-fake.say(
-    'ag_minh',
-    'work',
-    'Hỏi Hoa.' + directive(op='request_help', agent='ag_hoa', question='q1'),
-    'A xong',
-)
-fake.say(
-    'ag_hoa',
-    'help',
-    'Hỏi Tú.' + directive(op='request_help', agent='ag_tu', question='q2'),
-    'B xong',
-)
-fake.say('ag_tu', 'help', 'Hỏi Lan.' + directive(op='request_help', agent='ag_lan', question='q3'))
-j = r.submit(T['team_id'], 'Minh làm bài 3', mentions=['ag_minh'], as_job=True, client_msg_id='h3')
-run(r.dispatch_once(wait=True))
-check(
-    'TC12 độ sâu 3 bị chặn: Tú không nhờ tiếp được',
-    not fake.by('ag_lan')
-    and [(c['agent_key'], c['role']) for c in fake.calls]
-    == [
-        ('ag_minh', 'work'),
-        ('ag_hoa', 'help'),
-        ('ag_tu', 'help'),
-        ('ag_hoa', 'help'),
-        ('ag_minh', 'work'),
-    ],
-)
-fake.calls.clear()
-fake.say(
-    'ag_minh',
-    'work',
-    'Hỏi Hoa.' + directive(op='request_help', agent='ag_hoa', question='q'),
-    'Hỏi Hoa.' + directive(op='request_help', agent='ag_hoa', question='q'),
-)
-j = r.submit(T['team_id'], 'Minh làm bài 4', mentions=['ag_minh'], as_job=True, client_msg_id='h4')
-run(r.dispatch_once(wait=True))
-t4 = ts.get_task(j['task_id'])
-check(
-    'TC12 hai lượt liền của cùng bước ra cùng kết quả: chặn no_progress',
-    t4['status'] == 'team_blocked' and t4['block_kind'] == 'no_progress',
-    str((t4['status'], t4['block_kind'])),
-)
-
-# ---------- TC13: trần ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('caps')
-T = make_team(tm, ss, 'Trần')
-tm.set_caps(T['team_id'], {'task_turns': 2})
-fake.say(
-    'ag_lan',
-    'plan',
-    'Chia.'
-    + directive(op='assign', agent='ag_minh', brief='a')
-    + directive(op='assign', agent='ag_hoa', brief='b'),
-)
-j = r.submit(T['team_id'], 'Việc lớn', as_job=True, client_msg_id='k1')
-run(r.dispatch_once(wait=True))
-t = ts.get_task(j['task_id'])
-check(
-    'TC13 chạm trần lượt mỗi việc: cap_reached, không gọi thêm',
-    t['status'] == 'team_blocked'
-    and t['block_kind'] == 'cap_reached'
-    and len(fake.calls) == 2
-    and tm.count_task_turns(j['task_id']) == 2,
-)
-check('TC18 việc bị chặn có tin hộp thư', any(x[0] == T['team_id'] for x in inbox))
-tm.set_caps(T['team_id'], {'task_turns': 12, 'task_steps': 2})
-fake.calls.clear()
-fake.say(
-    'ag_lan',
-    'plan',
-    'Chia.'
-    + directive(op='assign', agent='ag_minh', brief='a')
-    + directive(op='assign', agent='ag_hoa', brief='b'),
-)
-j = r.submit(T['team_id'], 'Việc lớn 2', as_job=True, client_msg_id='k2')
-run(r.dispatch_once(wait=True))
-t = ts.get_task(j['task_id'])
-check(
-    'TC13 chạm trần bước mỗi việc: cap_reached',
-    t['status'] == 'team_blocked'
-    and t['block_kind'] == 'cap_reached'
-    and len(tm.steps(j['task_id'])) <= 2,
-)
-tm.set_caps(T['team_id'], {'task_steps': 8, 'daily_turns': len(tm.turns(T['team_id']))})
-fake.calls.clear()
-sd = r.submit(T['team_id'], 'Còn lượt không?', client_msg_id='k3')
-run(r.run_replies(sd))
-# 17/11/2026: nhóm không còn trần lượt mỗi ngày. Số gửi lên không lưu, tin vẫn có trả lời.
-check(
-    'TC13 không còn trần lượt ngày: số gửi lên không lưu, tin có trả lời',
-    tm.get(T['team_id'])['caps']['daily_turns'] is None
-    and sd['created']
-    and sd['replies']
-    and 'daily_cap' not in sd['notes']
-    and fake.calls,
-    (sd['replies'], sd['notes'], len(fake.calls)),
-)
-
-# ---------- TC18: bị chặn rời chỗ chạy, hàng đi tiếp, nhắc sau 24 giờ ----------
-fake.calls.clear()
-inbox.clear()
-fake.say('ag_minh', 'work', RuntimeError('engine hỏng'))
-ja = r.submit(T['team_id'], 'Việc A', mentions=['ag_minh'], as_job=True, client_msg_id='b1')
-jb = r.submit(T['team_id'], 'Việc B', mentions=['ag_hoa'], as_job=True, client_msg_id='b2')
-run(r.dispatch_once(wait=True))
-run(r.dispatch_once(wait=True))
-check(
-    'TC18 việc lỗi rời chỗ chạy, việc sau vẫn chạy',
-    ts.get_task(ja['task_id'])['status'] == 'team_blocked'
-    and ts.get_task(ja['task_id'])['block_kind'] == 'failed'
-    and ts.get_task(jb['task_id'])['status'] == 'done',
-)
-check(
-    'TC18 lượt lỗi sau mốc engine vẫn tính',
-    [t['status'] for t in tm.turns(T['team_id']) if t['task_id'] == ja['task_id']] == ['error'],
-)
-n0 = len(inbox)
-n_blocked = len(ts.team_queue(T['team_id'])['blocked'])
-check(
-    'TC18 nhắc sau 24 giờ: mỗi việc bị chặn một lần',
-    r.remind_blocked(now=time.time() + 25 * 3600) == n_blocked
-    and r.remind_blocked(now=time.time() + 26 * 3600) == 0
-    and len(inbox) == n0 + n_blocked
-    and n_blocked >= 1,
-)
-check(
-    'tin nhắc xưng hô trung tính (bạn), không cố định anh',
-    all('chờ bạn' in x[1] and ' anh ' not in x[1] for x in inbox[n0:]),
-    str(inbox[n0:]),
-)
-fake.say('ag_minh', 'work', 'Lần này được')
-r.unblock(ja['task_id'], 'retry')
-run(r.dispatch_once(wait=True))
-check('gỡ chặn chạy lại bước: việc xong', ts.get_task(ja['task_id'])['status'] == 'done')
-
-# ---------- TC19, TC20: bỏ thành viên, đổi trưởng nhóm, sửa, huỷ giữa chừng ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('late')
-r.job_parallel = (
-    1  # these cases time an event between two steps, so the steps run one by one (as before)
-)
-T = make_team(tm, ss, 'Muộn')
-TID = T['team_id']
-
-
-async def hoa_removes_minh(req):
-    tm.remove_member(TID, 'ag_minh')
-    return 'Phần của Hoa xong'
-
-
-fake.say(
-    'ag_lan',
-    'plan',
-    'Chia.'
-    + directive(op='assign', agent='ag_hoa', brief='b')
-    + directive(op='assign', agent='ag_minh', brief='a'),
-    'Giao lại cho Hoa.' + directive(op='assign', agent='ag_hoa', brief='a'),
-)
-fake.say('ag_hoa', 'work', hoa_removes_minh)
-j = r.submit(TID, 'Việc 1', as_job=True, client_msg_id='l1')
-run(r.dispatch_once(wait=True))
-check(
-    'TC19 bỏ thành viên trước mốc engine: không gọi, hoàn lượt, trưởng nhóm phân công lại',
-    not fake.by('ag_minh')
-    and [(c['agent_key'], c['role']) for c in fake.calls]
-    == [
-        ('ag_lan', 'plan'),
-        ('ag_hoa', 'work'),
-        ('ag_lan', 'plan'),
-        ('ag_hoa', 'work'),
-        ('ag_lan', 'synthesize'),
-    ]
-    and ts.get_task(j['task_id'])['status'] == 'done'
-    and [t['status'] for t in tm.turns(TID) if t['agent_key'] == 'ag_minh'] == ['refunded'],
-    str([(c['agent_key'], c['role']) for c in fake.calls]),
-)
-tm.add_member(TID, 'ag_minh', 'minh')
-fake.calls.clear()
-
-
-async def minh_leaves(req):
-    tm.remove_member(TID, 'ag_minh')
-    return 'Minh làm xong nhưng đã rời'
-
-
-fake.say('ag_minh', 'work', minh_leaves)
-j = r.submit(TID, 'Việc 2', mentions=['ag_minh'], as_job=True, client_msg_id='l2')
-run(r.dispatch_once(wait=True))
-late = [m for m in msgs(ss, T) if m['task_id'] == j['task_id'] and m['author_ref'] == 'ag_minh'][0]
-check(
-    'TC19 bỏ thành viên sau mốc engine: kết quả lưu, applied=0, có nhãn; việc trực tiếp vào assignee_removed',
-    late['meta']['applied'] is False
-    and late['meta']['status'] == 'member_left'
-    and ts.get_task(j['task_id'])['block_kind'] == 'assignee_removed',
-)
-tm.add_member(TID, 'ag_minh', 'minh')
-fake.calls.clear()
-
-
-async def leader_swapped(req):
-    tm.set_leader(TID, 'ag_hoa')
-    return 'Chia.' + directive(op='assign', agent='ag_minh', brief='a')
-
-
-fake.say('ag_lan', 'plan', leader_swapped)
-fake.say('ag_hoa', 'plan', 'Hoa tự làm: xong')
-j = r.submit(TID, 'Việc 3', as_job=True, client_msg_id='l3')
-run(r.dispatch_once(wait=True))
-plan_old = [m for m in msgs(ss, T) if m['task_id'] == j['task_id'] and m['author_ref'] == 'ag_lan'][
-    0
-]
-check(
-    'TC19 đổi trưởng nhóm giữa lượt điều phối: kế hoạch cũ không áp dụng, trưởng nhóm mới điều phối',
-    plan_old['meta']['applied'] is False
-    and plan_old['meta']['status'] == 'leader_changed'
-    and not fake.by('ag_minh')
-    and fake.by('ag_hoa', 'plan')
-    and ts.get_task(j['task_id'])['status'] == 'done'
-    and any(e['kind'] == 'coordinator_changed' for e in tm.events(TID)),
-)
-tm.set_leader(TID, None)
-j = r.submit(TID, 'Việc 4', as_job=True, client_msg_id='l4')
-run(r.dispatch_once(wait=True))
-check(
-    'TC19 không có trưởng nhóm: việc chung vào no_leader, không âm thầm mất',
-    ts.get_task(j['task_id'])['block_kind'] == 'no_leader',
-)
-jd = r.submit(TID, 'Việc 5', mentions=['ag_minh'], as_job=True, client_msg_id='l5')
-run(r.dispatch_once(wait=True))
-check(
-    'TC19 không có trưởng nhóm: việc @ trực tiếp vẫn chạy',
-    ts.get_task(jd['task_id'])['status'] == 'done',
-)
-tm.set_leader(TID, 'ag_lan')
-check(
-    'chọn trưởng nhóm mới: việc no_leader về hàng',
-    r.resume_no_leader(TID) == 1 and ts.get_task(j['task_id'])['status'] == 'team_queued',
-)
-ts.team_cancel(j['task_id'])
-fake.calls.clear()
-
-
-async def amended(req):
-    ts.team_amend(req['task_id'], 'thêm bản tiếng Anh')
-    return 'Bài theo yêu cầu cũ'
-
-
-fake.say('ag_minh', 'work', amended, 'Bài theo yêu cầu mới')
-j = r.submit(TID, 'Việc 6', mentions=['ag_minh'], as_job=True, client_msg_id='l6')
-run(r.dispatch_once(wait=True))
-mm = [m for m in msgs(ss, T) if m['task_id'] == j['task_id']]
-check(
-    'TC20 sửa yêu cầu giữa bước: kết quả cũ applied=0 nhãn theo yêu cầu cũ, làm lại theo bản mới',
-    mm[0]['meta']['status'] == 'old_revision'
-    and mm[0]['meta']['applied'] is False
-    and 'tiếng Anh' in fake.calls[1]['prompt']
-    and ts.get_task(j['task_id'])['result'] == 'Bài theo yêu cầu mới',
-)
-fake.calls.clear()
-
-
-async def cancelled(req):
-    ts.team_cancel(req['task_id'])
-    return 'Xong nhưng đã huỷ'
-
-
-fake.say('ag_lan', 'plan', cancelled)
-j = r.submit(TID, 'Việc 7', as_job=True, client_msg_id='l7')
-run(r.dispatch_once(wait=True))
-mm = [m for m in msgs(ss, T) if m['task_id'] == j['task_id']]
-check(
-    'TC20 huỷ giữa bước: kết quả đến sau lưu với nhãn, không chạy thêm',
-    len(fake.calls) == 1
-    and mm[-1]['meta']['status'] == 'late_cancelled'
-    and ts.get_task(j['task_id'])['status'] == 'cancelled',
-)
-
-# ---------- TC21, TC22: cùng agent ở hai nhóm, không lẫn ngữ cảnh ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('busy')
-X = make_team(tm, ss, 'Nhóm X')
-Y = make_team(tm, ss, 'Nhóm Y', members=('ag_hoa', 'ag_minh'), leader='ag_hoa')
-ss.append_team_message(
-    Y['session_id'], 'user', 'BÍ MẬT NHÓM Y', author_kind='owner', client_msg_id='y0'
-)
-private = ss.create_session(brain='B', channel='web')
-ss.append_message(private, 'user', 'CHUYỆN RIÊNG CỦA CHỦ')
-gate = asyncio.Event()
-order = []
-
-
-async def slow_minh(req):
-    order.append(('start', req['team_id']))
-    await gate.wait()
-    order.append(('end', req['team_id']))
-    return 'Minh xong ở ' + req['team_id']
-
-
-async def fast_minh(req):
-    order.append(('start', req['team_id']))
-    return 'Minh xong ở ' + req['team_id']
-
-
-fake.say('ag_minh', 'work', slow_minh, fast_minh)
-
-
-async def both():
-    r.submit(X['team_id'], 'Việc X', mentions=['ag_minh'], as_job=True, client_msg_id='x1')
-    await r.dispatch_once(wait=False)
-    await asyncio.sleep(0.05)
-    r.submit(Y['team_id'], 'Việc Y', mentions=['ag_minh'], as_job=True, client_msg_id='y1')
-    await r.dispatch_once(wait=False)
-    # Wait for the condition, not a fixed time: on a loaded machine Y's turn needs several thread hops to start.
-    for _ in range(300):
-        if ('start', Y['team_id']) in order:
-            break
-        await asyncio.sleep(0.01)
-    waiting = r.busy_view(Y['team_id'])
-    gate.set()
-    await r.wait_jobs()
-    return waiting
-
-
-waiting = run(both())
-# the busy lock is per thread (agent + team); tool turns share a slot of the folder, TOOL_SLOTS wide.
-# So Minh's Work step in Y starts while the one in X is still running.
-check(
-    'TC21 cùng agent làm việc ở hai nhóm cùng lúc',
-    order[:2] == [('start', X['team_id']), ('start', Y['team_id'])]
-    and ('end', X['team_id']) in order,
-    str(order),
-)
-check('TC21 khoá bận theo mạch: nhóm Y không thấy agent bị nhóm X giữ', waiting == {}, str(waiting))
-rx = [m for m in msgs(ss, X) if m['author_kind'] == 'agent']
-ry = [m for m in msgs(ss, Y) if m['author_kind'] == 'agent']
-check(
-    'TC21 mỗi kết quả về đúng nhóm',
-    [m['content'] for m in rx] == ['Minh xong ở ' + X['team_id']]
-    and [m['content'] for m in ry] == ['Minh xong ở ' + Y['team_id']],
-)
-px = [c for c in fake.calls if c['team_id'] == X['team_id']][0]
-check(
-    'TC22 lời nhắc nhóm X không chứa tin nhóm Y, chat riêng',
-    'BÍ MẬT NHÓM Y' not in px['prompt'] + px['system']
-    and 'CHUYỆN RIÊNG' not in px['prompt'] + px['system']
-    and 'Nhóm X' in px['prompt'],
-)
-check('TC21 mạch thành viên riêng theo nhóm', px['thread'] == f"teammate:{X['team_id']}:ag_minh")
-# chat replies, plans and summaries stay text only; a Work/Help step of a job gets the member's own toolkit.
-check(
-    'TC23 lượt trò chuyện, lập kế hoạch, tổng hợp chỉ chữ: không có công cụ (không naota_goal)',
-    all(
-        c.get('tools') == [] and not c.get('tool_turn')
-        for c in fake.calls
-        if c['role'] not in TR.TOOL_ROLES
-    ),
-)
-check(
-    'TC23 lượt Làm/Hỗ trợ của việc có bộ công cụ của trợ lý',
-    all(
-        c.get('tools') is None and c.get('tool_turn')
-        for c in fake.calls
-        if c['role'] in TR.TOOL_ROLES
-    ),
-)
-
-tm.set_caps(X['team_id'], {'busy_wait_s': 0.05})
-fake.say('ag_minh', 'work', 'không bao giờ tới')
-# A hold on the whole agent (agent pulse, review) still blocks every team turn of that agent.
-check(
-    'dòng giữ trọn agent chặn lượt nhóm',
-    tm.acquire_busy('ag_minh', 'pulse', 'tu_pulse', lease_s=60),
-)
-check('nhóm X thấy agent đang bị giữ trọn', r.busy_view(X['team_id']).get('ag_minh') == 'pulse')
-
-
-async def long_wait():
-    jx2 = r.submit(X['team_id'], 'Chờ Minh', mentions=['ag_minh'], as_job=True, client_msg_id='x2')
-    await r.dispatch_once(wait=False)
-    await r.wait_jobs()
-    return jx2
-
-
-jx2 = run(long_wait())
-tm.release_busy('ag_minh', 'tu_pulse')
-tx2 = ts.get_task(jx2['task_id'])
-check(
-    'chờ khoá bận quá hạn: agent_busy_long, lượt hoàn',
-    tx2['block_kind'] == 'agent_busy_long'
-    and [t['status'] for t in tm.turns(X['team_id']) if t['task_id'] == jx2['task_id']]
-    == ['refunded'],
-)
-
-# ---------- cùng agent trả lời ở hai nhóm cùng lúc; cùng nhóm vẫn lần lượt; trần theo engine ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('parallel')
-X = make_team(tm, ss, 'Song song X', members=('ag_lan', 'ag_minh'), leader='ag_lan')
-Y = make_team(tm, ss, 'Song song Y', members=('ag_hoa', 'ag_minh'), leader='ag_hoa')
-live = {'now': 0, 'peak': 0}
-
-
-def gated(gate):
-    async def answer(req):
-        live['now'] += 1
-        live['peak'] = max(live['peak'], live['now'])
-        try:
-            await asyncio.wait_for(gate.wait(), 2)
-        finally:
-            live['now'] -= 1
-        return 'Minh trả lời ở ' + req['team_id']
-
-    return answer
-
-
-async def two_teams():
-    gate = asyncio.Event()
-    fake.say('ag_minh', 'member_reply', gated(gate), gated(gate))
-    sx = r.submit(X['team_id'], 'Minh ơi bên X', mentions=['ag_minh'], client_msg_id='px1')
-    sy = r.submit(Y['team_id'], 'Minh ơi bên Y', mentions=['ag_minh'], client_msg_id='py1')
-    tasks = [asyncio.ensure_future(r.run_replies(sx)), asyncio.ensure_future(r.run_replies(sy))]
-    for _ in range(100):
-        if live['now'] == 2:
-            break
-        await asyncio.sleep(0.01)
-    seen = r.busy_view(Y['team_id'])
-    gate.set()
-    outs = await asyncio.gather(*tasks)
-    return outs, seen
-
-
-outs, seen = run(two_teams())
-check('cùng agent trả lời ở hai nhóm CÙNG LÚC', live['peak'] == 2, live)
-check('hai lượt đều đăng tin', all(o and o[0].get('message_id') for o in outs), outs)
-check('nhóm Y không báo agent bận ở nhóm X', seen == {}, seen)
-check('lượt xong thì không còn dòng khoá nào', tm.busy_of('ag_minh') is None)
-
-live.update(now=0, peak=0)
-
-
-async def same_team():
-    gate = asyncio.Event()
-    fake.say('ag_minh', 'member_reply', gated(gate), gated(gate))
-    s1 = r.submit(X['team_id'], 'Câu một', mentions=['ag_minh'], client_msg_id='px2')
-    s2 = r.submit(X['team_id'], 'Câu hai', mentions=['ag_minh'], client_msg_id='px3')
-    tasks = [asyncio.ensure_future(r.run_replies(s1)), asyncio.ensure_future(r.run_replies(s2))]
-    for _ in range(
-        300
-    ):  # first turn started (condition, not a fixed time), then give a second turn room to start
-        if live['now'] >= 1:
-            break
-        await asyncio.sleep(0.01)
-    await asyncio.sleep(0.2)
-    first = live['now']
-    gate.set()
-    await asyncio.gather(*tasks)
-    return first
-
-
-check(
-    'cùng agent trong CÙNG nhóm vẫn một lượt một lúc (một mạch)',
-    run(same_team()) == 1 and live['peak'] == 1,
-    live,
-)
-
-live.update(now=0, peak=0)
-r.engine_slots_api = 1
-
-
-async def one_slot():
-    gate = asyncio.Event()
-    fake.say('ag_lan', 'leader_reply', gated(gate))
-    fake.say('ag_hoa', 'leader_reply', gated(gate))
-    sx = r.submit(X['team_id'], 'Lan ơi', client_msg_id='px4')
-    sy = r.submit(Y['team_id'], 'Hoa ơi', client_msg_id='py4')
-    tasks = [asyncio.ensure_future(r.run_replies(sx)), asyncio.ensure_future(r.run_replies(sy))]
-    for _ in range(
-        300
-    ):  # first turn started (condition, not a fixed time), then give a second turn room to start
-        if live['now'] >= 1:
-            break
-        await asyncio.sleep(0.01)
-    await asyncio.sleep(0.2)
-    first = live['now']
-    gate.set()
-    outs = await asyncio.gather(*tasks)
-    return first, outs
-
-
-first, outs = run(one_slot())
-check(
-    'trần theo engine: một chỗ thì hai nhóm lần lượt, không mất lượt nào',
-    first == 1 and live['peak'] == 1 and all(o and o[0].get('message_id') for o in outs),
-    (first, live, outs),
-)
-lim = {row['key']: row['value'] for row in r.limits_table(X['team_id'])}
-check(
-    'bảng giới hạn có trần theo engine và số nhóm song song',
-    lim.get('engine_slots_api') == 1
-    and lim.get('engine_slots_cli') == TR.ENGINE_SLOTS_CLI
-    and lim.get('max_parallel_teams') is None
-    and TR.MAX_PARALLEL_TEAMS == 0,
-    lim,
-)  # 17/11/2026: no cap by default
-check(
-    'engine gói đăng ký dùng trần CLI, engine khác dùng trần API',
-    r.slots_for('anthropic-cli') == TR.ENGINE_SLOTS_CLI and r.slots_for('openrouter') == 1,
-)
-
-# ---------- TC20: huỷ việc khi lượt đang gọi engine ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('cancel')
-T = make_team(tm, ss, 'Huỷ')
-
-
-async def never(req):
-    await asyncio.Event().wait()
-
-
-fake.say('ag_minh', 'work', never)
-jq = r.submit(T['team_id'], 'Việc dài', mentions=['ag_minh'], as_job=True, client_msg_id='q1')
-
-
-async def cancel_mid_turn():
-    await r.dispatch_once(wait=False)
-    # Chờ tới khi lượt ĐANG ở engine (không ngủ một khoảng cố định: I/O ở luồng phụ, máy bận thì lâu hơn 50 ms).
-    for _ in range(500):
-        if fake.by('ag_minh'):
-            break
-        await asyncio.sleep(0.01)
-    prev = r.cancel_job(jq['task_id'])
-    await r.wait_jobs()
-    return prev
-
-
-prev = run(cancel_mid_turn())
-st = tm.steps(jq['task_id'])
-check(
-    'TC20 huỷ giữa lượt: ngắt lượt, lượt tính một lần (interrupted), bước huỷ, nhả khoá, không đăng kết quả',
-    prev == 'team_running'
-    and ts.get_task(jq['task_id'])['status'] == 'cancelled'
-    and [t['status'] for t in tm.turns(T['team_id'])] == ['interrupted']
-    and [s['status'] for s in st] == ['cancelled']
-    and tm.busy_of('ag_minh') is None
-    and not [m for m in msgs(ss, T) if m['author_kind'] == 'agent'],
-)
-check(
-    'huỷ việc chờ (không chạy): trả trạng thái trước',
-    r.cancel_job(r.submit(T['team_id'], 'Việc chờ', as_job=True, client_msg_id='q2')['task_id'])
-    == 'team_queued',
-)
-
-# ---------- TC17: restart ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('restart')
-T = make_team(tm, ss, 'Restart')
-j1 = r.submit(T['team_id'], 'Trước mốc', mentions=['ag_minh'], as_job=True, client_msg_id='r1')
-ts.claim_team_next(T['team_id'], 'old-worker')
-r.start_job_steps(j1['task_id'])
-st1 = tm.next_queued_step(j1['task_id'])
-tm.claim_step(st1['step_id'])
-tu1 = tm.reserve_turn(T['team_id'], j1['task_id'], st1['step_id'], 'ag_minh', 'work')
-tm.acquire_busy('ag_minh', T['team_id'], tu1)
-rep = r.recover()
-check(
-    'TC17 restart trước mốc engine: hoàn lượt, bước về chờ, việc tiếp tục',
-    tm.turn(tu1)['status'] == 'refunded'
-    and tm.step(st1['step_id'])['status'] == 'queued'
-    and j1['task_id'] in rep['resumed']
-    and tm.busy_of('ag_minh') is None,
-)
-run(r.resume_jobs(rep['resumed']))
-check('TC17 việc tiếp tục chạy xong', ts.get_task(j1['task_id'])['status'] == 'done')
-j2 = r.submit(T['team_id'], 'Sau mốc', mentions=['ag_hoa'], as_job=True, client_msg_id='r2')
-ts.claim_team_next(T['team_id'], 'old-worker')
-r.start_job_steps(j2['task_id'])
-st2 = tm.next_queued_step(j2['task_id'])
-tm.claim_step(st2['step_id'])
-tu2 = tm.reserve_turn(T['team_id'], j2['task_id'], st2['step_id'], 'ag_hoa', 'work')
-tm.mark_engine(tu2, 'fake', 'fake-model')
-fake.calls.clear()
-rep = r.recover()
-# 16/11/2026 (owner: "sau mỗi lần cập nhật thì các team tự khởi động lại để tiếp tục công việc"): the job is no longer
-# blocked for the owner to press Continue; it carries on with a new step (tests/python/test_team_resume_after_restart.py).
-check(
-    'TC17 restart sau mốc engine: lượt interrupted tính một lần, bước interrupted, việc tự làm tiếp bằng một bước mới',
-    tm.turn(tu2)['status'] == 'interrupted'
-    and tm.step(st2['step_id'])['status'] == 'interrupted'
-    and j2['task_id'] in rep['resumed']
-    and ts.get_task(j2['task_id'])['status'] == 'team_running'
-    and [s['status'] for s in tm.steps(j2['task_id'])].count('queued') == 1
-    and fake.calls == [],
-)
-
-# ---------- Review Focus 5: khối NAOTA_TEAM sai khuôn ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('badops')
-T = make_team(tm, ss, 'Khối sai')
-fake.say(
-    'ag_lan',
-    'plan',
-    'Chia.\n<!-- NAOTA_TEAM: {hỏng -->'
-    + directive(op='fly')
-    + directive(op='peter_feedback_placeholder_removed', message_id=1, note='x')
-    + directive(op='assign', agent='ag_nguoi_ngoai', brief='x')
-    + directive(op='assign', agent='ag_minh', brief='ok'),
-)
-j = r.submit(T['team_id'], 'Việc', as_job=True, client_msg_id='z1')
-run(r.dispatch_once(wait=True))
-plan = [m for m in msgs(ss, T) if m['meta'].get('role') == 'plan'][0]
-notes = ' '.join(plan['meta'].get('notes', []))
-# Pilot: tên lệnh model tự bịa không chép vào ghi chú cho chủ đọc; hai lệnh lạ chỉ một dòng.
-check(
-    'khối hỏng, op lạ, giao người ngoài nhóm: bỏ op, ghi chú; op đúng vẫn chạy',
-    'JSON' in notes
-    and 'ag_nguoi_ngoai' in notes
-    and 'fly' not in notes
-    and 'peter_feedback' not in notes
-    and plan['meta'].get('notes', []).count(TR.UNKNOWN_OP_NOTE) == 1
-    and [(c['agent_key'], c['role']) for c in fake.calls]
-    == [('ag_lan', 'plan'), ('ag_minh', 'work')]
-    and 'NAOTA_TEAM' not in plan['content'],
-)
-fake.calls.clear()
-fake.say(
-    'ag_minh', 'member_reply', 'Giao luôn.' + directive(op='assign', agent='ag_hoa', brief='x')
-)
-run(r.run_replies(r.submit(T['team_id'], 'Minh?', mentions=['ag_minh'], client_msg_id='z2')))
-check(
-    'lượt trò chuyện không được giao việc hay nhờ người khác',
-    len(fake.calls) == 1 and not ts.team_queue(T['team_id'])['waiting'],
-)
-
-# ---------- Sửa sau review cuối T1 ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('review')
-T = make_team(tm, ss, 'Review')
-TID = T['team_id']
-fake.say(
-    'ag_lan',
-    'plan',
-    'Chia.'
-    + directive(op='assign', agent='minh', brief='a')
-    + directive(op='assign', agent='Hoa', brief='b'),
-)
-j = r.submit(TID, 'Việc tên hiển thị', as_job=True, client_msg_id='v1')
-run(r.dispatch_once(wait=True))
-check(
-    'review I1: giao theo tên hiển thị (khác hoa thường) vẫn tới đúng người',
-    [(c['agent_key'], c['role']) for c in fake.calls][0] == ('ag_lan', 'plan')
-    and sorted((c['agent_key'], c['role']) for c in fake.calls[1:3])
-    == [('ag_hoa', 'work'), ('ag_minh', 'work')],
-    str([(c['agent_key'], c['role']) for c in fake.calls]),
-)
-fake.calls.clear()
-fake.say('ag_lan', 'plan', 'Chia.' + directive(op='assign', agent='Người lạ', brief='a'))
-j = r.submit(TID, 'Việc giao người lạ', as_job=True, client_msg_id='v2')
-run(r.dispatch_once(wait=True))
-tj = ts.get_task(j['task_id'])
-check(
-    'review I1: kế hoạch có lệnh giao mà mọi lệnh đều bị bỏ thì việc bị chặn, không báo xong',
-    tj['status'] == 'team_blocked' and tj['block_kind'] == 'failed',
-    str((tj['status'], tj['block_kind'])),
-)
-ts.team_cancel(j['task_id'])
-
-fake.calls.clear()
-
-
-async def amend_mid(req):
-    ts.team_amend(req['task_id'], 'thêm bản tiếng Anh')
-    return 'Minh bản cũ'
-
-
-fake.say('ag_minh', 'work', amend_mid, 'Minh bản mới')
-fake.say('ag_hoa', 'work', 'Hoa bản mới')
-j = r.submit(TID, 'Hai bạn làm', mentions=['ag_minh', 'ag_hoa'], as_job=True, client_msg_id='v3')
-run(r.dispatch_once(wait=True))
-done_rev2 = sorted(
-    s['agent_key']
-    for s in tm.steps(j['task_id'])
-    if s['kind'] == 'work' and s['status'] == 'done' and s['job_revision'] == 2
-)
-check(
-    'review I2: sửa yêu cầu việc @ nhiều người: mọi người được giao đều làm lại theo bản mới',
-    done_rev2 == ['ag_hoa', 'ag_minh'] and ts.get_task(j['task_id'])['status'] == 'done',
-    str(done_rev2),
-)
-
-fake.calls.clear()
-
-
-async def pause_in_plan(req):
-    tm.update(TID, status='paused')
-    return 'Chia.' + directive(op='assign', agent='ag_minh', brief='a')
-
-
-fake.say('ag_lan', 'plan', pause_in_plan)
-j = r.submit(TID, 'Việc tạm dừng nhanh', as_job=True, client_msg_id='v4')
-
-
-async def pause_then_resume():
-    await r.dispatch_once(wait=False)
-    for _ in range(50):
-        await asyncio.sleep(0.02)
-        if all(t.done() for t in r._jobs.values()):
-            break
-    tm.update(TID, status='active')
-    await r.resume_team(TID)
-    await r.wait_jobs()
-
-
-run(pause_then_resume())
-check(
-    'review I3: tạm dừng rồi tiếp tục ngay: việc chạy tiếp tới xong, không kẹt',
-    ts.get_task(j['task_id'])['status'] == 'done',
-    ts.get_task(j['task_id'])['status'],
-)
-
-fake.boom = {'ag_hoa'}
-j = r.submit(TID, 'Hoa làm', mentions=['ag_hoa'], as_job=True, client_msg_id='v5')
-run(r.dispatch_once(wait=True))
-tj = ts.get_task(j['task_id'])
-hoa_turns = [t['status'] for t in tm.turns(TID) if t['task_id'] == j['task_id']]
-check(
-    'review I4: lỗi bất ngờ trước mốc engine: hoàn lượt, việc bị chặn failed, bước không treo running',
-    tj['status'] == 'team_blocked'
-    and tj['block_kind'] == 'failed'
-    and hoa_turns == ['refunded']
-    and all(s['status'] != 'running' for s in tm.steps(j['task_id'])),
-    str((tj['status'], hoa_turns)),
-)
-fake.boom = set()
-ts.team_cancel(j['task_id'])
-
-fake.calls.clear()
-sp = r.submit(TID, 'Ai đó trả lời', mentions=['ag_minh', 'ag_hoa'], client_msg_id='v6')
-tm.update(TID, status='paused')
-run(r.run_replies(sp))
-check(
-    'review: nhóm tạm dừng sau khi gửi: lượt trả lời chưa chạy thì không chạy, không tốn lượt',
-    fake.calls == []
-    and not [t for t in tm.turns(TID) if t['role'] == 'member_reply' and t['status'] != 'refunded'],
-)
-tm.update(TID, status='active')
-
-fake.say(
-    'ag_minh',
-    'work',
-    'Hỏi Hoa.' + directive(op='request_help', agent='ag_hoa', question='q'),
-    'Hỏi Hoa.' + directive(op='request_help', agent='ag_hoa', question='q'),
-    'Lần này có kết quả',
-)
-j = r.submit(TID, 'Minh lặp', mentions=['ag_minh'], as_job=True, client_msg_id='v7')
-run(r.dispatch_once(wait=True))
-np_step = [s for s in tm.steps(j['task_id']) if s['note'] and 'tiến triển' in s['note']]
-check(
-    'review: bước không tiến triển không được áp dụng, thành bước lỗi để Chạy lại',
-    ts.get_task(j['task_id'])['block_kind'] == 'no_progress'
-    and np_step
-    and np_step[0]['status'] == 'failed'
-    and np_step[0]['applied'] is False,
-    str(np_step),
-)
-r.unblock(j['task_id'], 'retry')
-run(r.dispatch_once(wait=True))
-check(
-    'review: Chạy lại sau không tiến triển: chạy lại bước, việc xong với kết quả mới',
-    ts.get_task(j['task_id'])['status'] == 'done'
-    and ts.get_task(j['task_id'])['result'] == 'Lần này có kết quả',
-    ts.get_task(j['task_id'])['result'],
-)
-
-
-async def lock_leak():
-    tm.acquire_busy('ag_tu', 'tm_khac', 'tu_khac', lease_s=60)
-    t = asyncio.ensure_future(
-        r._acquire(dict(T, caps=dict(T['caps'], busy_wait_s=5)), 'ag_tu', 'tu_x')
+    newest = w.messages(team)[-1]
+    check(
+        'TC6 câu trả lời có tác giả là agent',
+        newest['author_kind'] == 'agent'
+        and newest['author_ref'] == 'ag_lan'
+        and newest['reply_to'] == greeting['message_id'],
     )
-    await asyncio.sleep(0.1)
-    t.cancel()
+    check(
+        'lượt trò chuyện ghi sổ lượt có token, đã chốt',
+        [(t['role'], t['status'], t['tokens_in']) for t in w.tm.turns(tid)]
+        == [('leader_reply', 'ok', 11)],
+    )
+    check(
+        'đăng tin qua WS',
+        any(e.get('type') == 'team_message' and e.get('team_id') == tid for e in w.published),
+    )
+
+    leaderless = w.team('Không trưởng', leader=None)
+    unanswered = w.runner.submit(leaderless['team_id'], 'Có ai không', client_msg_id='c1')
+    w.reply(unanswered)
+    check(
+        'TC6 nhóm chưa có trưởng nhóm: 0 lượt, có ghi chú',
+        unanswered['replies'] == []
+        and 'no_leader' in unanswered['notes']
+        and len(w.fake.calls) == 1,
+    )
+
+    w.forget_calls()
+    w.reply(w.runner.submit(tid, 'Minh ơi', mentions=['ag_minh'], client_msg_id='c2'))
+    check(
+        'TC7 một @: chỉ người được @ trả lời',
+        w.speakers() == ['ag_minh'] and w.fake.calls[0]['role'] == 'member_reply',
+    )
+
+    w.forget_calls()
+    w.fake.say('ag_minh', 'member_reply', 'Minh nói: số liệu tuần là 42')
+    # Many @ normally answer side by side; reply_parallel 0 brings back one-after-another.
+    w.tm.set_caps(tid, {'reply_parallel': 0})
+    w.reply(w.runner.submit(tid, 'Hai bạn xem', mentions=['ag_minh', 'ag_hoa'], client_msg_id='c3'))
+    check('TC7 lần lượt: đúng thứ tự @', w.speakers() == ['ag_minh', 'ag_hoa'])
+    check(
+        'TC7 lần lượt: người sau thấy câu trả lời của người trước',
+        'số liệu tuần là 42' in w.fake.calls[1]['prompt'],
+    )
+    w.tm.set_caps(tid, {'reply_parallel': 1})
+
+    stored = len(w.messages(team))
+    crowd = ['ag_minh', 'ag_hoa', 'ag_lan', 'ag_tu']
     try:
-        await t
-    except asyncio.CancelledError:
-        pass
-    return r._lock_for(tm.busy_slot('ag_tu', T['team_id'])).locked()
+        w.runner.submit(tid, 'Đông quá', mentions=crowd, client_msg_id='c4')
+        check('TC7 quá trần @: từ chối gửi', False)
+    except TR.TeamError as ex:
+        check(
+            'TC7 quá trần @: từ chối gửi, nói rõ trần, không lưu tin',
+            '3' in str(ex) and len(w.messages(team)) == stored,
+        )
 
-
-check(
-    'review: huỷ lúc đang chờ khoá bận trong kho không giữ khoá trong tiến trình',
-    run(lock_leak()) is False,
-)
-tm.release_busy('ag_tu', 'tu_khac')
-
-# ---------- trả lời song song trong một nhóm, bước Làm chạy theo đợt ----------
-ss, ts, tm, fake, r, pub, inbox, gone = world('wave')
-T = make_team(tm, ss, 'Đợt')
-TID = T['team_id']
-live = {'now': 0, 'peak': 0}
-
-
-def slow(text, gate=None, *, startup_delay=0, rendezvous=False):
-    async def answer(req):
-        if startup_delay:
-            await asyncio.sleep(startup_delay)
-        live['now'] += 1
-        live['peak'] = max(live['peak'], live['now'])
-        try:
-            if gate is not None:
-                if rendezvous and live['now'] == 2:
-                    gate.set()
-                await asyncio.wait_for(gate.wait(), 10 if rendezvous else 2)
-            else:
-                await asyncio.sleep(0.1)
-        finally:
-            live['now'] -= 1
-        return text
-
-    return answer
-
-
-s1 = r.submit(TID, 'Hai bạn xem giúp', mentions=['ag_minh', 'ag_hoa'], client_msg_id='w1')
-
-
-async def reply_overlap_probe():
-    # Hold the first answer until both arrive, including a deliberately slower startup.
-    # A serialized runner still times out and fails the unchanged peak-of-two assertion.
-    both_started = asyncio.Event()
-    fake.say('ag_minh', 'member_reply', slow('Minh trả lời', both_started, rendezvous=True))
-    fake.say(
-        'ag_hoa',
-        'member_reply',
-        slow('Hoa trả lời', both_started, startup_delay=0.2, rendezvous=True),
+    w.tm.remove_member(tid, 'ag_hoa')
+    w.forget_calls()
+    with_leaver = w.runner.submit(
+        tid, 'Hai bạn', mentions=['ag_hoa', 'ag_minh'], client_msg_id='c5'
     )
-    return await r.run_replies(s1)
+    w.reply(with_leaver)
+    # The note is read by the owner, so it names the person, never the agent key: a key holds "_",
+    # and the composer would hide the whole sentence.
+    check(
+        'TC7 @ người đã rời: bỏ qua người đó, có ghi chú bằng tên, người hợp lệ vẫn trả lời',
+        with_leaver['replies'] == ['ag_minh']
+        and any('không còn trong nhóm' in n and 'ag_hoa' not in n for n in with_leaver['notes']),
+        with_leaver['notes'],
+    )
+    w.tm.add_member(tid, 'ag_hoa', 'hoa')
+
+    w.forget_calls()
+    w.fake.say('ag_lan', 'leader_reply', 'Để @Hoa @ag_hoa làm nhé')
+    w.reply(w.runner.submit(tid, 'Ai làm?', client_msg_id='c6'))
+    check('TC8 chữ @ trong câu trả lời của agent không đánh thức ai', w.speakers() == ['ag_lan'])
+
+    check('TC9 tin thường không tạo việc', len(w.waiting(tid)) == 0)
+    w.forget_calls()
+    resent = w.runner.submit(tid, 'Chào cả nhóm', client_msg_id='c1')
+    w.reply(resent)
+    check(
+        'TC9 gửi lại cùng client_msg_id: không thêm tin, không thêm lượt',
+        resent['created'] is False and resent['replies'] == [] and w.fake.calls == [],
+    )
+    launch = w.job(tid, 'Soạn kế hoạch ra mắt', 'j1')
+    launch_again = w.job(tid, 'Soạn kế hoạch ra mắt', 'j1')
+    queued = w.waiting(tid)
+    check(
+        'TC9 Giao việc tạo đúng một việc; gửi lại không tạo thêm',
+        launch['task_id']
+        and launch_again['task_id'] == launch['task_id']
+        and len(queued) == 1
+        and launch['replies'] == [],
+    )
+
+    # D2: a leader may only PROPOSE a job; it becomes a card, and only the owner's click makes a job.
+    proposal = directive(op='propose_job', title='Bản tin tuần', brief='Soạn bản tin tuần')
+    w.fake.say('ag_lan', 'leader_reply', 'Nên làm bản tin tuần.' + proposal)
+    w.reply(w.runner.submit(tid, 'Tuần này làm gì?', client_msg_id='c7'))
+    card = w.messages(team)[-1]
+    check(
+        'D2 đề xuất việc thành thẻ, chưa có việc',
+        card['meta'].get('proposal', {}).get('title') == 'Bản tin tuần'
+        and 'NAOTA_TEAM' not in card['content']
+        and len(w.waiting(tid)) == 1,
+    )
+    accepted = w.runner.accept_proposal(tid, card['id'])
+    check(
+        'D2 chủ bấm Tạo việc: một việc, bấm lại không thêm',
+        accepted
+        and w.runner.accept_proposal(tid, card['id']) == accepted
+        and len(w.waiting(tid)) == 2,
+    )
+    w.ts.team_cancel(accepted)
+    w.ts.team_cancel(launch['task_id'])
 
 
-outs = run(reply_overlap_probe())
-check('nhiều @ trong một tin: trả lời CÙNG LÚC', live['peak'] == 2 and len(outs) == 2, (live, outs))
-check(
-    'cả hai lượt có kết cục done',
-    [x['status'] for x in tm.replies_of(TID, s1['message_id'])] == ['done', 'done'],
-    tm.replies_of(TID, s1['message_id']),
-)
+def leader_plan_cases():
+    """TC10 (the leader splits a job) and TC11 (a job @ one or more members directly)."""
+    w = World('general')
+    team = w.team('Ra mắt')
+    tid = team['team_id']
+    w.fake.say(
+        'ag_lan', 'plan', plan_text('Chia việc.', ('ag_minh', 'Viết nội dung'), ('hoa', 'Làm ảnh'))
+    )
+    w.fake.say('ag_minh', 'work', 'Nội dung xong')
+    w.fake.say('ag_hoa', 'work', 'Ảnh xong')
+    w.fake.say('ag_lan', 'synthesize', 'Tổng hợp: nội dung và ảnh đã xong')
+    launch = w.job(tid, 'Soạn kế hoạch ra mắt', 'j1')
+    check('TC10 điều phối nhận đúng việc', w.drain() == [launch['task_id']])
 
-live.update(now=0, peak=0)
+    # Both Work steps share one wave, so between them any order is fine; plan opens, synthesis closes.
+    order = w.trail()
+    check(
+        'TC10 thứ tự lượt: plan, hai bước Làm (cùng đợt), synthesize',
+        len(order) == 4
+        and order[0] == ('ag_lan', 'plan')
+        and sorted(order[1:3]) == [('ag_hoa', 'work'), ('ag_minh', 'work')]
+        and order[3] == ('ag_lan', 'synthesize'),
+        order,
+    )
+    finished = w.task(launch)
+    check(
+        'TC10 việc xong, kết quả là bản tổng hợp',
+        finished['status'] == 'done' and 'Tổng hợp' in finished['result'],
+    )
+    from_agents = w.agent_messages(team)
+    authors = [m['author_ref'] for m in from_agents]
+    check(
+        'TC10 mỗi tin có tác giả, nhãn việc, bước, vai',
+        all(
+            m['task_id'] == launch['task_id'] and m['step_id'] and m['meta'].get('role')
+            for m in from_agents
+        )
+        and authors[0] == 'ag_lan'
+        and authors[-1] == 'ag_lan'
+        and sorted(authors[1:3]) == ['ag_hoa', 'ag_minh'],
+    )
+    closing = from_agents[-1]['meta']
+    check(
+        'TC10 bản tổng hợp gắn nhãn Kết quả việc',
+        closing.get('job_result') is True and closing.get('applied') is True,
+    )
+    check(
+        'TC10 khối chỉ dẫn không lọt vào tin',
+        all('NAOTA_TEAM' not in m['content'] for m in from_agents),
+    )
+    check(
+        'TC10 brief của bước đến đúng người làm',
+        'Viết nội dung' in w.fake.by('ag_minh', 'work')[0]['prompt']
+        and 'Làm ảnh' in w.fake.by('ag_hoa', 'work')[0]['prompt'],
+    )
+    check(
+        'TC10 bước cùng đợt được báo đồng đội đang làm song song',
+        'Hoa' in w.fake.by('ag_minh', 'work')[0]['prompt']
+        and 'CÙNG LÚC' in w.fake.by('ag_hoa', 'work')[0]['prompt'],
+    )
+    synthesis_prompt = w.fake.calls[3]['prompt']
+    check(
+        'TC10 tổng hợp thấy kết quả các bước',
+        'Nội dung xong' in synthesis_prompt and 'Ảnh xong' in synthesis_prompt,
+    )
+    check('TC10 lượt không cầm khoá bận sau khi xong', all(w.tm.busy_of(k) is None for k in AGENTS))
 
+    # A plan that hands nothing out: the leader did it, and the plan itself is the result.
+    w.forget_calls()
+    w.fake.say('ag_lan', 'plan', 'Việc nhỏ, em làm luôn: xong rồi')
+    naming = w.job(tid, 'Đặt tên chiến dịch', 'j2')
+    w.drain()
+    check(
+        'kế hoạch không giao ai: một lượt, việc xong',
+        len(w.fake.calls) == 1 and w.task(naming)['status'] == 'done',
+    )
 
-async def cancel_replies():
-    gate = asyncio.Event()
-    fake.say('ag_minh', 'member_reply', slow('không tới', gate))
-    fake.say('ag_hoa', 'member_reply', slow('không tới', gate))
-    sub = r.submit(TID, 'Rồi huỷ', mentions=['ag_minh', 'ag_hoa'], client_msg_id='w2')
-    t = asyncio.ensure_future(r.run_replies(sub))
-    for _ in range(100):
-        if live['now'] == 2:
-            break
-        await asyncio.sleep(0.01)
-    t.cancel()
-    try:
-        await t
-    except asyncio.CancelledError:
-        pass
-    return sub
+    w.forget_calls()
+    direct = w.job(tid, 'Minh viết bài', 'j3', mentions=['ag_minh'])
+    check(
+        'TC11 việc @ vẫn vào hàng chung',
+        [t['id'] for t in w.waiting(tid)] == [direct['task_id']],
+    )
+    w.drain()
+    check(
+        'TC11 bắt đầu bằng work của người được @, trưởng nhóm không làm lại',
+        w.trail() == [('ag_minh', 'work')] and w.task(direct)['status'] == 'done',
+    )
 
-
-sub = run(cancel_replies())
-rows = tm.replies_of(TID, sub['message_id'])
-check(
-    'huỷ giữa lúc trả lời song song: mọi lượt thành lỗi có Thử lại, không treo',
-    [x['status'] for x in rows] == ['error', 'error']
-    and all(x['reason'] == 'interrupted' for x in rows),
-    rows,
-)
-check(
-    'huỷ xong không còn dòng khoá bận',
-    tm.busy_of('ag_minh') is None and tm.busy_of('ag_hoa') is None,
-)
-
-# Một bước của đợt lỗi: bước kia vẫn được áp dụng; Chạy lại chỉ chạy lại bước lỗi, rồi tổng hợp đủ hai kết quả.
-fake.calls.clear()
-live.update(now=0, peak=0)
-# The failing step comes FIRST in the wave, so this also checks that clean results are applied before the failure.
-fake.say(
-    'ag_lan',
-    'plan',
-    'Chia.'
-    + directive(op='assign', agent='ag_hoa', brief='phần B')
-    + directive(op='assign', agent='ag_minh', brief='phần A'),
-)
-fake.say('ag_minh', 'work', slow('Phần A xong'))
-fake.say('ag_hoa', 'work', RuntimeError('engine hỏng'))
-fake.say('ag_hoa', 'work', 'Phần B xong')
-fake.say('ag_lan', 'synthesize', 'Tổng hợp A và B')
-j = r.submit(TID, 'Việc chia đôi', as_job=True, client_msg_id='w3')
-run(r.dispatch_once(wait=True))
-steps = {(st['agent_key'], st['kind']): st for st in tm.steps(j['task_id'])}
-check('đợt có một bước lỗi: việc dừng failed', ts.get_task(j['task_id'])['block_kind'] == 'failed')
-check(
-    'bước tốt cùng đợt vẫn được áp dụng, không thành đến muộn',
-    steps[('ag_minh', 'work')]['status'] == 'done'
-    and steps[('ag_minh', 'work')]['applied'] is True,
-    steps,
-)
-r.unblock(j['task_id'], 'retry')
-run(r.dispatch_once(wait=True))
-check(
-    'Chạy lại: chỉ bước lỗi chạy lại, việc xong bằng bản tổng hợp hai kết quả',
-    ts.get_task(j['task_id'])['status'] == 'done'
-    and len(fake.by('ag_minh', 'work')) == 1
-    and len(fake.by('ag_hoa', 'work')) == 2
-    and 'Phần A xong' in fake.by('ag_lan', 'synthesize')[0]['prompt']
-    and 'Phần B xong' in fake.by('ag_lan', 'synthesize')[0]['prompt'],
-    ts.get_task(j['task_id']),
-)
-
-# Hai bước cùng đợt đều lỗi: bước dừng việc chờ Chạy lại, bước kia về hàng chờ (không mất), Chạy lại thì cả hai làm lại.
-fake.calls.clear()
-fake.say(
-    'ag_lan',
-    'plan',
-    'Chia.'
-    + directive(op='assign', agent='ag_minh', brief='phần C')
-    + directive(op='assign', agent='ag_hoa', brief='phần D'),
-)
-fake.say('ag_minh', 'work', RuntimeError('hỏng 1'), 'Phần C xong')
-fake.say('ag_hoa', 'work', RuntimeError('hỏng 2'), 'Phần D xong')
-fake.say('ag_lan', 'synthesize', 'Tổng hợp C và D')
-j = r.submit(TID, 'Việc hai lỗi', as_job=True, client_msg_id='w4')
-run(r.dispatch_once(wait=True))
-st = [x for x in tm.steps(j['task_id']) if x['kind'] == 'work']
-check(
-    'hai bước lỗi: một bước failed, bước kia về hàng chờ',
-    sorted(x['status'] for x in st) == ['failed', 'queued']
-    and ts.get_task(j['task_id'])['status'] == 'team_blocked',
-    [(x['agent_key'], x['status']) for x in st],
-)
-r.unblock(j['task_id'], 'retry')
-run(r.dispatch_once(wait=True))
-synth = fake.by('ag_lan', 'synthesize')
-check(
-    'Chạy lại sau hai lỗi: cả hai phần làm lại, tổng hợp đủ',
-    ts.get_task(j['task_id'])['status'] == 'done'
-    and synth
-    and 'Phần C xong' in synth[0]['prompt']
-    and 'Phần D xong' in synth[0]['prompt'],
-    (ts.get_task(j['task_id']), [(c['agent_key'], c['role']) for c in fake.calls]),
-)
-
-# Huỷ việc giữa đợt: mọi lượt đang chạy bị ngắt, việc huỷ.
-fake.calls.clear()
-live.update(now=0, peak=0)
+    w.forget_calls()
+    w.job(tid, 'Hai bạn làm', 'j4', mentions=['ag_minh', 'ag_hoa'])
+    w.drain()
+    order = w.trail()
+    check(
+        'TC11 nhiều @: mỗi người một work (cùng đợt, thứ tự tự do) rồi trưởng nhóm tổng hợp',
+        len(order) == 3
+        and sorted(order[:2]) == [('ag_hoa', 'work'), ('ag_minh', 'work')]
+        and order[2] == ('ag_lan', 'synthesize'),
+        order,
+    )
 
 
-async def cancel_wave():
-    gate = asyncio.Event()
-    fake.say(
+def help_cases():
+    """TC12: asking a teammate, asking back, the depth limit and the no-progress stop."""
+    w = World('help')
+    team = w.team('Hỗ trợ', members=('ag_lan', 'ag_minh', 'ag_hoa', 'ag_tu'))
+    tid = team['team_id']
+
+    w.fake.say(
+        'ag_minh',
+        'work',
+        ask('Cần số liệu.', 'ag_hoa', 'Doanh thu tháng 9?'),
+        'Bài viết dùng doanh thu 120 triệu',
+    )
+    w.fake.say('ag_hoa', 'help', 'Doanh thu tháng 9 là 120 triệu')
+    report = w.job(tid, 'Minh viết báo cáo', 'h1', mentions=['ag_minh'])
+    w.drain()
+    asked_and_back = [('ag_minh', 'work'), ('ag_hoa', 'help'), ('ag_minh', 'work')]
+    check('TC12 A nhờ B, B trả lời, A làm tiếp', w.trail() == asked_and_back)
+    check(
+        'TC12 câu hỏi đến B, câu trả lời của B đến lượt tiếp của A',
+        'Doanh thu tháng 9?' in w.fake.calls[1]['prompt']
+        and '120 triệu' in w.fake.calls[2]['prompt']
+        and w.task(report)['status'] == 'done',
+    )
+
+    w.forget_calls()
+    w.fake.say('ag_minh', 'work', ask('Hỏi Hoa.', 'ag_hoa', 'Ảnh?'), 'Xong bài')
+    w.fake.say('ag_hoa', 'help', ask('Hỏi lại Minh.', 'ag_minh', 'Ảnh nào?'))
+    second = w.job(tid, 'Minh làm bài 2', 'h2', mentions=['ag_minh'])
+    w.drain()
+    help_reply = [m for m in w.job_messages(team, second) if m['meta'].get('role') == 'help'][0]
+    check(
+        'TC12 B nhờ ngược A bị chặn, có ghi chú, không thêm lượt',
+        w.trail() == asked_and_back
+        and any('ngược' in n for n in help_reply['meta'].get('notes', [])),
+    )
+
+    w.forget_calls()
+    w.fake.say('ag_minh', 'work', ask('Hỏi Hoa.', 'ag_hoa', 'q1'), 'A xong')
+    w.fake.say('ag_hoa', 'help', ask('Hỏi Tú.', 'ag_tu', 'q2'), 'B xong')
+    w.fake.say('ag_tu', 'help', ask('Hỏi Lan.', 'ag_lan', 'q3'))
+    w.job(tid, 'Minh làm bài 3', 'h3', mentions=['ag_minh'])
+    w.drain()
+    check(
+        'TC12 độ sâu 3 bị chặn: Tú không nhờ tiếp được',
+        not w.fake.by('ag_lan')
+        and w.trail()
+        == [
+            ('ag_minh', 'work'),
+            ('ag_hoa', 'help'),
+            ('ag_tu', 'help'),
+            ('ag_hoa', 'help'),
+            ('ag_minh', 'work'),
+        ],
+    )
+
+    w.forget_calls()
+    same_question = ask('Hỏi Hoa.', 'ag_hoa', 'q')
+    w.fake.say('ag_minh', 'work', same_question, same_question)
+    looping = w.job(tid, 'Minh làm bài 4', 'h4', mentions=['ag_minh'])
+    w.drain()
+    stuck = w.task(looping)
+    check(
+        'TC12 hai lượt liền của cùng bước ra cùng kết quả: chặn no_progress',
+        stuck['status'] == 'team_blocked' and stuck['block_kind'] == 'no_progress',
+        str((stuck['status'], stuck['block_kind'])),
+    )
+
+
+def cap_cases():
+    """TC13 (per-job turn and step caps, no daily cap) and TC18 (a blocked job steps aside)."""
+    w = World('caps')
+    team = w.team('Trần')
+    tid = team['team_id']
+    two_way_split = plan_text('Chia.', ('ag_minh', 'a'), ('ag_hoa', 'b'))
+
+    w.tm.set_caps(tid, {'task_turns': 2})
+    w.fake.say('ag_lan', 'plan', two_way_split)
+    big = w.job(tid, 'Việc lớn', 'k1')
+    w.drain()
+    big_task = w.task(big)
+    check(
+        'TC13 chạm trần lượt mỗi việc: cap_reached, không gọi thêm',
+        big_task['status'] == 'team_blocked'
+        and big_task['block_kind'] == 'cap_reached'
+        and len(w.fake.calls) == 2
+        and w.tm.count_task_turns(big['task_id']) == 2,
+    )
+    check('TC18 việc bị chặn có tin hộp thư', any(entry[0] == tid for entry in w.inbox))
+
+    w.tm.set_caps(tid, {'task_turns': 12, 'task_steps': 2})
+    w.forget_calls()
+    w.fake.say('ag_lan', 'plan', two_way_split)
+    bigger = w.job(tid, 'Việc lớn 2', 'k2')
+    w.drain()
+    bigger_task = w.task(bigger)
+    check(
+        'TC13 chạm trần bước mỗi việc: cap_reached',
+        bigger_task['status'] == 'team_blocked'
+        and bigger_task['block_kind'] == 'cap_reached'
+        and len(w.tm.steps(bigger['task_id'])) <= 2,
+    )
+
+    w.tm.set_caps(tid, {'task_steps': 8, 'daily_turns': len(w.tm.turns(tid))})
+    w.forget_calls()
+    late_chat = w.runner.submit(tid, 'Còn lượt không?', client_msg_id='k3')
+    w.reply(late_chat)
+    # Since 17/11/2026 a team has no daily turn cap: the value sent is dropped and the message
+    # still gets its answer.
+    check(
+        'TC13 không còn trần lượt ngày: số gửi lên không lưu, tin có trả lời',
+        w.tm.get(tid)['caps']['daily_turns'] is None
+        and late_chat['created']
+        and late_chat['replies']
+        and 'daily_cap' not in late_chat['notes']
+        and w.fake.calls,
+        (late_chat['replies'], late_chat['notes'], len(w.fake.calls)),
+    )
+
+    w.forget_calls()
+    w.inbox.clear()
+    w.fake.say('ag_minh', 'work', RuntimeError('engine hỏng'))
+    broken = w.job(tid, 'Việc A', 'b1', mentions=['ag_minh'])
+    healthy = w.job(tid, 'Việc B', 'b2', mentions=['ag_hoa'])
+    w.drain()
+    w.drain()
+    check(
+        'TC18 việc lỗi rời chỗ chạy, việc sau vẫn chạy',
+        w.task(broken)['status'] == 'team_blocked'
+        and w.task(broken)['block_kind'] == 'failed'
+        and w.task(healthy)['status'] == 'done',
+    )
+    check(
+        'TC18 lượt lỗi sau mốc engine vẫn tính',
+        [t['status'] for t in w.tm.turns(tid) if t['task_id'] == broken['task_id']] == ['error'],
+    )
+    inbox_before = len(w.inbox)
+    blocked_count = len(w.ts.team_queue(tid)['blocked'])
+    hour = 3600
+    check(
+        'TC18 nhắc sau 24 giờ: mỗi việc bị chặn một lần',
+        w.runner.remind_blocked(now=time.time() + 25 * hour) == blocked_count
+        and w.runner.remind_blocked(now=time.time() + 26 * hour) == 0
+        and len(w.inbox) == inbox_before + blocked_count
+        and blocked_count >= 1,
+    )
+    reminders = w.inbox[inbox_before:]
+    check(
+        'tin nhắc xưng hô trung tính (bạn), không cố định anh',
+        all('chờ bạn' in entry[1] and ' anh ' not in entry[1] for entry in reminders),
+        str(reminders),
+    )
+    w.fake.say('ag_minh', 'work', 'Lần này được')
+    w.runner.unblock(broken['task_id'], 'retry')
+    w.drain()
+    check('gỡ chặn chạy lại bước: việc xong', w.task(broken)['status'] == 'done')
+
+
+def late_change_cases():
+    """TC19 and TC20: a member leaves, the leader changes, the brief is amended or the job is
+    cancelled while a turn is in progress."""
+    w = World('late')
+    # These cases fire an event between two steps, so the steps have to run one at a time.
+    w.runner.job_parallel = 1
+    team = w.team('Muộn')
+    tid = team['team_id']
+
+    async def hoa_removes_minh(req):
+        w.tm.remove_member(tid, 'ag_minh')
+        return 'Phần của Hoa xong'
+
+    w.fake.say(
         'ag_lan',
         'plan',
-        'Chia.'
-        + directive(op='assign', agent='ag_minh', brief='E')
-        + directive(op='assign', agent='ag_hoa', brief='F'),
+        plan_text('Chia.', ('ag_hoa', 'b'), ('ag_minh', 'a')),
+        plan_text('Giao lại cho Hoa.', ('ag_hoa', 'a')),
     )
-    fake.say('ag_minh', 'work', slow('không tới', gate))
-    fake.say('ag_hoa', 'work', slow('không tới', gate))
-    jj = r.submit(TID, 'Việc bị huỷ giữa đợt', as_job=True, client_msg_id='w5')
-    await r.dispatch_once(wait=False)
-    for _ in range(200):
-        if live['now'] == 2:
-            break
-        await asyncio.sleep(0.01)
-    peak = live['peak']
-    r.cancel_job(jj['task_id'], 'chủ huỷ')
-    await r.wait_jobs()
-    return jj, peak
-
-
-jj, peak = run(cancel_wave())
-check('hai bước Làm của một việc chạy cùng lúc', peak == 2, peak)
-check(
-    'huỷ giữa đợt: việc huỷ, hai lượt đang chạy đều bị ngắt và tính một lần',
-    ts.get_task(jj['task_id'])['status'] == 'cancelled'
-    and sorted(
-        t['status'] for t in tm.turns(TID) if t['task_id'] == jj['task_id'] and t['role'] == 'work'
+    w.fake.say('ag_hoa', 'work', hoa_removes_minh)
+    first = w.job(tid, 'Việc 1', 'l1')
+    w.drain()
+    check(
+        'TC19 bỏ thành viên trước mốc engine: không gọi, hoàn lượt, trưởng nhóm phân công lại',
+        not w.fake.by('ag_minh')
+        and w.trail()
+        == [
+            ('ag_lan', 'plan'),
+            ('ag_hoa', 'work'),
+            ('ag_lan', 'plan'),
+            ('ag_hoa', 'work'),
+            ('ag_lan', 'synthesize'),
+        ]
+        and w.task(first)['status'] == 'done'
+        and [t['status'] for t in w.tm.turns(tid) if t['agent_key'] == 'ag_minh'] == ['refunded'],
+        str(w.trail()),
     )
-    == ['interrupted', 'interrupted'],
-    [t['status'] for t in tm.turns(TID) if t['task_id'] == jj['task_id']],
-)
-check('huỷ xong không còn dòng khoá bận', all(tm.busy_of(k) is None for k in AGENTS))
+    w.tm.add_member(tid, 'ag_minh', 'minh')
+    w.forget_calls()
 
-# NAOTA_TEAM_JOB_PARALLEL=1: lần lượt như trước.
-fake.calls.clear()
-live.update(now=0, peak=0)
-r.job_parallel = 1
-fake.say(
-    'ag_lan',
-    'plan',
-    'Chia.'
-    + directive(op='assign', agent='ag_minh', brief='G')
-    + directive(op='assign', agent='ag_hoa', brief='H'),
-)
-fake.say('ag_minh', 'work', slow('G xong'))
-fake.say('ag_hoa', 'work', slow('H xong'))
-j = r.submit(TID, 'Việc lần lượt', as_job=True, client_msg_id='w6')
-run(r.dispatch_once(wait=True))
-check(
-    'một chỗ mỗi việc: bước Làm chạy lần lượt',
-    live['peak'] == 1 and ts.get_task(j['task_id'])['status'] == 'done',
-    live,
-)
+    async def minh_leaves(req):
+        w.tm.remove_member(tid, 'ag_minh')
+        return 'Minh làm xong nhưng đã rời'
 
-# Regression: malformed NAOTA_TEAM directive in plan step must block instead of finishing as done.
-ss_m, ts_m, tm_m, fake_m, r_m, _pub_m, _inbox_m, _gone_m = world('malformed_plan')
-team_m = make_team(tm_m, ss_m, 'Malformed Plan')
+    w.fake.say('ag_minh', 'work', minh_leaves)
+    second = w.job(tid, 'Việc 2', 'l2', mentions=['ag_minh'])
+    w.drain()
+    late = w.job_messages(team, second, author='ag_minh')[0]
+    check(
+        'TC19 bỏ thành viên sau mốc engine: kết quả lưu, applied=0, có nhãn; việc trực tiếp vào assignee_removed',
+        late['meta']['applied'] is False
+        and late['meta']['status'] == 'member_left'
+        and w.task(second)['block_kind'] == 'assignee_removed',
+    )
+    w.tm.add_member(tid, 'ag_minh', 'minh')
+    w.forget_calls()
 
-# 1. Unclosed directive block (missing closing -->) with no valid assign.
-fake_m.say(
-    'ag_lan',
-    'plan',
-    'Plan 3 parts.\n<!-- NAOTA_TEAM: {"op": "assign", "agent": "ag_minh", "brief": "do x"}}',
-)
-job_unclosed = r_m.submit(
-    team_m['team_id'], 'Unclosed plan directive', as_job=True, client_msg_id='mp1'
-)
-run(r_m.dispatch_once(wait=True))
-task_unclosed = ts_m.get_task(job_unclosed['task_id'])
-plan_msg_unclosed = [
-    m
-    for m in msgs(ss_m, team_m)
-    if m['task_id'] == job_unclosed['task_id'] and m['meta'].get('role') == 'plan'
-][0]
-plan_steps_unclosed = tm_m.steps(job_unclosed['task_id'])
-check(
-    'plan with unclosed NAOTA_TEAM directive blocks instead of finishing done',
-    task_unclosed['status'] == 'team_blocked'
-    and task_unclosed['block_kind'] == 'failed'
-    and plan_steps_unclosed[0]['status'] == 'failed'
-    and not plan_msg_unclosed['meta'].get('job_result')
-    and 'NAOTA_TEAM' not in plan_msg_unclosed['content']
-    and any('-->' in n for n in plan_msg_unclosed['meta'].get('notes', []))
-    and [c['role'] for c in fake_m.calls] == ['plan'],
-    (
-        task_unclosed['status'],
-        task_unclosed['block_kind'],
-        plan_steps_unclosed[0]['status'],
-        plan_msg_unclosed['meta'],
-    ),
-)
-ts_m.team_cancel(job_unclosed['task_id'])
+    async def leader_swapped(req):
+        w.tm.set_leader(tid, 'ag_hoa')
+        return plan_text('Chia.', ('ag_minh', 'a'))
 
-# 2. Closed-but-invalid JSON directive with no valid assign.
-fake_m.calls.clear()
-fake_m.say('ag_lan', 'plan', 'Plan.\n<!-- NAOTA_TEAM: {broken -->')
-job_bad_json = r_m.submit(
-    team_m['team_id'], 'Broken JSON plan directive', as_job=True, client_msg_id='mp2'
-)
-run(r_m.dispatch_once(wait=True))
-task_bad_json = ts_m.get_task(job_bad_json['task_id'])
-plan_msg_bad_json = [
-    m
-    for m in msgs(ss_m, team_m)
-    if m['task_id'] == job_bad_json['task_id'] and m['meta'].get('role') == 'plan'
-][0]
-plan_steps_bad_json = tm_m.steps(job_bad_json['task_id'])
-check(
-    'plan with invalid JSON NAOTA_TEAM directive and no assigns blocks instead of finishing done',
-    task_bad_json['status'] == 'team_blocked'
-    and task_bad_json['block_kind'] == 'failed'
-    and plan_steps_bad_json[0]['status'] == 'failed'
-    and not plan_msg_bad_json['meta'].get('job_result')
-    and any('JSON' in n for n in plan_msg_bad_json['meta'].get('notes', []))
-    and [c['role'] for c in fake_m.calls] == ['plan'],
-    (task_bad_json['status'], task_bad_json['block_kind'], plan_steps_bad_json[0]['status']),
-)
-ts_m.team_cancel(job_bad_json['task_id'])
+    w.fake.say('ag_lan', 'plan', leader_swapped)
+    w.fake.say('ag_hoa', 'plan', 'Hoa tự làm: xong')
+    third = w.job(tid, 'Việc 3', 'l3')
+    w.drain()
+    stale_plan = w.job_messages(team, third, author='ag_lan')[0]
+    check(
+        'TC19 đổi trưởng nhóm giữa lượt điều phối: kế hoạch cũ không áp dụng, trưởng nhóm mới điều phối',
+        stale_plan['meta']['applied'] is False
+        and stale_plan['meta']['status'] == 'leader_changed'
+        and not w.fake.by('ag_minh')
+        and w.fake.by('ag_hoa', 'plan')
+        and w.task(third)['status'] == 'done'
+        and any(e['kind'] == 'coordinator_changed' for e in w.tm.events(tid)),
+    )
 
-# 3. Multi-line unclosed directive followed by a valid closed directive fails regex JSON parse and blocks cleanly.
-fake_m.calls.clear()
-fake_m.say(
-    'ag_lan',
-    'plan',
-    'Plan.\n<!-- NAOTA_TEAM: {"op": "assign", "agent": "ag_minh", "brief": "a"}}\n'
-    '<!-- NAOTA_TEAM: {"op": "assign", "agent": "ag_hoa", "brief": "b"} -->',
-)
-job_swallowed = r_m.submit(
-    team_m['team_id'], 'Swallowed plan directive', as_job=True, client_msg_id='mp3'
-)
-run(r_m.dispatch_once(wait=True))
-task_swallowed = ts_m.get_task(job_swallowed['task_id'])
-check(
-    'plan where unclosed directive breaks subsequent block blocks instead of finishing done',
-    task_swallowed['status'] == 'team_blocked'
-    and task_swallowed['block_kind'] == 'failed'
-    and [c['role'] for c in fake_m.calls] == ['plan'],
-    (task_swallowed['status'], task_swallowed['block_kind'], [c['role'] for c in fake_m.calls]),
-)
-ts_m.team_cancel(job_swallowed['task_id'])
+    w.tm.set_leader(tid, None)
+    unled = w.job(tid, 'Việc 4', 'l4')
+    w.drain()
+    check(
+        'TC19 không có trưởng nhóm: việc chung vào no_leader, không âm thầm mất',
+        w.task(unled)['block_kind'] == 'no_leader',
+    )
+    direct = w.job(tid, 'Việc 5', 'l5', mentions=['ag_minh'])
+    w.drain()
+    check(
+        'TC19 không có trưởng nhóm: việc @ trực tiếp vẫn chạy', w.task(direct)['status'] == 'done'
+    )
+    w.tm.set_leader(tid, 'ag_lan')
+    check(
+        'chọn trưởng nhóm mới: việc no_leader về hàng',
+        w.runner.resume_no_leader(tid) == 1 and w.task(unled)['status'] == 'team_queued',
+    )
+    w.ts.team_cancel(unled['task_id'])
+    w.forget_calls()
 
-# 4. Plain-text plan without any directive marker still completes directly as done.
-fake_m.calls.clear()
-fake_m.say('ag_lan', 'plan', 'Small task, handled directly: finished.')
-job_plain = r_m.submit(team_m['team_id'], 'Plain plan', as_job=True, client_msg_id='mp4')
-run(r_m.dispatch_once(wait=True))
-task_plain = ts_m.get_task(job_plain['task_id'])
-plan_msg_plain = [
-    m
-    for m in msgs(ss_m, team_m)
-    if m['task_id'] == job_plain['task_id'] and m['meta'].get('role') == 'plan'
-][0]
-check(
-    'plain-text plan without NAOTA_TEAM marker still finishes done',
-    task_plain['status'] == 'done' and plan_msg_plain['meta'].get('job_result') is True,
-    (task_plain['status'], plan_msg_plain['meta']),
-)
+    async def amended(req):
+        w.ts.team_amend(req['task_id'], 'thêm bản tiếng Anh')
+        return 'Bài theo yêu cầu cũ'
+
+    w.fake.say('ag_minh', 'work', amended, 'Bài theo yêu cầu mới')
+    revised = w.job(tid, 'Việc 6', 'l6', mentions=['ag_minh'])
+    w.drain()
+    earliest = w.job_messages(team, revised)[0]['meta']
+    check(
+        'TC20 sửa yêu cầu giữa bước: kết quả cũ applied=0 nhãn theo yêu cầu cũ, làm lại theo bản mới',
+        earliest['status'] == 'old_revision'
+        and earliest['applied'] is False
+        and 'tiếng Anh' in w.fake.calls[1]['prompt']
+        and w.task(revised)['result'] == 'Bài theo yêu cầu mới',
+    )
+    w.forget_calls()
+
+    async def cancelled(req):
+        w.ts.team_cancel(req['task_id'])
+        return 'Xong nhưng đã huỷ'
+
+    w.fake.say('ag_lan', 'plan', cancelled)
+    dropped = w.job(tid, 'Việc 7', 'l7')
+    w.drain()
+    latest = w.job_messages(team, dropped)[-1]['meta']
+    check(
+        'TC20 huỷ giữa bước: kết quả đến sau lưu với nhãn, không chạy thêm',
+        len(w.fake.calls) == 1
+        and latest['status'] == 'late_cancelled'
+        and w.task(dropped)['status'] == 'cancelled',
+    )
+
+
+def two_team_cases():
+    """TC21-TC23: one agent in two teams at once, with no context leaking between them."""
+    w = World('busy')
+    team_x = w.team('Nhóm X')
+    team_y = w.team('Nhóm Y', members=('ag_hoa', 'ag_minh'), leader='ag_hoa')
+    x_id, y_id = team_x['team_id'], team_y['team_id']
+    w.ss.append_team_message(
+        team_y['session_id'], 'user', 'BÍ MẬT NHÓM Y', author_kind='owner', client_msg_id='y0'
+    )
+    private = w.ss.create_session(brain='B', channel='web')
+    w.ss.append_message(private, 'user', 'CHUYỆN RIÊNG CỦA CHỦ')
+    release_x = asyncio.Event()
+    timeline = []
+
+    async def minh_held_in_x(req):
+        timeline.append(('start', req['team_id']))
+        await release_x.wait()
+        timeline.append(('end', req['team_id']))
+        return 'Minh xong ở ' + req['team_id']
+
+    async def minh_quick(req):
+        timeline.append(('start', req['team_id']))
+        return 'Minh xong ở ' + req['team_id']
+
+    w.fake.say('ag_minh', 'work', minh_held_in_x, minh_quick)
+
+    async def overlap_both_teams():
+        w.job(x_id, 'Việc X', 'x1', mentions=['ag_minh'])
+        await w.runner.dispatch_once(wait=False)
+        await asyncio.sleep(0.05)
+        w.job(y_id, 'Việc Y', 'y1', mentions=['ag_minh'])
+        await w.runner.dispatch_once(wait=False)
+        # Wait on the event itself: under load Y's turn takes several thread hops to begin.
+        await wait_until(lambda: ('start', y_id) in timeline, 300)
+        busy_in_y = w.runner.busy_view(y_id)
+        release_x.set()
+        await w.runner.wait_jobs()
+        return busy_in_y
+
+    busy_in_y = run(overlap_both_teams())
+    # The busy lock is held per thread (agent + team) and tool turns share a TOOL_SLOTS-wide slot of
+    # the folder, so Minh's Work step in Y begins while the one in X is still open.
+    check(
+        'TC21 cùng agent làm việc ở hai nhóm cùng lúc',
+        timeline[:2] == [('start', x_id), ('start', y_id)] and ('end', x_id) in timeline,
+        str(timeline),
+    )
+    check(
+        'TC21 khoá bận theo mạch: nhóm Y không thấy agent bị nhóm X giữ',
+        busy_in_y == {},
+        str(busy_in_y),
+    )
+    check(
+        'TC21 mỗi kết quả về đúng nhóm',
+        [m['content'] for m in w.agent_messages(team_x)] == ['Minh xong ở ' + x_id]
+        and [m['content'] for m in w.agent_messages(team_y)] == ['Minh xong ở ' + y_id],
+    )
+    x_call = [c for c in w.fake.calls if c['team_id'] == x_id][0]
+    x_context = x_call['prompt'] + x_call['system']
+    check(
+        'TC22 lời nhắc nhóm X không chứa tin nhóm Y, chat riêng',
+        'BÍ MẬT NHÓM Y' not in x_context
+        and 'CHUYỆN RIÊNG' not in x_context
+        and 'Nhóm X' in x_call['prompt'],
+    )
+    check('TC21 mạch thành viên riêng theo nhóm', x_call['thread'] == f'teammate:{x_id}:ag_minh')
+    # Chat replies, plans and syntheses are text only; Work and Help steps carry the member's tools.
+    check(
+        'TC23 lượt trò chuyện, lập kế hoạch, tổng hợp chỉ chữ: không có công cụ (không naota_goal)',
+        all(
+            c.get('tools') == [] and not c.get('tool_turn')
+            for c in w.fake.calls
+            if c['role'] not in TR.TOOL_ROLES
+        ),
+    )
+    check(
+        'TC23 lượt Làm/Hỗ trợ của việc có bộ công cụ của trợ lý',
+        all(
+            c.get('tools') is None and c.get('tool_turn')
+            for c in w.fake.calls
+            if c['role'] in TR.TOOL_ROLES
+        ),
+    )
+
+    w.tm.set_caps(x_id, {'busy_wait_s': 0.05})
+    w.fake.say('ag_minh', 'work', 'không bao giờ tới')
+    # A hold on the whole agent (pulse, review) still stops every team turn of that agent.
+    check(
+        'dòng giữ trọn agent chặn lượt nhóm',
+        w.tm.acquire_busy('ag_minh', 'pulse', 'tu_pulse', lease_s=60),
+    )
+    check('nhóm X thấy agent đang bị giữ trọn', w.runner.busy_view(x_id).get('ag_minh') == 'pulse')
+
+    async def wait_past_lease():
+        held = w.job(x_id, 'Chờ Minh', 'x2', mentions=['ag_minh'])
+        await w.runner.dispatch_once(wait=False)
+        await w.runner.wait_jobs()
+        return held
+
+    held = run(wait_past_lease())
+    w.tm.release_busy('ag_minh', 'tu_pulse')
+    check(
+        'chờ khoá bận quá hạn: agent_busy_long, lượt hoàn',
+        w.task(held)['block_kind'] == 'agent_busy_long'
+        and [t['status'] for t in w.tm.turns(x_id) if t['task_id'] == held['task_id']]
+        == ['refunded'],
+    )
+
+
+def parallel_reply_cases():
+    """One agent replies in two teams at once; inside one team it stays one at a time; the engine
+    slot cap still applies."""
+    w = World('parallel')
+    team_x = w.team('Song song X', members=('ag_lan', 'ag_minh'), leader='ag_lan')
+    team_y = w.team('Song song Y', members=('ag_hoa', 'ag_minh'), leader='ag_hoa')
+    x_id, y_id = team_x['team_id'], team_y['team_id']
+    live = Gauge()
+
+    def held_answer(gate):
+        async def answer(req):
+            live.enter()
+            try:
+                await asyncio.wait_for(gate.wait(), 2)
+            finally:
+                live.leave()
+            return 'Minh trả lời ở ' + req['team_id']
+
+        return answer
+
+    async def overlap_probe(gate, submitted):
+        """Start every reply, wait for the first to begin, then give a second one room to start."""
+        pending = [asyncio.ensure_future(w.runner.run_replies(s)) for s in submitted]
+        await wait_until(lambda: live.now >= 1, 300)
+        await asyncio.sleep(0.2)
+        in_flight = live.now
+        gate.set()
+        return in_flight, await asyncio.gather(*pending)
+
+    async def two_teams():
+        gate = asyncio.Event()
+        w.fake.say('ag_minh', 'member_reply', held_answer(gate), held_answer(gate))
+        in_x = w.runner.submit(x_id, 'Minh ơi bên X', mentions=['ag_minh'], client_msg_id='px1')
+        in_y = w.runner.submit(y_id, 'Minh ơi bên Y', mentions=['ag_minh'], client_msg_id='py1')
+        pending = [asyncio.ensure_future(w.runner.run_replies(s)) for s in (in_x, in_y)]
+        await wait_until(lambda: live.now == 2, 100)
+        busy_in_y = w.runner.busy_view(y_id)
+        gate.set()
+        return await asyncio.gather(*pending), busy_in_y
+
+    outs, busy_in_y = run(two_teams())
+    check('cùng agent trả lời ở hai nhóm CÙNG LÚC', live.peak == 2, live)
+    check('hai lượt đều đăng tin', all(o and o[0].get('message_id') for o in outs), outs)
+    check('nhóm Y không báo agent bận ở nhóm X', busy_in_y == {}, busy_in_y)
+    check('lượt xong thì không còn dòng khoá nào', w.tm.busy_of('ag_minh') is None)
+
+    live.reset()
+
+    async def same_team():
+        gate = asyncio.Event()
+        w.fake.say('ag_minh', 'member_reply', held_answer(gate), held_answer(gate))
+        first = w.runner.submit(x_id, 'Câu một', mentions=['ag_minh'], client_msg_id='px2')
+        second = w.runner.submit(x_id, 'Câu hai', mentions=['ag_minh'], client_msg_id='px3')
+        in_flight, _ = await overlap_probe(gate, (first, second))
+        return in_flight
+
+    check(
+        'cùng agent trong CÙNG nhóm vẫn một lượt một lúc (một mạch)',
+        run(same_team()) == 1 and live.peak == 1,
+        live,
+    )
+
+    live.reset()
+    w.runner.engine_slots_api = 1
+
+    async def one_engine_slot():
+        gate = asyncio.Event()
+        w.fake.say('ag_lan', 'leader_reply', held_answer(gate))
+        w.fake.say('ag_hoa', 'leader_reply', held_answer(gate))
+        to_lan = w.runner.submit(x_id, 'Lan ơi', client_msg_id='px4')
+        to_hoa = w.runner.submit(y_id, 'Hoa ơi', client_msg_id='py4')
+        return await overlap_probe(gate, (to_lan, to_hoa))
+
+    in_flight, outs = run(one_engine_slot())
+    check(
+        'trần theo engine: một chỗ thì hai nhóm lần lượt, không mất lượt nào',
+        in_flight == 1 and live.peak == 1 and all(o and o[0].get('message_id') for o in outs),
+        (in_flight, live, outs),
+    )
+    limits = {row['key']: row['value'] for row in w.runner.limits_table(x_id)}
+    # 17/11/2026: no cap on parallel teams unless one is set.
+    check(
+        'bảng giới hạn có trần theo engine và số nhóm song song',
+        limits.get('engine_slots_api') == 1
+        and limits.get('engine_slots_cli') == TR.ENGINE_SLOTS_CLI
+        and limits.get('max_parallel_teams') is None
+        and TR.MAX_PARALLEL_TEAMS == 0,
+        limits,
+    )
+    check(
+        'engine gói đăng ký dùng trần CLI, engine khác dùng trần API',
+        w.runner.slots_for('anthropic-cli') == TR.ENGINE_SLOTS_CLI
+        and w.runner.slots_for('openrouter') == 1,
+    )
+
+
+def cancel_mid_turn_cases():
+    """TC20: cancelling a job while its turn is inside the engine."""
+    w = World('cancel')
+    team = w.team('Huỷ')
+    tid = team['team_id']
+
+    async def never_answers(req):
+        await asyncio.Event().wait()
+
+    w.fake.say('ag_minh', 'work', never_answers)
+    endless = w.job(tid, 'Việc dài', 'q1', mentions=['ag_minh'])
+
+    async def cancel_while_in_engine():
+        await w.runner.dispatch_once(wait=False)
+        # Wait until the turn has actually reached the engine; the I/O runs on a worker thread, so a
+        # fixed 50 ms nap is too short on a busy machine.
+        await wait_until(lambda: w.fake.by('ag_minh'), 500)
+        previous = w.runner.cancel_job(endless['task_id'])
+        await w.runner.wait_jobs()
+        return previous
+
+    previous = run(cancel_while_in_engine())
+    check(
+        'TC20 huỷ giữa lượt: ngắt lượt, lượt tính một lần (interrupted), bước huỷ, nhả khoá, không đăng kết quả',
+        previous == 'team_running'
+        and w.task(endless)['status'] == 'cancelled'
+        and [t['status'] for t in w.tm.turns(tid)] == ['interrupted']
+        and [s['status'] for s in w.tm.steps(endless['task_id'])] == ['cancelled']
+        and w.tm.busy_of('ag_minh') is None
+        and not w.agent_messages(team),
+    )
+    idle = w.job(tid, 'Việc chờ', 'q2')
+    check(
+        'huỷ việc chờ (không chạy): trả trạng thái trước',
+        w.runner.cancel_job(idle['task_id']) == 'team_queued',
+    )
+
+
+def restart_cases():
+    """TC17: the process dies with a step claimed, before or after the engine was reached."""
+    w = World('restart')
+    team = w.team('Restart')
+    tid = team['team_id']
+
+    def claimed_by_dead_worker(job, agent):
+        w.ts.claim_team_next(tid, 'old-worker')
+        w.runner.start_job_steps(job['task_id'])
+        step = w.tm.next_queued_step(job['task_id'])
+        w.tm.claim_step(step['step_id'])
+        turn = w.tm.reserve_turn(tid, job['task_id'], step['step_id'], agent, 'work')
+        return step['step_id'], turn
+
+    early = w.job(tid, 'Trước mốc', 'r1', mentions=['ag_minh'])
+    early_step, early_turn = claimed_by_dead_worker(early, 'ag_minh')
+    w.tm.acquire_busy('ag_minh', tid, early_turn)
+    recovered = w.runner.recover()
+    check(
+        'TC17 restart trước mốc engine: hoàn lượt, bước về chờ, việc tiếp tục',
+        w.tm.turn(early_turn)['status'] == 'refunded'
+        and w.tm.step(early_step)['status'] == 'queued'
+        and early['task_id'] in recovered['resumed']
+        and w.tm.busy_of('ag_minh') is None,
+    )
+    run(w.runner.resume_jobs(recovered['resumed']))
+    check('TC17 việc tiếp tục chạy xong', w.task(early)['status'] == 'done')
+
+    late = w.job(tid, 'Sau mốc', 'r2', mentions=['ag_hoa'])
+    late_step, late_turn = claimed_by_dead_worker(late, 'ag_hoa')
+    w.tm.mark_engine(late_turn, 'fake', 'fake-model')
+    w.forget_calls()
+    recovered = w.runner.recover()
+    # 16/11/2026, the owner asked that teams pick their work back up after every update: the job is
+    # no longer parked for a Continue click, it goes on with a fresh step
+    # (see tests/python/test_team_resume_after_restart.py).
+    check(
+        'TC17 restart sau mốc engine: lượt interrupted tính một lần, bước interrupted, việc tự làm tiếp bằng một bước mới',
+        w.tm.turn(late_turn)['status'] == 'interrupted'
+        and w.tm.step(late_step)['status'] == 'interrupted'
+        and late['task_id'] in recovered['resumed']
+        and w.task(late)['status'] == 'team_running'
+        and [s['status'] for s in w.tm.steps(late['task_id'])].count('queued') == 1
+        and w.fake.calls == [],
+    )
+
+
+def malformed_directive_cases():
+    """Review Focus 5: broken or unknown NAOTA_TEAM blocks are dropped with a note."""
+    w = World('badops')
+    team = w.team('Khối sai')
+    tid = team['team_id']
+    junk = (
+        'Chia.\n<!-- NAOTA_TEAM: {hỏng -->'
+        + directive(op='fly')
+        + directive(op='peter_feedback_placeholder_removed', message_id=1, note='x')
+    )
+    w.fake.say('ag_lan', 'plan', plan_text(junk, ('ag_nguoi_ngoai', 'x'), ('ag_minh', 'ok')))
+    w.job(tid, 'Việc', 'z1')
+    w.drain()
+    plan = [m for m in w.messages(team) if m['meta'].get('role') == 'plan'][0]
+    plan_notes = plan['meta'].get('notes', [])
+    joined = ' '.join(plan_notes)
+    # Pilot finding: an op name the model invented is never echoed to the owner, and two unknown
+    # ops share a single note line.
+    check(
+        'khối hỏng, op lạ, giao người ngoài nhóm: bỏ op, ghi chú; op đúng vẫn chạy',
+        'JSON' in joined
+        and 'ag_nguoi_ngoai' in joined
+        and 'fly' not in joined
+        and 'peter_feedback' not in joined
+        and plan_notes.count(TR.UNKNOWN_OP_NOTE) == 1
+        and w.trail() == [('ag_lan', 'plan'), ('ag_minh', 'work')]
+        and 'NAOTA_TEAM' not in plan['content'],
+    )
+
+    w.forget_calls()
+    w.fake.say('ag_minh', 'member_reply', plan_text('Giao luôn.', ('ag_hoa', 'x')))
+    w.reply(w.runner.submit(tid, 'Minh?', mentions=['ag_minh'], client_msg_id='z2'))
+    check(
+        'lượt trò chuyện không được giao việc hay nhờ người khác',
+        len(w.fake.calls) == 1 and not w.waiting(tid),
+    )
+
+
+def review_fix_cases():
+    """Fixes that came out of the final T1 review (I1-I4 and follow-ups)."""
+    w = World('review')
+    team = w.team('Review')
+    tid = team['team_id']
+
+    w.fake.say('ag_lan', 'plan', plan_text('Chia.', ('minh', 'a'), ('Hoa', 'b')))
+    w.job(tid, 'Việc tên hiển thị', 'v1')
+    w.drain()
+    order = w.trail()
+    check(
+        'review I1: giao theo tên hiển thị (khác hoa thường) vẫn tới đúng người',
+        order[0] == ('ag_lan', 'plan')
+        and sorted(order[1:3]) == [('ag_hoa', 'work'), ('ag_minh', 'work')],
+        str(order),
+    )
+
+    w.forget_calls()
+    w.fake.say('ag_lan', 'plan', plan_text('Chia.', ('Người lạ', 'a')))
+    stranger = w.job(tid, 'Việc giao người lạ', 'v2')
+    w.drain()
+    stranger_task = w.task(stranger)
+    check(
+        'review I1: kế hoạch có lệnh giao mà mọi lệnh đều bị bỏ thì việc bị chặn, không báo xong',
+        stranger_task['status'] == 'team_blocked' and stranger_task['block_kind'] == 'failed',
+        str((stranger_task['status'], stranger_task['block_kind'])),
+    )
+    w.ts.team_cancel(stranger['task_id'])
+
+    w.forget_calls()
+
+    async def amend_during_work(req):
+        w.ts.team_amend(req['task_id'], 'thêm bản tiếng Anh')
+        return 'Minh bản cũ'
+
+    w.fake.say('ag_minh', 'work', amend_during_work, 'Minh bản mới')
+    w.fake.say('ag_hoa', 'work', 'Hoa bản mới')
+    pair_job = w.job(tid, 'Hai bạn làm', 'v3', mentions=['ag_minh', 'ag_hoa'])
+    w.drain()
+    redone = sorted(
+        s['agent_key']
+        for s in w.tm.steps(pair_job['task_id'])
+        if s['kind'] == 'work' and s['status'] == 'done' and s['job_revision'] == 2
+    )
+    check(
+        'review I2: sửa yêu cầu việc @ nhiều người: mọi người được giao đều làm lại theo bản mới',
+        redone == ['ag_hoa', 'ag_minh'] and w.task(pair_job)['status'] == 'done',
+        str(redone),
+    )
+
+    w.forget_calls()
+
+    async def pause_during_plan(req):
+        w.tm.update(tid, status='paused')
+        return plan_text('Chia.', ('ag_minh', 'a'))
+
+    w.fake.say('ag_lan', 'plan', pause_during_plan)
+    paused_job = w.job(tid, 'Việc tạm dừng nhanh', 'v4')
+
+    async def pause_then_resume():
+        await w.runner.dispatch_once(wait=False)
+        for _ in range(50):
+            await asyncio.sleep(0.02)
+            if all(job.done() for job in w.runner._jobs.values()):
+                break
+        w.tm.update(tid, status='active')
+        await w.runner.resume_team(tid)
+        await w.runner.wait_jobs()
+
+    run(pause_then_resume())
+    check(
+        'review I3: tạm dừng rồi tiếp tục ngay: việc chạy tiếp tới xong, không kẹt',
+        w.task(paused_job)['status'] == 'done',
+        w.task(paused_job)['status'],
+    )
+
+    w.fake.unreachable = {'ag_hoa'}
+    crash = w.job(tid, 'Hoa làm', 'v5', mentions=['ag_hoa'])
+    w.drain()
+    crash_task = w.task(crash)
+    hoa_turns = [t['status'] for t in w.tm.turns(tid) if t['task_id'] == crash['task_id']]
+    check(
+        'review I4: lỗi bất ngờ trước mốc engine: hoàn lượt, việc bị chặn failed, bước không treo running',
+        crash_task['status'] == 'team_blocked'
+        and crash_task['block_kind'] == 'failed'
+        and hoa_turns == ['refunded']
+        and all(s['status'] != 'running' for s in w.tm.steps(crash['task_id'])),
+        str((crash_task['status'], hoa_turns)),
+    )
+    w.fake.unreachable = set()
+    w.ts.team_cancel(crash['task_id'])
+
+    w.forget_calls()
+    paused_chat = w.runner.submit(
+        tid, 'Ai đó trả lời', mentions=['ag_minh', 'ag_hoa'], client_msg_id='v6'
+    )
+    w.tm.update(tid, status='paused')
+    w.reply(paused_chat)
+    check(
+        'review: nhóm tạm dừng sau khi gửi: lượt trả lời chưa chạy thì không chạy, không tốn lượt',
+        w.fake.calls == []
+        and not [
+            t for t in w.tm.turns(tid) if t['role'] == 'member_reply' and t['status'] != 'refunded'
+        ],
+    )
+    w.tm.update(tid, status='active')
+
+    same_question = ask('Hỏi Hoa.', 'ag_hoa', 'q')
+    w.fake.say('ag_minh', 'work', same_question, same_question, 'Lần này có kết quả')
+    repeat = w.job(tid, 'Minh lặp', 'v7', mentions=['ag_minh'])
+    w.drain()
+    stalled = [s for s in w.tm.steps(repeat['task_id']) if s['note'] and 'tiến triển' in s['note']]
+    check(
+        'review: bước không tiến triển không được áp dụng, thành bước lỗi để Chạy lại',
+        w.task(repeat)['block_kind'] == 'no_progress'
+        and stalled
+        and stalled[0]['status'] == 'failed'
+        and stalled[0]['applied'] is False,
+        str(stalled),
+    )
+    w.runner.unblock(repeat['task_id'], 'retry')
+    w.drain()
+    check(
+        'review: Chạy lại sau không tiến triển: chạy lại bước, việc xong với kết quả mới',
+        w.task(repeat)['status'] == 'done' and w.task(repeat)['result'] == 'Lần này có kết quả',
+        w.task(repeat)['result'],
+    )
+
+    async def cancelled_wait_keeps_no_lock():
+        w.tm.acquire_busy('ag_tu', 'tm_khac', 'tu_khac', lease_s=60)
+        patient_team = dict(team, caps=dict(team['caps'], busy_wait_s=5))
+        waiter = asyncio.ensure_future(w.runner._acquire(patient_team, 'ag_tu', 'tu_x'))
+        await asyncio.sleep(0.1)
+        waiter.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await waiter
+        return w.runner._lock_for(w.tm.busy_slot('ag_tu', tid)).locked()
+
+    check(
+        'review: huỷ lúc đang chờ khoá bận trong kho không giữ khoá trong tiến trình',
+        run(cancelled_wait_keeps_no_lock()) is False,
+    )
+    w.tm.release_busy('ag_tu', 'tu_khac')
+
+
+def wave_cases():
+    """Several @ in one message answer together; a job's Work steps run in waves."""
+    w = World('wave')
+    team = w.team('Đợt')
+    tid = team['team_id']
+    live = Gauge()
+
+    def slow(text, gate=None, *, startup_delay=0, rendezvous=False):
+        """An answer that counts itself in flight. With a gate it waits for it (a rendezvous gate is
+        opened by the second arrival); without one it just takes 0.1 s."""
+
+        async def answer(req):
+            if startup_delay:
+                await asyncio.sleep(startup_delay)
+            live.enter()
+            try:
+                if gate is None:
+                    await asyncio.sleep(0.1)
+                else:
+                    if rendezvous and live.now == 2:
+                        gate.set()
+                    await asyncio.wait_for(gate.wait(), 10 if rendezvous else 2)
+            finally:
+                live.leave()
+            return text
+
+        return answer
+
+    pair_chat = w.runner.submit(
+        tid, 'Hai bạn xem giúp', mentions=['ag_minh', 'ag_hoa'], client_msg_id='w1'
+    )
+
+    async def both_answers_overlap():
+        # Each answer waits for the other one, and Hoa starts late on purpose. A runner that
+        # answers one by one times out here and misses the peak of two.
+        both_started = asyncio.Event()
+        w.fake.say('ag_minh', 'member_reply', slow('Minh trả lời', both_started, rendezvous=True))
+        w.fake.say(
+            'ag_hoa',
+            'member_reply',
+            slow('Hoa trả lời', both_started, startup_delay=0.2, rendezvous=True),
+        )
+        return await w.runner.run_replies(pair_chat)
+
+    outs = run(both_answers_overlap())
+    check(
+        'nhiều @ trong một tin: trả lời CÙNG LÚC', live.peak == 2 and len(outs) == 2, (live, outs)
+    )
+    check(
+        'cả hai lượt có kết cục done',
+        [x['status'] for x in w.tm.replies_of(tid, pair_chat['message_id'])] == ['done', 'done'],
+        w.tm.replies_of(tid, pair_chat['message_id']),
+    )
+
+    live.reset()
+
+    async def cancel_both_replies():
+        gate = asyncio.Event()
+        w.fake.say('ag_minh', 'member_reply', slow('không tới', gate))
+        w.fake.say('ag_hoa', 'member_reply', slow('không tới', gate))
+        sub = w.runner.submit(tid, 'Rồi huỷ', mentions=['ag_minh', 'ag_hoa'], client_msg_id='w2')
+        replying = asyncio.ensure_future(w.runner.run_replies(sub))
+        await wait_until(lambda: live.now == 2, 100)
+        replying.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await replying
+        return sub
+
+    halted = run(cancel_both_replies())
+    rows = w.tm.replies_of(tid, halted['message_id'])
+    check(
+        'huỷ giữa lúc trả lời song song: mọi lượt thành lỗi có Thử lại, không treo',
+        [x['status'] for x in rows] == ['error', 'error']
+        and all(x['reason'] == 'interrupted' for x in rows),
+        rows,
+    )
+    check(
+        'huỷ xong không còn dòng khoá bận',
+        w.tm.busy_of('ag_minh') is None and w.tm.busy_of('ag_hoa') is None,
+    )
+
+    # One step of a wave fails: its partner is still applied, Retry reruns only the failed step and
+    # the synthesis then sees both results.
+    w.forget_calls()
+    live.reset()
+    # The failing step is listed FIRST, which also proves clean results are applied before the
+    # failure is handled.
+    w.fake.say('ag_lan', 'plan', plan_text('Chia.', ('ag_hoa', 'phần B'), ('ag_minh', 'phần A')))
+    w.fake.say('ag_minh', 'work', slow('Phần A xong'))
+    w.fake.say('ag_hoa', 'work', RuntimeError('engine hỏng'))
+    w.fake.say('ag_hoa', 'work', 'Phần B xong')
+    w.fake.say('ag_lan', 'synthesize', 'Tổng hợp A và B')
+    halves = w.job(tid, 'Việc chia đôi', 'w3')
+    w.drain()
+    by_owner = {(s['agent_key'], s['kind']): s for s in w.tm.steps(halves['task_id'])}
+    check('đợt có một bước lỗi: việc dừng failed', w.task(halves)['block_kind'] == 'failed')
+    check(
+        'bước tốt cùng đợt vẫn được áp dụng, không thành đến muộn',
+        by_owner[('ag_minh', 'work')]['status'] == 'done'
+        and by_owner[('ag_minh', 'work')]['applied'] is True,
+        by_owner,
+    )
+    w.runner.unblock(halves['task_id'], 'retry')
+    w.drain()
+    check(
+        'Chạy lại: chỉ bước lỗi chạy lại, việc xong bằng bản tổng hợp hai kết quả',
+        w.task(halves)['status'] == 'done'
+        and len(w.fake.by('ag_minh', 'work')) == 1
+        and len(w.fake.by('ag_hoa', 'work')) == 2
+        and 'Phần A xong' in w.fake.by('ag_lan', 'synthesize')[0]['prompt']
+        and 'Phần B xong' in w.fake.by('ag_lan', 'synthesize')[0]['prompt'],
+        w.task(halves),
+    )
+
+    # Both steps of a wave fail: one parks the job for Retry, the other goes back to the queue
+    # (nothing lost), and Retry redoes both.
+    w.forget_calls()
+    w.fake.say('ag_lan', 'plan', plan_text('Chia.', ('ag_minh', 'phần C'), ('ag_hoa', 'phần D')))
+    w.fake.say('ag_minh', 'work', RuntimeError('hỏng 1'), 'Phần C xong')
+    w.fake.say('ag_hoa', 'work', RuntimeError('hỏng 2'), 'Phần D xong')
+    w.fake.say('ag_lan', 'synthesize', 'Tổng hợp C và D')
+    double_fault = w.job(tid, 'Việc hai lỗi', 'w4')
+    w.drain()
+    work_steps = [s for s in w.tm.steps(double_fault['task_id']) if s['kind'] == 'work']
+    check(
+        'hai bước lỗi: một bước failed, bước kia về hàng chờ',
+        sorted(s['status'] for s in work_steps) == ['failed', 'queued']
+        and w.task(double_fault)['status'] == 'team_blocked',
+        [(s['agent_key'], s['status']) for s in work_steps],
+    )
+    w.runner.unblock(double_fault['task_id'], 'retry')
+    w.drain()
+    synthesis = w.fake.by('ag_lan', 'synthesize')
+    check(
+        'Chạy lại sau hai lỗi: cả hai phần làm lại, tổng hợp đủ',
+        w.task(double_fault)['status'] == 'done'
+        and synthesis
+        and 'Phần C xong' in synthesis[0]['prompt']
+        and 'Phần D xong' in synthesis[0]['prompt'],
+        (w.task(double_fault), w.trail()),
+    )
+
+    # Cancelling in the middle of a wave interrupts every running turn and cancels the job.
+    w.forget_calls()
+    live.reset()
+
+    async def cancel_during_wave():
+        gate = asyncio.Event()
+        w.fake.say('ag_lan', 'plan', plan_text('Chia.', ('ag_minh', 'E'), ('ag_hoa', 'F')))
+        w.fake.say('ag_minh', 'work', slow('không tới', gate))
+        w.fake.say('ag_hoa', 'work', slow('không tới', gate))
+        doomed = w.job(tid, 'Việc bị huỷ giữa đợt', 'w5')
+        await w.runner.dispatch_once(wait=False)
+        await wait_until(lambda: live.now == 2, 200)
+        peak = live.peak
+        w.runner.cancel_job(doomed['task_id'], 'chủ huỷ')
+        await w.runner.wait_jobs()
+        return doomed, peak
+
+    doomed, peak = run(cancel_during_wave())
+    check('hai bước Làm của một việc chạy cùng lúc', peak == 2, peak)
+    doomed_turns = [t for t in w.tm.turns(tid) if t['task_id'] == doomed['task_id']]
+    check(
+        'huỷ giữa đợt: việc huỷ, hai lượt đang chạy đều bị ngắt và tính một lần',
+        w.task(doomed)['status'] == 'cancelled'
+        and sorted(t['status'] for t in doomed_turns if t['role'] == 'work')
+        == ['interrupted', 'interrupted'],
+        [t['status'] for t in doomed_turns],
+    )
+    check('huỷ xong không còn dòng khoá bận', all(w.tm.busy_of(k) is None for k in AGENTS))
+
+    # NAOTA_TEAM_JOB_PARALLEL=1 brings back one Work step at a time.
+    w.forget_calls()
+    live.reset()
+    w.runner.job_parallel = 1
+    w.fake.say('ag_lan', 'plan', plan_text('Chia.', ('ag_minh', 'G'), ('ag_hoa', 'H')))
+    w.fake.say('ag_minh', 'work', slow('G xong'))
+    w.fake.say('ag_hoa', 'work', slow('H xong'))
+    serial = w.job(tid, 'Việc lần lượt', 'w6')
+    w.drain()
+    check(
+        'một chỗ mỗi việc: bước Làm chạy lần lượt',
+        live.peak == 1 and w.task(serial)['status'] == 'done',
+        live,
+    )
+
+
+def malformed_plan_cases():
+    """Regression: a plan whose NAOTA_TEAM block is malformed must block, not finish as done."""
+    w = World('malformed_plan')
+    team = w.team('Malformed Plan')
+    tid = team['team_id']
+
+    def plan_message(job):
+        return [m for m in w.job_messages(team, job) if m['meta'].get('role') == 'plan'][0]
+
+    def roles():
+        return [call['role'] for call in w.fake.calls]
+
+    # 1. The block never closes (no "-->") and there is no usable assign.
+    w.fake.say(
+        'ag_lan',
+        'plan',
+        'Plan 3 parts.\n<!-- NAOTA_TEAM: {"op": "assign", "agent": "ag_minh", "brief": "do x"}}',
+    )
+    unclosed = w.job(tid, 'Unclosed plan directive', 'mp1')
+    w.drain()
+    unclosed_task = w.task(unclosed)
+    unclosed_plan = plan_message(unclosed)
+    unclosed_steps = w.tm.steps(unclosed['task_id'])
+    check(
+        'plan with unclosed NAOTA_TEAM directive blocks instead of finishing done',
+        unclosed_task['status'] == 'team_blocked'
+        and unclosed_task['block_kind'] == 'failed'
+        and unclosed_steps[0]['status'] == 'failed'
+        and not unclosed_plan['meta'].get('job_result')
+        and 'NAOTA_TEAM' not in unclosed_plan['content']
+        and any('-->' in n for n in unclosed_plan['meta'].get('notes', []))
+        and roles() == ['plan'],
+        (
+            unclosed_task['status'],
+            unclosed_task['block_kind'],
+            unclosed_steps[0]['status'],
+            unclosed_plan['meta'],
+        ),
+    )
+    w.ts.team_cancel(unclosed['task_id'])
+
+    # 2. The block closes but its JSON is broken, and again there is no usable assign.
+    w.forget_calls()
+    w.fake.say('ag_lan', 'plan', 'Plan.\n<!-- NAOTA_TEAM: {broken -->')
+    bad_json = w.job(tid, 'Broken JSON plan directive', 'mp2')
+    w.drain()
+    bad_json_task = w.task(bad_json)
+    bad_json_plan = plan_message(bad_json)
+    bad_json_steps = w.tm.steps(bad_json['task_id'])
+    check(
+        'plan with invalid JSON NAOTA_TEAM directive and no assigns blocks instead of finishing done',
+        bad_json_task['status'] == 'team_blocked'
+        and bad_json_task['block_kind'] == 'failed'
+        and bad_json_steps[0]['status'] == 'failed'
+        and not bad_json_plan['meta'].get('job_result')
+        and any('JSON' in n for n in bad_json_plan['meta'].get('notes', []))
+        and roles() == ['plan'],
+        (bad_json_task['status'], bad_json_task['block_kind'], bad_json_steps[0]['status']),
+    )
+    w.ts.team_cancel(bad_json['task_id'])
+
+    # 3. An unclosed block on one line swallows the valid block after it, so the JSON parse fails
+    # and the job blocks cleanly.
+    w.forget_calls()
+    w.fake.say(
+        'ag_lan',
+        'plan',
+        'Plan.\n<!-- NAOTA_TEAM: {"op": "assign", "agent": "ag_minh", "brief": "a"}}\n'
+        '<!-- NAOTA_TEAM: {"op": "assign", "agent": "ag_hoa", "brief": "b"} -->',
+    )
+    swallowed = w.job(tid, 'Swallowed plan directive', 'mp3')
+    w.drain()
+    swallowed_task = w.task(swallowed)
+    check(
+        'plan where unclosed directive breaks subsequent block blocks instead of finishing done',
+        swallowed_task['status'] == 'team_blocked'
+        and swallowed_task['block_kind'] == 'failed'
+        and roles() == ['plan'],
+        (swallowed_task['status'], swallowed_task['block_kind'], roles()),
+    )
+    w.ts.team_cancel(swallowed['task_id'])
+
+    # 4. Plain text with no block marker at all still finishes as done.
+    w.forget_calls()
+    w.fake.say('ag_lan', 'plan', 'Small task, handled directly: finished.')
+    plain = w.job(tid, 'Plain plan', 'mp4')
+    w.drain()
+    plain_task = w.task(plain)
+    plain_plan = plan_message(plain)
+    check(
+        'plain-text plan without NAOTA_TEAM marker still finishes done',
+        plain_task['status'] == 'done' and plain_plan['meta'].get('job_result') is True,
+        (plain_task['status'], plain_plan['meta']),
+    )
+
+
+routing_cases()
+leader_plan_cases()
+help_cases()
+cap_cases()
+late_change_cases()
+two_team_cases()
+parallel_reply_cases()
+cancel_mid_turn_cases()
+restart_cases()
+malformed_directive_cases()
+review_fix_cases()
+wave_cases()
+malformed_plan_cases()
 
 raise SystemExit(1 if fails else 0)

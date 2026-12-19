@@ -1,98 +1,97 @@
-"""Teams page speed: one registry query for the whole list, "Loading" notes, Info tab first.
+"""Speed of the Teams page: one registry query per list, loading notes, and the opening tab.
 
     python tests/run.py team_page_speed_ui      (no network)
 
-The owner saw the Partners and Teams pages open slowly and stay blank meanwhile. Measured with 15
-teams: listing them opened a separate SQLite connection for every member of every team (225 in
-all) just to read the registry, which was 80% of the time. A single batched query brought
-GET /teams from about 85 ms to about 33 ms. Also measured: opening a team costs the same with
-1,500 or 15,000 messages, because those reads are paged and indexed."""
+The owner noticed the Partners and Teams pages were slow to open and blank while they loaded.
+With 15 teams the list route opened its own SQLite connection for each member of each team, 225
+in total, only to read the registry, and that was about 80% of the time. Reading them in one
+batch cut GET /teams from roughly 85 ms to 33 ms. Opening a team was measured too: it costs the
+same at 1,500 or 15,000 messages, since those reads are paged and use an index."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import json
 import tempfile
 from pathlib import Path
 
+LOADING_KEYS = ('ws.loading_list', 'ws.loading_chat', 'teams.loading_list', 'teams.loading_chat')
 
-def between(text, start, end):
-    """The part of `text` after the first `start` and before the next `end`."""
+
+def section(text, start, end):
+    """What follows the first `start` in `text`, up to the next `end`."""
     return text.split(start, 1)[1].split(end, 1)[0]
 
 
-def read_dashboard(name):
+def dashboard_file(name):
     return (ROOT / 'dashboard' / name).read_text(encoding='utf-8')
 
 
-def test_agents_by_keys_reads_many_rows_in_one_connection(monkeypatch):
+def test_batched_registry_lookup_uses_a_single_connection(monkeypatch):
     import resonance_store as RS
 
-    store = RS.GoalStore(Path(tempfile.mkdtemp()) / 'r.sqlite3')
-    owner = RS.Principal('owner', 'owner', '/brain')
-    agent_keys = [store.agent_register(owner, slug)['agent_key'] for slug in ('lan', 'minh', 'hoa')]
+    goals = RS.GoalStore(Path(tempfile.mkdtemp()) / 'r.sqlite3')
+    as_owner = RS.Principal('owner', 'owner', '/brain')
+    keys = [goals.agent_register(as_owner, slug)['agent_key'] for slug in ('lan', 'minh', 'hoa')]
 
-    connections_opened = []
-    open_connection = store._conn
+    conn_calls = []
+    real_conn = goals._conn
 
-    def counted_connection():
-        connections_opened.append(1)
-        return open_connection()
+    def counting_conn():
+        conn_calls.append(1)
+        return real_conn()
 
-    monkeypatch.setattr(store, '_conn', counted_connection)
-    found = store.agents_by_keys('/brain', agent_keys + ['ag_missing', ''])
-    assert set(found) == set(agent_keys) and len(connections_opened) == 1
-    assert found[agent_keys[0]]['slug'] == 'lan'
-    # Keys belong to one brain; asking from another brain finds nothing.
-    assert store.agents_by_keys('/other-brain', agent_keys) == {}
-    # An empty key list must not even open a connection.
-    assert store.agents_by_keys('/brain', []) == {} and len(connections_opened) == 2
-
-
-def test_team_list_reads_the_registry_once_for_every_team():
-    team_api = (SERVER / 'team_api.py').read_text(encoding='utf-8')
-    list_route = between(team_api, "@app.get('/teams')", '@app.')
-    assert (
-        list_route.count('_regs_of(') == 1
-        and 'api.faces(row, meta, own_members, regs)' in list_route
-    )
-    member_views = between(team_api, 'def member_views(', '\n    def ')
-    assert 'rs.agent_by_key(' not in member_views and '_regs_of(rs, root, members)' in member_views
-    authors = between(team_api, 'def authors(', '\n    def ')
-    assert 'rs.agent_by_key(' not in authors
+    monkeypatch.setattr(goals, '_conn', counting_conn)
+    by_key = goals.agents_by_keys('/brain', keys + ['ag_missing', ''])
+    assert set(by_key) == set(keys) and len(conn_calls) == 1
+    assert by_key[keys[0]]['slug'] == 'lan'
+    # Agent keys are scoped to their brain, so another brain sees none of them.
+    assert goals.agents_by_keys('/other-brain', keys) == {}
+    # Nothing to look up means no connection at all.
+    assert goals.agents_by_keys('/brain', []) == {} and len(conn_calls) == 2
 
 
-def test_pages_say_loading_and_teams_open_on_the_info_tab():
-    workspace_js = read_dashboard('workspace.js')
-    assert 'id="wsList">${loadingHtml(\'ws.loading_list\')}' in workspace_js
-    # Since 2026-11-13 this line also clears the cached list HTML used to skip identical redraws.
-    empty_list_line = (
-        "if (!listLoaded && !list.length) {\n\t\t\thideTip();\n\t\t\tbox.__wsHtml = null;\n"
+def test_team_routes_share_one_registry_read():
+    source = (SERVER / 'team_api.py').read_text(encoding='utf-8')
+    listing = section(source, "@app.get('/teams')", '@app.')
+    assert listing.count('_regs_of(') == 1 and 'api.faces(row, meta, own_members, regs)' in listing
+    views = section(source, 'def member_views(', '\n    def ')
+    assert 'rs.agent_by_key(' not in views and '_regs_of(rs, root, members)' in views
+    assert 'rs.agent_by_key(' not in section(source, 'def authors(', '\n    def ')
+
+
+def test_loading_notes_and_default_tab():
+    workspace = dashboard_file('workspace.js')
+    assert 'id="wsList">${loadingHtml(\'ws.loading_list\')}' in workspace
+    # From 2026-11-13 the same branch also drops the cached list HTML that lets an identical
+    # redraw be skipped.
+    first_load_branch = (
+        'if (!listLoaded && !list.length) {\n\t\t\thideTip();\n\t\t\tbox.__wsHtml = null;\n'
         "\t\t\tbox.innerHTML = loadingHtml('ws.loading_list');\n\t\t\treturn;\n\t\t}"
     )
-    assert empty_list_line in workspace_js
+    assert first_load_branch in workspace
 
-    teams_js = read_dashboard('teams.js')
+    teams = dashboard_file('teams.js')
     assert (
-        "loadingMarkup('teams.loading_list')" in teams_js
-        and "loadingMarkup('teams.loading_chat')" in teams_js
+        "loadingMarkup('teams.loading_list')" in teams
+        and "loadingMarkup('teams.loading_chat')" in teams
     )
-    assert 'state.msgsFor !== state.activeId' in teams_js
-    # Owner, 17/11/2026: a team that has jobs opens on Jobs, one with none opens on Info
-    # (see defaultTab in teams.js).
-    open_team = between(teams_js, 'function selectTeam(', '\n\tfunction ')
+    assert 'state.msgsFor !== state.activeId' in teams
+    # The owner's rule from 17/11/2026: open on Jobs when the team has jobs, otherwise on Info
+    # (defaultTab in teams.js decides).
+    select_team = section(teams, 'function selectTeam(', '\n\tfunction ')
     assert (
-        'state.side = sideOpenByDefault();' in open_team
-        and 'if (state.side) state.tab = defaultTab(null, listedSet && listedSet.counts);' in open_team
+        'state.side = sideOpenByDefault();' in select_team
+        and 'if (state.side) state.tab = defaultTab(null, listedSet && listedSet.counts);'
+        in select_team
     )
-    assert 'storeSideState(false)' in between(teams_js, 'function hideSidePanel(', '\n\t}')
+    assert 'storeSideState(false)' in section(teams, 'function hideSidePanel(', '\n\t}')
 
-    css = read_dashboard('console.css')
-    assert '.pg-loading {' in css and '.ws-btn.tm-icon { width: 36px; height: 36px;' in css
+    styles = dashboard_file('console.css')
+    assert '.pg-loading {' in styles and '.ws-btn.tm-icon { width: 36px; height: 36px;' in styles
 
-    needed_keys = ('ws.loading_list', 'ws.loading_chat', 'teams.loading_list', 'teams.loading_chat')
     for lang in ('vi', 'en'):
-        strings = json.loads(read_dashboard(f'i18n/{lang}.json'))
-        for key in needed_keys:
-            assert strings.get(key), (lang, key)
+        translations = json.loads(dashboard_file(f'i18n/{lang}.json'))
+        for key in LOADING_KEYS:
+            assert translations.get(key), (lang, key)
 
 
 if __name__ == '__main__':

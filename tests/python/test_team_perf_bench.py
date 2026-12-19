@@ -1,6 +1,9 @@
-"""Nhóm chat team T4: script đo tools/team_perf_bench.py còn chạy được (số liệu nhỏ; không phải phép đo).
+"""Team chat T4: tools/team_perf_bench.py still runs end to end.
 
 python tests/run.py team_perf_bench -v
+
+A smoke run on tiny numbers (2 teams, 40 messages, 2 runs). The timings it writes are not judged
+here; only the shape of the report is.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -10,59 +13,42 @@ import sys
 import tempfile
 from pathlib import Path
 
-out = Path(tempfile.mkdtemp(prefix='team-bench-')) / 'r.json'
-p = subprocess.run(
-    [
-        sys.executable,
-        '-X',
-        'utf8',
-        str(ROOT / 'tools' / 'team_perf_bench.py'),
-        '--teams',
-        '2',
-        '--messages',
-        '40',
-        '--runs',
-        '2',
-        '--out',
-        str(out),
-    ],
-    capture_output=True,
-    text=True,
-    encoding='utf-8',
-    timeout=600,
-)
-fails = []
+TEAM_ROUTES = {'GET /teams', 'GET /teams/{id}', 'GET /teams/{id}/queue', 'GET /teams/{id}/search'}
+BENCH_ARGS = {'--teams': '2', '--messages': '40', '--runs': '2'}
+
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:400]}' if extra and not cond else '')
-    )
+    detail = f'  {str(extra)[:400]}' if extra and not cond else ''
+    print(f"{'ok   ' if cond else 'FAIL '}{name}{detail}")
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-check('script đo chạy xong', p.returncode == 0, p.stderr[-800:])
-d = json.loads(out.read_text(encoding='utf-8')) if out.is_file() else {}
+report_path = Path(tempfile.mkdtemp(prefix='team-bench-')) / 'r.json'
+command = [sys.executable, '-X', 'utf8', str(ROOT / 'tools' / 'team_perf_bench.py')]
+for flag, value in BENCH_ARGS.items():
+    command += [flag, value]
+command += ['--out', str(report_path)]
+bench = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', timeout=600)
+
+check('script đo chạy xong', bench.returncode == 0, bench.stderr[-800:])
+report = json.loads(report_path.read_text(encoding='utf-8')) if report_path.is_file() else {}
+routes = report.get('routes', {})
 check(
     'ghi rõ là số đo API phía server trên máy local, kèm máy đo',
-    d.get('kind') == 'api_server_side_local'
-    and 'VPS' in d.get('note', '')
-    and d.get('machine', {}).get('platform'),
-    d,
+    report.get('kind') == 'api_server_side_local'
+    and 'VPS' in report.get('note', '')
+    and report.get('machine', {}).get('platform'),
+    report,
 )
 check(
     'đo đủ các route nhóm, có trung vị và p95',
-    {'GET /teams', 'GET /teams/{id}', 'GET /teams/{id}/queue', 'GET /teams/{id}/search'}
-    <= set(d.get('routes', {}))
-    and all('median_ms' in v and 'p95_ms' in v for v in d.get('routes', {}).values()),
-    d.get('routes'),
+    TEAM_ROUTES <= set(routes)
+    and all('median_ms' in timing and 'p95_ms' in timing for timing in routes.values()),
+    report.get('routes'),
 )
-check(
-    'mở nhóm chỉ tải trang đầu',
-    d.get('open_team_loads', {}).get('messages') == 20,
-    d.get('open_team_loads'),
-)
-raise SystemExit(1 if fails else 0)
+first_load = report.get('open_team_loads', {})
+check('mở nhóm chỉ tải trang đầu', first_load.get('messages') == 20, report.get('open_team_loads'))
+raise SystemExit(1 if failures else 0)

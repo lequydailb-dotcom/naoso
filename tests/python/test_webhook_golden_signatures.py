@@ -1,6 +1,5 @@
 """Frozen signature fixtures for webhook_verify (webhook platform M4).
-
-    python tests/run.py webhook_golden_signatures
+Run the file directly or through tests/run.py.
 
 tests/fixtures/webhooks/signatures.json is FROZEN: any webhook_verify change that alters what a
 provider's genuine signature looks like fails here. `github_docs_vector` is the sample GitHub
@@ -12,6 +11,7 @@ Systeme.io delivery takes its place. Every fixture also travels the real receive
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -22,25 +22,24 @@ STATE = Path(tempfile.mkdtemp(prefix='naota-wh-golden-'))
 os.environ['NAOTA_STATE_DIR'] = str(STATE)
 os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = '1'
 os.environ['NAOTA_WH_NO_NETWORK'] = '1'
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import webhook_rules as wr  # noqa: E402
 import webhook_triggers as wt  # noqa: E402
 import webhook_verify as wv  # noqa: E402
 from starlette.datastructures import Headers  # noqa: E402
 
-fails = []
+failures = []
 SIGNED_PROVIDERS = {'github', 'stripe', 'shopify', 'hmac_sha256', 'systeme_io'}
 
 
 def check(name, cond, detail=''):
-    note = '  [' + str(detail) + ']' if detail and not cond else ''
-    print(('ok   ' if cond else 'FAIL ') + name + note)
-    if not cond:
-        fails.append(name)
+    if cond:
+        print('ok   ' + name)
+        return
+    print('FAIL ' + name + (f'  [{detail}]' if detail else ''))
+    failures.append(name)
 
 
 def load_fixtures():
@@ -157,7 +156,7 @@ for fixture in FIXTURES:
     check_verify(fixture)
 asyncio.run(check_receive_path())
 
-if fails:
-    print(f'\nFAIL {len(fails)}: ' + ', '.join(fails))
+if failures:
+    print(f'\nFAIL {len(failures)}: ' + ', '.join(failures))
     sys.exit(1)
 print('\nOK - test_webhook_golden_signatures: all pass')

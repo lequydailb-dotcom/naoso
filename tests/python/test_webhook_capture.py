@@ -1,175 +1,193 @@
-"""tools/webhook_capture.py, the bridge to spec §16.6: a stored delivery becomes a masked fixture (same shape and
-types, no customer data, no credential) and a hook configuration is checked against such fixtures.
+"""Checks for tools/webhook_capture.py, the bridge to spec §16.6.
 
-    python tests/run.py webhook_capture
+A stored delivery is exported as a masked fixture (same shape and value types, with no customer
+data and no credential), and a hook configuration can then be checked against such fixtures.
+Run the file directly or through tests/run.py.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
 
 import test_webhook_spec_matrix as mx  # noqa: E402  (the harness; its main() runs only as a script)
+import webhook_rules as wr  # noqa: E402
+import webhook_triggers as wt  # noqa: E402
 
 sys.path.insert(0, str(ROOT / 'tools'))
 import webhook_capture as wc  # noqa: E402
 
-fails = []
+failures = []
+REAL_ORDER_FIXTURE = (
+    ROOT / 'tests' / 'fixtures' / 'webhooks' / 'captured' / 'poscake-order-create.json'
+)
+CUSTOMER_DETAILS = ('Nguyễn Lan', '0912345678', '0987654321', 'lan@example.com', '12 Lê Lợi')
+# Keys whose values belong to staff accounts rather than to the order itself.
+STAFF_WORDS = {'editor', 'creator', 'seller', 'care', 'marketer', 'mkter', 'staff', 'user', 'agent'}
 
 
 def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
+    if cond:
+        print('ok   ' + name)
+        return
+    print('FAIL ' + name + (f'  [{them}]' if them else ''))
+    failures.append(name)
+
+
+async def close_feature(feature):
+    """Let queued runs finish, then release the store so its files can be read or removed."""
+    await feature.wait_idle()
+    feature.store().close()
+    feature._store = None
+
+
+def first_decision(rules, fixture_paths):
+    return wc.check(rules, [str(path) for path in fixture_paths])
+
+
+async def export_and_check():
+    workdir = Path(tempfile.mkdtemp(prefix='wh-capture-'))
+    feature = mx.make(workdir)
+    hook, token, _ = feature.create(
+        '/b1', name='POSCake', target='task', text='x', rules=mx.SPEC_RULES
     )
-    if not cond:
-        fails.append(name)
-
-
-async def main():
-    sd = Path(tempfile.mkdtemp(prefix='wh-capture-'))
-    f = mx.make(sd)
-    h, t, _ = f.create('/b1', name='POSCake', target='task', text='x', rules=mx.SPEC_RULES)
     order = dict(
         mx.ORDER,
         shipping_address={'line1': '12 Lê Lợi', 'phone': '0912345678'},
         total=350000,
         note='giao giờ hành chính, gọi chị Lan 0987654321 hoặc lan@example.com',
     )
-    c, r = await f.accept(
-        h['id'],
-        t,
-        json.dumps(order, ensure_ascii=False).encode(),
-        'application/json',
-        'cap-1',
-        headers={
-            'content-type': 'application/json',
-            'x-request-id': 'req-9',
-            'user-agent': 'POSCake-Webhook/1.0',
-        },
+    delivery_headers = {
+        'content-type': 'application/json',
+        'x-request-id': 'req-9',
+        'user-agent': 'POSCake-Webhook/1.0',
+    }
+    body = json.dumps(order, ensure_ascii=False).encode()
+    _, reply = await feature.accept(
+        hook['id'], token, body, 'application/json', 'cap-1', headers=delivery_headers
     )
-    await f.wait_idle()
-    f.store().close()
-    f._store = None
-    out = sd / 'captured' / 'poscake-order.json'
-    fx = wc.export(sd, r['event_id'], 'run', out)
-    text = out.read_text(encoding='utf-8')
-    leaks = [
-        s
-        for s in ('Nguyễn Lan', '0912345678', '0987654321', 'lan@example.com', '12 Lê Lợi')
-        if s in text
-    ]
-    check('export: no customer name, phone, e-mail or address in the fixture', not leaks, leaks)
-    p = fx['payload']
+    await close_feature(feature)
+
+    exported_path = workdir / 'captured' / 'poscake-order.json'
+    exported = wc.export(workdir, reply['event_id'], 'run', exported_path)
+    exported_text = exported_path.read_text(encoding='utf-8')
+    leaked = [detail for detail in CUSTOMER_DETAILS if detail in exported_text]
+    check('export: no customer name, phone, e-mail or address in the fixture', not leaked, leaked)
+    payload = exported['payload']
     check(
         'export: the shape and the types the rules read are kept (ids, status, item names, number types)',
-        p['id'] == 1001
-        and p['status'] == 1
-        and p['shop_id'] == 7
-        and isinstance(p['total'], int)
-        and [i['name'] for i in p['items']] == [i['name'] for i in mx.ORDER['items']]
-        and isinstance(p['shipping_address']['phone'], str),
-        p,
+        payload['id'] == 1001
+        and payload['status'] == 1
+        and payload['shop_id'] == 7
+        and isinstance(payload['total'], int)
+        and [item['name'] for item in payload['items']]
+        == [item['name'] for item in mx.ORDER['items']]
+        and isinstance(payload['shipping_address']['phone'], str),
+        payload,
     )
+    kept_headers = exported['headers']
     check(
         'export: the headers are the ones Naota keeps, no token',
-        'x-naota-token' not in json.dumps(fx['headers']).lower()
-        and fx['headers'].get('user-agent') == 'POSCake-Webhook/1.0',
-        fx['headers'],
+        'x-naota-token' not in json.dumps(kept_headers).lower()
+        and kept_headers.get('user-agent') == 'POSCake-Webhook/1.0',
+        kept_headers,
     )
-    cfg = sd / 'hook.json'
-    cfg.write_text(json.dumps({'rules': mx.SPEC_RULES}), encoding='utf-8')
-    res = wc.check({'rules': mx.SPEC_RULES}, [out])
+
+    config_path = workdir / 'hook.json'
+    config_path.write_text(json.dumps({'rules': mx.SPEC_RULES}), encoding='utf-8')
+    results = wc.check({'rules': mx.SPEC_RULES}, [exported_path])
     check(
         "check: the captured order gets the decision it expects under the hook's rules",
-        res[0]['ok'] and res[0]['decision'] == 'run',
-        res,
+        results[0]['ok'] and results[0]['decision'] == 'run',
+        results,
     )
-    wrong = dict(json.loads(text), expect='filtered')
-    out2 = sd / 'captured' / 'poscake-wrong.json'
-    out2.write_text(json.dumps(wrong, ensure_ascii=False), encoding='utf-8')
-    code = wc.main(['check', '--config', str(cfg), str(out), str(out2)])
-    check('check: a fixture whose expected decision differs fails the run (exit 1)', code == 1)
+    mismatched_path = workdir / 'captured' / 'poscake-wrong.json'
+    mismatched = dict(json.loads(exported_text), expect='filtered')
+    mismatched_path.write_text(json.dumps(mismatched, ensure_ascii=False), encoding='utf-8')
+    exit_code = wc.main(
+        ['check', '--config', str(config_path), str(exported_path), str(mismatched_path)]
+    )
+    check('check: a fixture whose expected decision differs fails the run (exit 1)', exit_code == 1)
 
-    real_capture()
-    await prompt_sees_whole_order()
+
+def staff_values(payload):
+    """Every non-blank string found under a staff-related key, as {json path: length}."""
+    found = {}
+
+    def visit(value, path, under_staff):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                visit(child, f'{path}.{key}', under_staff or bool(wt._key_words(key) & STAFF_WORDS))
+        elif isinstance(value, list):
+            for position, child in enumerate(value):
+                visit(child, f'{path}[{position}]', under_staff)
+        elif under_staff and isinstance(value, str) and value and set(value) != {'x'}:
+            found[path] = len(value)
+
+    visit(payload, '$', False)
+    return found
 
 
-def real_capture():
-    """The first REAL POSCake delivery (event_type create): what it teaches is pinned here."""
-    import re
-    import webhook_triggers as wt
+def product_filter(name_path):
+    return {
+        'path': name_path,
+        'op': 'contains',
+        'value': 'SanPhamMau',
+        'quantifier': 'any',
+        'case_sensitive': False,
+        'reason': 'product_not_found',
+    }
 
-    uid = 'abafe6f1-1708-4eda-896a-e180520504e5'  # a made-up staff account id
-    seen = wt.mask_payload(
+
+def check_real_capture():
+    """What the first REAL POSCake delivery (event_type create) taught us, pinned down."""
+    staff_id = 'abafe6f1-1708-4eda-896a-e180520504e5'  # an invented staff account id
+    masked = wt.mask_payload(
         {
             'id': 739,
-            'creator': {'id': uid},
-            'editor_id': uid,
-            'assigning_seller_id': uid,
-            'last_editor': {'id': uid},
-            'items': [{'assigning_seller': {'id': uid}}],
+            'creator': {'id': staff_id},
+            'editor_id': staff_id,
+            'assigning_seller_id': staff_id,
+            'last_editor': {'id': staff_id},
+            'items': [{'assigning_seller': {'id': staff_id}}],
         }
     )
     check(
         'masked view: a staff account id (creator, editor, seller) is hidden, the order id still shows',
-        not any(part in json.dumps(seen) for part in ('abafe6f', '4eda', '896a'))
-        and seen['id'] == 739,
-        seen,
+        not any(piece in json.dumps(masked) for piece in ('abafe6f', '4eda', '896a'))
+        and masked['id'] == 739,
+        masked,
     )
-    fx = ROOT / 'tests' / 'fixtures' / 'webhooks' / 'captured' / 'poscake-order-create.json'
-    text = fx.read_text(encoding='utf-8')
-    doc = json.loads(text)
+    fixture_text = REAL_ORDER_FIXTURE.read_text(encoding='utf-8')
+    capture = json.loads(fixture_text)
     check(
         'real capture: POSCake sends no signature and no custom header (content-type and user-agent only)',
-        sorted(doc['headers']) == ['content-type', 'user-agent'],
-        doc['headers'],
+        sorted(capture['headers']) == ['content-type', 'user-agent'],
+        capture['headers'],
     )
-    leaks = re.findall(
-        r'[\w.+-]+@[\w-]+\.[\w.]+|\b0\d{9}\b|pke\.gg/\w+|pancake-auth|order_id=\d+', text
+    contact_or_link = re.findall(
+        r'[\w.+-]+@[\w-]+\.[\w.]+|\b0\d{9}\b|pke\.gg/\w+|pancake-auth|order_id=\d+', fixture_text
     )
     check(
         'real capture: no e-mail, phone number, payment or tracking link left in the fixture',
-        not leaks,
-        leaks,
+        not contact_or_link,
+        contact_or_link,
     )
-    staff, people = (
-        {},
-        {'editor', 'creator', 'seller', 'care', 'marketer', 'mkter', 'staff', 'user', 'agent'},
-    )
-
-    def walk(v, path, under):
-        if isinstance(v, dict):
-            for k, x in v.items():
-                walk(x, f'{path}.{k}', under or bool(wt._key_words(k) & people))
-        elif isinstance(v, list):
-            for i, x in enumerate(v):
-                walk(x, f'{path}[{i}]', under)
-        elif under and isinstance(v, str) and v and set(v) != {'x'}:
-            staff[path] = len(v)
-
-    walk(doc['payload'], '$', False)
+    leftover_staff = staff_values(capture['payload'])
     check(
         'real capture: no staff account id or other value left under editor, creator or seller (review)',
-        not staff,
-        staff,
+        not leftover_staff,
+        leftover_staff,
     )
-    real = {
+    real_field_rules = {
         'rules': {
             'filter': {
                 'all': [
                     {'path': 'event_type', 'op': 'eq', 'value': 'create'},
-                    {
-                        'path': 'items[*].variation_info.name',
-                        'op': 'contains',
-                        'value': 'SanPhamMau',
-                        'quantifier': 'any',
-                        'case_sensitive': False,
-                        'reason': 'product_not_found',
-                    },
+                    product_filter('items[*].variation_info.name'),
                 ]
             },
             'dedup': {
@@ -181,79 +199,64 @@ def real_capture():
             'correlation': 'id',
         }
     }
-    res = wc.check(real, [str(fx)])
+    results = first_decision(real_field_rules, [REAL_ORDER_FIXTURE])
     check(
         'real capture: rules on the real field names (event_type, items[*].variation_info.name) run the order',
-        res[0]['ok'] and res[0]['decision'] == 'run',
-        res,
+        results[0]['ok'] and results[0]['decision'] == 'run',
+        results,
     )
-    spec = {
+    spec_field_rules = {
         'rules': {
             'filter': {
                 'all': [
                     {'path': 'status', 'op': 'eq', 'value': 1},
-                    {
-                        'path': 'items[*].name',
-                        'op': 'contains',
-                        'value': 'SanPhamMau',
-                        'quantifier': 'any',
-                        'case_sensitive': False,
-                        'reason': 'product_not_found',
-                    },
+                    product_filter('items[*].name'),
                 ]
             }
         }
     }
-    res = wc.check(spec, [str(fx)])
+    results = first_decision(spec_field_rules, [REAL_ORDER_FIXTURE])
     check(
         "real capture: the spec's illustrative names (status 1, items[*].name) would ignore every real new order",
-        res[0]['decision'] == 'filtered',
-        res,
+        results[0]['decision'] == 'filtered',
+        results,
     )
 
 
-async def prompt_sees_whole_order():
-    """a hook whose prompt decides by the order's fields must get the whole order. The AI run read the first
-    8000 characters of the pretty-printed body, which cut a one-item POSCake order before its id and total."""
-    fx = json.loads(
-        (
-            ROOT / 'tests' / 'fixtures' / 'webhooks' / 'captured' / 'poscake-order-create.json'
-        ).read_text(encoding='utf-8')
-    )
-    order = fx['payload']
-    order['items'] = order['items'] * 4  # a four-item order, still well under the body cap
-    seen = []
+async def check_prompt_gets_whole_order():
+    """A hook whose prompt decides from the order's fields needs the whole order. The AI run used
+    to read only the first 8000 characters of the pretty-printed body, which cut a one-item
+    POSCake order before its id and total."""
+    order = json.loads(REAL_ORDER_FIXTURE.read_text(encoding='utf-8'))['payload']
+    order['items'] = order['items'] * 4  # four items, still well under the body cap
+    prompts = []
 
-    async def capture(brain, text, level):
-        seen.append(text)
+    async def record_prompt(brain, text, level):
+        prompts.append(text)
         return '[SILENT]', ''
 
-    sd = Path(tempfile.mkdtemp(prefix='wh-prompt-'))
-    f = mx.make(sd, run_task=capture)
-    h, t, _ = f.create(
+    workdir = Path(tempfile.mkdtemp(prefix='wh-prompt-'))
+    feature = mx.make(workdir, run_task=record_prompt)
+    hook, token, _ = feature.create(
         '/b1', name='Mọi nguồn', target='task', text='Đọc trạng thái đơn rồi làm theo.'
     )
-    big = 'x' * 70000
-    for key, doc in (('p-1', order), ('p-2', {'long_text_0287': big})):
-        c, r = await f.accept(
-            h['id'], t, json.dumps(doc, ensure_ascii=False).encode(), 'application/json', key
-        )
-        check(f'prompt: event {key} accepted', c == 202, (c, r))
-    await f.wait_idle()
-    f.store().close()
-    f._store = None
-    p1 = next((x for x in seen if '"event_type"' in x), '')
+    oversized = {'long_text_0287': 'x' * 70000}
+    for key, document in (('p-1', order), ('p-2', oversized)):
+        body = json.dumps(document, ensure_ascii=False).encode()
+        status, reply = await feature.accept(hook['id'], token, body, 'application/json', key)
+        check(f'prompt: event {key} accepted', status == 202, (status, reply))
+    await close_feature(feature)
+
+    order_prompt = next((text for text in prompts if '"event_type"' in text), '')
     check(
         'prompt: a four-item POSCake order reaches the AI whole (order id, total, every item, no cut)',
-        '"id": 739' in p1
-        and '"total_price"' in p1
-        and p1.count('"variation_info"') == 4
-        and 'đã cắt' not in p1,
-        len(p1),
+        '"id": 739' in order_prompt
+        and '"total_price"' in order_prompt
+        and order_prompt.count('"variation_info"') == 4
+        and 'đã cắt' not in order_prompt,
+        len(order_prompt),
     )
-    import webhook_rules as wr
-
-    one = wr.validate(
+    shared_rules = wr.validate(
         {
             'dedup': {
                 'business_paths': ['shop_id', 'id', 'status'],
@@ -263,31 +266,37 @@ async def prompt_sees_whole_order():
             'correlation': 'id',
         }
     )
-    other = wr.evaluate(
-        one,
+    foreign_event = wr.evaluate(
+        shared_rules,
         b'{"type": "contact.subscribed", "data": {"email": "a@example.com"}}',
         'application/json',
     )
-    pos = wr.evaluate(one, json.dumps(order).encode(), 'application/json')
+    poscake_event = wr.evaluate(shared_rules, json.dumps(order).encode(), 'application/json')
     check(
         "one webhook for every source (guide §3): another platform's event runs, a POSCake order gets its key",
-        other['decision'] == 'run'
-        and not other.get('business_key')
-        and pos['decision'] == 'run'
-        and bool(pos.get('business_key')),
-        (other['decision'], pos['decision']),
+        foreign_event['decision'] == 'run'
+        and not foreign_event.get('business_key')
+        and poscake_event['decision'] == 'run'
+        and bool(poscake_event.get('business_key')),
+        (foreign_event['decision'], poscake_event['decision']),
     )
-    p2 = next((x for x in seen if '"long_text_0287"' in x), '')
+    oversized_prompt = next((text for text in prompts if '"long_text_0287"' in text), '')
     check(
         'prompt: a body past the limit is cut with a note saying so, not silently',
-        'đã cắt' in p2 and len(p2) < 45000,
-        len(p2),
+        'đã cắt' in oversized_prompt and len(oversized_prompt) < 45000,
+        len(oversized_prompt),
     )
+
+
+async def run_all():
+    await export_and_check()
+    check_real_capture()
+    await check_prompt_gets_whole_order()
 
 
 if __name__ == '__main__':
-    asyncio.run(main())
-    if fails:
-        print(f'\nFAIL {len(fails)}: ' + '; '.join(fails))
+    asyncio.run(run_all())
+    if failures:
+        print(f'\nFAIL {len(failures)}: ' + '; '.join(failures))
         sys.exit(1)
     print('\nOK - test_webhook_capture: all pass')

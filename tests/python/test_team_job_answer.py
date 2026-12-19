@@ -1,10 +1,11 @@
-"""19/11/2026: the owner answers a team job stopped on a step, instead of only pressing Retry.
+"""The owner can answer a team job that stopped on a step, not just press Retry (19/11/2026).
 
     python tests/run.py team_job_answer
 
-The owner: "một số việc chờ như này không hỏi lại được cũng không tương tác được để làm rõ yêu cầu", "thử lại không
-được thì chỉ có ấn X để tắt thôi". Retry ran the same brief again and stopped again; the answer now reaches the member.
-Fake engines only, no model call.
+Owner feedback that started this: "một số việc chờ như này không hỏi lại được cũng không tương
+tác được để làm rõ yêu cầu" and "thử lại không được thì chỉ có ấn X để tắt thôi". Retry only
+replayed the same brief, which stopped in the same place. Now the owner's answer is handed to the
+member. The engines are fakes; no model is called.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -13,200 +14,219 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-team-answer-')
-STATE = Path(os.environ['NAOTA_STATE_DIR'])
+STATE_DIR = Path(os.environ['NAOTA_STATE_DIR'])
 
 import sessions  # noqa: E402
 import task_store  # noqa: E402
 import team_runner as TR  # noqa: E402
 import team_store  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  {extra}' if extra and not cond else ''))
+    detail = f'  {extra}' if extra and not cond else ''
+    print(f"{'ok   ' if cond else 'FAIL '}{name}{detail}")
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-def directive(**op):
-    return f'\n<!-- NAOTA_TEAM: {json.dumps(op, ensure_ascii=False)} -->'
+def team_op(**fields):
+    """The hidden NAOTA_TEAM comment a member appends to steer the job."""
+    return f'\n<!-- NAOTA_TEAM: {json.dumps(fields, ensure_ascii=False)} -->'
 
 
-AGENTS = {'ag_lan': ('lan', 'Lan'), 'ag_vy': ('vy', 'Vy')}
+MEMBERS = {'ag_lan': ('lan', 'Lan'), 'ag_vy': ('vy', 'Vy')}
+OWNER_ANSWER = 'Dùng bản v1, bỏ qua kiểm chứng v2'
 
 
-class Fake:
+class ScriptedEngine:
+    """Replies from a per-(agent, role) script, then with a default line; logs each request."""
+
     def __init__(self):
-        self.script = {}
+        self.lines = {}
         self.calls = []
 
-    def say(self, agent, role, *answers):
-        self.script.setdefault((agent, role), []).extend(answers)
+    def say(self, agent, role, *replies):
+        self.lines.setdefault((agent, role), []).extend(replies)
 
     def engine_for(self, team, agent_key, role):
-        async def run(req):
-            self.calls.append(dict(req, agent=agent_key))
-            queue = self.script.get((agent_key, role)) or []
-            ans = queue.pop(0) if queue else f'{agent_key} {role} xong'
-            return {'text': ans, 'tokens_in': 1, 'tokens_out': 1}
+        async def reply(request):
+            self.calls.append(dict(request, agent=agent_key))
+            pending = self.lines.get((agent_key, role)) or []
+            text = pending.pop(0) if pending else f'{agent_key} {role} xong'
+            return {'text': text, 'tokens_in': 1, 'tokens_out': 1}
 
-        return 'fake', 'fake-model', run
+        return 'fake', 'fake-model', reply
 
 
-def world(name):
-    d = STATE / name
-    d.mkdir()
-    ss = sessions.SessionStore(db_path=d / 'sessions.db')
-    ts = task_store.TaskStore(d / 'kanban.sqlite3')
-    tm = team_store.TeamStore(d / 'team.sqlite3')
-    fake = Fake()
+def member_info(brain, key):
+    slug, name = MEMBERS[key]
+    return {'slug': slug, 'name': name, 'system': f'Bạn là {name}.'}
 
-    def agent_info(brain, key):
-        slug, nm = AGENTS[key]
-        return {'slug': slug, 'name': nm, 'system': f'Bạn là {nm}.'}
 
-    r = TR.TeamRunner(
-        teams=tm,
-        tasks=ts,
-        sessions=ss,
-        engine_for=fake.engine_for,
-        agent_info=agent_info,
+def build_world(name):
+    """Fresh stores, a runner on a scripted engine and one team led by Lan with Vy as member."""
+    folder = STATE_DIR / name
+    folder.mkdir()
+    world = SimpleNamespace(
+        chats=sessions.SessionStore(db_path=folder / 'sessions.db'),
+        tasks=task_store.TaskStore(folder / 'kanban.sqlite3'),
+        teams=team_store.TeamStore(folder / 'team.sqlite3'),
+        engine=ScriptedEngine(),
+    )
+    world.runner = TR.TeamRunner(
+        teams=world.teams,
+        tasks=world.tasks,
+        sessions=world.chats,
+        engine_for=world.engine.engine_for,
+        agent_info=member_info,
         publish=lambda ev: None,
         notify=lambda team_id, text: None,
     )
-    tid = team_store.new_team_id()
-    sid = ss.create_session(brain='B', channel=f'team:{tid}', title=name)
-    tm.create_team('B', name, 'mô tả', sid, team_id=tid)
-    for k in AGENTS:
-        tm.add_member(tid, k, AGENTS[k][0])
-    tm.set_leader(tid, 'ag_lan')
-    return ss, ts, tm, fake, r, tm.get(tid)
+    team_id = team_store.new_team_id()
+    session_id = world.chats.create_session(brain='B', channel=f'team:{team_id}', title=name)
+    world.teams.create_team('B', name, 'mô tả', session_id, team_id=team_id)
+    for key, (slug, _) in MEMBERS.items():
+        world.teams.add_member(team_id, key, slug)
+    world.teams.set_leader(team_id, 'ag_lan')
+    world.team = world.teams.get(team_id)
+    return world
 
 
-def run(coro):
-    return asyncio.run(coro)
+def chat_messages(world):
+    return world.chats.get_team_messages_page(world.team['session_id'], limit=100)['messages']
 
 
-def messages(ss, sid):
-    return ss.get_team_messages_page(sid, limit=100)['messages']
+def start_job(world, text, msg_id):
+    """Submit a job and let one dispatch run it until the scripted failure stops it."""
+    job = world.runner.submit(world.team['team_id'], text, as_job=True, client_msg_id=msg_id)
+    asyncio.run(world.runner.dispatch_once(wait=True))
+    return job['task_id']
 
 
-ss, ts, tm, fake, r, T = world('answer')
-fake.say(
-    'ag_lan', 'plan', 'Chia.' + directive(op='assign', agent='ag_vy', brief='Kiểm chứng bài v2')
+# A job stopped by a failed step, answered by the owner.
+w = build_world('answer')
+w.engine.say(
+    'ag_lan', 'plan', 'Chia.' + team_op(op='assign', agent='ag_vy', brief='Kiểm chứng bài v2')
 )
-fake.say(
+w.engine.say(
     'ag_vy',
     'work',
-    'Chưa có v2.' + directive(op='done', outcome='failed', summary='V1 chưa đạt, chưa có v2'),
+    'Chưa có v2.' + team_op(op='done', outcome='failed', summary='V1 chưa đạt, chưa có v2'),
 )
-j = r.submit(T['team_id'], 'Viết 2 bài', as_job=True, client_msg_id='p1')
-run(r.dispatch_once(wait=True))
-t = ts.get_task(j['task_id'])
+job_id = start_job(w, 'Viết 2 bài', 'p1')
+task = w.tasks.get_task(job_id)
 check(
     "setup: the member's report stops the job for the owner",
-    t['status'] == 'team_blocked' and t['block_kind'] == 'failed',
-    (t['status'], t['block_kind']),
+    task['status'] == 'team_blocked' and task['block_kind'] == 'failed',
+    (task['status'], task['block_kind']),
 )
 
 check(
     'an empty answer changes nothing',
-    r.answer_blocked(j['task_id'], '   ') is None
-    and ts.get_task(j['task_id'])['status'] == 'team_blocked',
+    w.runner.answer_blocked(job_id, '   ') is None
+    and w.tasks.get_task(job_id)['status'] == 'team_blocked',
 )
 
-before = len(tm.steps(j['task_id']))
-res = r.answer_blocked(
-    j['task_id'],
-    'Dùng bản v1, bỏ qua kiểm chứng v2',
-    text='> Việc dừng: V1 chưa đạt\n\nDùng bản v1, ' 'bỏ qua kiểm chứng v2',
+steps_before = len(w.teams.steps(job_id))
+answered = w.runner.answer_blocked(
+    job_id,
+    OWNER_ANSWER,
+    text='> Việc dừng: V1 chưa đạt\n\nDùng bản v1, bỏ qua kiểm chứng v2',
     client_msg_id='ans1',
 )
-check('the answer is taken', res and res['created'] is True, res)
-t = ts.get_task(j['task_id'])
-check('the job goes back to the queue', t['status'] == 'team_queued', t['status'])
-last_msg = messages(ss, T['session_id'])[-1]
+check('the answer is taken', answered and answered['created'] is True, answered)
+task = w.tasks.get_task(job_id)
+check('the job goes back to the queue', task['status'] == 'team_queued', task['status'])
+posted = chat_messages(w)[-1]
+posted_meta = posted.get('meta') or {}
 check(
     "the answer is the owner's message in the chat, linked to the job",
-    last_msg['author_kind'] == 'owner'
-    and last_msg['task_id'] == j['task_id']
-    and last_msg['id'] == res['message_id']
-    and last_msg['content'].startswith('> Việc dừng')
-    and (last_msg.get('meta') or {}).get('kind') == 'job_answer'
-    and (last_msg.get('meta') or {}).get('agent_key') == 'ag_vy',
-    last_msg,
+    posted['author_kind'] == 'owner'
+    and posted['task_id'] == job_id
+    and posted['id'] == answered['message_id']
+    and posted['content'].startswith('> Việc dừng')
+    and posted_meta.get('kind') == 'job_answer'
+    and posted_meta.get('agent_key') == 'ag_vy',
+    posted,
 )
-st = tm.steps(j['task_id'])
-new = st[-1]
+steps = w.teams.steps(job_id)
+retry_step = steps[-1]
 check(
     'one new step, same member and kind as the stopped one',
-    len(st) == before + 1
-    and new['agent_key'] == 'ag_vy'
-    and new['kind'] == 'work'
-    and new['status'] == 'queued',
-    [(s['agent_key'], s['kind'], s['status']) for s in st],
+    len(steps) == steps_before + 1
+    and retry_step['agent_key'] == 'ag_vy'
+    and retry_step['kind'] == 'work'
+    and retry_step['status'] == 'queued',
+    [(s['agent_key'], s['kind'], s['status']) for s in steps],
 )
 check(
     'its brief carries the old brief, why it stopped and the answer',
-    new['brief'].startswith('Kiểm chứng bài v2')
-    and 'V1 chưa đạt, chưa có v2' in new['brief']
-    and 'Dùng bản v1, bỏ qua kiểm chứng v2' in new['brief'],
-    new['brief'],
+    retry_step['brief'].startswith('Kiểm chứng bài v2')
+    and 'V1 chưa đạt, chưa có v2' in retry_step['brief']
+    and OWNER_ANSWER in retry_step['brief'],
+    retry_step['brief'],
 )
 
-again = r.answer_blocked(j['task_id'], 'Dùng bản v1, bỏ qua kiểm chứng v2', client_msg_id='ans1')
+resent = w.runner.answer_blocked(job_id, OWNER_ANSWER, client_msg_id='ans1')
 check(
     'the same answer sent twice (lost connection) returns the first message, no second step',
-    again == {'message_id': res['message_id'], 'created': False}
-    and len(tm.steps(j['task_id'])) == before + 1,
-    again,
+    resent == {'message_id': answered['message_id'], 'created': False}
+    and len(w.teams.steps(job_id)) == steps_before + 1,
+    resent,
 )
 check(
     'a new answer once the job runs again is refused',
-    r.answer_blocked(j['task_id'], 'khác', client_msg_id='ans2') is None,
+    w.runner.answer_blocked(job_id, 'khác', client_msg_id='ans2') is None,
 )
 
-fake.calls.clear()
-fake.say('ag_vy', 'work', 'Đã kiểm chứng trên v1.' + directive(op='done', summary='Đạt trên v1'))
-run(r.dispatch_once(wait=True))
-work = [c for c in fake.calls if c['agent'] == 'ag_vy']
+w.engine.calls.clear()
+w.engine.say('ag_vy', 'work', 'Đã kiểm chứng trên v1.' + team_op(op='done', summary='Đạt trên v1'))
+asyncio.run(w.runner.dispatch_once(wait=True))
+vy_turns = [call for call in w.engine.calls if call['agent'] == 'ag_vy']
 check(
     "the member's next turn reads the owner's answer",
-    work and 'Dùng bản v1, bỏ qua kiểm chứng v2' in work[0]['prompt'],
-    [c.get('role') for c in fake.calls],
+    vy_turns and OWNER_ANSWER in vy_turns[0]['prompt'],
+    [call.get('role') for call in w.engine.calls],
 )
-check(
-    'the job finishes',
-    ts.get_task(j['task_id'])['status'] == 'done',
-    ts.get_task(j['task_id'])['status'],
-)
+final_status = w.tasks.get_task(job_id)['status']
+check('the job finishes', final_status == 'done', final_status)
 
-# A stop that waits for another button never takes an answer here.
-ss, ts, tm, fake, r, T = world('cap')
-fake.say('ag_lan', 'plan', 'Chia.' + directive(op='assign', agent='ag_vy', brief='Phần A'))
-fake.say('ag_vy', 'work', 'Hỏng.' + directive(op='done', outcome='failed', summary='Thiếu dữ liệu'))
-j2 = r.submit(T['team_id'], 'Một việc', as_job=True, client_msg_id='q1')
-run(r.dispatch_once(wait=True))
-ts.team_reblock(j2['task_id'], 'cap_reached', 'Hết lượt')
-n = len(messages(ss, T['session_id']))
+# A stop that is waiting on a different button never takes an answer here.
+w = build_world('cap')
+w.engine.say('ag_lan', 'plan', 'Chia.' + team_op(op='assign', agent='ag_vy', brief='Phần A'))
+w.engine.say(
+    'ag_vy', 'work', 'Hỏng.' + team_op(op='done', outcome='failed', summary='Thiếu dữ liệu')
+)
+capped_id = start_job(w, 'Một việc', 'q1')
+w.tasks.team_reblock(capped_id, 'cap_reached', 'Hết lượt')
+message_count = len(chat_messages(w))
 check(
     'cap_reached: no answer, nothing posted',
-    r.answer_blocked(j2['task_id'], 'làm tiếp', client_msg_id='x1') is None
-    and len(messages(ss, T['session_id'])) == n
-    and ts.get_task(j2['task_id'])['status'] == 'team_blocked',
+    w.runner.answer_blocked(capped_id, 'làm tiếp', client_msg_id='x1') is None
+    and len(chat_messages(w)) == message_count
+    and w.tasks.get_task(capped_id)['status'] == 'team_blocked',
 )
-check('an unknown job: no answer', r.answer_blocked('t_nope', 'x') is None)
+check('an unknown job: no answer', w.runner.answer_blocked('t_nope', 'x') is None)
 
-# The route.
-api_src = (Path(SERVER) / 'team_api.py').read_text(encoding='utf-8')
+# The HTTP route wired to it.
+team_api_source = (Path(SERVER) / 'team_api.py').read_text(encoding='utf-8')
+
+
+def answer_route_body():
+    return team_api_source.split("tasks/{task_id}/answer')", 1)[1].split('@app.', 1)[0]
+
+
 check(
     'route POST /teams/{team_id}/tasks/{task_id}/answer calls answer_blocked and wakes the runner',
-    "@app.post('/teams/{team_id}/tasks/{task_id}/answer')" in api_src
-    and 'runner.answer_blocked(task_id, answer, text=text, client_msg_id=client_msg_id)' in api_src
-    and 'api.kick()' in api_src.split("tasks/{task_id}/answer')", 1)[1].split('@app.', 1)[0],
+    "@app.post('/teams/{team_id}/tasks/{task_id}/answer')" in team_api_source
+    and 'runner.answer_blocked(task_id, answer, text=text, client_msg_id=client_msg_id)'
+    in team_api_source
+    and 'api.kick()' in answer_route_body(),
 )
 
-raise SystemExit(1 if fails else 0)
+raise SystemExit(1 if failures else 0)

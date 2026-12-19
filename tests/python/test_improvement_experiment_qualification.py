@@ -1,469 +1,398 @@
-"""B final readiness cannot be erased by legacy pins or renamed holdout metadata."""
+"""Legacy pins or renamed holdout metadata can never wipe out B's final readiness rules."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
-import copy
 import json
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
+from copy import deepcopy
 from unittest.mock import patch
 
 import improvement_cases as IC
-import improvement_store as IM
-from improvement_trials import TrialStore
-from improvement_trial_admission import TrialAdmission
-from improvement_experiment_admission import ExperimentAdmission
 import improvement_experiment_protocol as P
+import improvement_store as IM
 import test_improvement_experiment_lineage as fixtures
+from improvement_experiment_admission import ExperimentAdmission
+from improvement_trial_admission import TrialAdmission
+from improvement_trials import TrialStore
+
+EXPERIMENT = 'association-experiment'
+QUALIFICATION_REFUSAL = 'experiment_qualification'
+VERSION_REFUSAL = 'experiment_request_version_required'
+FINAL_UNAVAILABLE = 'experiment_(?:final|candidate)_execution_unavailable'
+COUNTED_TABLES = (
+    'improvement_qualification',
+    'improvement_qualification_claims',
+    'improvement_case_exposures',
+    'improvement_trials',
+    'agent_calls',
+    'improvement_events',
+)
+RESERVATION_SQL = 'SELECT id FROM improvement_qualification WHERE case_set_id=? AND brain_id=?'
+SWAPPED_SPLIT = {'qualification': 'tuning', 'tuning': 'qualification'}
 
 
 class ExperimentQualificationTests(unittest.TestCase):
     def setUp(self):
-        self.h = fixtures.LineageTests()
-        self.h.setUp()
-        self.addCleanup(self.h.doCleanups)
-        self.owner, self.assets, self.store = self.h.owner, self.h.assets, self.h.store
+        lineage = fixtures.LineageTests()
+        lineage.setUp()
+        self.addCleanup(lineage.doCleanups)
+        self.h = lineage
+        self.owner = lineage.owner
+        self.assets = lineage.assets
+        self.store = lineage.store
         self.cases = IC.CaseStore(self.assets)
-        self.legacy = self.h.h.h.admitted.request
+        self.legacy = lineage.h.h.admitted.request
+
+    # --- helpers -----------------------------------------------------------------
 
     def counts(self):
-        return {
-            table: self.h.h.count(table)
-            for table in (
-                'improvement_qualification',
-                'improvement_qualification_claims',
-                'improvement_case_exposures',
-                'improvement_trials',
-                'agent_calls',
-                'improvement_events',
-            )
-        }
+        count_rows = self.h.h.count
+        return {table: count_rows(table) for table in COUNTED_TABLES}
+
+    @contextmanager
+    def counts_unchanged(self):
+        before = self.counts()
+        yield
+        self.assertEqual(self.counts(), before)
+
+    def no_decrypt(self, message):
+        return patch.object(self.assets.blobs, 'read', side_effect=AssertionError(message))
+
+    def refused(self, pattern=QUALIFICATION_REFUSAL):
+        return self.assertRaisesRegex(PermissionError, pattern)
 
     def reserve(self, *, case_set_id=None, pins=None, key='no-early-qualification', **kwargs):
+        chosen_set = case_set_id or self.legacy['case_set_id']
+        chosen_pins = self.legacy['pins'] if pins is None else pins
         return self.cases.reserve_qualification(
-            self.owner,
-            case_set_id or self.legacy['case_set_id'],
-            self.legacy['pins'] if pins is None else pins,
-            event_key=key,
-            **kwargs,
+            self.owner, chosen_set, chosen_pins, event_key=key, **kwargs
         )
 
-    def test_direct_legacy_nine_pins_cannot_open_experiment_qualification(self):
-        before = self.counts()
-        with patch.object(
-            self.assets.blobs,
-            'read',
-            side_effect=AssertionError('Unready qualification cannot decrypt'),
-        ):
-            with self.assertRaisesRegex(PermissionError, 'experiment_qualification'):
-                self.reserve()
-        self.assertEqual(self.counts(), before)
+    def renamed_pins(self, experiment_id, case_set_hash=None):
+        pins = dict(self.legacy['pins'], experiment_id=experiment_id)
+        if case_set_hash is not None:
+            pins['case_set_hash'] = case_set_hash
+        return pins
 
-    def test_renamed_experiment_id_cannot_hide_the_frozen_b_case_set(self):
-        pins = {**self.legacy['pins'], 'experiment_id': 'renamed-legacy-experiment'}
-        before = self.counts()
-        with self.assertRaisesRegex(PermissionError, 'experiment_qualification'):
-            self.reserve(pins=pins)
-        self.assertEqual(self.counts(), before)
-
-    def test_renamed_case_set_and_family_still_bind_existing_qualification_source(self):
-        source = self.h.h.h.h.f
-        changed = [
-            {
-                **case,
-                'id': 'renamed-' + case['id'],
-                'family_key': 'renamed-' + case['family_key'],
-                'evaluator_refs': [],
-            }
-            for case in source.cases
-        ]
-        cloned = self.cases.put_case_set(
-            self.owner, changed, 797, event_key='renamed-family-case-set'
-        )
-        pins = {
-            **self.legacy['pins'],
-            'experiment_id': 'renamed-everything',
-            'case_set_hash': cloned['manifest_hash'],
-        }
-        before = self.counts()
-        with patch.object(
-            self.cases,
-            '_row',
-            side_effect=AssertionError('Readiness guard must precede legacy claim handling'),
-        ):
-            with self.assertRaisesRegex(PermissionError, 'experiment_qualification'):
-                self.reserve(case_set_id=cloned['case_set_id'], pins=pins)
-        self.assertEqual(self.counts(), before)
-
-    def test_direct_consumption_cannot_bypass_readiness_or_stop(self):
-        with closing(self.store._conn()) as connection:
-            reservation = connection.execute(
-                'SELECT id FROM improvement_qualification WHERE case_set_id=? AND brain_id=?',
-                (self.legacy['case_set_id'], self.owner.brain_id),
-            ).fetchone()[0]
-        self.h.h.plans().select(
-            self.owner,
-            'association-experiment',
+    def keep_base(self, event_key, plans=None, owner=None, generation=None):
+        plans = plans or self.h.h.plans()
+        plans.select(
+            owner or self.owner,
+            EXPERIMENT,
             'keep_base',
             ordinal=None,
-            expected_generation=self.h.frozen['generation'],
-            event_key='stop-before-direct-consume',
+            expected_generation=self.h.frozen['generation'] if generation is None else generation,
+            event_key=event_key,
         )
-        before = self.counts()
-        with self.assertRaisesRegex(PermissionError, 'experiment_qualification'):
+
+    def legacy_reservation_id(self, connection):
+        lookup = (self.legacy['case_set_id'], self.owner.brain_id)
+        return connection.execute(RESERVATION_SQL, lookup).fetchone()[0]
+
+    def source_cases(self):
+        return self.h.h.h.h.f.cases
+
+    def clone(self, *, relabel=False, rename_family=True):
+        copies = []
+        for original in self.source_cases():
+            family = original['family_key']
+            split = original['split']
+            copies.append(
+                {
+                    **original,
+                    'id': 'alias-' + original['id'],
+                    'family_key': 'alias-' + family if rename_family else family,
+                    'split': SWAPPED_SPLIT.get(split, split) if relabel else split,
+                    'evaluator_refs': [],
+                }
+            )
+        stored = self.cases.put_case_set(self.owner, copies, 896, event_key='alias-case-set')
+        return stored, copies
+
+    # --- cases -------------------------------------------------------------------
+
+    def test_nine_legacy_pins_alone_cannot_open_experiment_qualification(self):
+        with self.counts_unchanged():
+            with self.no_decrypt('Unready qualification cannot decrypt'), self.refused():
+                self.reserve()
+
+    def test_a_new_experiment_id_does_not_hide_the_frozen_b_case_set(self):
+        pins = self.renamed_pins('renamed-legacy-experiment')
+        with self.counts_unchanged(), self.refused():
+            self.reserve(pins=pins)
+
+    def test_renaming_set_and_families_still_ties_to_the_original_source(self):
+        renamed = [
+            dict(
+                original,
+                id='renamed-' + original['id'],
+                family_key='renamed-' + original['family_key'],
+                evaluator_refs=[],
+            )
+            for original in self.source_cases()
+        ]
+        stored = self.cases.put_case_set(
+            self.owner, renamed, 797, event_key='renamed-family-case-set'
+        )
+        pins = self.renamed_pins('renamed-everything', stored['manifest_hash'])
+        guard_first = AssertionError('Readiness guard must precede legacy claim handling')
+        with self.counts_unchanged():
+            with patch.object(self.cases, '_row', side_effect=guard_first), self.refused():
+                self.reserve(case_set_id=stored['case_set_id'], pins=pins)
+
+    def test_consuming_directly_cannot_skip_readiness_or_the_stop(self):
+        with closing(self.store._conn()) as conn:
+            reservation = self.legacy_reservation_id(conn)
+        self.keep_base('stop-before-direct-consume')
+        with self.counts_unchanged(), self.refused():
             self.cases.consume_qualification(
                 self.owner, reservation, self.legacy['pins'], event_key='no-direct-consume'
             )
-        self.assertEqual(self.counts(), before)
-        with closing(self.store._conn()) as connection:
-            self.assertEqual(
-                connection.execute(
-                    'SELECT status FROM improvement_qualification WHERE id=?', (reservation,)
-                ).fetchone()[0],
-                'reserved',
-            )
+        with closing(self.store._conn()) as conn:
+            status = conn.execute(
+                'SELECT status FROM improvement_qualification WHERE id=?', (reservation,)
+            ).fetchone()[0]
+            self.assertEqual(status, 'reserved')
 
-    def test_historical_reserve_event_replays_after_stop_without_new_authority(self):
-        with closing(self.store._conn()) as connection:
-            saved = connection.execute(
-                "SELECT event_key,result_json FROM improvement_events WHERE operation='qualification_reserve'"
+    def test_an_old_reserve_event_replays_after_the_stop_with_no_new_authority(self):
+        with closing(self.store._conn()) as conn:
+            earlier = conn.execute(
+                'SELECT event_key,result_json FROM improvement_events '
+                "WHERE operation='qualification_reserve'"
             ).fetchone()
-        self.h.h.plans().select(
-            self.owner,
-            'association-experiment',
-            'keep_base',
-            ordinal=None,
-            expected_generation=self.h.frozen['generation'],
-            event_key='stop-before-historical-claim-read',
-        )
-        before = self.counts()
-        with patch.object(
-            self.assets.blobs, 'read', side_effect=AssertionError('Replay cannot decrypt')
-        ):
-            self.assertEqual(self.reserve(key=saved['event_key']), json.loads(saved['result_json']))
-        self.assertEqual(self.counts(), before)
+        self.keep_base('stop-before-historical-claim-read')
+        with self.counts_unchanged(), self.no_decrypt('Replay cannot decrypt'):
+            replay = self.reserve(key=earlier['event_key'])
+            self.assertEqual(replay, json.loads(earlier['result_json']))
 
-    def clone(self, *, relabel=False, rename_family=True):
-        source = self.h.h.h.h.f
-        changed = [
-            {
-                **case,
-                'id': 'alias-' + case['id'],
-                'family_key': 'alias-' + case['family_key']
-                if rename_family
-                else case['family_key'],
-                'split': {'qualification': 'tuning', 'tuning': 'qualification'}.get(
-                    case['split'], case['split']
-                )
-                if relabel
-                else case['split'],
-                'evaluator_refs': [],
-            }
-            for case in source.cases
-        ]
-        saved = self.cases.put_case_set(self.owner, changed, 896, event_key='alias-case-set')
-        return saved, changed
+    def test_relabelling_qualification_as_tuning_keeps_the_ownership(self):
+        stored, _ = self.clone(relabel=True)
+        pins = self.renamed_pins('renamed-reclassified', stored['manifest_hash'])
+        with self.counts_unchanged():
+            with self.no_decrypt('No unavailable private input'), self.refused():
+                self.reserve(case_set_id=stored['case_set_id'], pins=pins)
 
-    def test_relabeling_original_qualification_as_tuning_does_not_erase_ownership(self):
-        cloned, _ = self.clone(relabel=True)
-        pins = {
-            **self.legacy['pins'],
-            'experiment_id': 'renamed-reclassified',
-            'case_set_hash': cloned['manifest_hash'],
-        }
-        before = self.counts()
-        with patch.object(
-            self.assets.blobs, 'read', side_effect=AssertionError('No unavailable private input')
-        ):
-            with self.assertRaisesRegex(PermissionError, 'experiment_qualification'):
-                self.reserve(case_set_id=cloned['case_set_id'], pins=pins)
-        self.assertEqual(self.counts(), before)
-
-    def test_legacy_trial_cannot_hide_ownership_by_renaming_every_identity(self):
-        cloned, cases = self.clone(relabel=True)
-        request = copy.deepcopy(self.legacy)
+    def test_a_legacy_trial_with_every_identity_renamed_is_still_refused(self):
+        stored, copies = self.clone(relabel=True)
+        request = deepcopy(self.legacy)
         request.pop('qualification_id', None)
-        request.update(
-            case_set_id=cloned['case_set_id'],
-            case_id=next(case['id'] for case in cases if case['split'] == 'tuning'),
-        )
+        tuning_id = next(case['id'] for case in copies if case['split'] == 'tuning')
+        request.update(case_set_id=stored['case_set_id'], case_id=tuning_id)
         request['pins'].update(
-            experiment_id='renamed-reclassified', case_set_hash=cloned['manifest_hash']
+            experiment_id='renamed-reclassified', case_set_hash=stored['manifest_hash']
         )
-        before = self.counts()
-        with patch.object(
-            self.assets.blobs, 'read', side_effect=AssertionError('No unavailable private input')
-        ):
-            with self.assertRaisesRegex(PermissionError, 'experiment_request_version_required'):
+        with self.counts_unchanged(), self.no_decrypt('No unavailable private input'):
+            with self.refused(VERSION_REFUSAL):
                 TrialStore(self.assets).reserve(
                     self.owner, request, event_key='no-renamed-legacy-trial'
                 )
-            with self.assertRaisesRegex(PermissionError, 'experiment_request_version_required'):
+            with self.refused(VERSION_REFUSAL):
                 self.h.h.host.context_loader(self.owner, request)
-        self.assertEqual(self.counts(), before)
 
-    def test_concurrent_alias_reservations_create_no_claim_or_event(self):
-        cloned, _ = self.clone()
-        pins = {
-            **self.legacy['pins'],
-            'experiment_id': 'concurrent-renamed',
-            'case_set_hash': cloned['manifest_hash'],
-        }
-        before = self.counts()
+    def test_parallel_alias_reservations_leave_no_claim_or_event(self):
+        stored, _ = self.clone()
+        pins = self.renamed_pins('concurrent-renamed', stored['manifest_hash'])
 
-        def reserve(index):
+        def attempt(index):
             try:
                 self.reserve(
-                    case_set_id=cloned['case_set_id'],
+                    case_set_id=stored['case_set_id'],
                     pins=pins,
-                    key='concurrent-unavailable-' + str(index),
+                    key=f'concurrent-unavailable-{index}',
                 )
-            except PermissionError as error:
-                return str(error)
+            except PermissionError as refusal:
+                return str(refusal)
             return 'unexpected_success'
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes = list(pool.map(reserve, range(2)))
-        self.assertEqual(outcomes, ['experiment_qualification_lineage_required'] * 2)
-        self.assertEqual(self.counts(), before)
+        with self.counts_unchanged():
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(attempt, range(2)))
+            self.assertEqual(results, ['experiment_qualification_lineage_required'] * 2)
 
-    def test_ownership_is_brain_scoped_and_does_not_blanket_block_unrelated_work(self):
+    def test_ownership_belongs_to_one_brain_and_spares_unrelated_work(self):
         from improvement_experiment_qualification import experiment_owned
 
-        with closing(self.store._conn()) as connection:
-            self.assertTrue(
-                experiment_owned(
-                    connection, self.owner.brain_id, self.legacy['case_set_id'], self.legacy['pins']
-                )
-            )
+        case_set = self.legacy['case_set_id']
+        pins = self.legacy['pins']
+        unrelated_pins = dict(pins, experiment_id='unrelated-experiment', case_set_hash='0' * 64)
+        other_brain = self.h.h.f.other.brain_id
+        with closing(self.store._conn()) as conn:
+            self.assertTrue(experiment_owned(conn, self.owner.brain_id, case_set, pins))
+            self.assertFalse(experiment_owned(conn, other_brain, case_set, pins))
             self.assertFalse(
-                experiment_owned(
-                    connection,
-                    self.h.h.f.other.brain_id,
-                    self.legacy['case_set_id'],
-                    self.legacy['pins'],
-                )
-            )
-            self.assertFalse(
-                experiment_owned(
-                    connection,
-                    self.owner.brain_id,
-                    'unrelated-case-set',
-                    {
-                        **self.legacy['pins'],
-                        'experiment_id': 'unrelated-experiment',
-                        'case_set_hash': '0' * 64,
-                    },
-                )
+                experiment_owned(conn, self.owner.brain_id, 'unrelated-case-set', unrelated_pins)
             )
 
-    def test_existing_consumed_row_cannot_authorize_a_new_b_consumption_event(self):
-        with self.store._Tx(self.store) as connection:
-            reservation = connection.execute(
-                'SELECT id FROM improvement_qualification WHERE case_set_id=? AND brain_id=?',
-                (self.legacy['case_set_id'], self.owner.brain_id),
-            ).fetchone()[0]
-            # Technical historical-state fixture; this is not new consumption authority.
-            connection.execute(
+    def test_a_row_already_consumed_cannot_back_a_new_b_consumption(self):
+        with self.store._Tx(self.store) as conn:
+            reservation = self.legacy_reservation_id(conn)
+            # Sets up historical state for the test; it grants no new consumption authority.
+            conn.execute(
                 "UPDATE improvement_qualification SET status='consumed',consumed_at=1 WHERE id=?",
                 (reservation,),
             )
-        before = self.counts()
-        with self.assertRaisesRegex(PermissionError, 'experiment_qualification'):
+        with self.counts_unchanged(), self.refused():
             self.cases.consume_qualification(
                 self.owner, reservation, self.legacy['pins'], event_key='no-reuse-consumed-b-row'
             )
-        self.assertEqual(self.counts(), before)
 
-    def test_renamed_legacy_owner_admission_rejects_before_source_or_native_preflight(self):
+    def test_owner_admission_under_a_new_name_stops_before_any_preparation(self):
         admission = TrialAdmission(self.h.h.host)
-        public = {
-            **self.h.h.h.h.public,
-            'experiment_id': 'renamed-owner-admission',
-            'event_key': 'no-renamed-owner-start',
-        }
-        before = self.counts()
-        with patch.object(
-            admission,
-            '_prepare',
-            side_effect=AssertionError('Ownership check must precede all preparation'),
-        ):
-            with self.assertRaisesRegex(PermissionError, 'experiment_request_version_required'):
-                admission.admit(self.owner, public)
-        self.assertEqual(self.counts(), before)
+        public = dict(
+            self.h.h.h.h.public,
+            experiment_id='renamed-owner-admission',
+            event_key='no-renamed-owner-start',
+        )
+        prepare_guard = AssertionError('Ownership check must precede all preparation')
+        with self.counts_unchanged():
+            with patch.object(admission, '_prepare', side_effect=prepare_guard):
+                with self.refused(VERSION_REFUSAL):
+                    admission.admit(self.owner, public)
 
     def final_requests(self):
-        # Explicit technical DB fixture for the still-gated post-selection state.
-        # This does not claim a production tuning report or accepted proposal.
-        key = 'technical-final-selection-fixture'
-        with self.store._Tx(self.store) as connection:
-            connection.execute(
+        # A hand-made DB state for the still-gated moment after selection. It does not
+        # stand for a real tuning report or an accepted proposal.
+        fixture_key = 'technical-final-selection-fixture'
+        selection_row = (
+            EXPERIMENT,
+            self.owner.brain_id,
+            'candidate',
+            1,
+            self.h.created['definition_hash'],
+            '[]',
+            fixture_key,
+            time.time(),
+        )
+        with self.store._Tx(self.store) as conn:
+            conn.execute(
                 'INSERT INTO improvement_experiment_selections VALUES(?,?,?,?,?,?,?,?)',
-                (
-                    'association-experiment',
-                    self.owner.brain_id,
-                    'candidate',
-                    1,
-                    self.h.created['definition_hash'],
-                    '[]',
-                    key,
-                    time.time(),
-                ),
+                selection_row,
             )
             self.assets._event(
-                connection, self.owner, key, 'technical_final_fixture', {}, {'technical': True}
+                conn, self.owner, fixture_key, 'technical_final_fixture', {}, {'technical': True}
             )
         frozen = self.h.h.plans().freeze(
             self.owner,
-            'association-experiment',
+            EXPERIMENT,
             1,
             'final',
             expected_generation=self.h.frozen['generation'],
             event_key='technical-final-matrix',
         )
-        with closing(self.store._conn()) as connection:
-            comparison = dict(
-                connection.execute(
-                    'SELECT * FROM improvement_comparisons WHERE id=?', (frozen['comparison_id'],)
-                ).fetchone()
+        with closing(self.store._conn()) as conn:
+            comparison_row = conn.execute(
+                'SELECT * FROM improvement_comparisons WHERE id=?', (frozen['comparison_id'],)
+            ).fetchone()
+            comparison = dict(comparison_row)
+            split_rows = conn.execute(
+                'SELECT id,split FROM improvement_cases WHERE case_set_id=?',
+                (self.legacy['case_set_id'],),
             )
-            splits = {
-                row['id']: row['split']
-                for row in connection.execute(
-                    'SELECT id,split FROM improvement_cases WHERE case_set_id=?',
-                    (self.legacy['case_set_id'],),
-                )
-            }
-        matrix = json.loads(
-            self.assets.blobs.read(self.owner.brain_id, comparison['matrix_blob_hash'])
+            split_of = {row['id']: row['split'] for row in split_rows}
+        matrix_bytes = self.assets.blobs.read(self.owner.brain_id, comparison['matrix_blob_hash'])
+        matrix = json.loads(matrix_bytes)
+        lineage_update = dict(
+            comparison_id=comparison['id'],
+            comparison_hash=P.comparison_hash(comparison),
+            matrix_hash=comparison['matrix_hash'],
         )
-        requests = []
+        planned = []
         for position in range(frozen['cell_count']):
             cell = P.matrix_cell(matrix, position)
-            request = copy.deepcopy(self.h.request)
-            request.update({key: cell[key] for key in ('case_id', 'repeat', 'variant')})
+            request = deepcopy(self.h.request)
+            for field in ('case_id', 'repeat', 'variant'):
+                request[field] = cell[field]
             request['lineage'].update(
-                comparison_id=comparison['id'],
-                comparison_hash=P.comparison_hash(comparison),
-                matrix_hash=comparison['matrix_hash'],
-                pair_id=cell['pair_id'],
-                cell_position=position,
+                lineage_update, pair_id=cell['pair_id'], cell_position=position
             )
-            requests.append((splits[cell['case_id']], request))
-        return frozen, requests
+            planned.append((split_of[cell['case_id']], request))
+        return frozen, planned
 
-    def test_actual_frozen_final_blocks_both_variants_and_regression_without_allocations(self):
-        frozen, requests = self.final_requests()
-        answers = {IM._hash(case['answer']) for case in self.h.h.h.h.f.cases}
+    def assert_final_cell_blocked(self, frozen, request):
+        position = request['lineage']['cell_position']
+        with self.refused(FINAL_UNAVAILABLE):
+            TrialStore(self.assets).reserve(self.owner, request, event_key=f'no-final-{position}')
+        with self.refused(FINAL_UNAVAILABLE):
+            with closing(self.store._conn()) as conn:
+                self.h.h.host._bound(conn, self.owner, request, allow_unlinked=True)
+        with self.assertRaises(PermissionError):
+            self.h.h.host.context_loader(self.owner, request)
+        with self.assertRaises((PermissionError, IM.ConflictError)):
+            ExperimentAdmission(self.h.h.plans()).admit(
+                self.owner,
+                EXPERIMENT,
+                request['lineage']['comparison_id'],
+                position,
+                expected_generation=frozen['generation'],
+                event_key=f'no-final-admission-{position}',
+            )
+
+    def test_frozen_final_blocks_every_variant_and_regression_with_no_allocation(self):
+        frozen, planned = self.final_requests()
+        answer_hashes = {IM._hash(case['answer']) for case in self.source_cases()}
         before = self.counts()
-        seen = set()
+        covered = set()
         with patch.object(self.assets.blobs, 'read', wraps=self.assets.blobs.read) as reads:
-            for split, request in requests:
-                seen.add((split, request['variant']))
-                # Prove that immutable final lineage is valid before testing its
-                # separate missing C/D execution dependency.
+            for split, request in planned:
+                covered.add((split, request['variant']))
+                # First show the frozen final lineage itself is valid, so the refusal below
+                # can only come from the missing C/D execution dependency.
                 self.assertEqual(self.h.load(request)['comparison']['kind'], 'final')
                 with self.subTest(split=split, variant=request['variant']):
-                    with self.assertRaisesRegex(
-                        PermissionError, 'experiment_(?:final|candidate)_execution_unavailable'
-                    ):
-                        TrialStore(self.assets).reserve(
-                            self.owner,
-                            request,
-                            event_key='no-final-' + str(request['lineage']['cell_position']),
-                        )
-                    with self.assertRaisesRegex(
-                        PermissionError, 'experiment_(?:final|candidate)_execution_unavailable'
-                    ):
-                        with closing(self.store._conn()) as connection:
-                            self.h.h.host._bound(
-                                connection, self.owner, request, allow_unlinked=True
-                            )
-                    with self.assertRaises(PermissionError):
-                        self.h.h.host.context_loader(self.owner, request)
-                    with self.assertRaises((PermissionError, IM.ConflictError)):
-                        ExperimentAdmission(self.h.h.plans()).admit(
-                            self.owner,
-                            'association-experiment',
-                            request['lineage']['comparison_id'],
-                            request['lineage']['cell_position'],
-                            expected_generation=frozen['generation'],
-                            event_key='no-final-admission-'
-                            + str(request['lineage']['cell_position']),
-                        )
-        self.assertEqual(
-            seen,
-            {
-                (split, variant)
-                for split in ('qualification', 'regression')
-                for variant in ('baseline', 'candidate')
-            },
-        )
-        self.assertFalse(answers & {call.args[1] for call in reads.call_args_list})
+                    self.assert_final_cell_blocked(frozen, request)
+        expected_cells = {
+            (split, variant)
+            for split in ('qualification', 'regression')
+            for variant in ('baseline', 'candidate')
+        }
+        self.assertEqual(covered, expected_cells)
+        decrypted = {call.args[1] for call in reads.call_args_list}
+        self.assertFalse(answer_hashes & decrypted)
         self.assertEqual(self.counts(), before)
 
-    def test_actual_pre_b_consumption_replays_after_stop_but_new_event_is_denied(self):
+    def test_consumption_from_before_b_replays_after_stop_but_a_new_event_fails(self):
         from test_improvement_comparison_plans import ComparisonPlanTests
 
-        previous = ComparisonPlanTests()
-        previous.setUp()
-        self.addCleanup(previous.doCleanups)
-        cases = IC.CaseStore(previous.assets)
-        request = previous.h.admitted.request
-        consumed = cases.consume_qualification(
-            previous.owner,
-            request['qualification_id'],
-            request['pins'],
-            event_key='actual-pre-b-consumption',
-        )
-        created = previous.create()
-        previous.plans().select(
-            previous.owner,
-            'association-experiment',
-            'keep_base',
-            ordinal=None,
-            expected_generation=created['generation'],
-            event_key='keep-base-after-historical-consumption',
-        )
-        with patch.object(
-            previous.assets.blobs,
-            'read',
-            side_effect=AssertionError('Historical replay cannot decrypt'),
-        ):
-            self.assertEqual(
-                cases.consume_qualification(
-                    previous.owner,
-                    request['qualification_id'],
-                    request['pins'],
-                    event_key='actual-pre-b-consumption',
-                ),
-                consumed,
-            )
-            with self.assertRaisesRegex(PermissionError, 'experiment_qualification'):
-                cases.consume_qualification(
-                    previous.owner,
-                    request['qualification_id'],
-                    request['pins'],
-                    event_key='new-event-is-not-replay',
-                )
+        earlier_case = ComparisonPlanTests()
+        earlier_case.setUp()
+        self.addCleanup(earlier_case.doCleanups)
+        old_cases = IC.CaseStore(earlier_case.assets)
+        request = earlier_case.h.admitted.request
 
-    def test_keep_base_retains_existing_global_claims_without_allocating_final_work(self):
+        def consume(event_key):
+            return old_cases.consume_qualification(
+                earlier_case.owner,
+                request['qualification_id'],
+                request['pins'],
+                event_key=event_key,
+            )
+
+        consumed = consume('actual-pre-b-consumption')
+        created = earlier_case.create()
+        self.keep_base(
+            'keep-base-after-historical-consumption',
+            plans=earlier_case.plans(),
+            owner=earlier_case.owner,
+            generation=created['generation'],
+        )
+        decrypt_guard = AssertionError('Historical replay cannot decrypt')
+        with patch.object(earlier_case.assets.blobs, 'read', side_effect=decrypt_guard):
+            self.assertEqual(consume('actual-pre-b-consumption'), consumed)
+            with self.refused():
+                consume('new-event-is-not-replay')
+
+    def test_keep_base_holds_existing_claims_and_allocates_no_final_work(self):
         before = self.counts()
-        self.h.h.plans().select(
-            self.owner,
-            'association-experiment',
-            'keep_base',
-            ordinal=None,
-            expected_generation=self.h.frozen['generation'],
-            event_key='keep-base-no-final-qualification',
-        )
+        self.keep_base('keep-base-no-final-qualification')
         after = self.counts()
-        self.assertEqual(
-            {key: count for key, count in after.items() if key != 'improvement_events'},
-            {key: count for key, count in before.items() if key != 'improvement_events'},
-        )
+
+        def without_events(tally):
+            return {table: count for table, count in tally.items() if table != 'improvement_events'}
+
+        self.assertEqual(without_events(after), without_events(before))
         self.assertEqual(after['improvement_events'], before['improvement_events'] + 1)
 
 

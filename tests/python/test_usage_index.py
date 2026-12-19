@@ -1,229 +1,203 @@
-"""Test usage_index (indexer SQLite + query). Chay tay:
+"""usage_index: the SQLite indexer and the queries on top of it. Run by hand:
 
     python tests/run.py usage_index
 
-Tu co lap: NAOTA_STATE_DIR + thu muc nguon (Claude/Codex) tro vao temp. Khong mang.
-Exit code != 0 neu fail.
+Stands alone: NAOTA_STATE_DIR and the Claude/Codex source folders point into a temp folder.
+No network. Exits non-zero when a check fails.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import json
 import os
+import sqlite3
 import sys
 import tempfile
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 _TMP = Path(tempfile.mkdtemp(prefix='naota-uidx-'))
-os.environ['NAOTA_STATE_DIR'] = str(_TMP / 'state')
-os.environ['NAOTA_CLAUDE_PROJECTS_DIR'] = str(_TMP / 'claude')
-os.environ['NAOTA_CODEX_SESSIONS_DIR'] = str(_TMP / 'codex')
+for var, sub in (
+    ('NAOTA_STATE_DIR', 'state'),
+    ('NAOTA_CLAUDE_PROJECTS_DIR', 'claude'),
+    ('NAOTA_CODEX_SESSIONS_DIR', 'codex'),
+):
+    os.environ[var] = str(_TMP / sub)
 (_TMP / 'state').mkdir(parents=True, exist_ok=True)
 
 import usage_index as ui  # noqa: E402
+import usage_store  # noqa: E402  (shares the temp NAOTA_STATE_DIR)
 
 _fails = []
 
 
 def check(name, cond):
-    print(('OK   ' if cond else 'FAIL ') + name)
-    if not cond:
+    if cond:
+        print('OK   ' + name)
+    else:
+        print('FAIL ' + name)
         _fails.append(name)
 
 
-def _write_lines(path: Path, lines):
+def _write_lines(path: Path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('\n'.join(json.dumps(x) for x in lines), encoding='utf-8')
+    path.write_text('\n'.join(json.dumps(row) for row in rows), encoding='utf-8')
 
 
-# --- nguon Claude: 1 file, 2 dong (background + subagent, cung session S1) ---
-_claude_file = _TMP / 'claude' / 'D--Project-Demo' / 'sess.jsonl'
-_line_bg = {
-    'type': 'assistant',
-    'entrypoint': 'sdk-cli',
-    'isSidechain': False,
-    'sessionId': 'S1',
-    'cwd': 'D:/Project/Demo',
-    'timestamp': '2026-07-05T03:00:00.000Z',
-    'message': {'model': 'claude-opus-4-8', 'usage': {'input_tokens': 100, 'output_tokens': 200}},
+def claude_row(stamp, sidechain, tokens_in, tokens_out):
+    return {
+        'type': 'assistant',
+        'entrypoint': 'sdk-cli',
+        'isSidechain': sidechain,
+        'sessionId': 'S1',
+        'cwd': 'D:/Project/Demo',
+        'timestamp': f'2026-07-05T{stamp}.000Z',
+        'message': {
+            'model': 'claude-opus-4-8',
+            'usage': {'input_tokens': tokens_in, 'output_tokens': tokens_out},
+        },
+    }
+
+
+def by_provider():
+    return ui.totals_by('provider')
+
+
+INSERT_DAILY = (
+    'INSERT INTO file_daily(path,day,provider,source,activity,model,project,'
+    'input,output,cache_read,cache_create) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
+)
+
+
+# Claude source: one file holding a background line and a subagent line, both session S1.
+claude_file = _TMP / 'claude' / 'D--Project-Demo' / 'sess.jsonl'
+background_line = claude_row('03:00:00', False, 100, 200)
+subagent_line = claude_row('03:05:00', True, 50, 80)
+_write_lines(claude_file, [background_line, subagent_line])
+
+# Codex source: one rollout.
+codex_usage = {
+    'input_tokens': 3000,
+    'cached_input_tokens': 800,
+    'output_tokens': 150,
+    'total_tokens': 3150,
 }
-_line_sub = {
-    'type': 'assistant',
-    'entrypoint': 'sdk-cli',
-    'isSidechain': True,
-    'sessionId': 'S1',
-    'cwd': 'D:/Project/Demo',
-    'timestamp': '2026-07-05T03:05:00.000Z',
-    'message': {'model': 'claude-opus-4-8', 'usage': {'input_tokens': 50, 'output_tokens': 80}},
-}
-_write_lines(_claude_file, [_line_bg, _line_sub])
-
-# --- nguon Codex: 1 rollout ---
-_codex_file = _TMP / 'codex' / '2026' / '07' / '05' / 'rollout-2026-07-05T03-00-00-x.jsonl'
+codex_rows = [
+    {
+        'timestamp': '2026-07-05T03:00:00.000Z',
+        'type': 'session_meta',
+        'payload': {'cwd': 'D:/Project/Demo'},
+    },
+    {
+        'timestamp': '2026-07-05T03:00:05.000Z',
+        'type': 'turn_context',
+        'payload': {'model': 'gpt-5.5'},
+    },
+    {
+        'timestamp': '2026-07-05T03:10:00.000Z',
+        'type': 'event_msg',
+        'payload': {'type': 'token_count', 'info': {'total_token_usage': codex_usage}},
+    },
+]
 _write_lines(
-    _codex_file,
-    [
-        {
-            'timestamp': '2026-07-05T03:00:00.000Z',
-            'type': 'session_meta',
-            'payload': {'cwd': 'D:/Project/Demo'},
-        },
-        {
-            'timestamp': '2026-07-05T03:00:05.000Z',
-            'type': 'turn_context',
-            'payload': {'model': 'gpt-5.5'},
-        },
-        {
-            'timestamp': '2026-07-05T03:10:00.000Z',
-            'type': 'event_msg',
-            'payload': {
-                'type': 'token_count',
-                'info': {
-                    'total_token_usage': {
-                        'input_tokens': 3000,
-                        'cached_input_tokens': 800,
-                        'output_tokens': 150,
-                        'total_tokens': 3150,
-                    }
-                },
-            },
-        },
-    ],
+    _TMP / 'codex' / '2026' / '07' / '05' / 'rollout-2026-07-05T03-00-00-x.jsonl', codex_rows
 )
 
-# --- refresh lan 1 ---
-r1 = ui.refresh()
-check('refresh: co xu ly file claude', r1['claude_files'] >= 1)
-check('refresh: co xu ly file codex', r1['codex_files'] >= 1)
+# First refresh.
+first = ui.refresh()
+check('refresh: the claude file is processed', first['claude_files'] >= 1)
+check('refresh: the codex file is processed', first['codex_files'] >= 1)
 
-by_act = ui.totals_by('activity')
+activity = ui.totals_by('activity')
+bg, sub, chat = (activity.get(k, {}) for k in ('background', 'subagent', 'chat'))
 check(
-    'activity: background = dong khong sidechain',
-    by_act.get('background', {}).get('input') == 100 and by_act['background']['output'] == 200,
+    'activity: background = the non-sidechain line',
+    bg.get('input') == 100 and activity['background']['output'] == 200,
 )
 check(
-    'activity: subagent = dong sidechain',
-    by_act.get('subagent', {}).get('input') == 50 and by_act['subagent']['output'] == 80,
+    'activity: subagent = the sidechain line',
+    sub.get('input') == 50 and activity['subagent']['output'] == 80,
 )
+check('activity: chat = codex', chat.get('input') == 2200 and activity['chat']['cache_read'] == 800)
+
+totals = by_provider()
 check(
-    'activity: chat = codex',
-    by_act.get('chat', {}).get('input') == 2200 and by_act['chat']['cache_read'] == 800,
+    'provider: claude sums both lines',
+    totals['claude']['input'] == 150 and totals['claude']['output'] == 280,
 )
+check('provider: claude is one session (one file)', totals['claude']['sessions'] == 1)
+check('provider: codex', totals['codex']['input'] == 2200 and totals['codex']['output'] == 150)
 
-by_prov = ui.totals_by('provider')
+# Second refresh is idempotent: nothing reprocessed, totals unchanged.
+second = ui.refresh()
+check('refresh2: claude not reprocessed (idempotent)', second['claude_files'] == 0)
+check('refresh2: codex not reprocessed (idempotent)', second['codex_files'] == 0)
+check('refresh2: claude total unchanged', by_provider()['claude']['input'] == 150)
+
+# The file grows by one line: only the new part is added.
+_write_lines(claude_file, [background_line, subagent_line, claude_row('04:00:00', False, 10, 20)])
+third = ui.refresh()
+check('refresh3: the changed file is processed again', third['claude_files'] == 1)
 check(
-    'provider: claude gop 2 dong',
-    by_prov['claude']['input'] == 150 and by_prov['claude']['output'] == 280,
+    'refresh3: claude grows by exactly the new part (150+10)',
+    by_provider()['claude']['input'] == 160,
 )
-check('provider: claude 1 phien (1 file)', by_prov['claude']['sessions'] == 1)
-check('provider: codex', by_prov['codex']['input'] == 2200 and by_prov['codex']['output'] == 150)
-
-# --- refresh lan 2: idempotent (khong file nao xu ly lai, tong khong doi) ---
-r2 = ui.refresh()
-check('refresh2: khong xu ly lai claude (idempotent)', r2['claude_files'] == 0)
-check('refresh2: khong xu ly lai codex (idempotent)', r2['codex_files'] == 0)
-check('refresh2: tong claude khong doi', ui.totals_by('provider')['claude']['input'] == 150)
-
-# --- file doi (append 1 dong) -> chi cong phan moi ---
-_write_lines(
-    _claude_file,
-    [
-        _line_bg,
-        _line_sub,
-        {
-            'type': 'assistant',
-            'entrypoint': 'sdk-cli',
-            'isSidechain': False,
-            'sessionId': 'S1',
-            'cwd': 'D:/Project/Demo',
-            'timestamp': '2026-07-05T04:00:00.000Z',
-            'message': {
-                'model': 'claude-opus-4-8',
-                'usage': {'input_tokens': 10, 'output_tokens': 20},
-            },
-        },
-    ],
-)
-r3 = ui.refresh()
-check('refresh3: file doi duoc xu ly lai', r3['claude_files'] == 1)
-check(
-    'refresh3: claude tang dung phan moi (150+10)',
-    ui.totals_by('provider')['claude']['input'] == 160,
-)
-check('refresh3: van 1 phien (cung file)', ui.totals_by('provider')['claude']['sessions'] == 1)
+check('refresh3: still one session (same file)', by_provider()['claude']['sessions'] == 1)
 
 
-# ============================================================
-# Task 5: usage_store forward-log + nap nhanh API (khong dem trung)
-# ============================================================
-import usage_store  # noqa: E402  (dung chung NAOTA_STATE_DIR temp)
-
-_evp = Path(os.environ['NAOTA_STATE_DIR']) / 'usage-events.jsonl'
+# usage_store forward log, quickly loaded under "api" without double counting.
+events_path = Path(os.environ['NAOTA_STATE_DIR']) / 'usage-events.jsonl'
 usage_store.record('openrouter', 'deepseek/x', 100, 50, 0)
 check(
-    'events: record ghi 1 dong usage-events.jsonl',
-    _evp.exists() and len(_evp.read_text(encoding='utf-8').strip().splitlines()) >= 1,
+    'events: record writes a line to usage-events.jsonl',
+    events_path.exists() and len(events_path.read_text(encoding='utf-8').strip().splitlines()) >= 1,
 )
 
-r_api = ui.refresh()
-_api = ui.totals_by('provider').get('api', {})
-check('api: xuat hien sau refresh (100/50)', _api.get('input') == 100 and _api.get('output') == 50)
-check('api: refresh dem api_events', r_api['api_events'] >= 1)
+loaded = ui.refresh()
+api = by_provider().get('api', {})
+check('api: shows up after refresh (100/50)', api.get('input') == 100 and api.get('output') == 50)
+check('api: refresh counts api_events', loaded['api_events'] >= 1)
 
 usage_store.record('openrouter', 'deepseek/x', 10, 5, 0)
 ui.refresh()
-_api2 = ui.totals_by('provider')['api']
-check('api: chi cong phan moi (110/55)', _api2['input'] == 110 and _api2['output'] == 55)
+api = by_provider()['api']
+check('api: only the new part is added (110/55)', api['input'] == 110 and api['output'] == 55)
 
 ui.refresh()
-check('api: idempotent (offset khong nap lai)', ui.totals_by('provider')['api']['input'] == 110)
+check('api: idempotent (the offset does not reload)', by_provider()['api']['input'] == 110)
 
-# dong codex trong events KHONG lot vao nhom "api" (no la engine ChatGPT, gom rieng provider codex)
+# A codex line in the events must not land under "api": it is the ChatGPT engine, kept apart.
 usage_store.record('codex', 'gpt-5.5', 999, 999, 0)
 ui.refresh()
-check(
-    'api: dong codex trong events KHONG lan vao api',
-    ui.totals_by('provider')['api']['input'] == 110,
-)
+check('api: a codex line in events does not leak into api', by_provider()['api']['input'] == 110)
 
 
-# ============================================================
-# Task 5b: cli/codex events lam NGUON DU PHONG khi THIEU log tho (fix VPS bao cao 0 token)
-# ============================================================
-from datetime import datetime as _dt, timezone as _tz, timedelta as _td  # noqa: E402
-
-_today_vn = _dt.now(_tz(_td(hours=7))).strftime('%Y-%m-%d')
-# luot Claude qua SDK ghi provider "cli" vao usage-events; ngay HOM NAY khong co log tho claude
-_claude_before = ui.totals_by('provider')['claude']['input']  # 150 (log tho 2026-07-05)
+# cli/codex events stand in when raw logs are missing (fix for a VPS that reported 0 tokens).
+vn_today = datetime.now(timezone(timedelta(hours=7))).strftime('%Y-%m-%d')
+# A Claude turn through the SDK writes provider "cli" to usage-events; no raw claude log today.
+claude_start = by_provider()['claude']['input']  # 150, from the raw log of 2026-07-05
 usage_store.record('cli', 'sonnet', 700, 30, 0)
 ui.refresh()
 check(
-    'events: luot cli (Claude SDK) dem vao claude khi ngay do THIEU log tho',
-    ui.totals_by('provider')['claude']['input'] == _claude_before + 700,
+    'events: a cli turn (Claude SDK) counts as claude when that day has no raw log',
+    by_provider()['claude']['input'] == claude_start + 700,
 )
 
-# dedup: them log tho claude CUNG NGAY -> luot cli ngay do bi go, log tho thang, KHONG dem trung
-_c = ui._connect()
-_c.execute(
-    'INSERT INTO file_daily(path,day,provider,source,activity,model,project,input,output,cache_read,cache_create)'
-    ' VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-    ('/raw/today.jsonl', _today_vn, 'claude', 'naota', 'chat', 'sonnet', 'Demo', 1000, 40, 0, 0),
+# Dedup: a raw claude log for the SAME day removes that day's cli turn, the raw log wins.
+conn = ui._connect()
+conn.execute(
+    INSERT_DAILY,
+    ('/raw/today.jsonl', vn_today, 'claude', 'naota', 'chat', 'sonnet', 'Demo', 1000, 40, 0, 0),
 )
-_c.commit()
-_c.close()
-ui.refresh()  # refresh chay _dedup_events_vs_raw
+conn.commit()
+conn.close()
+ui.refresh()  # refresh runs _dedup_events_vs_raw
 check(
-    'events: dedup - log tho phu ngay nao thi go event ngay do (khong dem trung)',
-    ui.totals_by('provider')['claude']['input'] == _claude_before + 1000,
+    "events: dedup, a raw log covering a day removes that day's events (no double count)",
+    by_provider()['claude']['input'] == claude_start + 1000,
 )
 
 
-# ============================================================
-# Task 6: summary() - ky + so sanh + breakdowns
-# ============================================================
-import sqlite3 as _sq  # noqa: E402
-from datetime import date as _date  # noqa: E402
-
-
+# summary(): period, comparison and breakdowns.
 def _seed(
     path,
     day,
@@ -237,99 +211,88 @@ def _seed(
     activity='chat',
     project='Demo',
 ):
-    c = _sq.connect(str(ui.DB_PATH))
-    c.execute(
-        'INSERT INTO file_daily(path,day,provider,source,activity,model,project,input,output,cache_read,cache_create)'
-        ' VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+    db = sqlite3.connect(str(ui.DB_PATH))
+    db.execute(
+        INSERT_DAILY,
         (path, day, provider, source, activity, model, project, inp, out, cread, ccreate),
     )
-    c.commit()
-    c.close()
+    db.commit()
+    db.close()
 
 
-# Seed thang 3/thang 2 (tach biet fixture thang 7) voi today co dinh = 2026-03-15.
-_seed('p_mar_cl', '2026-03-15', 'claude', 'claude-opus-4-8', 1000, 500)
-_seed('p_mar_api', '2026-03-15', 'api', '?', 200, 100)
-_seed('p_mar_y', '2026-03-14', 'claude', 'claude-opus-4-8', 400, 200)
-_seed('p_feb', '2026-02-10', 'claude', 'claude-opus-4-8', 300, 0)
-_T = _date(2026, 3, 15)
+# March/February rows, apart from the July fixture, with a fixed "today" of 2026-03-15.
+OPUS = 'claude-opus-4-8'
+for args in (
+    ('p_mar_cl', '2026-03-15', 'claude', OPUS, 1000, 500),
+    ('p_mar_api', '2026-03-15', 'api', '?', 200, 100),
+    ('p_mar_y', '2026-03-14', 'claude', OPUS, 400, 200),
+    ('p_feb', '2026-02-10', 'claude', OPUS, 300, 0),
+):
+    _seed(*args)
+march_15 = date(2026, 3, 15)
 
-s_today = ui.summary('today', today=_T)
-check('summary today: tokens = 1800 (claude 1500 + api 300)', s_today['kpi']['tokens'] == 1800)
-check('summary today: tokens_prev = 600 (hom qua)', s_today['kpi']['tokens_prev'] == 600)
-check('summary today: delta = 200%', s_today['kpi']['delta_pct'] == 200.0)
-check('summary today: sessions = 2 file', s_today['kpi']['sessions'] == 2)
-_prov = {x['key']: x for x in s_today['by_provider']}
-check('summary today: by_provider claude=1500', _prov['claude']['tokens'] == 1500)
-check('summary today: by_provider api=300', _prov['api']['tokens'] == 300)
-check('summary today: cost opus > 0 (quy doi)', s_today['kpi']['cost_est'] > 0)
+day_view = ui.summary('today', today=march_15)
+day_kpi = day_view['kpi']
+check('summary today: tokens = 1800 (claude 1500 + api 300)', day_kpi['tokens'] == 1800)
+check('summary today: tokens_prev = 600 (yesterday)', day_kpi['tokens_prev'] == 600)
+check('summary today: delta = 200%', day_kpi['delta_pct'] == 200.0)
+check('summary today: sessions = 2 files', day_kpi['sessions'] == 2)
+per_provider = {p['key']: p for p in day_view['by_provider']}
+check('summary today: by_provider claude=1500', per_provider['claude']['tokens'] == 1500)
+check('summary today: by_provider api=300', per_provider['api']['tokens'] == 300)
+check('summary today: opus cost > 0 (converted)', day_kpi['cost_est'] > 0)
 
-s_month = ui.summary('this_month', today=_T)
-check('summary this_month: gom 14+15 = 2400', s_month['kpi']['tokens'] == 2400)
-check('summary this_month: prev = thang 2 (02-10 = 300)', s_month['kpi']['tokens_prev'] == 300)
-check('summary this_month: timeseries 15 ngay', len(s_month['timeseries']) == 15)
+month_view = ui.summary('this_month', today=march_15)
+check('summary this_month: 14th + 15th = 2400', month_view['kpi']['tokens'] == 2400)
+check('summary this_month: prev = February (02-10 = 300)', month_view['kpi']['tokens_prev'] == 300)
+check('summary this_month: timeseries of 15 days', len(month_view['timeseries']) == 15)
 
-s_lastm = ui.summary('last_month', today=_T)
-check('summary last_month: thang 2 = 300', s_lastm['kpi']['tokens'] == 300)
+check(
+    'summary last_month: February = 300',
+    ui.summary('last_month', today=march_15)['kpi']['tokens'] == 300,
+)
 
-# bien ky: 'today' KHONG gom hom qua
-check('summary today: khong lan hom qua (1800 != 2400)', s_today['kpi']['tokens'] == 1800)
+# Period edge: 'today' leaves yesterday out.
+check('summary today: yesterday not mixed in (1800 != 2400)', day_kpi['tokens'] == 1800)
 
-# loc provider
-s_cl = ui.summary('today', provider='claude', today=_T)
-check('summary loc provider=claude: chi 1500', s_cl['kpi']['tokens'] == 1500)
+# Provider filter.
+claude_only = ui.summary('today', provider='claude', today=march_15)
+check('summary filtered provider=claude: only 1500', claude_only['kpi']['tokens'] == 1500)
 
 
-# ============================================================
-# Task 7: insights()
-# ============================================================
+# insights().
 def _codes(period, t):
-    return {i['code'] for i in ui.insights(period, today=t)}
+    return {item['code'] for item in ui.insights(period, today=t)}
 
 
-# Fixture 5b o tren ghi vai dong theo NGAY THAT (_today_vn) de test nhanh du phong khi thieu
-# log tho. Insight ben duoi lai so ky hien tai voi ky LIEN TRUOC theo ngay CO DINH, nen khi
-# ngay that roi vao cua so so sanh cua mot moc co dinh thi dong rac do lam no canh bao oan.
-# Vu that: 00:07 ngay mung 1 gio VN, dong ngay-that nam trong ky truoc cua thang 9
-# (01-15/08) -> "insight Sep: sach" do, dù chua ai sua gi. Don sach truoc khi vao phan insight.
-_c = ui._connect()
-_c.execute('DELETE FROM file_daily WHERE day=?', (_today_vn,))
-_c.commit()
+# The fallback fixture above wrote rows on the REAL date (vn_today). The insights below compare a
+# period with the one before it on FIXED dates, so when the real date falls inside the comparison
+# window of a fixed date those rows raise a false warning. Real case: at 00:07 on the 1st (VN
+# time) the real-date row sat in September's previous period (01-15/08) and "insight Sep: clean"
+# went red with nobody touching anything. Clear them out before the insight part.
+conn = ui._connect()
+conn.execute('DELETE FROM file_daily WHERE day=?', (vn_today,))
+conn.commit()
 ui.refresh()
 
-# May: cache_low + background_heavy + expensive_model (opus, khong cache, ngam nhieu)
-_seed(
-    'p_may_bg',
-    '2026-05-15',
-    'claude',
-    'claude-opus-4-8',
-    500000,
-    10000,
-    cread=0,
-    activity='background',
-)
-_seed(
-    'p_may_chat', '2026-05-15', 'claude', 'claude-opus-4-8', 100000, 5000, cread=0, activity='chat'
-)
-_cm = _codes('this_month', _date(2026, 5, 15))
-check('insight May: co cache_low', 'cache_low' in _cm)
-check('insight May: co background_heavy', 'background_heavy' in _cm)
-check('insight May: co expensive_model (opus)', 'expensive_model' in _cm)
+# May: cache_low + background_heavy + expensive_model (opus, no cache, heavy background).
+_seed('p_may_bg', '2026-05-15', 'claude', OPUS, 500000, 10000, cread=0, activity='background')
+_seed('p_may_chat', '2026-05-15', 'claude', OPUS, 100000, 5000, cread=0, activity='chat')
+may = _codes('this_month', date(2026, 5, 15))
+for code in ('cache_low', 'background_heavy'):
+    check(f'insight May: has {code}', code in may)
+check('insight May: has expensive_model (opus)', 'expensive_model' in may)
 
-# Sep: sach (sonnet, cache cao, toan chat, prev thang 8 rong)
-_seed(
-    'p_sep', '2026-09-15', 'claude', 'claude-sonnet-4-6', 10000, 5000, cread=90000, activity='chat'
-)
-_cs = _codes('this_month', _date(2026, 9, 15))
-check('insight Sep: khong canh bao nao (sach)', len(_cs) == 0)
+# September: clean (sonnet, high cache, all chat, empty August before it).
+SONNET = 'claude-sonnet-4-6'
+_seed('p_sep', '2026-09-15', 'claude', SONNET, 10000, 5000, cread=90000, activity='chat')
+check('insight Sep: no warning at all (clean)', not _codes('this_month', date(2026, 9, 15)))
 
-# Oct: session_bloat + spike (1 phien 2M input, prev Sep nho)
-_seed(
-    'p_oct', '2026-10-15', 'claude', 'claude-sonnet-4-6', 2000000, 10000, cread=0, activity='chat'
-)
-_co = _codes('this_month', _date(2026, 10, 15))
-check('insight Oct: co session_bloat', 'session_bloat' in _co)
-check('insight Oct: co spike', 'spike' in _co)
+# October: session_bloat + spike (one 2M-input session against a small September).
+_seed('p_oct', '2026-10-15', 'claude', SONNET, 2000000, 10000, cread=0, activity='chat')
+october = _codes('this_month', date(2026, 10, 15))
+for code in ('session_bloat', 'spike'):
+    check(f'insight Oct: has {code}', code in october)
 
 
 if _fails:

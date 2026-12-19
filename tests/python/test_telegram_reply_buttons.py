@@ -1,14 +1,14 @@
-"""Tap buttons on the owner's Telegram.
+"""Buttons the owner can tap on Telegram.
 
     python tests/run.py telegram_reply_buttons
 
-A draft sent to the owner's Telegram by a schedule should be approved with one tap. An answer, a reminder or a
-background report that ends with a NAOTA_ASK block or a NAOTA_CARD buttons block now goes out with an inline
-keyboard in place of the numbered list. A tap (`rp:<id>:<n>`) counts as the owner sending that button's reply in the
-chat (an ASK option: its question and label, so a late tap stands alone), the message is edited to say what was chosen
-(and the reply it sent, when that says more than the label) and loses its keyboard, and the same buttons cannot run
-twice.
-Taps from a chat that is not on the allow-list do nothing. No network: HTTP clients are fakes.
+A scheduled draft that lands on the owner's Telegram should be approvable with a single tap. Any
+answer, reminder or background report ending in a NAOTA_ASK block or a NAOTA_CARD buttons block is
+now sent with an inline keyboard instead of the numbered list. Tapping (`rp:<id>:<n>`) counts as
+the owner typing that button's reply (for an ASK option, its question plus label, so a late tap
+still makes sense on its own). The message is then edited to show the choice (and the reply it
+sent, when that adds to the label), its keyboard goes away, and the same set cannot fire twice.
+A tap from a chat that is not allow-listed does nothing. No network: the HTTP clients are fakes.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -23,174 +23,191 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-reply-buttons-')
 import channel_context  # noqa: E402
 import telegram_reply_buttons as trb  # noqa: E402
 
-fails = []
+failed = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  [{str(extra)[:300]}]' if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, info=''):
+    tail = f'  [{str(info)[:300]}]' if info and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + tail)
+    if not passed:
+        failed.append(label)
 
 
+ARROW = '\u2192'
+POST_REPLY = 'Post draft winter-sale.md to the Fanpage'
 CARD = (
-    'Draft for the Fanpage:\n\n**Winter sale** starts Friday.\n\n<!-- NAOTA_CARD: {"type":"buttons",'
-    '"title":"Post it?","buttons":[{"label":"Post","reply":"Post draft winter-sale.md to the Fanpage"},'
-    '{"label":"Edit","reply":"Edit draft winter-sale.md"},{"label":"Drop"}]} -->'
+    'Draft for the Fanpage:\n\n**Winter sale** starts Friday.\n\n<!-- NAOTA_CARD: '
+    '{"type":"buttons","title":"Post it?","buttons":[{"label":"Post","reply":"Post draft '
+    'winter-sale.md to the Fanpage"},{"label":"Edit","reply":"Edit draft winter-sale.md"},'
+    '{"label":"Drop"}]} -->'
 )
 ASK = (
-    'Revenue today 250k.\n\n<!-- NAOTA_ASK: {"question":"Which period?","options":[{"label":"This week"},'
-    '{"label":"This month"}]} -->'
+    'Revenue today 250k.\n\n<!-- NAOTA_ASK: {"question":"Which period?","options":'
+    '[{"label":"This week"},{"label":"This month"}]} -->'
 )
+card_text = channel_context.strip_control_blocks(CARD)
 
-# ---- 1. The block becomes buttons, and the numbered list they replace can be taken out ----
-btns = channel_context.reply_buttons(CARD)
+
+def first_key(keyboard):
+    return keyboard['inline_keyboard'][0][0]['callback_data']
+
+
+# === 1. the block turns into buttons, and the numbered list they replace can be removed
+buttons = channel_context.reply_buttons(CARD)
+ask_buttons = channel_context.reply_buttons(ASK)
 check(
-    'card: three buttons, reply falls back to the label',
-    btns
+    'card: three buttons, a missing reply falls back to the label',
+    buttons
     == [
-        {'label': 'Post', 'reply': 'Post draft winter-sale.md to the Fanpage'},
+        {'label': 'Post', 'reply': POST_REPLY},
         {'label': 'Edit', 'reply': 'Edit draft winter-sale.md'},
         {'label': 'Drop', 'reply': 'Drop'},
     ],
-    btns,
+    buttons,
 )
 check(
-    'ask: an option sends its question with its label, so a late tap still stands alone',
-    channel_context.reply_buttons(ASK)
+    'ask: each option sends question plus label, so a late tap still reads on its own',
+    ask_buttons
     == [
-        {'label': 'This week', 'reply': 'Which period?: This week', 'ask': True},
-        {'label': 'This month', 'reply': 'Which period?: This month', 'ask': True},
+        {'label': label, 'reply': f'Which period?: {label}', 'ask': True}
+        for label in ('This week', 'This month')
     ],
-    channel_context.reply_buttons(ASK),
+    ask_buttons,
+)
+shown = trb.chosen_text(buttons[0])
+check(
+    'chosen line: a card button adds the reply when it is not just the label',
+    shown == f'Post {ARROW} {POST_REPLY}',
+    shown,
 )
 check(
-    'chosen line: a card button shows the reply it sends when it differs from the label',
-    trb.chosen_text(btns[0]) == 'Post \u2192 Post draft winter-sale.md to the Fanpage',
-    trb.chosen_text(btns[0]),
+    'chosen line: label only when the reply equals the label', trb.chosen_text(buttons[2]) == 'Drop'
 )
 check(
-    'chosen line: a button whose reply is its label shows the label',
-    trb.chosen_text(btns[2]) == 'Drop',
+    'chosen line: an ask option shows just its label (the question sits in the message above)',
+    trb.chosen_text(ask_buttons[0]) == 'This week',
+)
+lengthy = {'label': 'Go', 'reply': 'Run ' + 'x' * 500}
+shown = trb.chosen_text(lengthy)
+check(
+    'chosen line: a long reply gets shortened',
+    shown.startswith(f'Go {ARROW} Run x')
+    and len(shown) <= len(f'Go {ARROW} ') + trb.CHOSEN_REPLY_MAX,
+    shown,
+)
+check('plain text: no buttons', channel_context.reply_buttons('Just text.') == [])
+chart = '<!-- NAOTA_CARD: {"type":"chart","labels":["a"],"series":[{"data":[1]}]} -->'
+check('a chart card brings no buttons', channel_context.reply_buttons(chart) == [])
+check(
+    'other channels still get the numbered list',
+    '1. Post\n2. Edit\n3. Drop' in card_text,
+    card_text,
+)
+for_telegram = channel_context.drop_button_list(
+    card_text + '\n\nSee details on the Tasks page.', buttons
 )
 check(
-    'chosen line: an ask option shows its label (the question is the message above)',
-    trb.chosen_text(channel_context.reply_buttons(ASK)[0]) == 'This week',
+    'Telegram text loses the list and keeps everything else',
+    '1. Post' not in for_telegram
+    and all(part in for_telegram for part in ('Post it?', 'Winter sale'))
+    and for_telegram.endswith('Tasks page.'),
+    for_telegram,
 )
-long_hit = {'label': 'Go', 'reply': 'Run ' + 'x' * 500}
-check(
-    'chosen line: a long reply is cut short',
-    trb.chosen_text(long_hit).startswith('Go \u2192 Run x')
-    and len(trb.chosen_text(long_hit)) <= len('Go \u2192 ') + trb.CHOSEN_REPLY_MAX,
-    trb.chosen_text(long_hit),
-)
-check('no block: no buttons', channel_context.reply_buttons('Just text.') == [])
-check(
-    'a chart card has no buttons',
-    channel_context.reply_buttons(
-        '<!-- NAOTA_CARD: {"type":"chart","labels":["a"],"series":[{"data":[1]}]} -->'
-    )
-    == [],
-)
-plain = channel_context.strip_control_blocks(CARD)
-check('other channels keep the numbered list', '1. Post\n2. Edit\n3. Drop' in plain, plain)
-tg = channel_context.drop_button_list(plain + '\n\nSee details on the Tasks page.', btns)
-check(
-    'Telegram text drops the list, keeps the rest',
-    '1. Post' not in tg and 'Post it?' in tg and 'Winter sale' in tg and tg.endswith('Tasks page.'),
-    tg,
-)
-tg_ask = channel_context.drop_button_list(
-    channel_context.strip_control_blocks(ASK), channel_context.reply_buttons(ASK)
+ask_for_telegram = channel_context.drop_button_list(
+    channel_context.strip_control_blocks(ASK), ask_buttons
 )
 check(
-    'ask: the question stays, the list goes',
-    tg_ask == 'Revenue today 250k.\n\nWhich period?',
-    tg_ask,
+    'ask: the question remains, the list is gone',
+    ask_for_telegram == 'Revenue today 250k.\n\nWhich period?',
+    ask_for_telegram,
 )
 
-# ---- 2. The store: short callback data, one use, right chat only, expiry ----
-kb = trb.keyboard('42', btns)
-datas = [k['callback_data'] for row in kb['inline_keyboard'] for k in row]
+# === 2. the store: short callback data, single use, own chat only, expiry
+keyboard = trb.keyboard('42', buttons)
+keys = [key for row in keyboard['inline_keyboard'] for key in row]
+datas = [key['callback_data'] for key in keys]
 check(
-    'keyboard: one key per button',
-    [k['text'] for row in kb['inline_keyboard'] for k in row] == ['Post', 'Edit', 'Drop'],
+    'keyboard: one key for each button', [key['text'] for key in keys] == ['Post', 'Edit', 'Drop']
 )
 check(
-    "callback data fits Telegram's 64 bytes",
+    "callback data stays inside Telegram's 64 bytes",
     all(d.startswith('rp:') and len(d.encode()) <= 64 for d in datas),
     datas,
 )
-check('a tap from another chat gets nothing', trb.take(datas[0], '99') is None)
-hit = trb.take(datas[0], '42')
-check("a tap gives that button's reply", hit == btns[0], hit)
+check('a tap from a different chat returns nothing', trb.take(datas[0], '99') is None)
+taken = trb.take(datas[0], '42')
+check("a tap returns that button's reply", taken == buttons[0], taken)
 check(
-    'the set is used up: no second tap, not even another button',
+    'the set is spent: neither the same key nor another one works again',
     trb.take(datas[0], '42') is None and trb.take(datas[1], '42') is None,
 )
-old = trb.keyboard('42', btns, now=1000.0)
+stale = trb.keyboard('42', buttons, now=1000.0)
 check(
-    'an expired set gives nothing',
-    trb.take(old['inline_keyboard'][0][0]['callback_data'], '42', now=1000.0 + trb.TTL_S + 1)
-    is None,
+    'a set past its lifetime returns nothing',
+    trb.take(first_key(stale), '42', now=1000.0 + trb.TTL_S + 1) is None,
 )
 check(
-    'no chat or no buttons: no keyboard',
-    trb.keyboard('', btns) is None and trb.keyboard('42', []) is None,
+    'without a chat or without buttons there is no keyboard',
+    trb.keyboard('', buttons) is None and trb.keyboard('42', []) is None,
 )
 
-# ---- 3. The bot: an answer carries its keyboard; a tap is the owner's message; a stranger's tap does nothing ----
+# === 3. the bot: answers carry their keyboard, a tap is the owner speaking, strangers get nothing
 import main  # noqa: E402
 from telegram_bot import TelegramBot  # noqa: E402
 
 
-class Resp:
+SENT_OK = {'ok': True, 'result': {'message_id': 1}}
+
+
+class ApiReply:
     status_code = 200
     content = b'{}'
-
-    def __init__(self, data=None):
-        self._d = data or {'ok': True, 'result': {'message_id': 1}}
-        self.text = json.dumps(self._d)
+    text = json.dumps(SENT_OK)
 
     def json(self):
-        return self._d
+        return SENT_OK
 
 
-class Client:
-    def __init__(self):
+class BotApi:
+    """Stands in for the HTTP client: notes (method, body) of every post and answers ok. It also
+    works as `async with`, so it can replace httpx.AsyncClient."""
+
+    def __init__(self, *args, **kwargs):
         self.calls = []
 
-    async def post(self, url, json=None, **kw):
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def post(self, url, json=None, **kwargs):
         self.calls.append((url.rsplit('/', 1)[-1], json or {}))
-        return Resp()
+        return ApiReply()
+
+    def bodies(self, method):
+        return [body for name, body in self.calls if name == method]
 
 
 async def answer(text, meta, progress):
-    return {
-        'text': 'Pick one',
-        'files': [],
-        'reply_markup': {'inline_keyboard': [[{'text': 'A', 'callback_data': 'rp:x:0'}]]},
-    }
+    markup = {'inline_keyboard': [[{'text': 'A', 'callback_data': 'rp:x:0'}]]}
+    return {'text': 'Pick one', 'files': [], 'reply_markup': markup}
 
 
 bot = TelegramBot('123:abc', '42', answer, callback_fn=main._tg_callback)
-bot.giau_trang_thai = True  # no status message, so the only sendMessage is the answer
-c = Client()
-asyncio.run(bot._handle_turn(c, '42', 'hi', {'chat_id': '42'}))
-sends = [p for m, p in c.calls if m == 'sendMessage']
+bot.giau_trang_thai = True  # hides the status message, leaving the answer as the only send
+client = BotApi()
+asyncio.run(bot._handle_turn(client, '42', 'hi', {'chat_id': '42'}))
+sends = client.bodies('sendMessage')
 check(
-    'the answer goes out with its keyboard',
+    'the answer is sent together with its keyboard',
     sends and sends[-1].get('reply_markup', {}).get('inline_keyboard'),
-    c.calls,
+    client.calls,
 )
 
-kb = trb.keyboard('42', btns)
 tap = {
     'id': 'cq1',
-    'data': kb['inline_keyboard'][0][0]['callback_data'],
+    'data': first_key(trb.keyboard('42', buttons)),
     'from': {'id': 42, 'first_name': 'Owner'},
     'message': {
         'message_id': 7,
@@ -203,81 +220,75 @@ tap = {
 said = []
 
 
-async def dispatch(client, chat, text, meta=None):
+async def owner_says(client, chat, text, meta=None):
     said.append((chat, text, meta))
 
 
-bot._dispatch = dispatch
-c = Client()
-asyncio.run(bot._handle_callback(c, tap))
-edits = [p for m, p in c.calls if m == 'editMessageText']
+def press(payload):
+    # each tap starts with an empty record of what the owner said
+    said.clear()
+    api = BotApi()
+    asyncio.run(bot._handle_callback(api, payload))
+    return api
+
+
+bot._dispatch = owner_says
+client = press(tap)
+edits = client.bodies('editMessageText')
 check(
-    'tap: the message says what was chosen and what it sent',
+    'tap: the message now shows the choice and what it sent',
     edits
-    and edits[0]['text'].endswith('Post \u2192 Post draft winter-sale.md to the Fanpage')
+    and edits[0]['text'].endswith(f'Post {ARROW} {POST_REPLY}')
     and edits[0]['text'].startswith('Draft for the Fanpage:\nWinter sale\n\n'),
-    c.calls,
+    client.calls,
 )
 check(
-    'tap: the edit keeps the formatting and drops the keyboard',
+    'tap: the edit keeps the formatting and removes the keyboard',
     edits
     and edits[0].get('entities') == tap['message']['entities']
     and 'reply_markup' not in edits[0],
     edits,
 )
 check(
-    'tap: counts as the owner sending the reply',
-    said == [('42', 'Post draft winter-sale.md to the Fanpage', said[0][2] if said else None)],
+    'tap: treated as the owner sending the reply',
+    said == [('42', POST_REPLY, said[0][2] if said else None)],
     said,
 )
-check("tap: the turn is the tapping person's", said and said[0][2].get('user_id') == '42', said)
+check('tap: the turn belongs to whoever tapped', said and said[0][2].get('user_id') == '42', said)
 
-said.clear()
-c = Client()
-asyncio.run(bot._handle_callback(c, tap))
+client = press(tap)
 check(
-    'second tap: no message sent, keyboard removed',
-    not said and any(m == 'editMessageReplyMarkup' for m, _ in c.calls),
-    c.calls,
+    'tapping again: nothing is sent and the keyboard is taken off',
+    not said and any(name == 'editMessageReplyMarkup' for name, _ in client.calls),
+    client.calls,
 )
 
-kb = trb.keyboard('77', btns)
-stranger = dict(
-    tap,
-    data=kb['inline_keyboard'][0][0]['callback_data'],
-    message=dict(tap['message'], chat={'id': 77, 'type': 'private'}),
-)
-c = Client()
-asyncio.run(bot._handle_callback(c, stranger))
+stranger_message = dict(tap['message'], chat={'id': 77, 'type': 'private'})
+stranger = dict(tap, data=first_key(trb.keyboard('77', buttons)), message=stranger_message)
+client = press(stranger)
 check(
-    'a chat off the allow-list: nothing runs, nothing edited',
-    not said and not [m for m, _ in c.calls if m.startswith('edit')],
-    c.calls,
+    'a chat not on the allow-list: nothing runs and nothing is edited',
+    not said and not [name for name, _ in client.calls if name.startswith('edit')],
+    client.calls,
 )
-check('... and its buttons stay unused', trb.take(stranger['data'], '77') is not None)
+check('... and its buttons remain unused', trb.take(stranger['data'], '77') is not None)
 
-ask_kb = trb.keyboard('42', channel_context.reply_buttons(ASK))
-said.clear()
-c = Client()
-asyncio.run(
-    bot._handle_callback(c, dict(tap, data=ask_kb['inline_keyboard'][0][0]['callback_data']))
-)
-edits = [p for m, p in c.calls if m == 'editMessageText']
+client = press(dict(tap, data=first_key(trb.keyboard('42', ask_buttons))))
+edits = client.bodies('editMessageText')
 check(
-    "ask tap: the owner's message carries the question, the chosen line the label",
+    "ask tap: the owner's message holds the question, the chosen line only the label",
     said
     and said[0][1] == 'Which period?: This week'
     and edits
     and edits[0]['text'].endswith('This week')
-    and '\u2192' not in edits[0]['text'],
+    and ARROW not in edits[0]['text'],
     (said, edits),
 )
 
-# ---- 4. The owner's answer: buttons in place of the list, only on Telegram ----
 
-
+# === 4. the owner's answer: buttons replace the list, on Telegram only
 async def fake_answer(text, meta, progress, channel='telegram', agent=None):
-    return {'text': channel_context.strip_control_blocks(CARD), 'files': [], 'buttons': list(btns)}
+    return {'text': card_text, 'files': [], 'buttons': list(buttons)}
 
 
 real_answer = main._tg_answer
@@ -285,107 +296,90 @@ main._tg_answer = fake_answer
 try:
     out = asyncio.run(main._tg_owner_answer('draft?', {'chat_id': '42'}))
     check(
-        'telegram answer: keyboard and no numbered list',
+        'Telegram answer: has a keyboard and no numbered list',
         out.get('reply_markup') and '1. Post' not in out['text'] and 'buttons' not in out,
         out,
     )
     out = asyncio.run(main._tg_owner_answer('draft?', {'chat_id': 'zalo:5'}, channel='zalo'))
     check(
-        'zalo answer: keeps the list, no keyboard',
+        'Zalo answer: list kept, no keyboard',
         'reply_markup' not in out and '1. Post' in out['text'],
         out,
     )
 finally:
     main._tg_answer = real_answer
 
-# ---- 5. Reports (reminders, background jobs) reach Telegram with the keyboard ----
-cfg = main.cfgmod.read_settings()
-cfg.setdefault('telegram', {}).update({'enabled': True, 'token': '123:abc', 'chat_id': '42'})
-main.cfgmod.write_settings(cfg)
-posted = []
-
-
-class HttpxClient:
-    def __init__(self, *a, **kw):
-        pass
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *a):
-        return False
-
-    async def post(self, url, json=None, **kw):
-        posted.append(json or {})
-        return Resp()
-
-
+# === 5. reports (reminders, background jobs) arrive on Telegram with the keyboard
+settings = main.cfgmod.read_settings()
+settings.setdefault('telegram', {}).update({'enabled': True, 'token': '123:abc', 'chat_id': '42'})
+main.cfgmod.write_settings(settings)
 import httpx  # noqa: E402
 
+shared_api = BotApi()
 real_client = httpx.AsyncClient
-httpx.AsyncClient = HttpxClient
+httpx.AsyncClient = lambda *a, **kw: shared_api
 try:
-    ok, err = asyncio.run(
-        main._gui_qua_kenh('42', channel_context.strip_control_blocks(CARD), buttons=btns)
-    )
+    ok, err = asyncio.run(main._gui_qua_kenh('42', card_text, buttons=buttons))
+    posted = [body for _name, body in shared_api.calls]
     check(
-        'report to Telegram: sent with the keyboard and without the list',
+        'report to Telegram: keyboard attached, list removed',
         ok and posted and posted[-1].get('reply_markup') and '1. Post' not in posted[-1]['text'],
         (ok, err, posted),
     )
-    asyncio.run(main._gui_qua_kenh('42', channel_context.strip_control_blocks(CARD)))
-    check('report without buttons: plain as before', 'reply_markup' not in posted[-1], posted[-1])
+    asyncio.run(main._gui_qua_kenh('42', card_text))
+    posted = [body for _name, body in shared_api.calls]
+    check('report with no buttons: plain, as before', 'reply_markup' not in posted[-1], posted[-1])
 finally:
     httpx.AsyncClient = real_client
 
 import reminders  # noqa: E402
 
 brain = Path(tempfile.mkdtemp(prefix='naota-reply-buttons-brain-'))
-sent = []
+handed_over = []
 
 
 async def send(chat_id, text, viec=None, web=None, **kw):
-    sent.append(dict(kw, text=text))
+    handed_over.append(dict(kw, text=text))
     return True, ''
 
 
-def atomic(p, t):
-    Path(p).parent.mkdir(parents=True, exist_ok=True)
-    Path(p).write_text(t, encoding='utf-8')
+def write_file(p, t):
+    target = Path(p)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(t, encoding='utf-8')
 
 
-feat = reminders.RemindersFeature(
-    reminders.RemindersDeps(
-        brain_root=lambda _b: str(brain),
-        atomic_write_text=atomic,
-        send_telegram=send,
-        build_system_prompt=lambda _b: '',
-        aux_model=lambda: None,
-        safe_tools=[],
-        readonly_tools=[],
-        scheduler_brains=lambda: [str(brain)],
-    )
+deps = reminders.RemindersDeps(
+    brain_root=lambda _b: str(brain),
+    atomic_write_text=write_file,
+    send_telegram=send,
+    build_system_prompt=lambda _b: '',
+    aux_model=lambda: None,
+    safe_tools=[],
+    readonly_tools=[],
+    scheduler_brains=lambda: [str(brain)],
 )
-rem = feat._create(str(brain), CARD, delay_min=1, mode='notify', allow_no_channel=True)
-asyncio.run(feat._fire(str(brain), dict(rem, chat_id='42')))
+feature = reminders.RemindersFeature(deps)
+reminder = feature._create(str(brain), CARD, delay_min=1, mode='notify', allow_no_channel=True)
+asyncio.run(feature._fire(str(brain), dict(reminder, chat_id='42')))
 check(
-    'a reminder hands its buttons to the sender',
-    sent and sent[-1].get('buttons') == btns,
-    sent[-1:],
+    'a reminder passes its buttons to the sender',
+    handed_over and handed_over[-1].get('buttons') == buttons,
+    handed_over[-1:],
 )
 
 import tasks  # noqa: E402
 
 check(
-    'a background job hands the buttons of its result to the report',
-    tasks._report_buttons(main._notify_owner, 'Done.\n\n' + CARD) == {'buttons': btns},
+    "a background job passes its result's buttons to the report",
+    tasks._report_buttons(main._notify_owner, 'Done.\n\n' + CARD) == {'buttons': buttons},
 )
 check(
-    '... not to a report hook that does not take them',
+    '... but not to a report hook that cannot take them',
     tasks._report_buttons(lambda cid, text, quiet=False: None, CARD) == {},
 )
 
-if fails:
-    print(f'\nFAIL - test_telegram_reply_buttons: {len(fails)}: {fails}')
+if failed:
+    print(f'\nFAIL - test_telegram_reply_buttons: {len(failed)}: {failed}')
     raise SystemExit(1)
 print('\nOK - test_telegram_reply_buttons: all pass')

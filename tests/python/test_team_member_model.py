@@ -1,10 +1,12 @@
-"""The Team tab shows the model each member runs on (owner, 18/11/2026).
+"""Each member card on the Team tab names the model that member runs on (owner, 18/11/2026).
 
     python tests/run.py team_member_model -v
 
-Owner: "trong team nhìn được model của các thành viên, như vậy sẽ dễ kiểm soát hơn". The team meta carries the model a
-team turn picks first (the assistant's own, else the main model), and member_views passes it on only while the
-assistant's file is confirmed as that member. Real TeamStore on temporary SQLite, fake registry, no model is called.
+Asked for by the owner: "trong team nhìn được model của các thành viên, như vậy sẽ dễ kiểm soát
+hơn". The team meta holds the model a team turn would try first (the assistant's own model, or
+the main model when it has none); member_views hands it through only while the assistant file
+is still confirmed to belong to that member. A real TeamStore on throwaway SQLite, a fake
+registry, and no model call.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -14,113 +16,104 @@ from pathlib import Path
 import team_api  # noqa: E402
 import team_store  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:400]}' if extra and not cond else '')
-    )
+    detail = f'  {str(extra)[:400]}' if extra and not cond else ''
+    print(f"{'ok   ' if cond else 'FAIL '}{name}{detail}")
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-class Registry:
+class FakeRegistry:
+    """Only the lookup member_views needs: agent key -> registry row."""
+
     def __init__(self, rows):
         self.rows = rows
 
     def agents_by_keys(self, root, keys):
-        return {k: self.rows.get(k) for k in keys}
+        return {key: self.rows.get(key) for key in keys}
 
 
-d = Path(tempfile.mkdtemp(prefix='naota-team-model-'))
-root = str(d)
-META = [
-    {
-        'slug': 'an',
-        'name': 'An',
-        'provider': 'anthropic-cli',
+def meta_row(slug, provider, model, label, main):
+    return {
+        'slug': slug,
+        'name': slug.title(),
+        'provider': provider,
         'avatar': None,
         'title': '',
-        'model': 'claude-opus-5-5',
-        'model_label': 'Claude Code',
-        'model_main': False,
-    },
-    {
-        'slug': 'duy',
-        'name': 'Duy',
-        'provider': 'openai-oauth',
-        'avatar': None,
-        'title': '',
-        'model': 'gpt-5.5',
-        'model_label': 'ChatGPT',
-        'model_main': True,
-    },
-    {
-        'slug': 'mai',
-        'name': 'Mai',
-        'provider': 'anthropic-cli',
-        'avatar': None,
-        'title': '',
-        'model': 'claude-sonnet-5-5',
-        'model_label': 'Claude Code',
-        'model_main': False,
-    },
-]
-reg = Registry(
-    {
-        'k_an': {'slug': 'an', 'status': 'active'},
-        'k_duy': {'slug': 'duy', 'status': 'active'},
-        'k_mai': {'slug': 'mai', 'status': 'missing'},
+        'model': model,
+        'model_label': label,
+        'model_main': main,
     }
+
+
+AGENTS_META = [
+    meta_row('an', 'anthropic-cli', 'claude-opus-5-5', 'Claude Code', False),
+    meta_row('duy', 'openai-oauth', 'gpt-5.5', 'ChatGPT', True),
+    meta_row('mai', 'anthropic-cli', 'claude-sonnet-5-5', 'Claude Code', False),
+]
+# Mai's file is no longer confirmed, so the card must not borrow whatever model sits there now.
+REGISTRY_STATUS = {
+    'k_an': ('an', 'active'),
+    'k_duy': ('duy', 'active'),
+    'k_mai': ('mai', 'missing'),
+}
+
+work_dir = Path(tempfile.mkdtemp(prefix='naota-team-model-'))
+brain_root = str(work_dir)
+registry = FakeRegistry(
+    {key: {'slug': slug, 'status': status} for key, (slug, status) in REGISTRY_STATUS.items()}
 )
 api = team_api.TeamApi(
     team_api.TeamApiDeps(
-        brain_key=lambda b: root,
+        brain_key=lambda b: brain_root,
         session_store=lambda: None,
         task_store=lambda: None,
-        resonance_store=lambda: reg,
-        agents_meta=lambda r: META,
+        resonance_store=lambda: registry,
+        agents_meta=lambda r: AGENTS_META,
         agent_info=lambda r, k: None,
         engine_for=lambda *a: None,
     )
 )
-api._teams = team_store.TeamStore(d / 'team.sqlite3')
-tid = team_store.new_team_id()
-api._teams.create_team(root, 'Blog', '', 'sess-1', team_id=tid)
-for k, slug in (('k_an', 'an'), ('k_duy', 'duy'), ('k_mai', 'mai')):
-    api._teams.add_member(tid, k, slug)
+api._teams = team_store.TeamStore(work_dir / 'team.sqlite3')
+team_id = team_store.new_team_id()
+api._teams.create_team(brain_root, 'Blog', '', 'sess-1', team_id=team_id)
+for key, (slug, _) in REGISTRY_STATUS.items():
+    api._teams.add_member(team_id, key, slug)
 
-views = {m['agent_key']: m for m in api.member_views(api._teams.get(tid))}
+card_of = {view['agent_key']: view for view in api.member_views(api._teams.get(team_id))}
 check(
     'an assistant with its own model: engine, model, not the main one',
-    views['k_an']['model'] == {'model': 'claude-opus-5-5', 'label': 'Claude Code', 'main': False},
-    views['k_an'],
+    card_of['k_an']['model'] == {'model': 'claude-opus-5-5', 'label': 'Claude Code', 'main': False},
+    card_of['k_an'],
 )
 check(
     'an assistant without a model of its own follows the main model, and says so',
-    views['k_duy']['model'] == {'model': 'gpt-5.5', 'label': 'ChatGPT', 'main': True},
-    views['k_duy'],
+    card_of['k_duy']['model'] == {'model': 'gpt-5.5', 'label': 'ChatGPT', 'main': True},
+    card_of['k_duy'],
 )
 check(
     "a member whose file is not confirmed as it shows no model (it could be another assistant's)",
-    views['k_mai']['model'] is None,
-    views['k_mai'],
+    card_of['k_mai']['model'] is None,
+    card_of['k_mai'],
 )
 
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-meta = src.split('def _resonance_agents_meta(root):', 1)[1].split('\ndef ', 1)[0]
+# Where main.py builds that meta.
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+meta_builder = main_source.split('def _resonance_agents_meta(root):', 1)[1].split('\ndef ', 1)[0]
 check(
     "the team meta gives the model a team turn picks first: the assistant's own, else the main model",
-    '"model": own_model or fallback_model' in meta
-    and '"model_main": not own_model' in meta
-    and 'fallback_model = str(_effective_main({"model": model_cfg}).get("model") or "")' in meta
-    and '"model_label": str((_provider_def(provider) or {}).get("label") or provider)' in meta,
-    meta[:600],
+    '"model": own_model or fallback_model' in meta_builder
+    and '"model_main": not own_model' in meta_builder
+    and 'fallback_model = str(_effective_main({"model": model_cfg}).get("model") or "")'
+    in meta_builder
+    and '"model_label": str((_provider_def(provider) or {}).get("label") or provider)'
+    in meta_builder,
+    meta_builder[:600],
 )
 
-if fails:
-    raise SystemExit(f'\nFAILED {len(fails)}')
+if failures:
+    raise SystemExit(f'\nFAILED {len(failures)}')
 print('\nALL OK')

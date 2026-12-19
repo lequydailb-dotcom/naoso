@@ -1,7 +1,5 @@
 """wait_idle() has to return even when a task is already finished but still sits in its task set.
 
-    python tests/run.py wait_idle_yields
-
 The incident: on CI, test_webhook_spec_matrix hit the runner's 1200 second cap 6 times in roughly
 830 runs, always at the same spot and with no output at all. The webhook worker tracks its pump and
 its runs in `_tasks`; a done callback removes each one, and that callback only fires one loop pass
@@ -20,7 +18,6 @@ the process instead.
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
-import sys
 import tempfile
 import threading
 import time
@@ -33,16 +30,20 @@ os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = '1'
 import incident_desk as idk  # noqa: E402
 import webhook_triggers as wt  # noqa: E402
 
-fails = []
+failures = []
 HANG_LIMIT_S = 20
+# How long the short jobs below run, and how long the pump that starts mid-wait takes.
+SHORT_RUN_S = 0.05
+LATE_PUMP_S = 0.1
 current_step = {'label': 'start'}
 
 
 def check(name, cond, more=''):
-    detail = f'  [{more}]' if more and not cond else ''
-    print(('ok   ' if cond else 'FAIL ') + name + detail, flush=True)
-    if not cond:
-        fails.append(name)
+    if cond:
+        print('ok   ' + name, flush=True)
+        return
+    print('FAIL ' + name + (f'  [{more}]' if more else ''), flush=True)
+    failures.append(name)
 
 
 def kill_if_hung():
@@ -70,13 +71,13 @@ def track(tasks: set, coro):
     return task
 
 
-async def do_nothing():
+async def finish_at_once():
     return None
 
 
 async def done_but_still_listed(tasks: set):
     """Return a task that finished in this loop pass, before its done callback could unlist it."""
-    task = track(tasks, do_nothing())
+    task = track(tasks, finish_at_once())
     await asyncio.sleep(0)  # the task runs first, then we resume, all within one pass
     return task
 
@@ -122,7 +123,7 @@ async def webhook_real_event(feature):
     executed = []
 
     async def slow_run_task(brain, text, level):
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(SHORT_RUN_S)
         executed.append(text)
         return 'done', ''
 
@@ -144,21 +145,21 @@ async def webhook_real_event(feature):
 async def webhook_pump_started_mid_wait(feature):
     # If a run ends while wait_idle is querying the store, a new pump is spawned; that one counts too.
     enter_step('webhook wait_idle with a pump started behind its back')
-    loop = asyncio.get_running_loop()
+    event_loop = asyncio.get_running_loop()
     store = feature.store()
     original_has_claimable = store.has_claimable
-    late = {}
+    late_pump = {}
 
     async def slow_pump():
-        await asyncio.sleep(0.1)
-        late['ended'] = True
+        await asyncio.sleep(LATE_PUMP_S)
+        late_pump['ended'] = True
 
     async def spawn_pump():
         return track(feature._tasks, slow_pump())
 
     def has_claimable_spawning_once(*args, **kwargs):
-        if not late:
-            late['task'] = asyncio.run_coroutine_threadsafe(spawn_pump(), loop).result()
+        if not late_pump:
+            late_pump['task'] = asyncio.run_coroutine_threadsafe(spawn_pump(), event_loop).result()
         return original_has_claimable(*args, **kwargs)
 
     store.has_claimable = has_claimable_spawning_once
@@ -166,7 +167,7 @@ async def webhook_pump_started_mid_wait(feature):
     store.has_claimable = original_has_claimable
     check(
         'webhook wait_idle waits for a task that started while it asked the store',
-        late.get('ended') is True,
+        late_pump.get('ended') is True,
     )
 
 
@@ -174,34 +175,36 @@ async def incident_desk_waits():
     deps = idk.IncidentDeps(
         state_dir=lambda: STATE, ask=None, post=None, retry={}, enabled=lambda: True
     )
-    desk = idk.IncidentDesk(deps)
+    incident_desk = idk.IncidentDesk(deps)
 
     enter_step('incident desk wait_idle with a finished task in the set')
-    task = await done_but_still_listed(desk._tasks)
+    task = await done_but_still_listed(incident_desk._tasks)
     check(
-        'incident desk: the task is done and still in the set', task.done() and task in desk._tasks
+        'incident desk: the task is done and still in the set',
+        task.done() and task in incident_desk._tasks,
     )
-    await desk.wait_idle()
+    await incident_desk.wait_idle()
     check(
-        'incident desk wait_idle returns, and the finished task has left the set', not desk._tasks
+        'incident desk wait_idle returns, and the finished task has left the set',
+        not incident_desk._tasks,
     )
 
     enter_step('incident desk wait_idle with a running task')
     finished_marks = []
 
     async def short_job():
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(SHORT_RUN_S)
         finished_marks.append(1)
 
-    track(desk._tasks, short_job())
-    await desk.wait_idle()
+    track(incident_desk._tasks, short_job())
+    await incident_desk.wait_idle()
     check(
         'incident desk wait_idle still waits for a running task',
-        finished_marks == [1] and not desk._tasks,
+        finished_marks == [1] and not incident_desk._tasks,
     )
 
 
-async def main():
+async def run_all():
     feature = make_webhook_feature()
     await webhook_finished_task(feature)
     await webhook_real_event(feature)
@@ -209,7 +212,7 @@ async def main():
     await incident_desk_waits()
 
 
-asyncio.run(main())
+asyncio.run(run_all())
 print()
-print('FAIL' if fails else 'PASS', f'({len(fails)} failed)')
-raise SystemExit(1 if fails else 0)
+print('FAIL' if failures else 'PASS', f'({len(failures)} failed)')
+raise SystemExit(1 if failures else 0)

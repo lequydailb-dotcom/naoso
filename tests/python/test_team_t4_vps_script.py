@@ -1,11 +1,14 @@
-"""T4: kịch bản đo VPS `tools/team_adaptive_vps_measure.py` chạy đúng đường trên một máy chủ HTTP GIẢ ở 127.0.0.1.
+"""T4: the VPS measurement script `tools/team_adaptive_vps_measure.py` follows the right path when
+pointed at a FAKE HTTP server on 127.0.0.1.
 
-    python tests/run.py team_t4_vps_script -v
+Run with `python tests/run.py team_t4_vps_script -v`.
 
-Không bao giờ chạm VPS: máy chủ giả là `http.server` trong tiến trình test, trả khuôn giống route thật (`/teams` có
-`session_id`, `faces`, `counts` không có số tin). Kiểm: chọn nhóm NHIỀU TIN NHẤT (đếm chỉ đọc trong `conversations.db`, hay
-gần đúng theo trang tin khi không có kho), đo cả `GET /agents/{slug}/pulse` với slug của `faces[0]`, chỉ gửi GET, không ghi
-gì vào kho.
+It never touches a VPS: the fake server is an `http.server` inside the test process that answers in
+the same shape as the real routes (`/teams` carries `session_id`, `faces` and `counts`, but no
+message count). Checked: the team with the MOST messages is picked (counted read-only from
+`conversations.db`, or estimated from the message page when there is no store), `GET
+/agents/{slug}/pulse` is measured with the slug of `faces[0]`, only GET requests are sent, and
+nothing is written to the store.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -24,28 +27,35 @@ fails = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:500]}' if extra and not cond else '')
-    )
+    shown = f'  {str(extra)[:500]}' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
     if not cond:
         fails.append(name)
 
 
-spec = importlib.util.spec_from_file_location(
-    'vps_measure', Path(ROOT) / 'tools' / 'team_adaptive_vps_measure.py'
-)
-VM = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(VM)
+def load_measure_script():
+    path = Path(ROOT) / 'tools' / 'team_adaptive_vps_measure.py'
+    spec = importlib.util.spec_from_file_location('vps_measure', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
+
+VM = load_measure_script()
+
+
+def face(slug, display):
+    return {'slug': slug, 'name': display, 'avatar': ''}
+
+
+# What /teams returns. The small team comes first on purpose, so "first in the list" is wrong.
 TEAMS = [
     {
         'team_id': 'tm_small',
         'session_id': 's_small',
         'name': 'Nhỏ',
         'counts': {'running': 0, 'waiting': 0, 'blocked': 0},
-        'faces': [{'slug': 'nho', 'name': 'Nhỏ', 'avatar': ''}],
+        'faces': [face('nho', 'Nhỏ')],
         'member_count': 1,
     },
     {
@@ -53,153 +63,149 @@ TEAMS = [
         'session_id': 's_big',
         'name': 'Lớn',
         'counts': {'running': 1, 'waiting': 0, 'blocked': 0},
-        'faces': [
-            {'slug': 'lan', 'name': 'Lan', 'avatar': ''},
-            {'slug': 'minh', 'name': 'Minh', 'avatar': ''},
-        ],
+        'faces': [face('lan', 'Lan'), face('minh', 'Minh')],
         'member_count': 2,
     },
 ]
-PAGE = {'tm_small': 3, 'tm_big': 40}
-hits = []
+# Messages on the first page of each team, used when the script has no store to count from.
+FIRST_PAGE_SIZE = {'tm_small': 3, 'tm_big': 40}
+requests_seen = []
 
 
-class Stub(BaseHTTPRequestHandler):
-    def log_message(self, *a):
+class FakeHost(BaseHTTPRequestHandler):
+    def log_message(self, *args):
         pass
 
-    def _send(self, obj, code=200):
-        body = json.dumps(obj).encode('utf-8')
-        self.send_response(code)
+    def _reply(self, payload, status=200):
+        body = json.dumps(payload).encode('utf-8')
+        self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Server-Timing', 'app;dur=1.5')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):  # noqa: N802
-        hits.append(('GET', self.path.split('?')[0]))
-        path = self.path.split('?')[0]
+    def _route(self, path):
         if path == '/health':
-            return self._send({'ok': True})
+            return {'ok': True}
         if path == '/teams':
-            return self._send({'ok': True, 'teams': TEAMS})
+            return {'ok': True, 'teams': TEAMS}
         parts = path.strip('/').split('/')
         if parts[0] == 'teams' and len(parts) == 2:
-            return self._send(
-                {'ok': True, 'team': next(t for t in TEAMS if t['team_id'] == parts[1])}
-            )
+            return {'ok': True, 'team': next(t for t in TEAMS if t['team_id'] == parts[1])}
         if parts[0] == 'teams' and len(parts) == 3 and parts[2] == 'messages':
-            return self._send(
-                {
-                    'ok': True,
-                    'messages': [{'id': i} for i in range(PAGE[parts[1]])],
-                    'has_more': False,
-                }
-            )
+            page = [{'id': i} for i in range(FIRST_PAGE_SIZE[parts[1]])]
+            return {'ok': True, 'messages': page, 'has_more': False}
         if parts[0] == 'agents' and len(parts) == 3 and parts[2] == 'pulse':
-            return self._send({'ok': True, 'slug': parts[1]})
-        return self._send({'ok': False}, 404)
+            return {'ok': True, 'slug': parts[1]}
+        return None
+
+    def do_GET(self):  # noqa: N802
+        path = self.path.split('?')[0]
+        requests_seen.append(('GET', path))
+        payload = self._route(path)
+        if payload is None:
+            return self._reply({'ok': False}, 404)
+        return self._reply(payload)
 
     def do_POST(self):  # noqa: N802
-        hits.append(('POST', self.path))
-        self._send({'ok': False}, 405)
+        requests_seen.append(('POST', self.path))
+        self._reply({'ok': False}, 405)
 
 
-srv = ThreadingHTTPServer(('127.0.0.1', 0), Stub)
-threading.Thread(target=srv.serve_forever, daemon=True).start()
-BASE = f'http://127.0.0.1:{srv.server_address[1]}'
+server = ThreadingHTTPServer(('127.0.0.1', 0), FakeHost)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+BASE = f'http://127.0.0.1:{server.server_address[1]}'
 
-state = Path(tempfile.mkdtemp(prefix='t4-vps-stub-'))
-with sqlite3.connect(state / 'conversations.db') as c:
-    c.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY)')
-    c.execute('CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, content TEXT)')
-    c.execute('CREATE TABLE dm_reactions(session_id TEXT)')
-    c.executemany(
+# A read-only chat store: 50 messages in the small team's session, 900 in the big one's.
+state_dir = Path(tempfile.mkdtemp(prefix='t4-vps-stub-'))
+chat_db = state_dir / 'conversations.db'
+with sqlite3.connect(chat_db) as conn:
+    conn.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY)')
+    conn.execute('CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, content TEXT)')
+    conn.execute('CREATE TABLE dm_reactions(session_id TEXT)')
+    conn.executemany(
         'INSERT INTO messages(session_id, content) VALUES(?, ?)',
         [('s_small', 'x')] * 50 + [('s_big', 'y')] * 900,
     )
-digest = hashlib.sha256((state / 'conversations.db').read_bytes()).hexdigest()
 
 
-def run(args):
-    buf = io.StringIO()
-    with redirect_stdout(buf):
+def fingerprint():
+    return hashlib.sha256(chat_db.read_bytes()).hexdigest()
+
+
+store_hash = fingerprint()
+
+
+def measure(*extra_args):
+    """Run the script's main() in-process; return its exit code and parsed JSON report."""
+    args = ['--owner-approved', 'test-stub', '--base-url', BASE, *extra_args]
+    captured = io.StringIO()
+    with redirect_stdout(captured):
         code = VM.main(args)
-    out = buf.getvalue()
-    return code, (json.loads(out) if code == 0 and out.strip() else {})
+    printed = captured.getvalue()
+    return code, (json.loads(printed) if code == 0 and printed.strip() else {})
 
 
-code, rep = run(
-    [
-        '--owner-approved',
-        'test-stub',
-        '--base-url',
-        BASE,
-        '--state-dir',
-        str(state),
-        '--runs',
-        '2',
-        '--readers',
-        '1',
-    ]
-)
+code, report = measure('--state-dir', str(state_dir), '--runs', '2', '--readers', '1')
 check('chạy được trên máy chủ giả ở 127.0.0.1 (mã 0)', code == 0, code)
-mt = rep.get('measured_team', {})
+chosen = report.get('measured_team', {})
+routes = report.get('routes', {})
 check(
     'chọn nhóm nhiều tin nhất theo kho chỉ đọc (900 tin, không phải nhóm đầu danh sách)',
-    mt.get('team_id') == 'tm_big' and mt.get('messages') == 900 and 'chỉ đọc' in mt.get('how', ''),
-    mt,
+    chosen.get('team_id') == 'tm_big'
+    and chosen.get('messages') == 900
+    and 'chỉ đọc' in chosen.get('how', ''),
+    chosen,
 )
-check('slug lấy từ faces[0] của nhóm đó', mt.get('pulse_slug') == 'lan', mt)
+check('slug lấy từ faces[0] của nhóm đó', chosen.get('pulse_slug') == 'lan', chosen)
 check(
     'đo cả GET /agents/{slug}/pulse',
-    'GET /agents/{slug}/pulse' in rep.get('routes', {}) and ('GET', '/agents/lan/pulse') in hits,
-    list(rep.get('routes', {})),
+    'GET /agents/{slug}/pulse' in routes and ('GET', '/agents/lan/pulse') in requests_seen,
+    list(routes),
 )
 check(
     'đo trang nhóm và trang tin của đúng nhóm đó',
-    ('GET', '/teams/tm_big') in hits
-    and ('GET', '/teams/tm_big/messages') in hits
-    and ('GET', '/teams/tm_small') not in hits,
+    ('GET', '/teams/tm_big') in requests_seen
+    and ('GET', '/teams/tm_big/messages') in requests_seen
+    and ('GET', '/teams/tm_small') not in requests_seen,
 )
 check(
     'có Server-Timing trong kết quả',
-    rep.get('routes', {}).get('GET /teams', {}).get('server_timing_p50_ms') == 1.5,
+    routes.get('GET /teams', {}).get('server_timing_p50_ms') == 1.5,
 )
-check('chỉ gửi GET, không POST nào', hits and all(m == 'GET' for m, _ in hits), hits[-5:])
+check(
+    'chỉ gửi GET, không POST nào',
+    requests_seen and all(method == 'GET' for method, _ in requests_seen),
+    requests_seen[-5:],
+)
 check(
     'không ghi gì vào kho (nội dung conversations.db y nguyên, không sinh WAL)',
-    hashlib.sha256((state / 'conversations.db').read_bytes()).hexdigest() == digest
-    and not (state / 'conversations.db-wal').exists(),
+    fingerprint() == store_hash and not (state_dir / 'conversations.db-wal').exists(),
 )
 check(
     'đếm dòng các kho chỉ đọc có mặt trong kết quả',
-    rep.get('stores', {}).get('conversations.db', {}).get('messages') == 950,
-    rep.get('stores'),
+    report.get('stores', {}).get('conversations.db', {}).get('messages') == 950,
+    report.get('stores'),
 )
 
-hits.clear()
-code, rep2 = run(
-    ['--owner-approved', 'test-stub', '--base-url', BASE, '--runs', '1', '--readers', '1']
-)
-mt2 = rep2.get('measured_team', {})
+# Without a store the script falls back to the message pages fetched over GET.
+requests_seen.clear()
+code, report = measure('--runs', '1', '--readers', '1')
+chosen = report.get('measured_team', {})
 check(
     'không có kho: chọn theo trang tin qua GET (gần đúng), vẫn đúng nhóm lớn và đo pulse',
     code == 0
-    and mt2.get('team_id') == 'tm_big'
-    and 'gần đúng' in mt2.get('how', '')
-    and mt2.get('pulse_slug') == 'lan',
-    mt2,
+    and chosen.get('team_id') == 'tm_big'
+    and 'gần đúng' in chosen.get('how', '')
+    and chosen.get('pulse_slug') == 'lan',
+    chosen,
 )
 check(
     'hàm thuần: không faces thì không đo pulse',
     VM.first_slug({'faces': []}) == '' and VM.first_slug({'members': [{'slug': 'x'}]}) == '',
 )
-srv.shutdown()
+server.shutdown()
 
-if fails:
-    print(f'\n{len(fails)} FAIL')
-    raise SystemExit(1)
-print('\nOK')
-raise SystemExit(0)
+print(f'\n{len(fails)} FAIL' if fails else '\nOK')
+raise SystemExit(1 if fails else 0)

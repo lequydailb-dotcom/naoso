@@ -1,17 +1,17 @@
-"""server/winproc.py: a Windows Job object ends the child when Naota ends, but not what the child spawns.
+"""server/winproc.py: a Windows Job object takes the child down with Naota, not the child's own children.
 
-    python tests/run.py winproc_job        (real processes on Windows; elsewhere only the no-op half)
+    python tests/run.py winproc_job        (spawns real processes on Windows; elsewhere checks the no-op path)
 
-Background (2026-12): on Windows the Browser page launches Chromium with a DevTools port bound to
-127.0.0.1. Linux and macOS close the browser once its DevTools pipe drops, so a crashed Naota took
-the browser down with it. Windows had no such link: the browser outlived Naota, still signed in to
-everything and still listening on DevTools. browser_panel.py therefore places the browser in a job
-that kills on close. Naota owns the job handle, so however Naota dies, Windows closes the handle and
-the browser goes too. Chromium's helper processes may break away from the job (Chromium puts them in
-jobs of its own that Windows refuses to nest inside ours); they quit when the browser is gone.
-test_browser_panel_smoke.py, which CI also runs on Windows, proves pages still open.
+Why it exists (2026-12): the Browser page on Windows starts Chromium with a DevTools port on
+127.0.0.1. On Linux and macOS the browser exits when its DevTools pipe closes, so a Naota crash
+also ended the browser. Windows has no such tie, and the browser kept running after Naota died,
+still logged in everywhere and still serving DevTools. So browser_panel.py puts the browser in a
+kill-on-close job. Naota holds the only job handle; whatever way Naota exits, Windows closes that
+handle and the browser is killed. Chromium helpers may sit outside the job (Chromium gives them
+jobs of their own, which Windows will not nest under ours) and they exit once the browser is gone.
+That pages still load is covered by test_browser_panel_smoke.py, which CI also runs on Windows.
 
-CI job "Windows, newest Python (server starts)" runs this file on real Windows.
+On real Windows this file runs in the CI job "Windows, newest Python (server starts)".
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -21,78 +21,82 @@ import sys
 
 import winproc  # noqa: E402
 
-_fails = []
+failed_labels = []
 
-# Access rights for the grandchild handle: SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION.
+# Rights requested on the grandchild: SYNCHRONIZE plus PROCESS_QUERY_LIMITED_INFORMATION.
 SYNCHRONIZE = 0x00100000
 QUERY_LIMITED = 0x1000
 
-# The child sleeps one second before spawning its own child, so that grandchild appears only after
-# the job already holds the child. That mirrors Chromium, whose GPU, network and renderer helpers
-# all start after Popen has returned.
-CHILD_SCRIPT = (
-    'import subprocess, sys, time; time.sleep(1); '
-    "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']); "
-    'print(c.pid, flush=True); time.sleep(120)'
+# The child waits a second and only then launches a grandchild, so the grandchild is born after
+# the child is already in the job. Chromium behaves the same way: its GPU, network and renderer
+# helpers start once Popen has already returned.
+CHILD_SCRIPT = '; '.join(
+    (
+        'import subprocess, sys, time',
+        'time.sleep(1)',
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])",
+        'print(c.pid, flush=True)',
+        'time.sleep(120)',
+    )
 )
 
 
-def check(name, cond, extra=''):
-    detail = '  [' + str(extra) + ']' if extra and not cond else ''
-    print(('ok   ' if cond else 'FAIL ') + name + detail)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, shown=''):
+    suffix = f'  [{shown}]' if shown and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed_labels.append(label)
 
 
-def load_kernel32():
-    """kernel32 with the signatures this test calls, so handles are not truncated on 64-bit."""
+def kernel32_with_signatures():
+    """Load kernel32 and declare the calls used here, so 64-bit handles are not cut short."""
     import ctypes
     from ctypes import wintypes
 
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    signatures = {
-        'OpenProcess': ([wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
-        'WaitForSingleObject': ([wintypes.HANDLE, wintypes.DWORD], wintypes.DWORD),
-        'IsProcessInJob': (
-            [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)],
-            wintypes.BOOL,
-        ),
-    }
-    for func_name, (arg_types, return_type) in signatures.items():
-        func = getattr(kernel, func_name)
-        func.argtypes = arg_types
-        func.restype = return_type
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.IsProcessInJob.argtypes = [
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    kernel.IsProcessInJob.restype = wintypes.BOOL
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     return kernel
 
 
-def is_in_job(kernel, process_handle, job) -> bool:
+def inside_job(kernel, handle, job) -> bool:
     import ctypes
     from ctypes import wintypes
 
-    answer = wintypes.BOOL()
-    if not kernel.IsProcessInJob(process_handle, job, ctypes.byref(answer)):
-        # An API error must surface as an error, never be read as "outside the job".
+    flag = wintypes.BOOL()
+    if not kernel.IsProcessInJob(handle, job, ctypes.byref(flag)):
+        # A failing call is an error to report, not evidence that the process is outside.
         raise OSError(ctypes.get_last_error(), 'IsProcessInJob')
-    return bool(answer.value)
+    return bool(flag.value)
 
 
-def exits_within(proc, seconds):
+def ended_within(process, seconds):
     try:
-        proc.wait(seconds)
-        return True
+        process.wait(seconds)
     except subprocess.TimeoutExpired:
         return False
+    return True
 
 
-def run_on_other_platforms():
-    check('off Windows the job helper is a no-op', winproc.job_kill_on_close(object()) is None)
+def check_elsewhere():
+    expect(
+        'outside Windows the job helper does nothing', winproc.job_kill_on_close(object()) is None
+    )
     winproc.close_job(None)
-    check('closing no job is a no-op', True)
+    expect('closing a missing job does nothing', True)
 
 
-def run_on_windows():
-    kernel = load_kernel32()
+def check_on_windows():
+    kernel = kernel32_with_signatures()
     child = subprocess.Popen(
         [sys.executable, '-c', CHILD_SCRIPT],
         stdout=subprocess.PIPE,
@@ -100,46 +104,53 @@ def run_on_windows():
         creationflags=winproc.no_window() | winproc.CREATE_NEW_PROCESS_GROUP,
     )
     job = None
-    grandchild = None
+    grandchild_handle = None
     grandchild_pid = 0
     try:
         job = winproc.job_kill_on_close(child)
-        check('Windows gives a job for the child', job is not None)
-        check(
-            'the child is in the job',
-            job is not None and is_in_job(kernel, int(child._handle), job),
+        expect('a job is created for the child on Windows', job is not None)
+        expect(
+            'the child belongs to that job',
+            job is not None and inside_job(kernel, int(child._handle), job),
         )
         grandchild_pid = int(child.stdout.readline().strip() or 0)
-        # Hold a handle right away instead of looking the pid up later: Windows reuses freed pids fast.
+        # Open the handle at once; looking the pid up later could hit a recycled pid.
         if grandchild_pid:
-            grandchild = kernel.OpenProcess(SYNCHRONIZE | QUERY_LIMITED, False, grandchild_pid)
-        check('the child started a process of its own', bool(grandchild))
-        # Breakaway is silent on purpose: Chromium wraps its helpers in UI-limited jobs that cannot
-        # sit under ours, so anything the child spawns has to end up outside our job.
-        check(
-            'what the child starts is outside the job',
-            bool(grandchild) and not is_in_job(kernel, grandchild, job),
+            grandchild_handle = kernel.OpenProcess(
+                SYNCHRONIZE | QUERY_LIMITED, False, grandchild_pid
+            )
+        expect('the child launched a process of its own', bool(grandchild_handle))
+        # Breaking away is deliberate and silent: Chromium's helpers live in UI-restricted jobs
+        # that cannot nest under ours, so whatever the child launches must land outside.
+        expect(
+            "the child's own process is not in the job",
+            bool(grandchild_handle) and not inside_job(kernel, grandchild_handle, job),
         )
-        check('the job kills nothing while its handle is open', child.poll() is None)
+        expect('nothing is killed while the job handle stays open', child.poll() is None)
         winproc.close_job(job)
         job = None
-        check('closing the job kills the child', exits_within(child, 10))
+        expect('closing the job handle ends the child', ended_within(child, 10))
     finally:
         if job is not None:
             winproc.close_job(job)
         if child.poll() is None:
             winproc.kill_tree(child.pid)
-        if grandchild:
-            if kernel.WaitForSingleObject(grandchild, 0) != 0:
+        if grandchild_handle:
+            still_running = kernel.WaitForSingleObject(grandchild_handle, 0) != 0
+            if still_running:
                 winproc.kill_tree(grandchild_pid)
-            kernel.CloseHandle(grandchild)
+            kernel.CloseHandle(grandchild_handle)
 
 
-if os.name != 'nt':
-    run_on_other_platforms()
+if os.name == 'nt':
+    check_on_windows()
 else:
-    run_on_windows()
+    check_elsewhere()
 
 print()
-print(('FAIL - ' + str(len(_fails)) + ' check(s)') if _fails else 'PASS - test_winproc_job')
-raise SystemExit(1 if _fails else 0)
+print(
+    ('FAIL - ' + str(len(failed_labels)) + ' check(s)')
+    if failed_labels
+    else 'PASS - test_winproc_job'
+)
+raise SystemExit(1 if failed_labels else 0)

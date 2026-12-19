@@ -1,17 +1,20 @@
-"""Private Zalo messages that never reached the live feed are caught up from the naota-zalo history file.
+"""Private Zalo messages the live feed missed are recovered from naota-zalo's history file.
 
-    python tests/run.py zalo_history_catch_up      (no network, no MCP)
+    python tests/run.py zalo_history_catch_up      (offline, no MCP)
 
-Field report the inbox stopped a private chat at 09:28 while the phone went on until 09:53, messages
-both ways, and `zalo_get_history` had all of them. Owner, same day: no schedule, only work where there is a signal.
-So `zalo_personal_channel` watches naota-zalo's `history.jsonl`: an unchanged file costs one stat call, new lines are
-queued, and `catch_up` writes the ones the inbox is missing. This file guards (see the comment block in the module):
-  the signal (nothing done while the file does not grow, only new lines read, a half-written line waits, a rewrite is
-  survived), 1. private chats only, 2. a new line waits RECONCILE_MIN_AGE and a drained read,
-  3. never handed to the bot, the owner's own message still counts as typing by hand,
-  4. the account's own sentence already stored (no id yet) is not written twice and gets the id,
-  5. stickers and short emoji stay out, 6. old messages only fill holes of chats the inbox follows,
-plus: a late message never becomes the conversation's last message, and the same words typed twice are two messages.
+What happened in the field: the inbox showed a private chat ending at 09:28 while the phone kept going
+until 09:53, in both directions, and `zalo_get_history` held every message. The owner asked for no
+timer, only work when something signals it. So `zalo_personal_channel` watches naota-zalo's
+`history.jsonl`: an unchanged file costs a single stat call, new lines are queued, and `catch_up`
+writes the ones the inbox lacks. Covered here (the module's comment block lists the same rules):
+  the signal itself (no work while the file stays the same size, only new lines are read, a line
+  still being written waits, a rewritten file is handled), 1. private chats only, 2. a new line waits
+  RECONCILE_MIN_AGE and for the live buffer to drain, 3. nothing goes to the bot, and the owner's own
+  message still counts as hand typing, 4. the account's own sentence already stored without an id is
+  not duplicated and receives the id, 5. stickers and short emoji are skipped, 6. older messages only
+  fill gaps in chats the inbox already follows;
+and also: a late arrival never becomes the chat's last message, and identical words sent twice stay
+two messages.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -30,51 +33,50 @@ except Exception:
 import conversations  # noqa: E402
 import zalo_personal_channel as zc  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+    detail = f'  [{extra}]' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
 NOW = time.time()
-CONN = {'id': 'zalo-1', 'label': 'Lan Anh', 'connector_id': 'zalo'}
+ACCOUNT = 'zalo-1'
 
 
-def hist(
-    mid,
+def history_line(
+    msg_id,
     thread,
     text,
     minutes_ago,
-    self_=False,
-    ttype='dm',
+    mine=False,
+    thread_type='dm',
     sender='u-xa',
     name='Xuan Anh',
     kind='text',
 ):
+    """One line of history.jsonl as naota-zalo writes it."""
     return {
-        'msgId': str(mid),
+        'msgId': str(msg_id),
         'threadId': thread,
-        'threadType': ttype,
-        'senderId': 'me' if self_ else sender,
-        'senderName': 'Me' if self_ else name,
-        'isSelf': self_,
+        'threadType': thread_type,
+        'senderId': 'me' if mine else sender,
+        'senderName': 'Me' if mine else name,
+        'isSelf': mine,
         'text': text,
         'timestamp': int((NOW - minutes_ago * 60) * 1000),
         'type': kind,
     }
 
 
-def live(mid, thread, text, minutes_ago, sender_type='customer'):
+def live_event(msg_id, thread, text, minutes_ago, sender_type='customer'):
+    """A message as the live feed stores it in the inbox."""
     return {
         'channel': 'zalo_personal',
-        'account_id': 'zalo-1',
+        'account_id': ACCOUNT,
         'account_name': 'Lan Anh',
         'external_chat_id': thread,
         'chat_type': 'private',
@@ -83,115 +85,135 @@ def live(mid, thread, text, minutes_ago, sender_type='customer'):
         'sender_name': 'Xuan Anh',
         'message_type': 'text',
         'text': text,
-        'external_message_id': mid,
+        'external_message_id': msg_id,
         'created_at': NOW - minutes_ago * 60,
     }
 
 
-# The inbox as the live feed left it: the chat stops at the poster talk (09:28 in the report).
-conversations.ghi_su_kien(live('1', 'xa', 'E vac di chay ads luon ma', 30, 'human'))
-conversations.ghi_su_kien(live('2', 'xa', 'no lam qua poster xin the nhi', 29))
-# The bot answered through the inbox, Zalo has not given its row an id yet.
-conversations.ghi_su_kien(
-    dict(live('', 'xa', 'Da, poster ben em lam bang AI a', 28, 'ai'), sender_name='Bot')
-)
+# What the live feed left behind: the chat ends at the poster exchange (09:28 in the report).
+conversations.ghi_su_kien(live_event('1', 'xa', 'E vac di chay ads luon ma', 30, 'human'))
+conversations.ghi_su_kien(live_event('2', 'xa', 'no lam qua poster xin the nhi', 29))
+# A bot reply sent through the inbox; Zalo has not assigned it an id yet.
+bot_reply = live_event('', 'xa', 'Da, poster ben em lam bang AI a', 28, 'ai')
+conversations.ghi_su_kien(dict(bot_reply, sender_name='Bot'))
 
 HISTORY = [
-    hist(1, 'xa', 'E vac di chay ads luon ma', 30, self_=True),
-    hist(2, 'xa', 'no lam qua poster xin the nhi', 29),
-    hist(3, 'xa', 'Da, poster ben em lam bang AI a', 28, self_=True),  # the bot's own echo (rule 4)
-    hist(4, 'xa', 'next version duoc release lien tuc a', 20),
-    hist(5, 'xa', 'cai nay la update realtime theo khach hang', 19, self_=True),
-    hist(6, 'xa', '', 18, kind='chat.sticker'),  # rule 5
-    hist(7, 'xa', '\U0001f44d', 17),  # rule 5
-    hist(8, 'xa', 'that nghiep thoi chu co sao dau e', 16),
-    hist(9, 'g1', 'tin trong nhom', 15, ttype='group', sender='u-g'),  # rule 1
-    hist(10, 'xa', 'vua nhan xong', 0.5),  # rule 2: too fresh
-    hist(11, 'new', 'old chat before the first read', 50, sender='u-n', name='Khach N'),  # rule 6
-    hist(12, 'new', 'new chat after the first read', 5, sender='u-n', name='Khach N'),
+    history_line(1, 'xa', 'E vac di chay ads luon ma', 30, mine=True),
+    history_line(2, 'xa', 'no lam qua poster xin the nhi', 29),
+    history_line(3, 'xa', 'Da, poster ben em lam bang AI a', 28, mine=True),  # bot echo, rule 4
+    history_line(4, 'xa', 'next version duoc release lien tuc a', 20),
+    history_line(5, 'xa', 'cai nay la update realtime theo khach hang', 19, mine=True),
+    history_line(6, 'xa', '', 18, kind='chat.sticker'),  # rule 5
+    history_line(7, 'xa', '\U0001f44d', 17),  # rule 5
+    history_line(8, 'xa', 'that nghiep thoi chu co sao dau e', 16),
+    history_line(9, 'g1', 'tin trong nhom', 15, thread_type='group', sender='u-g'),  # rule 1
+    history_line(10, 'xa', 'vua nhan xong', 0.5),  # rule 2: still too new
+    history_line(
+        11, 'new', 'old chat before the first read', 50, sender='u-n', name='Khach N'
+    ),  # 6
+    history_line(12, 'new', 'new chat after the first read', 5, sender='u-n', name='Khach N'),
 ]
-HOME = tempfile.mkdtemp(prefix='naota-zhome-')
-CONN = dict(CONN, env={'HOME': HOME})
-PATH = zc.history_path(CONN)
-os.makedirs(os.path.dirname(PATH), exist_ok=True)
+CONNECTION = {
+    'id': ACCOUNT,
+    'label': 'Lan Anh',
+    'connector_id': 'zalo',
+    'env': {'HOME': tempfile.mkdtemp(prefix='naota-zhome-')},
+}
+HISTORY_FILE = zc.history_path(CONNECTION)
+os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
+LATER = NOW + zc.RECONCILE_MIN_AGE + 1
+builtin_open = open
 
 
-def append(*msgs, partial=''):
-    with open(PATH, 'a', encoding='utf-8') as f:
-        for m in msgs:
-            f.write(json.dumps(m, ensure_ascii=False) + '\n')
-        f.write(partial)
+def append_lines(*lines, partial=''):
+    with builtin_open(HISTORY_FILE, 'a', encoding='utf-8') as handle:
+        for line in lines:
+            handle.write(json.dumps(line, ensure_ascii=False) + '\n')
+        handle.write(partial)
 
 
-HANDED = []
-zc._giao_cho_bot = lambda conn, ev: HANDED.append(ev)
-tt = zc._TT.setdefault('zalo-1', {})
-tt['first_read'] = NOW - 10 * 60
-tt['drained'] = True
-tt['ten'] = {'xa': {'name': 'Xuan Anh', 'type': 'dm'}, 'g1': {'name': 'Nhom', 'type': 'group'}}
+def chats_by_thread():
+    return {chat['external_chat_id']: chat for chat in conversations.danh_sach(limit=50)}
 
-# ---- The signal: a file that does not change costs nothing
-append(*HISTORY[:3])
+
+def chat_texts(chat):
+    return [m['text'] for m in conversations.tin_nhan(int(chat['id']), limit=200)]
+
+
+def drain_twice():
+    zc._history_turn(CONNECTION, state, NOW)
+    zc._history_turn(CONNECTION, state, LATER)
+
+
+handed_to_bot = []
+zc._giao_cho_bot = lambda conn, ev: handed_to_bot.append(ev)
+state = zc._TT.setdefault(ACCOUNT, {})
+state['first_read'] = NOW - 10 * 60
+state['drained'] = True
+state['ten'] = {'xa': {'name': 'Xuan Anh', 'type': 'dm'}, 'g1': {'name': 'Nhom', 'type': 'group'}}
+
+# ---- The signal: an unchanged file costs nothing
+append_lines(*HISTORY[:3])
 check(
-    'first look at an existing file queues its recent private messages',
-    zc.watch_history(CONN, NOW) == 3,
+    'the first look at an existing file queues its recent private messages',
+    zc.watch_history(CONNECTION, NOW) == 3,
 )
-check('an unchanged file: nothing read, nothing queued', zc.watch_history(CONN, NOW) == 0)
-opened = {'n': 0}
-real_open = open
+check('an unchanged file is neither read nor queued', zc.watch_history(CONNECTION, NOW) == 0)
+
+open_count = {'n': 0}
 
 
-def counting_open(*a, **k):
-    if a and str(a[0]) == PATH:
-        opened['n'] += 1
-    return real_open(*a, **k)
+def counting_open(*args, **kwargs):
+    if args and str(args[0]) == HISTORY_FILE:
+        open_count['n'] += 1
+    return builtin_open(*args, **kwargs)
 
 
-zc.open = counting_open  # the module's `open` (builtins otherwise)
+zc.open = counting_open  # shadows the builtin inside the module only
 for _ in range(50):
-    zc._history_turn(CONN, tt, NOW)
-check('a whole idle day of read turns never opens the file', opened['n'] == 0, opened)
+    zc._history_turn(CONNECTION, state, NOW)
+check('a full idle day of read turns never opens the file', open_count['n'] == 0, open_count)
 check(
-    'a whole idle day of read turns queues nothing more',
-    len(tt.get('history_pending') or []) == 3,
-    tt.get('history_pending'),
+    'a full idle day of read turns adds nothing to the queue',
+    len(state.get('history_pending') or []) == 3,
+    state.get('history_pending'),
 )
 
-# ---- New lines arrive; a line still being written waits
-half = json.dumps(HISTORY[11])
-append(*HISTORY[3:11], partial=half[:20])
-n = zc.watch_history(CONN, NOW)
+# ---- New lines arrive while the last one is still half written
+last_line = json.dumps(HISTORY[11])
+append_lines(*HISTORY[3:11], partial=last_line[:20])
+queued = zc.watch_history(CONNECTION, NOW)
 check(
-    'only the new complete private lines are queued (not the group one, not the half line)',
-    n == 7,
-    n,
+    'only complete new private lines are queued (the group line and the half line are not)',
+    queued == 7,
+    queued,
 )
-check('the file was opened once for those lines', opened['n'] == 1, opened)
-with real_open(PATH, 'a', encoding='utf-8') as f:
-    f.write(half[20:] + '\n')
-check('the rest of the half line is picked up next time', zc.watch_history(CONN, NOW) == 1)
+check('those lines cost a single open of the file', open_count['n'] == 1, open_count)
+with builtin_open(HISTORY_FILE, 'a', encoding='utf-8') as handle:
+    handle.write(last_line[20:] + '\n')
+check('the finished half line is queued on the next look', zc.watch_history(CONNECTION, NOW) == 1)
 
-# ---- Rule 2: nothing is written before RECONCILE_MIN_AGE, nor while the buffer is not drained
-zc._history_turn(CONN, tt, NOW + 10)
-xa = {c['external_chat_id']: c for c in conversations.danh_sach(limit=50)}['xa']
-check('rule 2: queued lines wait RECONCILE_MIN_AGE', int(xa['message_count']) == 3, xa)
-tt['drained'] = False
-zc._history_turn(CONN, tt, NOW + zc.RECONCILE_MIN_AGE + 1)
-xa = {c['external_chat_id']: c for c in conversations.danh_sach(limit=50)}['xa']
+# ---- Rule 2: hold back before RECONCILE_MIN_AGE and while the live buffer is not drained
+zc._history_turn(CONNECTION, state, NOW + 10)
+chat = chats_by_thread()['xa']
+check('rule 2: queued lines wait for RECONCILE_MIN_AGE', int(chat['message_count']) == 3, chat)
+state['drained'] = False
+zc._history_turn(CONNECTION, state, LATER)
+chat = chats_by_thread()['xa']
 check(
-    'rule 2: nothing released while the live buffer still holds messages',
-    int(xa['message_count']) == 3,
-    xa,
+    'rule 2: nothing is released while the live buffer still has messages',
+    int(chat['message_count']) == 3,
+    chat,
 )
-tt['drained'] = True
-zc._history_turn(CONN, tt, NOW + zc.RECONCILE_MIN_AGE + 1)
+state['drained'] = True
+zc._history_turn(CONNECTION, state, LATER)
 
-convs = {c['external_chat_id']: c for c in conversations.danh_sach(limit=50)}
-xa = convs.get('xa') or {}
-msgs = conversations.tin_nhan(int(xa['id']))
-texts = [m['text'] for m in msgs]
+chats = chats_by_thread()
+chat = chats.get('xa') or {}
+rows = conversations.tin_nhan(int(chat['id']))
+texts = [m['text'] for m in rows]
 check(
-    'the missing messages of the chat were written',
+    'the chat gets the messages it was missing',
     texts[-4:]
     == [
         'next version duoc release lien tuc a',
@@ -202,137 +224,140 @@ check(
     texts,
 )
 check(
-    "rule 4: the bot's sentence is not written a second time",
+    "rule 4: the bot's sentence is stored only once",
     texts.count('Da, poster ben em lam bang AI a') == 1,
     texts,
 )
-bot_row = next(m for m in msgs if m['text'].startswith('Da, poster'))
-check("rule 4: the bot's row got Zalo's id", bot_row['external_message_id'] == '3', bot_row)
-own = next(m for m in msgs if m['text'].startswith('cai nay la update'))
-check("the owner's recovered message is a human message", own['sender_type'] == 'human', own)
+bot_row = next(m for m in rows if m['text'].startswith('Da, poster'))
+check("rule 4: the bot's row now carries Zalo's id", bot_row['external_message_id'] == '3', bot_row)
+owner_row = next(m for m in rows if m['text'].startswith('cai nay la update'))
 check(
-    "the customer's recovered message is a customer message",
-    msgs[-1]['sender_type'] == 'customer',
-    msgs[-1],
+    "the owner's recovered message is stored as human",
+    owner_row['sender_type'] == 'human',
+    owner_row,
 )
 check(
-    'recovered messages are flagged',
-    all((m.get('metadata') or {}).get('recovered') for m in msgs[-4:]),
-    msgs[-4:],
+    "the customer's recovered message is stored as customer",
+    rows[-1]['sender_type'] == 'customer',
+    rows[-1],
 )
 check(
-    'rule 5: sticker and short emoji left out',
-    not any(m['message_type'] == 'sticker' or m['text'] == '\U0001f44d' for m in msgs),
+    'every recovered message is marked as recovered',
+    all((m.get('metadata') or {}).get('recovered') for m in rows[-4:]),
+    rows[-4:],
+)
+check(
+    'rule 5: the sticker and the short emoji are skipped',
+    not any(m['message_type'] == 'sticker' or m['text'] == '\U0001f44d' for m in rows),
     texts,
 )
-check('rule 1: group messages are not touched', 'g1' not in convs, list(convs))
-check('rule 3: nothing handed to the bot', HANDED == [], HANDED)
+check('rule 1: the group is left alone', 'g1' not in chats, list(chats))
+check('rule 3: the bot is handed nothing', handed_to_bot == [], handed_to_bot)
 check(
-    "rule 3: the owner's recovered message counts as typing by hand",
-    zc._TAY.get(('zalo-1', 'xa'), 0) >= NOW - 19 * 60 - 1,
+    "rule 3: the owner's recovered message counts as hand typing",
+    zc._TAY.get((ACCOUNT, 'xa'), 0) >= NOW - 19 * 60 - 1,
     zc._TAY,
 )
-check('recovered customer messages count as unread', int(xa.get('unread_count') or 0) >= 2, xa)
+check('recovered customer messages are unread', int(chat.get('unread_count') or 0) >= 2, chat)
 check(
-    "the conversation's last message is the newest one",
-    xa.get('last_message', '') == 'vua nhan xong',
-    xa,
+    "the newest message is the chat's last message",
+    chat.get('last_message', '') == 'vua nhan xong',
+    chat,
 )
-new = convs.get('new') or {}
-new_texts = [m['text'] for m in conversations.tin_nhan(int(new['id']))] if new else []
+unknown_chat = chats.get('new') or {}
+unknown_rows = conversations.tin_nhan(int(unknown_chat['id'])) if unknown_chat else []
+unknown_texts = [m['text'] for m in unknown_rows]
 check(
-    'rule 6: an unknown chat only takes messages from after the first read',
-    new_texts == ['new chat after the first read'],
-    new_texts,
+    'rule 6: a chat the inbox did not know only gets messages newer than the first read',
+    unknown_texts == ['new chat after the first read'],
+    unknown_texts,
 )
-check('the queue is empty once released', not tt.get('history_pending'), tt.get('history_pending'))
-
-# ---- The same lines again (naota-zalo rewrote the file): nothing written twice
-before = int(xa['message_count'])
-with real_open(PATH, 'rb') as f:
-    content = f.read()
-os.remove(PATH)
-with real_open(PATH, 'wb') as f:
-    f.write(content.split(b'\n', 1)[1])  # compaction: a shorter file with the same recent lines
-zc.watch_history(CONN, NOW)
-zc._history_turn(CONN, tt, NOW + zc.RECONCILE_MIN_AGE + 1)
-xa = {c['external_chat_id']: c for c in conversations.danh_sach(limit=50)}['xa']
 check(
-    'a rewritten file is read again without writing anything twice',
-    int(xa['message_count']) == before,
-    xa,
+    'the queue is empty after the release',
+    not state.get('history_pending'),
+    state.get('history_pending'),
 )
 
-# ---- A late message never takes the place of the last message
-conversations.ghi_su_kien(live('50', 'xa', 'newest live message', 1))
-append(hist(51, 'xa', 'older message found late', 10))
-zc._history_turn(CONN, tt, NOW)
-zc._history_turn(CONN, tt, NOW + zc.RECONCILE_MIN_AGE + 1)
-xa = {c['external_chat_id']: c for c in conversations.danh_sach(limit=50)}['xa']
+# ---- naota-zalo compacts the file (same recent lines again): nothing is stored twice
+count_before = int(chat['message_count'])
+with builtin_open(HISTORY_FILE, 'rb') as handle:
+    old_bytes = handle.read()
+os.remove(HISTORY_FILE)
+with builtin_open(HISTORY_FILE, 'wb') as handle:
+    handle.write(old_bytes.split(b'\n', 1)[1])  # shorter file, same recent lines
+zc.watch_history(CONNECTION, NOW)
+zc._history_turn(CONNECTION, state, LATER)
+chat = chats_by_thread()['xa']
 check(
-    'an older recovered message is written',
-    'older message found late'
-    in [m['text'] for m in conversations.tin_nhan(int(xa['id']), limit=200)],
-)
-check(
-    'an older recovered message does not become the last message',
-    xa.get('last_message') == 'newest live message',
-    xa,
-)
-
-# ---- Live writes keep the old rule: the last written is the last message
-conversations.ghi_su_kien(live('60', 'xa', 'live but stamped earlier', 3))
-xa = {c['external_chat_id']: c for c in conversations.danh_sach(limit=50)}['xa']
-check(
-    'a live message still becomes the last message whatever its time',
-    xa.get('last_message') == 'live but stamped earlier',
-    xa,
+    'a rewritten file is read again and nothing is stored twice',
+    int(chat['message_count']) == count_before,
+    chat,
 )
 
-# ---- The owner says the same words twice: the second one is a message of its own
-conversations.ghi_su_kien(live('70', 'xa', 'ok', 4, 'human'))
-append(hist(70, 'xa', 'ok', 4, self_=True), hist(71, 'xa', 'ok', 3.5, self_=True))
-zc._history_turn(CONN, tt, NOW)
-zc._history_turn(CONN, tt, NOW + zc.RECONCILE_MIN_AGE + 1)
-oks = [m for m in conversations.tin_nhan(int(xa['id']), limit=200) if m['text'] == 'ok']
+# ---- A message found late does not push out the last message
+conversations.ghi_su_kien(live_event('50', 'xa', 'newest live message', 1))
+append_lines(history_line(51, 'xa', 'older message found late', 10))
+drain_twice()
+chat = chats_by_thread()['xa']
+check('the older message found late is stored', 'older message found late' in chat_texts(chat))
 check(
-    'the same words typed twice by the owner are two messages',
+    'the older message found late does not become the last message',
+    chat.get('last_message') == 'newest live message',
+    chat,
+)
+
+# ---- The live feed keeps its rule: whatever it writes last is the last message
+conversations.ghi_su_kien(live_event('60', 'xa', 'live but stamped earlier', 3))
+chat = chats_by_thread()['xa']
+check(
+    'a live message becomes the last message regardless of its timestamp',
+    chat.get('last_message') == 'live but stamped earlier',
+    chat,
+)
+
+# ---- The owner sends the same words twice: two separate messages
+conversations.ghi_su_kien(live_event('70', 'xa', 'ok', 4, 'human'))
+append_lines(
+    history_line(70, 'xa', 'ok', 4, mine=True),
+    history_line(71, 'xa', 'ok', 3.5, mine=True),
+)
+drain_twice()
+oks = [m for m in conversations.tin_nhan(int(chat['id']), limit=200) if m['text'] == 'ok']
+check(
+    'identical words typed twice by the owner are kept as two messages',
     sorted(m['external_message_id'] for m in oks) == ['70', '71'],
     oks,
 )
 
-# ---- Messages older than RECONCILE_WINDOW (an old replay) are never written
-append(hist(80, 'xa', 'a replay from yesterday', 24 * 60))
-zc._history_turn(CONN, tt, NOW)
-zc._history_turn(CONN, tt, NOW + zc.RECONCILE_MIN_AGE + 1)
+# ---- A replay older than RECONCILE_WINDOW is never stored
+append_lines(history_line(80, 'xa', 'a replay from yesterday', 24 * 60))
+drain_twice()
 check(
-    'a replayed message older than RECONCILE_WINDOW is left out',
-    'a replay from yesterday'
-    not in [m['text'] for m in conversations.tin_nhan(int(xa['id']), limit=200)],
+    'a replayed message older than RECONCILE_WINDOW is skipped',
+    'a replay from yesterday' not in chat_texts(chat),
 )
 
-# ---- No history file at all: no error
-check(
-    'no history file: nothing happens',
-    zc.watch_history(dict(CONN, id='other', env={'HOME': tempfile.mkdtemp()}), NOW) == 0,
-)
+# ---- With no history file nothing goes wrong
+other_account = dict(CONNECTION, id='other', env={'HOME': tempfile.mkdtemp()})
+check('without a history file nothing happens', zc.watch_history(other_account, NOW) == 0)
 
-# ---- No MCP call and no schedule: the read loop only runs the turn after each successful read
-src = real_open(os.path.join(SERVER, 'zalo_personal_channel.py'), encoding='utf-8').read()
+# ---- No MCP call and no timer: the read loop runs the turn after each good read
+module_source = builtin_open(
+    os.path.join(SERVER, 'zalo_personal_channel.py'), encoding='utf-8'
+).read()
 check(
-    'the read loop runs the history turn after each successful read, on a worker thread',
-    'await asyncio.to_thread(_history_turn, conn, state)' in src,
+    'the read loop runs the history turn on a worker thread after each good read',
+    'await asyncio.to_thread(_history_turn, conn, state)' in module_source,
 )
-check(
-    'the catch-up never calls the MCP',
-    'zalo_search_history'
-    not in src[src.index('# Catching up from the history') : src.index('# The read loop\n')],
-)
+catch_up_section = module_source[
+    module_source.index('# Catching up from the history') : module_source.index('# The read loop\n')
+]
+check('catching up never calls the MCP', 'zalo_search_history' not in catch_up_section)
 
 check('no em dash', chr(0x2014) not in open(__file__, encoding='utf-8').read())
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} FAIL: ' + ', '.join(failures))
     sys.exit(1)
 print('ALL PASS')

@@ -1,6 +1,5 @@
 """A brief run of the §16 ingress benchmark (tools/webhook_bench.py) over a real HTTP socket.
-
-    python tests/run.py webhook_bench_short
+Run the file directly or through tests/run.py.
 
 The full target (60 s at 20 req/s, 5 hooks, 10 KiB, ACK p95 below 250 ms) is a manual run whose
 numbers live in docs/webhook-platform/README.md. CI runs a few seconds at the same rate and payload
@@ -14,17 +13,18 @@ import sys
 sys.path.insert(0, str(ROOT / 'tools'))
 import webhook_bench as wb  # noqa: E402
 
-fails = []
+failures = []
 
 # Shared load shape of the two main runs: 20 requests a second over 5 hooks, 10 KiB each.
 STANDARD_LOAD = {'rate': 20, 'hooks': 5, 'size_kib': 10}
 
 
 def check(name, cond, detail=''):
-    note = '  [' + str(detail) + ']' if detail and not cond else ''
-    print(('ok   ' if cond else 'FAIL ') + name + note)
-    if not cond:
-        fails.append(name)
+    if cond:
+        print('ok   ' + name)
+        return
+    print('FAIL ' + name + (f'  [{detail}]' if detail else ''))
+    failures.append(name)
 
 
 def check_normal_run():
@@ -70,7 +70,7 @@ check_normal_run()
 check_slow_receiver()
 check_negative_control()
 
-if fails:
-    print(f'\nFAIL {len(fails)}: ' + '; '.join(fails))
+if failures:
+    print(f'\nFAIL {len(failures)}: ' + '; '.join(failures))
     sys.exit(1)
 print('\nOK - test_webhook_bench_short: all pass')

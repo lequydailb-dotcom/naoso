@@ -1,16 +1,19 @@
-"""the test matrix of the webhook spec (§15) and its acceptance criteria (§16), row by row.
+"""Walks the webhook spec row by row: the test matrix (§15) and the acceptance criteria (§16).
 
     python tests/run.py webhook_spec_matrix
 
-Spec of record: webhook-event-platform. Every row of §15 is a section below
-whose checks are named "§15 <group>: ...". Everything runs through the real feature and its router (and, at the end,
-the real host app with its login gate), against temporary SQLite files, with a fake HTTP transport, fake plugins, a fake
-tool dispatcher and fake model runners. A FAIL-FAST GUARD makes every real model path raise (the reminder/workflow
-runners, incident triage), and the model counter must stay at zero on every non-AI path. Crash cases run in child
-processes and synchronise on files (a barrier), never by closing a connection in the same process.
+The spec is webhook-event-platform. Each §15 row gets its own block below, and its checks carry the
+row group in their label ("§15 <group>: ..."). Nothing is stubbed inside the feature: events go
+through the real WebhookFeature and its router, and the last block drives the real host app behind
+its login gate. What sits outside is faked: SQLite files in temp folders, an HTTP transport, the
+plugins, the tool dispatcher and the model runners. Every real model path (reminder and workflow
+runners, incident triage) is wired to raise, and paths that should not reach a model must leave the
+model counter at zero. Crashes happen in child processes, which signal the parent through files;
+the parent never fakes a crash by closing its own connection.
 
-Rows that need the owner's real data (POSCake payloads, a deployed Apps Script, a real Systeme.io delivery) are proven
-here with fakes and stay open in docs/webhook-platform/staging-pilot-pack.md.
+Some rows can only be closed with the owner's real data (POSCake payloads, a live Apps Script, a
+real Systeme.io delivery). They are covered here with fakes and remain listed as open in
+docs/webhook-platform/staging-pilot-pack.md.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -25,69 +28,77 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 STATE = Path(tempfile.mkdtemp(prefix='naota-wh-matrix-'))
 os.environ['NAOTA_STATE_DIR'] = str(STATE)
-os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = (
-    '1'  # incident triage raises instead of building an engine
-)
-for k in ('HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy', 'ALL_PROXY', 'all_proxy'):
-    os.environ.pop(k, None)  # the pinned transport is only used without an outgoing proxy
+# With this set, incident triage raises rather than starting a real engine.
+os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = '1'
+# The pinned transport is only picked when no outgoing proxy is configured.
+PROXY_VARS = ('HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy', 'ALL_PROXY', 'all_proxy')
+for proxy_var in PROXY_VARS:
+    os.environ.pop(proxy_var, None)
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
 import httpx  # noqa: E402
+from fastapi import FastAPI  # noqa: E402
 import webhook_actions as wa  # noqa: E402
 import webhook_auth as wau  # noqa: E402
+import webhook_rollback as rb  # noqa: E402
 import webhook_rules as wr  # noqa: E402
 import webhook_store as ws  # noqa: E402
 import webhook_triggers as wt  # noqa: E402
 import webhook_worker as ww  # noqa: E402
 
 fails = []
-PY = sys.executable
+JSON = 'application/json'
+PUBLIC_IP = '93.184.216.34'
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    mark = 'ok  ' if passed else 'FAIL'
+    extra = f'  [{detail}]' if detail and not passed else ''
+    print(f'{mark} {label}{extra}')
+    if not passed:
+        fails.append(label)
 
 
-# ---- the harness: fakes for every outside system, a guard on every model path ----
+# ---- fakes for everything outside the feature; model paths count their calls ----
 MODEL = {'calls': 0, 'answer': ('Đã xử lý.', ''), 'wf': ('ok', '', False)}
-SENT, HITS, PLUGIN_JOBS, TOOL_CALLS, INCIDENTS = [], [], {}, [], []
+SENT = []
+HITS = []
+PLUGIN_JOBS = {}
+TOOL_CALLS = []
+INCIDENTS = []
 HTTP = {'code': 200, 'by_host': {}}
 
 
-async def run_task(brain, text, level):
+async def fake_run_task(brain, text, level):
     MODEL['calls'] += 1
-    a = MODEL['answer']
-    if a == 'SLOW':
+    if MODEL['answer'] == 'SLOW':
         await asyncio.sleep(30)
         return 'late', ''
-    return a
+    return MODEL['answer']
 
 
-async def run_workflow(brain, slug, text, level):
+async def fake_run_workflow(brain, slug, text, level):
     MODEL['calls'] += 1
     return MODEL['wf']
 
 
-async def send(chat_id, text, viec=None, web='', brain='', dedup=''):
-    SENT.append({'text': text, 'dedup': dedup, 'kind': (viec or {}).get('status')})
+async def fake_send(chat_id, text, viec=None, web='', brain='', dedup=''):
+    kind = (viec or {}).get('status')
+    SENT.append({'text': text, 'dedup': dedup, 'kind': kind})
     return True, ''
 
 
-def handler(req):
+def record_request(req):
+    """Transport for every outgoing call: log it, answer with the code set for its host."""
     HITS.append(
         {
             'host': req.url.host,
@@ -97,88 +108,187 @@ def handler(req):
             'method': req.method,
         }
     )
-    code = HTTP['by_host'].get(req.url.host, HTTP['code'])
-    if isinstance(code, list):
-        code = code.pop(0) if len(code) > 1 else code[0]
-    return httpx.Response(code, headers={'Retry-After': '0'})
+    answer = HTTP['by_host'].get(req.url.host, HTTP['code'])
+    if isinstance(answer, list):
+        # A list plays its codes in turn and then repeats the last one.
+        answer = answer[0] if len(answer) == 1 else answer.pop(0)
+    return httpx.Response(answer, headers={'Retry-After': '0'})
 
 
-def plugin_handler(brain, slug, name):
-    """A fake plugin that keeps its jobs by delivery id (the §8.2 contract): a second copy returns the same job."""
-    if brain != '/b1' or slug != 'poscake-zalo':
+def plugin_spec(handler, min_mode, schema=None, idempotent=True):
+    return {
+        'handler': handler,
+        'ctx': None,
+        'min_mode': min_mode,
+        'schema': schema,
+        'ai': False,
+        'idempotent': idempotent,
+    }
+
+
+def order_received(env, ctx):
+    """Jobs are keyed by delivery id (contract of §8.2), so a repeated delivery gets its old job."""
+    job = PLUGIN_JOBS.setdefault(env['delivery_id'], f'job-{len(PLUGIN_JOBS) + 1}')
+    if HTTP.get('plugin_fail'):
+        return {'status': 'retryable_error', 'detail': 'zalo busy'}
+    return {'status': 'accepted', 'ref': job, 'detail': 'scheduled in 15 minutes'}
+
+
+def fake_plugins(brain, slug, name):
+    if (brain, slug) != ('/b1', 'poscake-zalo'):
         return None
     if name == 'order_received':
-
-        def h(env, ctx):
-            did = env['delivery_id']
-            job = PLUGIN_JOBS.setdefault(did, f'job-{len(PLUGIN_JOBS) + 1}')
-            if HTTP.get('plugin_fail'):
-                return {'status': 'retryable_error', 'detail': 'zalo busy'}
-            return {'status': 'accepted', 'ref': job, 'detail': 'scheduled in 15 minutes'}
-
-        return {
-            'handler': h,
-            'ctx': None,
-            'min_mode': 'safe',
-            'schema': None,
-            'ai': False,
-            'idempotent': True,
-        }
+        return plugin_spec(order_received, 'safe')
     if name == 'typed':
-        return {
-            'handler': lambda e, c: {'status': 'completed'},
-            'ctx': None,
-            'min_mode': 'readonly',
-            'schema': wr._v_schema(
-                {'fields': {'fields.order_id': {'type': 'string', 'required': True}}}
-            ),
-            'ai': False,
-            'idempotent': True,
-        }
+        order_id_schema = {'fields': {'fields.order_id': {'type': 'string', 'required': True}}}
+        return plugin_spec(
+            lambda env, ctx: {'status': 'completed'}, 'readonly', wr._v_schema(order_id_schema)
+        )
     return None
 
 
-async def call_tool(brain, level, name, args):
+async def fake_call_tool(brain, level, name, args):
     TOOL_CALLS.append({'brain': brain, 'level': level, 'name': name, 'args': args})
     return 'ok'
 
 
-def make(state=None, **kw):
-    deps = dict(
-        state_dir=lambda: state or STATE,
-        run_task=run_task,
-        run_workflow=run_workflow,
-        send=send,
-        base_url=lambda _r: 'https://naota.example',
-        workflow_exists=lambda b, s: True,
-        incident_hook=lambda *a, **k: INCIDENTS.append(a),
-        plugin_handler=plugin_handler,
-        http_transport=httpx.MockTransport(handler),
-        resolve=lambda h: ['93.184.216.34'],
-        call_tool=call_tool,
-        brain_exists=lambda b: True,
-    )
-    deps.update(kw)
+def make(state=None, **overrides):
+    """A WebhookFeature on the fakes above; `state` picks its folder, `overrides` swap any dep."""
+    deps = {
+        'state_dir': lambda: state or STATE,
+        'run_task': fake_run_task,
+        'run_workflow': fake_run_workflow,
+        'send': fake_send,
+        'base_url': lambda _request: 'https://naota.example',
+        'workflow_exists': lambda brain, slug: True,
+        'incident_hook': lambda *args, **kwargs: INCIDENTS.append(args),
+        'plugin_handler': fake_plugins,
+        'http_transport': httpx.MockTransport(record_request),
+        'resolve': lambda host: [PUBLIC_IP],
+        'call_tool': fake_call_tool,
+        'brain_exists': lambda brain: True,
+    }
+    deps.update(overrides)
     return wt.WebhookFeature(wt.WebhookDeps(**deps))
 
 
 async def drain(f, rounds=15):
-    """Let time pass for deliveries waiting for a later attempt (instead of sleeping minutes)."""
+    """Fast-forward deliveries that wait for a later attempt, instead of really waiting minutes."""
     for _ in range(rounds):
         await f.wait_idle()
-        st = f.store()
-        if not st._db.execute(
-            "SELECT 1 FROM events WHERE status IN ('queued','received')"
-        ).fetchone():
+        db = f.store()._db
+        pending = "SELECT 1 FROM events WHERE status IN ('queued','received')"
+        if db.execute(pending).fetchone() is None:
             return
-        st._db.execute("UPDATE deliveries SET next_at=0 WHERE status='retry'")
-        st._db.execute("UPDATE events SET next_at=0 WHERE status IN ('queued','received')")
+        db.execute("UPDATE deliveries SET next_at=0 WHERE status='retry'")
+        db.execute("UPDATE events SET next_at=0 WHERE status IN ('queued','received')")
         f._kick()
 
 
-def child(code: str, state: Path, env_extra=None) -> subprocess.CompletedProcess:
-    env = dict(os.environ, NAOTA_STATE_DIR=str(state), PYTHONPATH=str(SERVER), **(env_extra or {}))
-    return subprocess.run([PY, '-c', code], env=env, capture_output=True, text=True, timeout=120)
+# Child processes: the hook, token, body and key travel in MX_* variables, so the scripts are fixed.
+CHILD_PRELUDE = """
+import asyncio
+import json
+import os
+from pathlib import Path
+
+import webhook_triggers as wt
+
+state = Path(os.environ['NAOTA_STATE_DIR'])
+hook_id = os.environ['MX_HOOK']
+token = os.environ['MX_TOKEN']
+payload = os.environ['MX_BODY'].encode()
+idem_key = os.environ['MX_KEY']
+
+
+async def idle_model(*args, **kwargs):
+    return 'ok', ''
+
+
+async def quiet_send(*args, **kwargs):
+    return True, ''
+
+
+def deps(**extra):
+    return wt.WebhookDeps(
+        state_dir=lambda: state,
+        run_task=idle_model,
+        run_workflow=idle_model,
+        send=quiet_send,
+        base_url=lambda request: '',
+        **extra,
+    )
+"""
+
+ACCEPT_ONLY = (
+    CHILD_PRELUDE
+    + """
+feature = wt.WebhookFeature(deps())
+
+
+async def main():
+    code, _reply = await feature.accept(hook_id, token, payload, 'application/json', idem_key)
+    print('ACK', code, flush=True)
+
+
+asyncio.run(main())
+"""
+)
+
+ACCEPT_WITH_PLUGIN = (
+    CHILD_PRELUDE
+    + """
+jobs_file = state / 'jobs.json'
+
+
+def take_order(env, ctx):
+    jobs = json.loads(jobs_file.read_text()) if jobs_file.exists() else {}
+    job = jobs.setdefault(env['delivery_id'], 'job-%d' % (len(jobs) + 1))
+    jobs_file.write_text(json.dumps(jobs))  # the job is committed here,
+    (state / 'barrier').write_text('committed')  # and the parent can see that it was
+    return {'status': 'accepted', 'ref': job}
+
+
+def plugin(brain, slug, name):
+    return {
+        'handler': take_order, 'ctx': None, 'min_mode': 'safe',
+        'schema': None, 'ai': False, 'idempotent': True,
+    }
+
+
+feature = wt.WebhookFeature(deps(plugin_handler=plugin))
+
+
+async def main():
+    code, reply = await feature.accept(hook_id, token, payload, 'application/json', idem_key)
+    print('ACK', code, reply['event_id'], flush=True)
+    await feature.wait_idle()
+
+
+asyncio.run(main())
+"""
+)
+
+
+def run_child(script, state, crash_at, hook, token, body, key):
+    env = dict(
+        os.environ,
+        NAOTA_STATE_DIR=str(state),
+        PYTHONPATH=str(SERVER),
+        NAOTA_WH_CRASH_AT=crash_at,
+        MX_HOOK=hook['id'],
+        MX_TOKEN=token,
+        MX_BODY=body,
+        MX_KEY=key,
+    )
+    argv = [sys.executable, '-c', script]
+    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+
+
+def release_store(f):
+    """Close the feature's SQLite handle so another process (or feature) can own the folder."""
+    f.store().close()
+    f._store = None
 
 
 ORDER = {
@@ -189,20 +299,17 @@ ORDER = {
     'bill_phone_number': '0912345678',
     'items': [{'name': 'Nước mắm'}, {'name': 'Gói TRỢ LÝ AI NAOTA 12 tháng'}],
 }
+PAID_STATUS = {'path': 'status', 'op': 'eq', 'value': 1}
+HAS_PRODUCT = {
+    'path': 'items[*].name',
+    'op': 'contains',
+    'value': 'TRỢ LÝ AI NAOTA',
+    'quantifier': 'any',
+    'case_sensitive': False,
+    'reason': 'product_not_found',
+}
 SPEC_RULES = {
-    'filter': {
-        'all': [
-            {'path': 'status', 'op': 'eq', 'value': 1},
-            {
-                'path': 'items[*].name',
-                'op': 'contains',
-                'value': 'TRỢ LÝ AI NAOTA',
-                'quantifier': 'any',
-                'case_sensitive': False,
-                'reason': 'product_not_found',
-            },
-        ]
-    },
+    'filter': {'all': [PAID_STATUS, HAS_PRODUCT]},
     'dedup': {
         'policy_version': 1,
         'business_paths': ['shop_id', 'id', 'status'],
@@ -212,563 +319,515 @@ SPEC_RULES = {
     'correlation': 'id',
 }
 SCRIPT = 'https://script.google.com/macros/s/AKfycbx_MATRIX_DEPLOYMENT_1/exec'
-POSCAKE_ACTIONS = [
-    {
-        'id': 'to_apps_script',
-        'type': 'http_forward',
-        'url': SCRIPT,
-        'body_mode': 'raw',
-        'redirect_profile': 'google_apps_script',
-        'retry_safety': 'manual_on_ambiguous',
-        'delivery_ref': 'query',
-    },
-    {
-        'id': 'to_poscake_zalo',
-        'type': 'plugin',
-        'plugin': 'poscake-zalo',
-        'handler': 'order_received',
-    },
-]
+TO_SHEET = {
+    'id': 'to_apps_script',
+    'type': 'http_forward',
+    'url': SCRIPT,
+    'body_mode': 'raw',
+    'redirect_profile': 'google_apps_script',
+    'retry_safety': 'manual_on_ambiguous',
+    'delivery_ref': 'query',
+}
+TO_ZALO = {
+    'id': 'to_poscake_zalo',
+    'type': 'plugin',
+    'plugin': 'poscake-zalo',
+    'handler': 'order_received',
+}
+POSCAKE_ACTIONS = [TO_SHEET, TO_ZALO]
 
 
-def next_digest(minute: int) -> float:
-    """The next digest moment after now (DIGEST_HOUR:minute, local time): today's if still ahead, else tomorrow's. A fixed
-    "tomorrow at 08:xx" lands more than a day after the events when the test runs between midnight and 08:00."""
-    t = (
-        wt._local(time.time())
-        .replace(hour=ww.DIGEST_HOUR, minute=minute, second=0, microsecond=0)
-        .timestamp()
-    )
-    return t if t > time.time() else t + 86400
+def next_digest(minute):
+    """The coming digest slot (DIGEST_HOUR:minute local): today if it is still ahead, else tomorrow.
+    A plain "tomorrow at 08:xx" would sit over a day past the events on a run before 08:00."""
+    clock = wt._local(time.time())
+    slot = clock.replace(hour=ww.DIGEST_HOUR, minute=minute, second=0, microsecond=0).timestamp()
+    if slot <= time.time():
+        slot += 86400
+    return slot
 
 
-def body_of(d):
-    return json.dumps(d, ensure_ascii=False).encode()
+def body_of(payload):
+    return json.dumps(payload, ensure_ascii=False).encode()
 
 
-# ================================================================================================================
+def temp_state(tag):
+    return Path(tempfile.mkdtemp(prefix=f'mx-{tag}-'))
+
+
+def task_hook(f, name, text='x', **opts):
+    """A hook whose single job is an AI task (the legacy shape)."""
+    return f.create('/b1', name=name, target='task', text=text, **opts)
+
+
+def action_hook(f, name, actions, level='full', brain='/b1', **opts):
+    """A hook that only runs the given actions (no AI task)."""
+    return f.create(brain, name=name, target='', text='', level=level, actions=actions, **opts)
+
+
+def http_action(action_id, url, **extra):
+    return dict({'id': action_id, 'kind': 'http', 'url': url}, **extra)
+
+
+async def push(f, hook, token, body=b'{}', key='', ctype=JSON, **kwargs):
+    return await f.accept(hook['id'], token, body, ctype, key, **kwargs)
+
+
+def event(st, ref):
+    """Look an event up by its id or by the reply that accept() gave for it."""
+    return st.get(ref['event_id'] if isinstance(ref, dict) else ref)
+
+
+def branch_states(ev):
+    return {branch['action_id']: branch['status'] for branch in ev['branches']}
+
+
+def hits_to(host):
+    return sum(1 for hit in HITS if hit['host'] == host)
+
+
+def asgi_client(f):
+    app = FastAPI()
+    app.include_router(f.router)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://t')
+
+
+def key_kept(st, idem_key):
+    sql = 'SELECT 1 FROM dedup WHERE idem_key=?'
+    return st._db.execute(sql, ('h:' + idem_key,)).fetchone() is not None
+
+
+def mac_hex(key, msg):
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def stripe_header(stamp, *signatures):
+    return {'stripe-signature': f't={stamp},' + ','.join(f'v1={s}' for s in signatures)}
+
+
+# ================================================================================================
 async def matrix():
     f = make()
     st = f.store()
 
-    # ---- §15 Lưu bền: kill after commit, before the 202 ----
-    sd = Path(tempfile.mkdtemp(prefix='mx-durable-'))
-    f0 = make(sd)
-    h0, t0, _ = f0.create('/b1', name='Bền', target='task', text='x')
-    code = (
-        "import asyncio, os, webhook_triggers as wt\nfrom pathlib import Path\nS = Path(os.environ['NAOTA_STATE_DIR'])\n"
-        "async def nop(*a, **k): return 'ok', ''\nasync def snd(*a, **k): return True, ''\n"
-        "f = wt.WebhookFeature(wt.WebhookDeps(state_dir=lambda: S, run_task=nop, run_workflow=nop, send=snd,"
-        " base_url=lambda r: ''))\n"
-        "async def go():\n"
-        f"    c, r = await f.accept({h0['id']!r}, {t0!r}, b'{{\"o\": 1}}', 'application/json', 'dur-1')\n"
-        "    print('ACK', c, flush=True)\n"
-        "asyncio.run(go())\n"
-    )
-    f0.store().close()
-    f0._store = None
-    r = child(code, sd, {'NAOTA_WH_CRASH_AT': 'after_commit'})
-    f1 = make(sd)
-    rows = f1.store()._db.execute('SELECT id, status FROM events').fetchall()
-    c2, rr = await f1.accept(h0['id'], t0, b'{"o": 1}', 'application/json', 'dur-1')
-    await f1.wait_idle()
+    # ---- §15 Lưu bền: the worker dies between the commit and the 202 ----
+    durable_dir = temp_state('durable')
+    first = make(durable_dir)
+    hook_a, token_a, _ = task_hook(first, 'Bền')
+    release_store(first)
+    proc = run_child(ACCEPT_ONLY, durable_dir, 'after_commit', hook_a, token_a, '{"o": 1}', 'dur-1')
+    reborn = make(durable_dir)
+    rows = reborn.store()._db.execute('SELECT id, status FROM events').fetchall()
+    again_code, again = await push(reborn, hook_a, token_a, b'{"o": 1}', 'dur-1')
+    await reborn.wait_idle()
     check(
-        "§15 Lưu bền: killed after the commit and before the 202, the sender's retry gets the SAME event, nothing lost",
-        r.returncode == 77
-        and 'ACK' not in r.stdout
-        and len(rows) == 1
-        and c2 == 200
-        and rr['event_id'] == rows[0][0]
-        and f1.store().get(rows[0][0])['status'] == 'done',
-        (r.returncode, rows, rr),
+        '§15 Lưu bền: a death after commit but before the 202 loses nothing; the retry from the '
+        'sender lands on that same event',
+        (proc.returncode, 'ACK' in proc.stdout, len(rows), again_code) == (77, False, 1, 200)
+        and again['event_id'] == rows[0][0]
+        and event(reborn.store(), rows[0][0])['status'] == 'done',
+        (proc.returncode, rows, again),
     )
 
-    # ---- §15 Lưu bền: kill before the commit, or the store is full ----
-    sd2 = Path(tempfile.mkdtemp(prefix='mx-durable2-'))
-    f2 = make(sd2)
-    h2, t2, _ = f2.create('/b1', name='Trước commit', target='task', text='x')
-    f2.store().close()
-    f2._store = None
-    code2 = code.replace(repr(h0['id']), repr(h2['id'])).replace(repr(t0), repr(t2))
-    r = child(code2, sd2, {'NAOTA_WH_CRASH_AT': 'before_commit'})
-    db2 = sqlite3.connect(str(sd2 / 'webhook_events.sqlite3'))
-    ev_n = db2.execute('SELECT COUNT(*) FROM events').fetchone()[0]
-    key_n = db2.execute('SELECT COUNT(*) FROM dedup').fetchone()[0]
-    db2.close()
+    # ---- §15 Lưu bền: the worker dies before the commit; the disk is full ----
+    early_dir = temp_state('durable2')
+    early = make(early_dir)
+    hook_b, token_b, _ = task_hook(early, 'Trước commit')
+    release_store(early)
+    proc = run_child(ACCEPT_ONLY, early_dir, 'before_commit', hook_b, token_b, '{"o": 1}', 'dur-1')
+    raw_db = sqlite3.connect(str(early_dir / 'webhook_events.sqlite3'))
+    stored_events = raw_db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+    stored_keys = raw_db.execute('SELECT COUNT(*) FROM dedup').fetchone()[0]
+    raw_db.close()
     check(
-        '§15 Lưu bền: killed before the commit: no 202, no event, no delivery key',
-        r.returncode == 77 and 'ACK' not in r.stdout and ev_n == 0 and key_n == 0,
-        (r.returncode, ev_n, key_n),
+        '§15 Lưu bền: a death before the commit leaves no 202, no event and no delivery key behind',
+        proc.returncode == 77
+        and 'ACK' not in proc.stdout
+        and (stored_events, stored_keys) == (0, 0),
+        (proc.returncode, stored_events, stored_keys),
     )
-    old_res = ws.DISK_RESERVE
+    saved_reserve = ws.DISK_RESERVE
     ws.DISK_RESERVE = 1 << 62
     try:
-        hf, tf, _ = f.create('/b1', name='Đầy', target='task', text='x')
-        cf, rf = await f.accept(hf['id'], tf, b'{}', 'application/json', 'full-1')
+        hook_full, token_full, _ = task_hook(f, 'Đầy')
+        full_code, full_reply = await push(f, hook_full, token_full, key='full-1')
     finally:
-        ws.DISK_RESERVE = old_res
+        ws.DISK_RESERVE = saved_reserve
     check(
-        '§15 Lưu bền: store full (disk reserve): 503 with a safe code and Retry-After, no event, no key kept',
-        cf == 503
-        and rf['code'] == 'store_full'
-        and rf['retry_after']
-        and not st._db.execute("SELECT 1 FROM dedup WHERE idem_key='h:full-1'").fetchone(),
+        '§15 Lưu bền: with the disk reserve hit the answer is 503 store_full plus Retry-After, and '
+        'neither an event nor a key stays',
+        full_code == 503
+        and full_reply['code'] == 'store_full'
+        and full_reply['retry_after']
+        and not key_kept(st, 'full-1'),
     )
 
-    # ---- §15 Phục hồi: restart with pending / retry_wait / running; no two workers on one delivery ----
-    sr = Path(tempfile.mkdtemp(prefix='mx-recover-'))
-    fr = make(sr)
-    hr, tr, _ = fr.create(
-        '/b1',
-        name='Phục hồi',
-        target='',
-        text='',
-        level='full',
-        actions=[
-            {
-                'id': 'crm',
-                'kind': 'http',
-                'url': 'https://crm.example/a',
-                'retry_safety': 'idempotent',
-            },
-            {'id': 'sheet', 'kind': 'http', 'url': 'https://sheet.example/a'},
-        ],
+    # ---- §15 Phục hồi: restart over pending, retry_wait and running; one worker per delivery ----
+    recover_dir = temp_state('recover')
+    before = make(recover_dir)
+    crm = http_action('crm', 'https://crm.example/a', retry_safety='idempotent')
+    sheet = http_action('sheet', 'https://sheet.example/a')
+    hook_r, token_r, _ = before.create(
+        '/b1', name='Phục hồi', target='', text='', level='full', actions=[crm, sheet]
     )
-    str_ = fr.store()
     ids = []
-    for i in range(3):
-        c, x = await asyncio.gather(
-            fr.accept(hr['id'], tr, b'{}', 'application/json', f'rc{i}'), asyncio.sleep(0)
+    for n in range(3):
+        (_, reply), _ = await asyncio.gather(
+            push(before, hook_r, token_r, key=f'rc{n}'), asyncio.sleep(0)
         )
-        ids.append(c[1]['event_id'])
-    await fr.wait_idle()
-    # Put them back into the three states a crash leaves: pending, retry_wait, and running (dispatched, lease expired).
+        ids.append(reply['event_id'])
+    await before.wait_idle()
+    # Rewind the three events to what a crash leaves: pending, waiting to retry, and dispatched
+    # with an expired lease.
     now = time.time()
-    str_._db.execute(
-        "UPDATE events SET status='queued', next_at=0, finished_at=0 WHERE id=?", (ids[0],)
-    )
-    str_._db.execute(
-        "UPDATE deliveries SET status='pending', dispatched_at=0, tries=0 WHERE event_id=?",
-        (ids[0],),
-    )
-    str_._db.execute(
-        "UPDATE events SET status='queued', next_at=0, finished_at=0 WHERE id=?", (ids[1],)
-    )
-    str_._db.execute(
-        "UPDATE deliveries SET status='retry', next_at=0, tries=1 WHERE event_id=?", (ids[1],)
-    )
-    str_._db.execute(
-        "UPDATE events SET status='running', lease_until=?, dispatched_at=?, finished_at=0 WHERE id=?",
-        (now - 1, now - 5, ids[2]),
-    )
-    str_._db.execute(
-        "UPDATE deliveries SET status='running', dispatched_at=? WHERE event_id=?",
-        (now - 5, ids[2]),
-    )
-    str_._db.execute("UPDATE deliveries SET safe=1 WHERE event_id=? AND action_id='crm'", (ids[2],))
-    fr.store().close()
+    rewind = [
+        ("UPDATE events SET status='queued', next_at=0, finished_at=0 WHERE id=?", (ids[0],)),
+        (
+            "UPDATE deliveries SET status='pending', dispatched_at=0, tries=0 WHERE event_id=?",
+            (ids[0],),
+        ),
+        ("UPDATE events SET status='queued', next_at=0, finished_at=0 WHERE id=?", (ids[1],)),
+        ("UPDATE deliveries SET status='retry', next_at=0, tries=1 WHERE event_id=?", (ids[1],)),
+        (
+            "UPDATE events SET status='running', lease_until=?, dispatched_at=?, finished_at=0 "
+            'WHERE id=?',
+            (now - 1, now - 5, ids[2]),
+        ),
+        (
+            "UPDATE deliveries SET status='running', dispatched_at=? WHERE event_id=?",
+            (now - 5, ids[2]),
+        ),
+        ("UPDATE deliveries SET safe=1 WHERE event_id=? AND action_id='crm'", (ids[2],)),
+    ]
+    for sql, params in rewind:
+        before.store()._db.execute(sql, params)
+    before.store().close()
     HITS.clear()
-    fa, fb = make(sr), make(sr)
-    await asyncio.gather(fa.sweep(), fb.sweep())
-    await asyncio.gather(fa.wait_idle(), fb.wait_idle())
-    sa = fa.store()
-    per = {}
+    worker_a, worker_b = make(recover_dir), make(recover_dir)
+    await asyncio.gather(worker_a.sweep(), worker_b.sweep())
+    await asyncio.gather(worker_a.wait_idle(), worker_b.wait_idle())
+    recovered = worker_a.store()
+    calls_by_host = {}
     for hit in HITS:
-        per[hit['host']] = per.get(hit['host'], 0) + 1
-    e2 = sa.get(ids[2])
+        calls_by_host[hit['host']] = calls_by_host.get(hit['host'], 0) + 1
+    lost_lease = recovered.get(ids[2])
     check(
-        '§15 Phục hồi: after a restart pending and retry_wait run once each; a running delivery with an expired lease '
-        'is resent only when retry-safe (crm), else unknown (sheet); two workers never ran one delivery twice',
-        sa.get(ids[0])['status'] == 'done'
-        and sa.get(ids[1])['status'] == 'done'
-        and {b['action_id']: b['status'] for b in e2['branches']}
-        == {'crm': 'completed', 'sheet': 'unknown'}
-        and per.get('crm.example') == 3
-        and per.get('sheet.example') == 2,
-        (per, e2['branches']),
+        '§15 Phục hồi: after a restart the pending and the retry_wait events each run once; an '
+        'expired running delivery is sent again only if retry-safe (crm) and is unknown otherwise '
+        '(sheet); the two workers never doubled a delivery',
+        [recovered.get(i)['status'] for i in ids[:2]] == ['done', 'done']
+        and branch_states(lost_lease) == {'crm': 'completed', 'sheet': 'unknown'}
+        and (calls_by_host.get('crm.example'), calls_by_host.get('sheet.example')) == (3, 2),
+        (calls_by_host, lost_lease['branches']),
     )
 
-    # ---- §15 Chống trùng: 429 then the same key ----
-    hq, tq, _ = f.create('/b1', name='429', target='task', text='x', limits={'per_minute': 1})
-    c1, _ = await f.accept(hq['id'], tq, b'{}', 'application/json', 'first')
-    c2, r2 = await f.accept(hq['id'], tq, b'{"o":2}', 'application/json', 'k-429')
-    st._db.execute('UPDATE events SET received_at=received_at-120 WHERE hook_id=?', (hq['id'],))
-    c3, r3 = await f.accept(hq['id'], tq, b'{"o":2}', 'application/json', 'k-429')
+    # ---- §15 Chống trùng: a 429, then the same key once the limit has passed ----
+    hook_q, token_q, _ = task_hook(f, '429', limits={'per_minute': 1})
+    code_1, _ = await push(f, hook_q, token_q, key='first')
+    code_2, _ = await push(f, hook_q, token_q, b'{"o":2}', 'k-429')
+    st._db.execute('UPDATE events SET received_at=received_at-120 WHERE hook_id=?', (hook_q['id'],))
+    code_3, reply_3 = await push(f, hook_q, token_q, b'{"o":2}', 'k-429')
     await f.wait_idle()
     check(
-        '§15 Chống trùng: the 429 case of the old bug: the retry after the limit is received for real (202), not a '
-        'duplicate',
-        c1 == 202 and c2 == 429 and c3 == 202 and st.get(r3['event_id'])['status'] == 'done',
-        (c2, c3, r3),
+        '§15 Chống trùng: the old 429 bug: once the limit clears, the retry is a real new receipt '
+        '(202) and not taken for a duplicate',
+        (code_1, code_2, code_3) == (202, 429, 202) and event(st, reply_3)['status'] == 'done',
+        (code_2, code_3, reply_3),
     )
 
-    # ---- §15 Chống trùng: two requests at once with the same event id ----
-    hc, tc, _ = f.create(
-        '/b1', name='Đồng thời', target='', text='', level='full', actions=POSCAKE_ACTIONS[1:]
-    )
-    res = await asyncio.gather(
-        *[f.accept(hc['id'], tc, b'{}', 'application/json', 'same-id') for _ in range(10)]
-    )
+    # ---- §15 Chống trùng: ten requests at once that share one event id ----
+    hook_c, token_c, _ = action_hook(f, 'Đồng thời', POSCAKE_ACTIONS[1:])
+    burst = await asyncio.gather(*(push(f, hook_c, token_c, key='same-id') for _ in range(10)))
     await f.wait_idle()
-    eid = next(x[1]['event_id'] for x in res if x[0] == 202)
+    winner = next(reply['event_id'] for code, reply in burst if code == 202)
+    delivery_count = 'SELECT COUNT(*) FROM deliveries WHERE event_id=?'
     check(
-        '§15 Chống trùng: ten concurrent requests with one event id: one event, one set of deliveries',
-        sorted(x[0] for x in res) == [200] * 9 + [202]
-        and len({x[1]['event_id'] for x in res}) == 1
-        and st._db.execute('SELECT COUNT(*) FROM deliveries WHERE event_id=?', (eid,)).fetchone()[0]
-        == 1,
+        '§15 Chống trùng: ten simultaneous requests sharing an event id make one event with one set '
+        'of deliveries',
+        sorted(code for code, _ in burst) == [200] * 9 + [202]
+        and len({reply['event_id'] for _, reply in burst}) == 1
+        and st._db.execute(delivery_count, (winner,)).fetchone()[0] == 1,
     )
 
-    # ---- §15 Chống trùng: composite typed key, missing part, TTL, other hook, other status, update same status ----
-    hk, tk, _ = f.create('/b1', name='Khoá', target='task', text='x', rules=SPEC_RULES)
-    hk2, tk2, _ = f.create('/b1', name='Khoá 2', target='task', text='x', rules=SPEC_RULES)
+    # ---- §15 Chống trùng: typed composite key, missing part, TTL, other hook, other status ----
+    keyed = task_hook(f, 'Khoá', rules=SPEC_RULES)
+    keyed_twin = task_hook(f, 'Khoá 2', rules=SPEC_RULES)
 
-    async def send_order(h, t, o, key):
-        c, r = await f.accept(h['id'], t, body_of(o), 'application/json', key)
+    async def send_order(hook_pair, order, key):
+        _, reply = await push(f, hook_pair[0], hook_pair[1], body_of(order), key)
         await f.wait_idle()
-        return st.get(r['event_id'])
+        return event(st, reply)
 
-    a = await send_order(hk, tk, ORDER, 'o1')
-    b = await send_order(hk, tk, dict(ORDER, note='resend'), 'o2')
-    c = await send_order(hk2, tk2, ORDER, 'o3')
-    d = await send_order(hk, tk, dict(ORDER, status=2, items=ORDER['items']), 'o4')
-    e = await send_order(hk, tk, {k: v for k, v in ORDER.items() if k != 'id'}, 'o5')
-    sh = await send_order(hk, tk, dict(ORDER, shop_id='7'), 'o6')
+    no_id = {name: value for name, value in ORDER.items() if name != 'id'}
+    outcome = {
+        'first': await send_order(keyed, ORDER, 'o1'),
+        'resend': await send_order(keyed, dict(ORDER, note='resend'), 'o2'),
+        'twin': await send_order(keyed_twin, ORDER, 'o3'),
+        'status2': await send_order(keyed, dict(ORDER, status=2, items=ORDER['items']), 'o4'),
+        'no_id': await send_order(keyed, no_id, 'o5'),
+        'text_shop': await send_order(keyed, dict(ORDER, shop_id='7'), 'o6'),
+    }
+    seen = {name: ev['status'] for name, ev in outcome.items()}
     check(
-        '§15 Chống trùng: same (shop, order, status) at the same hook is a duplicate; at another hook it is not; a '
-        'missing key part is quarantined; a typed "7" is not 7',
-        a['status'] == 'done'
-        and b['status'] == 'duplicate'
-        and c['status'] == 'done'
-        and e['state'] == 'quarantined'
-        and e['reasons'] == ['missing_key_field']
-        and sh['status'] == 'done',
-        (a['status'], b['status'], c['status'], e['state'], sh['status']),
+        '§15 Chống trùng: one (shop, order, status) twice on a hook is a duplicate but not across '
+        'hooks; a key with a part missing goes to quarantine; the text "7" differs from 7',
+        (seen['first'], seen['resend'], seen['twin'], seen['text_shop'])
+        == ('done', 'duplicate', 'done', 'done')
+        and outcome['no_id']['state'] == 'quarantined'
+        and outcome['no_id']['reasons'] == ['missing_key_field'],
+        (seen['first'], seen['resend'], seen['twin'], outcome['no_id']['state'], seen['text_shop']),
     )
     check(
-        '§15 Chống trùng: another status of the same order is another key, but the spec filter (status 1) ignores it',
-        d['status'] == 'filtered' and d['reasons'] == ['status_mismatch'],
+        '§15 Chống trùng: a new status of one order makes a new key, yet the spec filter (status 1) '
+        'drops it',
+        seen['status2'] == 'filtered' and outcome['status2']['reasons'] == ['status_mismatch'],
     )
-    hv, tv, _ = f.create(
-        '/b1',
-        name='Phiên bản',
-        target='task',
-        text='x',
+    versioned = task_hook(
+        f,
+        'Phiên bản',
         rules={'dedup': {'business_paths': ['id', 'status', 'version'], 'ttl_s': 600}},
     )
-    v1 = await send_order(hv, tv, dict(ORDER, version=1), 'v1')
-    v2 = await send_order(hv, tv, dict(ORDER, version=2), 'v2')
-    st._db.execute('UPDATE biz_keys SET expires_at=? WHERE hook_id=?', (time.time() - 1, hv['id']))
-    v3 = await send_order(hv, tv, dict(ORDER, version=2), 'v3')
+    by_version = [
+        await send_order(versioned, dict(ORDER, version=1), 'v1'),
+        await send_order(versioned, dict(ORDER, version=2), 'v2'),
+    ]
+    st._db.execute(
+        'UPDATE biz_keys SET expires_at=? WHERE hook_id=?', (time.time() - 1, versioned[0]['id'])
+    )
+    by_version.append(await send_order(versioned, dict(ORDER, version=2), 'v3'))
     check(
-        '§15 Chống trùng: a valid update with the same status runs when the key holds the source version; after the '
-        'TTL the same key runs again',
-        v1['status'] == 'done' and v2['status'] == 'done' and v3['status'] == 'done',
+        '§15 Chống trùng: an honest update with an unchanged status runs when the key includes the '
+        'source version, and the same key runs again once its TTL is over',
+        [ev['status'] for ev in by_version] == ['done'] * 3,
     )
 
-    # ---- §15 Filter: number/string, item match/no match, empty array, null/missing, Unicode, JSON too deep ----
-    hfl, tfl, _ = f.create(
-        '/b1', name='Lọc', target='task', text='x', rules={'filter': SPEC_RULES['filter']}
-    )
+    # ---- §15 Filter: number vs text, items, empty list, null/missing, Unicode, deep JSON ----
+    filtered = task_hook(f, 'Lọc', rules={'filter': SPEC_RULES['filter']})
     MODEL['calls'] = 0
-    cases = {
-        'match': (ORDER, 'done'),
-        'string status': (dict(ORDER, status='1'), 'filtered'),
-        'no item': (dict(ORDER, items=[{'name': 'Nước mắm'}]), 'filtered'),
-        'empty array': (dict(ORDER, items=[]), 'filtered'),
-        'null status': (dict(ORDER, status=None), 'filtered'),
-        'missing status': ({k: v for k, v in ORDER.items() if k != 'status'}, 'filtered'),
-        'unicode case': (dict(ORDER, items=[{'name': 'trợ lý ai naota'}]), 'done'),
-    }
+    no_status = {name: value for name, value in ORDER.items() if name != 'status'}
+    filter_cases = [
+        ('match', ORDER, 'done'),
+        ('string status', dict(ORDER, status='1'), 'filtered'),
+        ('no item', dict(ORDER, items=[{'name': 'Nước mắm'}]), 'filtered'),
+        ('empty array', dict(ORDER, items=[]), 'filtered'),
+        ('null status', dict(ORDER, status=None), 'filtered'),
+        ('missing status', no_status, 'filtered'),
+        ('unicode case', dict(ORDER, items=[{'name': 'trợ lý ai naota'}]), 'done'),
+    ]
     got = {}
-    for n, (o, _) in cases.items():
-        got[n] = (await send_order(hfl, tfl, o, '')).get('status')
-    deep = b'{"status": 1, "x": ' + b'[' * 70 + b']' * 70 + b'}'
-    cdp, rdp = await f.accept(hfl['id'], tfl, deep, 'application/json', '')
+    for label, order, _ in filter_cases:
+        got[label] = (await send_order(filtered, order, '')).get('status')
+    nested = b'{"status": 1, "x": ' + b'[' * 70 + b']' * 70 + b'}'
+    _, deep_reply = await push(f, filtered[0], filtered[1], nested)
     await f.wait_idle()
     check(
-        '§15 Filter: status number vs string, item match / no match, empty array, null and missing, Unicode with case '
-        'folding asked, JSON deeper than 64',
-        got == {n: v[1] for n, v in cases.items()}
-        and st.get(rdp['event_id'])['state'] == 'quarantined',
+        '§15 Filter: number against text status, item found or not, empty list, null and absent '
+        'field, case folded Unicode, JSON nested past 64 levels',
+        got == {label: want for label, _, want in filter_cases}
+        and event(st, deep_reply)['state'] == 'quarantined',
         got,
     )
     check(
-        '§16.2: data that does not match costs no model call (only the 2 matching orders ran)',
+        '§16.2: payloads that do not match cost no model call (only the 2 matching orders ran one)',
         MODEL['calls'] == 2,
         MODEL['calls'],
     )
 
-    # ---- §15 Filter: a wrong rule is never match-all; ignored opens no AI / tool / plugin ----
-    _, _, err = f.create(
-        '/b1',
-        name='Sai',
-        target='task',
-        text='x',
-        rules={'filter': {'path': 'items[*].name', 'op': 'contains', 'value': 'x'}},
+    # ---- §15 Filter: a broken rule never matches everything; skipped events start nothing ----
+    _, _, save_error = task_hook(
+        f, 'Sai', rules={'filter': {'path': 'items[*].name', 'op': 'contains', 'value': 'x'}}
     )
-    hb_, tb_, e_ = f.create(
-        '/b1',
-        name='Mảng',
-        target='task',
-        text='x',
+    extra_actions = [
+        {'id': 'tool', 'kind': 'tool', 'tool': 'zalo_send_message', 'approve': False},
+        {'id': 'ai', 'kind': 'ai'},
+    ]
+    hook_arr, token_arr, arr_error = task_hook(
+        f,
+        'Mảng',
         level='full',
         rules={'filter': {'path': 'tags', 'op': 'contains', 'value': 'vip'}},
-        actions=POSCAKE_ACTIONS
-        + [
-            {'id': 'tool', 'kind': 'tool', 'tool': 'zalo_send_message', 'approve': False},
-            {'id': 'ai', 'kind': 'ai'},
-        ],
+        actions=POSCAKE_ACTIONS + extra_actions,
     )
     MODEL['calls'] = 0
     HITS.clear()
     TOOL_CALLS.clear()
-    n_jobs = len(PLUGIN_JOBS)
-    assert hb_, e_
-    cw, rw = await f.accept(hb_['id'], tb_, body_of({'tags': ['vip']}), 'application/json', '')
-    ci, ri = await f.accept(hb_['id'], tb_, body_of({'tags': 'regular'}), 'application/json', '')
+    jobs_before = len(PLUGIN_JOBS)
+    assert hook_arr, arr_error
+    _, as_list = await push(f, hook_arr, token_arr, body_of({'tags': ['vip']}))
+    _, as_text = await push(f, hook_arr, token_arr, body_of({'tags': 'regular'}))
     await f.wait_idle()
     check(
-        '§15 Filter: a wrong rule is refused at save; at run time a rule that cannot apply quarantines (never '
-        'match-all); ignored and quarantined events open no AI, tool, plugin or HTTP',
-        'quantifier' in err
-        and st.get(rw['event_id'])['state'] == 'quarantined'
-        and st.get(ri['event_id'])['state'] == 'ignored'
-        and MODEL['calls'] == 0
-        and not HITS
-        and not TOOL_CALLS
-        and len(PLUGIN_JOBS) == n_jobs,
-        (err, st.get(rw['event_id'])['state']),
+        '§15 Filter: saving a broken rule is refused; a rule that cannot apply at run time '
+        'quarantines instead of matching all; ignored or quarantined events start no AI, tool, '
+        'plugin or HTTP call',
+        'quantifier' in save_error
+        and (event(st, as_list)['state'], event(st, as_text)['state']) == ('quarantined', 'ignored')
+        and (MODEL['calls'], len(HITS), len(TOOL_CALLS)) == (0, 0, 0)
+        and len(PLUGIN_JOBS) == jobs_before,
+        (save_error, event(st, as_list)['state']),
     )
 
-    # ---- §15 Nhận body: streaming over the cap, fake / missing Content-Length, non-UTF-8 body, legacy form ----
-    from fastapi import FastAPI
-
-    app = FastAPI()
-    app.include_router(f.router)
-    cl = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://t')
-    hbd, tbd, _ = f.create(
-        '/b1',
-        name='Body',
-        target='',
-        text='',
-        level='full',
+    # ---- §15 Nhận body: stream past the cap, lying or absent Content-Length, raw bytes, forms ----
+    cl = asgi_client(f)
+    hook_body, token_body, _ = action_hook(
+        f,
+        'Body',
+        [http_action('raw', 'https://raw.example/in', body='raw')],
         limits={'body_kb': 4},
-        actions=[{'id': 'raw', 'kind': 'http', 'url': 'https://raw.example/in', 'body': 'raw'}],
     )
-    auth = {'Authorization': f'Bearer {tbd}'}
+    door = f"/hooks/{hook_body['id']}"
+    bearer = {'Authorization': f'Bearer {token_body}'}
 
-    async def chunks(n):
-        for _ in range(n):
+    def with_bearer(**more):
+        return dict(bearer, **more)
+
+    async def kilobytes(count):
+        for _ in range(count):
             yield b'x' * 1024
 
-    r1 = await cl.post(f"/hooks/{hbd['id']}", content=chunks(8), headers=auth)
-    r2 = await cl.post(
-        f"/hooks/{hbd['id']}", content=b'x' * 8000, headers=dict(auth, **{'content-length': '10'})
+    too_long = await cl.post(door, content=kilobytes(8), headers=bearer)
+    lying = await cl.post(
+        door, content=b'x' * 8000, headers=with_bearer(**{'content-length': '10'})
     )
-    r3 = await cl.post(
-        f"/hooks/{hbd['id']}",
-        content=chunks(2),
-        headers=dict(auth, **{'content-type': 'text/plain'}),
+    unsized = await cl.post(
+        door, content=kilobytes(2), headers=with_bearer(**{'content-type': 'text/plain'})
     )
     latin = 'Lan đã mua'.encode('latin-1', 'replace') + b'\xff'
-    r4 = await cl.post(
-        f"/hooks/{hbd['id']}", content=latin, headers=dict(auth, **{'content-type': 'text/plain'})
+    as_latin = await cl.post(
+        door, content=latin, headers=with_bearer(**{'content-type': 'text/plain'})
     )
-    r5 = await cl.post(
-        f"/hooks/{hbd['id']}",
-        content=b'name=Lan&phone=0912',
-        headers=dict(auth, **{'content-type': 'application/x-www-form-urlencoded'}),
-    )
+    form_body = b'name=Lan&phone=0912'
+    form_type = {'content-type': 'application/x-www-form-urlencoded'}
+    as_form = await cl.post(door, content=form_body, headers=with_bearer(**form_type))
     HITS.clear()
     await f.wait_idle()
-    raw_hit = [x for x in HITS if x['host'] == 'raw.example']
+    raw_bodies = [hit['body'] for hit in HITS if hit['host'] == 'raw.example']
     check(
-        '§15 Nhận body: a stream over the cap is cut at the cap (413); a false Content-Length does not let it through; '
-        'no Content-Length is fine',
-        r1.status_code == 413 and r2.status_code in (400, 413) and r3.status_code == 202,
-        (r1.status_code, r2.status_code, r3.status_code),
+        '§15 Nhận body: a stream longer than the cap is stopped there (413), a false Content-Length '
+        'does not sneak past it, and a missing one is accepted',
+        too_long.status_code == 413
+        and lying.status_code in (400, 413)
+        and unsized.status_code == 202,
+        (too_long.status_code, lying.status_code, unsized.status_code),
     )
     check(
-        '§15 Nhận body: a non-UTF-8 body and a legacy form are stored as received and forwarded byte for byte',
-        r4.status_code == 202
-        and r5.status_code == 202
-        and bytes(st.get(r4.json()['event_id'], True)['body']) == latin
-        and any(x['body'] == latin for x in raw_hit)
-        and any(x['body'] == b'name=Lan&phone=0912' for x in raw_hit),
-        [x['body'][:20] for x in raw_hit],
+        '§15 Nhận body: bytes that are not UTF-8 and an old style form are kept as they came and '
+        'forwarded unchanged',
+        (as_latin.status_code, as_form.status_code) == (202, 202)
+        and bytes(st.get(as_latin.json()['event_id'], True)['body']) == latin
+        and latin in raw_bodies
+        and form_body in raw_bodies,
+        [b[:20] for b in raw_bodies],
     )
 
-    # ---- §15 Xác thực: wrong/missing header, one byte off, key rotation, old timestamp, constant-time compare ----
-    SEC = 'gh-matrix-secret-1'
-    hg, tg, _ = f.create(
-        '/b1', name='GitHub', target='task', text='x', verify={'provider': 'github', 'secret': SEC}
-    )
-    body = b'{"zen":"ok"}'
-    sig = 'sha256=' + hmac.new(SEC.encode(), body, hashlib.sha256).hexdigest()
-    bad1 = sig[:-1] + ('0' if sig[-1] != '0' else '1')
-    ca, _ = await f.accept(hg['id'], tg, body, 'application/json', '', headers={})
-    cb, _ = await f.accept(
-        hg['id'], tg, body, 'application/json', '', headers={'x-hub-signature-256': bad1}
-    )
-    cc, rc = await f.accept(
-        hg['id'],
-        tg,
-        body,
-        'application/json',
-        '',
-        headers={'x-hub-signature-256': sig, 'x-github-delivery': 'gd-1'},
-    )
+    # ---- §15 Xác thực: bad or missing header, one byte off, rotation, stale stamp, compare ----
+    secret = 'gh-matrix-secret-1'
+    hook_gh, token_gh, _ = task_hook(f, 'GitHub', verify={'provider': 'github', 'secret': secret})
+    payload = b'{"zen":"ok"}'
+    signed = 'sha256=' + mac_hex(secret.encode(), payload)
+    off_by_one = signed[:-1] + ('1' if signed[-1] == '0' else '0')
+
+    async def github(headers):
+        return await push(f, hook_gh, token_gh, payload, headers=headers)
+
+    def gh_headers(signature, delivery):
+        return {'x-hub-signature-256': signature, 'x-github-delivery': delivery}
+
+    no_header, _ = await github({})
+    wrong_byte, _ = await github({'x-hub-signature-256': off_by_one})
+    fresh_code, fresh_reply = await github(gh_headers(signed, 'gd-1'))
     f.update(
-        hg['id'], {'verify': {'provider': 'github', 'secret': 'gh-matrix-secret-2', 'overlap_h': 1}}
+        hook_gh['id'],
+        {'verify': {'provider': 'github', 'secret': 'gh-matrix-secret-2', 'overlap_h': 1}},
     )
-    cd, rd = await f.accept(
-        hg['id'],
-        tg,
-        body,
-        'application/json',
-        '',
-        headers={'x-hub-signature-256': sig, 'x-github-delivery': 'gd-2'},
-    )
-    hv_ = f._find_hook(hg['id'])
-    st._db.execute(
-        'UPDATE hooks SET config=? WHERE id=?',
-        (
-            json.dumps(
-                dict(st._config_of(hv_), verify=dict(hv_['verify'], previous_until=time.time() - 1))
-            ),
-            hg['id'],
-        ),
-    )
-    ce, _ = await f.accept(
-        hg['id'],
-        tg,
-        body,
-        'application/json',
-        '',
-        headers={'x-hub-signature-256': sig, 'x-github-delivery': 'gd-3'},
-    )
-    sig2 = 'sha256=' + hmac.new(b'gh-matrix-secret-2', body, hashlib.sha256).hexdigest()
-    cf_, rf_ = await f.accept(
-        hg['id'],
-        tg,
-        body,
-        'application/json',
-        '',
-        headers={'x-hub-signature-256': sig2, 'x-github-delivery': 'gd-4'},
-    )
+    overlap_code, overlap_reply = await github(gh_headers(signed, 'gd-2'))
+    saved = f._find_hook(hook_gh['id'])
+    expired_verify = dict(saved['verify'], previous_until=time.time() - 1)
+    new_config = dict(st._config_of(saved), verify=expired_verify)
+    st._db.execute('UPDATE hooks SET config=? WHERE id=?', (json.dumps(new_config), hook_gh['id']))
+    stale_code, _ = await github(gh_headers(signed, 'gd-3'))
+    rotated = 'sha256=' + mac_hex(b'gh-matrix-secret-2', payload)
+    current_code, current_reply = await github(gh_headers(rotated, 'gd-4'))
     await f.wait_idle()
-    src = (SERVER / 'webhook_auth.py').read_text(encoding='utf-8')
+    auth_source = (SERVER / 'webhook_auth.py').read_text(encoding='utf-8')
+    answered = (no_header, wrong_byte, fresh_code, overlap_code, stale_code, current_code)
     check(
-        '§15 Xác thực: missing header and a signature one byte off: 401; rotation keeps the previous key for its '
-        'bounded overlap only, and records which key matched',
-        ca == 401
-        and cb == 401
-        and cc == 202
-        and cd == 202
-        and ce == 401
-        and cf_ == 202
-        and st.get(rd['event_id'])['key_version'] == 'previous'
-        and st.get(rf_['event_id'])['key_version'] == 'current'
-        and st.get(rc['event_id'])['verified_at'] > 0,
-        (ca, cb, cc, cd, ce, cf_),
+        '§15 Xác thực: no header, or a signature off by one byte, is 401; after a rotation the old '
+        'key works only within its overlap, and the event notes which key it matched',
+        answered == (401, 401, 202, 202, 401, 202)
+        and event(st, overlap_reply)['key_version'] == 'previous'
+        and event(st, current_reply)['key_version'] == 'current'
+        and event(st, fresh_reply)['verified_at'] > 0,
+        answered,
     )
-    ts_old = str(int(time.time()) - 3600)
-    sbody = b'{"id":"evt_m1","type":"invoice.paid"}'
-    ssig = hmac.new(b'whsec_matrix', ts_old.encode() + b'.' + sbody, hashlib.sha256).hexdigest()
+    hour_ago = str(int(time.time()) - 3600)
+    stripe_body = b'{"id":"evt_m1","type":"invoice.paid"}'
+    old_sig = mac_hex(b'whsec_matrix', hour_ago.encode() + b'.' + stripe_body)
+    stale_ok = wau.verify(
+        {'provider': 'stripe'}, 'whsec_matrix', stripe_header(hour_ago, old_sig), stripe_body
+    )[0]
     check(
-        '§15 Xác thực: an old Stripe timestamp is refused; comparisons are constant-time (hmac.compare_digest)',
-        not wau.verify(
-            {'provider': 'stripe'},
-            'whsec_matrix',
-            {'stripe-signature': f't={ts_old},v1={ssig}'},
-            sbody,
-        )[0]
-        and 'hmac.compare_digest' in src
-        and '== got' not in src,
+        '§15 Xác thực: a Stripe stamp an hour old is refused, and the code compares in constant '
+        'time (hmac.compare_digest)',
+        not stale_ok and 'hmac.compare_digest' in auth_source and '== got' not in auth_source,
     )
 
-    # ---- §15 Provider ----
-    sh = base64.b64encode(hmac.new(b'shp', b'raw body', hashlib.sha256).digest()).decode()
-    tnow = str(int(time.time()))
-    s1 = hmac.new(b'whsec_matrix', tnow.encode() + b'.' + sbody, hashlib.sha256).hexdigest()
-    forms = wau.systeme_forms('{"n": "Trợ lý", "u": "https://a/b"}'.encode())
-    ss = hmac.new(b'sys', forms['php_default'], hashlib.sha256).hexdigest()
+    # ---- §15 Provider: each vendor's signature shape ----
+    shopify = base64.b64encode(hmac.new(b'shp', b'raw body', hashlib.sha256).digest()).decode()
+    stamp = str(int(time.time()))
+    stripe_sig = mac_hex(b'whsec_matrix', stamp.encode() + b'.' + stripe_body)
+    systeme_body = '{"n": "Trợ lý", "u": "https://a/b"}'.encode()
+    forms = wau.systeme_forms(systeme_body)
+    github_hex = mac_hex(b'k' * 8, b'x')
+    vendor_cases = [
+        ('github', 'k' * 8, {'x-hub-signature-256': 'sha256=' + github_hex}, b'x', True),
+        ('github', 'k' * 8, {'x-hub-signature-256': github_hex}, b'x', False),
+        ('shopify', 'shp', {'x-shopify-hmac-sha256': shopify}, b'raw body', True),
+        ('shopify', 'shp', {'x-shopify-hmac-sha256': shopify}, b'raw body ', False),
+        ('stripe', 'whsec_matrix', stripe_header(stamp, '00', stripe_sig), stripe_body, True),
+    ]
+    vendor_ok = all(
+        bool(wau.verify({'provider': vendor}, key, headers, raw)[0]) is expected
+        for vendor, key, headers, raw, expected in vendor_cases
+    )
+    systeme_header = {'x-webhook-signature': mac_hex(b'sys', forms['php_default'])}
+    matched_form = wau.verify_ex({'provider': 'systeme_io'}, 'sys', systeme_header, systeme_body)[3]
     check(
-        '§15 Provider: GitHub hex with sha256= prefix; Shopify base64 over the raw body; Stripe with several v1 '
-        'signatures; Systeme.io Unicode/slash normalisation (the matched form recorded)',
-        wau.verify(
-            {'provider': 'github'},
-            'k' * 8,
-            {
-                'x-hub-signature-256': 'sha256='
-                + hmac.new(b'k' * 8, b'x', hashlib.sha256).hexdigest()
-            },
-            b'x',
-        )[0]
-        and not wau.verify(
-            {'provider': 'github'},
-            'k' * 8,
-            {'x-hub-signature-256': hmac.new(b'k' * 8, b'x', hashlib.sha256).hexdigest()},
-            b'x',
-        )[0]
-        and wau.verify({'provider': 'shopify'}, 'shp', {'x-shopify-hmac-sha256': sh}, b'raw body')[
-            0
-        ]
-        and not wau.verify(
-            {'provider': 'shopify'}, 'shp', {'x-shopify-hmac-sha256': sh}, b'raw body '
-        )[0]
-        and wau.verify(
-            {'provider': 'stripe'},
-            'whsec_matrix',
-            {'stripe-signature': f't={tnow},v1=00,v1={s1}'},
-            sbody,
-        )[0]
-        and wau.verify_ex(
-            {'provider': 'systeme_io'},
-            'sys',
-            {'x-webhook-signature': ss},
-            '{"n": "Trợ lý", "u": "https://a/b"}'.encode(),
-        )[3]
-        == 'php_default'
+        '§15 Provider: GitHub hex behind sha256=, Shopify base64 of the raw body, Stripe with more '
+        'than one v1, Systeme.io escaping of Unicode and slashes (with the matching form noted)',
+        vendor_ok
+        and matched_form == 'php_default'
         and b'\\u1ee3' in forms['php_default']
         and b'\\/' in forms['php_default'],
     )
 
-    # ---- §15 Chuyển tiếp: raw bytes unchanged, no cookie/token forwarded, DNS / redirect to private refused ----
-    hfw, tfw, _ = f.create(
-        '/b1',
-        name='Chuyển',
-        target='',
-        text='',
-        level='full',
-        actions=[{'id': 'fw', 'kind': 'http', 'url': 'https://fw.example/in', 'body': 'raw'}],
+    # ---- §15 Chuyển tiếp: bytes untouched, no cookie or token passed on, private targets ----
+    hook_fw, token_fw, _ = action_hook(
+        f, 'Chuyển', [http_action('fw', 'https://fw.example/in', body='raw')]
     )
     HITS.clear()
-    raw = '{"a": "Trợ lý", "b":[1,2]}'.encode()
-    rr = await cl.post(
-        f"/hooks/{hfw['id']}",
-        content=raw,
-        headers={
-            'Authorization': f'Bearer {tfw}',
-            'Cookie': 'session=OWNER',
-            'content-type': 'application/json; charset=utf-8',
-        },
-    )
+    forwarded = '{"a": "Trợ lý", "b":[1,2]}'.encode()
+    sent_with = {
+        'Authorization': f'Bearer {token_fw}',
+        'Cookie': 'session=OWNER',
+        'content-type': 'application/json; charset=utf-8',
+    }
+    fw_reply = await cl.post(f"/hooks/{hook_fw['id']}", content=forwarded, headers=sent_with)
     await f.wait_idle()
-    fw = [x for x in HITS if x['host'] == 'fw.example'][0]
+    fw_hit = next(hit for hit in HITS if hit['host'] == 'fw.example')
+    fw_headers = fw_hit['headers']
     check(
-        "§15 Chuyển tiếp: raw bytes and their content type forwarded unchanged; the sender's cookie and token never "
-        'forwarded',
-        rr.status_code == 202
-        and fw['body'] == raw
-        and fw['headers']['content-type'].startswith('application/json')
-        and 'cookie' not in fw['headers']
-        and tfw not in json.dumps(fw['headers'])
-        and fw['headers']['x-naota-event-id'] == rr.json()['event_id'],
-        fw['headers'],
+        '§15 Chuyển tiếp: the raw bytes and their content type go out as received; the cookie and '
+        "the sender's token stay behind",
+        fw_reply.status_code == 202
+        and fw_hit['body'] == forwarded
+        and fw_headers['content-type'].startswith('application/json')
+        and 'cookie' not in fw_headers
+        and token_fw not in json.dumps(fw_headers)
+        and fw_headers['x-naota-event-id'] == fw_reply.json()['event_id'],
+        fw_headers,
     )
-    act = wa.validate([{'id': 'x', 'kind': 'http', 'url': 'https://rebind.example/h'}])[0]
+    rebind = wa.validate([http_action('x', 'https://rebind.example/h')])[0]
     ctx = {
         'event_id': 'ev_m',
         'hook_id': 'wh_m',
@@ -778,831 +837,727 @@ async def matrix():
         'fields': {},
         'payload': {},
         'body': b'{}',
-        'content_type': 'application/json',
+        'content_type': JSON,
     }
-    answers = iter([['93.184.216.34'], ['127.0.0.1']])
-    o1 = await wa.run_http(act, ctx, None, lambda h: next(answers))
-    o2 = await wa.run_http(act, ctx, httpx.MockTransport(handler), lambda h: ['169.254.169.254'])
-    HITS.clear()
-    o3 = await wa.run_http(
-        act,
-        ctx,
-        httpx.MockTransport(
-            lambda r: httpx.Response(302, headers={'Location': 'http://10.0.0.1/admin'})
-        ),
-        lambda h: ['93.184.216.34'],
+    lookups = iter([[PUBLIC_IP], ['127.0.0.1']])
+    rebound = await wa.run_http(rebind, ctx, None, lambda host: next(lookups))
+    metadata = await wa.run_http(
+        rebind, ctx, httpx.MockTransport(record_request), lambda host: ['169.254.169.254']
     )
+    HITS.clear()
+    to_private = httpx.MockTransport(
+        lambda req: httpx.Response(302, headers={'Location': 'http://10.0.0.1/admin'})
+    )
+    redirected = await wa.run_http(rebind, ctx, to_private, lambda host: [PUBLIC_IP])
 
-    def no_dns(h):
+    def dns_down(host):
         raise OSError('temporary failure in name resolution')
 
-    o4 = await wa.run_http(act, ctx, httpx.MockTransport(handler), no_dns)
+    no_dns = await wa.run_http(rebind, ctx, httpx.MockTransport(record_request), dns_down)
     check(
-        '§8: a name that does not resolve (DNS outage) is retried, nothing was sent; a private address stays refused',
-        o4.status == 'retry' and not o4.maybe_acted and o2.status == 'failed',
-        o4,
+        '§8: a name that cannot be resolved (DNS down) is retried with nothing sent; a private '
+        'address is still refused',
+        no_dns.status == 'retry' and not no_dns.maybe_acted and metadata.status == 'failed',
+        no_dns,
     )
     check(
-        '§15 Chuyển tiếp: a name that answers public to the check and private to the connection (DNS rebinding) gets '
-        'nowhere; a metadata address is refused; a redirect to a private address is not followed',
-        o1.status == 'failed'
-        and 'private' in o1.detail
-        and o2.status == 'failed'
-        and o3.status == 'unknown'
+        '§15 Chuyển tiếp: DNS rebinding (public for the check, private for the connect) goes '
+        'nowhere; the metadata address is refused; a redirect into a private range is not followed',
+        (rebound.status, metadata.status, redirected.status) == ('failed', 'failed', 'unknown')
+        and 'private' in rebound.detail
         and not HITS,
-        (o1, o2, o3),
+        (rebound, metadata, redirected),
     )
 
-    # ---- §15 Apps Script ----
-    rows_gas = {}
+    # ---- §15 Apps Script: the redirect dance of a Google web app ----
+    script_mode = {'mode': 'ok'}
+    sheet_rows = {}
 
-    def gas(req):
-        if req.url.host == 'script.google.com':
-            q = dict(httpx.QueryParams(req.url.query))
-            did = q.get('naota_delivery')
-            dup = did in rows_gas
-            rows_gas.setdefault(did, len(rows_gas) + 1)
-            echo = (
-                'https://script.googleusercontent.com/macros/echo?k='
-                + ('dup' if dup else 'new')
-                + '&d='
-                + str(did)
-            )
-            if GAS['mode'] == 'lose' and not dup:
-                return httpx.Response(302, headers={'Location': echo + '&lose=1'})
-            if GAS['mode'] == 'login':
-                return httpx.Response(
-                    302, headers={'Location': 'https://accounts.google.com/ServiceLogin?continue=x'}
-                )
-            return httpx.Response(302, headers={'Location': echo})
-        q = dict(httpx.QueryParams(req.url.query))
-        if q.get('lose'):
-            raise httpx.ReadTimeout('receipt lost')
-        if GAS['mode'] == 'html':
-            return httpx.Response(200, text='<html>Lỗi: TypeError in doPost</html>')
-        if GAS['mode'] == 'refuse':
-            return httpx.Response(200, json={'ok': False, 'error': 'sheet locked'})
-        return httpx.Response(
-            200, json={'ok': True, 'delivery_id': q.get('d'), 'duplicate': q.get('k') == 'dup'}
-        )
+    def apps_script(req):
+        query = dict(httpx.QueryParams(req.url.query))
+        if req.url.host != 'script.google.com':
+            # The echo page the redirect points at.
+            if query.get('lose'):
+                raise httpx.ReadTimeout('receipt lost')
+            if script_mode['mode'] == 'html':
+                return httpx.Response(200, text='<html>Lỗi: TypeError in doPost</html>')
+            if script_mode['mode'] == 'refuse':
+                return httpx.Response(200, json={'ok': False, 'error': 'sheet locked'})
+            receipt = {
+                'ok': True,
+                'delivery_id': query.get('d'),
+                'duplicate': query.get('k') == 'dup',
+            }
+            return httpx.Response(200, json=receipt)
+        delivery = query.get('naota_delivery')
+        repeat = delivery in sheet_rows
+        sheet_rows.setdefault(delivery, len(sheet_rows) + 1)
+        flag = 'dup' if repeat else 'new'
+        echo = f'https://script.googleusercontent.com/macros/echo?k={flag}&d={delivery}'
+        if script_mode['mode'] == 'lose' and not repeat:
+            return httpx.Response(302, headers={'Location': echo + '&lose=1'})
+        if script_mode['mode'] == 'login':
+            login = 'https://accounts.google.com/ServiceLogin?continue=x'
+            return httpx.Response(302, headers={'Location': login})
+        return httpx.Response(302, headers={'Location': echo})
 
-    GAS = {'mode': 'ok'}
-    fg = make(http_transport=httpx.MockTransport(gas))
-    hgs, tgs, _ = fg.create(
-        '/b1', name='Sheet', target='', text='', level='full', actions=POSCAKE_ACTIONS[:1]
-    )
-    outs = {}
+    fg = make(http_transport=httpx.MockTransport(apps_script))
+    hook_gas, token_gas, _ = action_hook(fg, 'Sheet', POSCAKE_ACTIONS[:1])
+    per_mode = {}
     for mode in ('ok', 'login', 'refuse', 'lose', 'html'):
-        GAS['mode'] = mode
-        c, r = await fg.accept(hgs['id'], tgs, body_of(ORDER), 'application/json', '')
+        script_mode['mode'] = mode
+        _, reply = await push(fg, hook_gas, token_gas, body_of(ORDER))
         await fg.wait_idle()
-        outs[mode] = (fg.store().get(r['event_id'])['branches'][0], r['event_id'])
-    GAS['mode'] = 'ok'
-    lost_eid = outs['lose'][1]
-    rows_before = len(rows_gas)
-    ok, _ = fg.store().retry(lost_eid)
+        per_mode[mode] = (event(fg.store(), reply)['branches'][0], reply['event_id'])
+    script_mode['mode'] = 'ok'
+    lost_event = per_mode['lose'][1]
+    rows_before = len(sheet_rows)
+    retried, _ = fg.store().retry(lost_event)
     fg._kick()
     await fg.wait_idle()
-    after = fg.store().get(lost_eid)['branches'][0]
+    after_retry = fg.store().get(lost_event)['branches'][0]
+    seen_modes = {mode: pair[0]['status'] for mode, pair in per_mode.items()}
     check(
-        "§15 Apps Script: a valid redirect with its receipt succeeds; Google's sign-in blocks; HTTP 200 with ok:false "
-        'is dead; a POST that ran but lost its receipt, or whose echo page is not a receipt, is unknown and is not resent '
-        'by itself',
-        outs['ok'][0]['status'] == 'completed'
-        and outs['login'][0]['status'] == 'blocked'
-        and outs['refuse'][0]['status'] == 'failed'
-        and 'sheet locked' in outs['refuse'][0]['detail']
-        and outs['lose'][0]['status'] == 'unknown'
-        and outs['html'][0]['status'] == 'unknown',
-        {k: v[0]['status'] for k, v in outs.items()},
+        '§15 Apps Script: a proper redirect with a receipt is a success; the Google sign-in page '
+        'blocks; 200 carrying ok:false is dead; a POST that ran and lost its receipt, or whose echo '
+        'is no receipt, is unknown and is not sent again on its own',
+        seen_modes
+        == {
+            'ok': 'completed',
+            'login': 'blocked',
+            'refuse': 'failed',
+            'lose': 'unknown',
+            'html': 'unknown',
+        }
+        and 'sheet locked' in per_mode['refuse'][0]['detail'],
+        seen_modes,
     )
     check(
-        "§15 Apps Script: the owner's retry sends the same delivery id (in the query, which doPost can read), the "
-        'script answers duplicate: no second order row',
-        ok
-        and after['status'] == 'completed'
-        and 'had it already' in after['detail']
-        and len(rows_gas) == rows_before == 5,
-        (after, rows_gas),
+        "§15 Apps Script: the owner's retry carries the old delivery id (in the query, where doPost "
+        'can read it) and the script reports a duplicate, so no second row is written',
+        retried
+        and after_retry['status'] == 'completed'
+        and 'had it already' in after_retry['detail']
+        and len(sheet_rows) == rows_before == 5,
+        (after_retry, sheet_rows),
     )
 
-    # ---- §15 Retry: fake clock and RNG, 1/5/30 min, jitter, Retry-After, out of attempts, unknown not resent ----
+    # ---- §15 Retry: fixed RNG and clock; 1/5/30 min, jitter, Retry-After, unknown not resent ----
     fq = make()
     fq.rng = random.Random(7)
-    cfg = {'retry': {}}
-    t_now = 1_000_000.0
-    waits = [fq._backoff(n, cfg, 0, 0, t_now) - t_now for n in (1, 2, 3)]
+    plain = {'retry': {}}
+    base = 1_000_000.0
+    waits = [fq._backoff(attempt, plain, 0, 0, base) - base for attempt in (1, 2, 3)]
+    windows = [(48, 72), (240, 360), (1440, 2160)]
     check(
-        '§15 Retry: 1, 5 and 30 minutes with +-20 % jitter (fake RNG), then no 5th call (4 in all)',
-        48 <= waits[0] <= 72
-        and 240 <= waits[1] <= 360
-        and 1440 <= waits[2] <= 2160
-        and fq._backoff(4, cfg, 0, 0, t_now) == 0,
+        '§15 Retry: waits of 1, 5 and 30 minutes, each within 20 % jitter (seeded RNG), and no '
+        'fifth call (4 in total)',
+        all(low <= wait <= high for wait, (low, high) in zip(waits, windows))
+        and fq._backoff(4, plain, 0, 0, base) == 0,
         waits,
     )
     fq.rng = random.Random(1)
-    j0 = fq._backoff(1, {'retry': {'jitter_ratio': 0}}, 0, 0, t_now) - t_now
-    ra = fq._backoff(1, {'retry': {'jitter_ratio': 0}}, 900, 0, t_now) - t_now
-    dl = fq._backoff(1, {'retry': {'jitter_ratio': 0}}, 900, t_now + 600, t_now)
+    steady = {'retry': {'jitter_ratio': 0}}
+    no_hint = fq._backoff(1, steady, 0, 0, base) - base
+    with_hint = fq._backoff(1, steady, 900, 0, base) - base
+    past_deadline = fq._backoff(1, steady, 900, base + 600, base)
     check(
-        "§15 Retry: a valid Retry-After stretches the wait, never past the delivery's deadline",
-        j0 == 60 and ra == 900 and dl == 0,
-        (j0, ra, dl),
+        '§15 Retry: a valid Retry-After lengthens the wait, but never beyond the delivery deadline',
+        (no_hint, with_hint, past_deadline) == (60, 900, 0),
+        (no_hint, with_hint, past_deadline),
     )
     HTTP['by_host']['amb.example'] = 504
-    hamb, tamb, _ = f.create(
-        '/b1',
-        name='Mơ hồ',
-        target='',
-        text='',
-        level='full',
-        actions=[{'id': 'x', 'kind': 'http', 'url': 'https://amb.example/h'}],
-    )
+    hook_amb, token_amb, _ = action_hook(f, 'Mơ hồ', [http_action('x', 'https://amb.example/h')])
     HITS.clear()
-    c, r = await f.accept(hamb['id'], tamb, b'{}', 'application/json', '')
+    _, reply = await push(f, hook_amb, token_amb)
     await drain(f)
     check(
-        '§15 Retry: a 5xx at a receiver not declared idempotent is unknown and is NOT resent by itself',
-        st.get(r['event_id'])['branches'][0]['status'] == 'unknown'
-        and sum(1 for x in HITS if x['host'] == 'amb.example') == 1,
+        '§15 Retry: a 5xx from a receiver that never said it was idempotent is unknown and is NOT '
+        'repeated automatically',
+        event(st, reply)['branches'][0]['status'] == 'unknown' and hits_to('amb.example') == 1,
     )
     HTTP['by_host']['busy.example'] = 429
-    hbz, tbz, _ = f.create(
-        '/b1',
-        name='Bận',
-        target='',
-        text='',
-        level='full',
-        actions=[{'id': 'x', 'kind': 'http', 'url': 'https://busy.example/h'}],
-    )
+    hook_busy, token_busy, _ = action_hook(f, 'Bận', [http_action('x', 'https://busy.example/h')])
     HITS.clear()
-    c, r = await f.accept(hbz['id'], tbz, b'{}', 'application/json', '')
+    _, reply = await push(f, hook_busy, token_busy)
     await drain(f)
-    bz = st.get(r['event_id'])['branches'][0]
+    busy = event(st, reply)['branches'][0]
     check(
-        '§15 Retry: a receiver that keeps answering 429 gets 4 calls in all, then the delivery is dead',
-        bz['status'] == 'failed'
-        and bz['tries'] == 4
-        and sum(1 for x in HITS if x['host'] == 'busy.example') == 4,
-        bz,
+        '§15 Retry: a receiver stuck on 429 is called 4 times in all and then the delivery is dead',
+        (busy['status'], busy['tries'], hits_to('busy.example')) == ('failed', 4, 4),
+        busy,
     )
 
-    # ---- §15 Fan-out: forward succeeded + plugin failed: only the plugin is retried ----
+    # ---- §15 Fan-out: forward done, plugin failed: the retry only touches the plugin ----
     HTTP['plugin_fail'] = True
-    hfo, tfo, _ = f.create(
-        '/b1',
-        name='Hai nhánh',
-        target='',
-        text='',
-        level='full',
-        actions=[{'id': 'fw', 'kind': 'http', 'url': 'https://fo.example/h'}, POSCAKE_ACTIONS[1]],
+    hook_fan, token_fan, _ = action_hook(
+        f, 'Hai nhánh', [http_action('fw', 'https://fo.example/h'), POSCAKE_ACTIONS[1]]
     )
     HITS.clear()
-    c, r = await f.accept(hfo['id'], tfo, body_of(ORDER), 'application/json', '')
+    _, fan_reply = await push(f, hook_fan, token_fan, body_of(ORDER))
     await f.wait_idle()
-    mid = {b['action_id']: b['status'] for b in st.get(r['event_id'])['branches']}
+    halfway = branch_states(event(st, fan_reply))
     HTTP['plugin_fail'] = False
     await drain(f)
-    fin = {b['action_id']: b['status'] for b in st.get(r['event_id'])['branches']}
+    settled = branch_states(event(st, fan_reply))
     check(
-        '§15 Fan-out: forward succeeded and the plugin failed: only the plugin is retried, the forward is not repeated',
-        mid == {'fw': 'completed', 'to_poscake_zalo': 'retry'}
-        and fin == {'fw': 'completed', 'to_poscake_zalo': 'accepted'}
-        and sum(1 for x in HITS if x['host'] == 'fo.example') == 1,
-        (mid, fin),
+        '§15 Fan-out: with the forward done and the plugin failed, only the plugin is tried again '
+        'and the forward is not repeated',
+        halfway == {'fw': 'completed', 'to_poscake_zalo': 'retry'}
+        and settled == {'fw': 'completed', 'to_poscake_zalo': 'accepted'}
+        and hits_to('fo.example') == 1,
+        (halfway, settled),
     )
 
-    # ---- §15 Plugin: the job committed, then a crash before the receipt: same delivery, same job, no second job ----
-    sp = Path(tempfile.mkdtemp(prefix='mx-plugin-'))
-    fp = make(sp)
-    hp_, tp_, _ = fp.create(
-        '/b1', name='Plugin', target='', text='', level='full', actions=[POSCAKE_ACTIONS[1]]
+    # ---- §15 Plugin: job committed, crash before the receipt: same delivery, same job ----
+    plugin_dir = temp_state('plugin')
+    fp = make(plugin_dir)
+    hook_pl, token_pl, _ = action_hook(fp, 'Plugin', [POSCAKE_ACTIONS[1]])
+    release_store(fp)
+    jobs_file = plugin_dir / 'jobs.json'
+    proc = run_child(
+        ACCEPT_WITH_PLUGIN, plugin_dir, 'after_dispatch', hook_pl, token_pl, '{}', 'pj'
     )
-    fp.store().close()
-    fp._store = None
-    jobs = sp / 'jobs.json'
-    code = (
-        "import asyncio, os, json, webhook_triggers as wt\nfrom pathlib import Path\n"
-        "S = Path(os.environ['NAOTA_STATE_DIR'])\nJ = S / 'jobs.json'\n"
-        "def h(env, ctx):\n"
-        "    jobs = json.loads(J.read_text()) if J.exists() else {}\n"
-        "    job = jobs.setdefault(env['delivery_id'], 'job-%d' % (len(jobs) + 1))\n"
-        "    J.write_text(json.dumps(jobs))              # the plugin COMMITS its job...\n"
-        "    (S / 'barrier').write_text('committed')\n"
-        "    return {'status': 'accepted', 'ref': job}\n"
-        "def ph(brain, slug, name):\n"
-        "    return {'handler': h, 'ctx': None, 'min_mode': 'safe', 'schema': None, 'ai': False, 'idempotent': True}\n"
-        "async def nop(*a, **k): return 'ok', ''\nasync def snd(*a, **k): return True, ''\n"
-        "f = wt.WebhookFeature(wt.WebhookDeps(state_dir=lambda: S, run_task=nop, run_workflow=nop, send=snd,"
-        " base_url=lambda r: '', plugin_handler=ph))\n"
-        "async def go():\n"
-        f"    c, r = await f.accept({hp_['id']!r}, {tp_!r}, b'{{}}', 'application/json', 'pj')\n"
-        "    print('ACK', c, r['event_id'], flush=True)\n"
-        "    await f.wait_idle()\n"
-        "asyncio.run(go())\n"
-    )
-    r = child(code, sp, {'NAOTA_WH_CRASH_AT': 'after_dispatch'})
-    eid = [ln.split()[2] for ln in r.stdout.splitlines() if ln.startswith('ACK')][0]
-    first = json.loads(jobs.read_text())
-    seen_after = {}
+    acks = [line.split() for line in proc.stdout.splitlines() if line.startswith('ACK')]
+    crashed_event = acks[0][2]
+    jobs_at_crash = json.loads(jobs_file.read_text())
+    second_look = {}
 
-    def h2(env, ctx):
-        j = json.loads(jobs.read_text())
-        job = j.setdefault(env['delivery_id'], f'job-{len(j) + 1}')
-        jobs.write_text(json.dumps(j))
-        seen_after['job'] = job
+    def take_order_again(env, ctx):
+        jobs = json.loads(jobs_file.read_text())
+        job = jobs.setdefault(env['delivery_id'], f'job-{len(jobs) + 1}')
+        jobs_file.write_text(json.dumps(jobs))
+        second_look['job'] = job
         return {'status': 'accepted', 'ref': job}
 
-    fp2 = make(
-        sp,
-        plugin_handler=lambda b, s, n: {
-            'handler': h2,
-            'ctx': None,
-            'min_mode': 'safe',
-            'schema': None,
-            'ai': False,
-            'idempotent': True,
-        },
+    survivor = make(
+        plugin_dir, plugin_handler=lambda b, s, n: plugin_spec(take_order_again, 'safe')
     )
-    fp2.store()._db.execute('UPDATE events SET lease_until=0 WHERE id=?', (eid,))
-    await fp2.sweep()
-    await drain(fp2)
-    b = fp2.store().get(eid)['branches'][0]
+    survivor.store()._db.execute('UPDATE events SET lease_until=0 WHERE id=?', (crashed_event,))
+    await survivor.sweep()
+    await drain(survivor)
+    branch = survivor.store().get(crashed_event)['branches'][0]
+    first_job = next(iter(jobs_at_crash.values()))
     check(
-        '§15 Plugin: the plugin committed its job, the worker died before the receipt; after recovery the SAME '
-        'delivery is handed over again (idempotent contract) and the plugin answers the SAME job, no second job',
-        r.returncode == 77
-        and (sp / 'barrier').exists()
-        and len(first) == 1
-        and len(json.loads(jobs.read_text())) == 1
-        and seen_after.get('job') == list(first.values())[0]
-        and b['status'] == 'accepted'
-        and b['receipt']['ref'] == seen_after.get('job'),
-        (r.returncode, first, seen_after, b),
+        '§15 Plugin: the plugin had committed its job when the worker died before the receipt; '
+        'recovery hands it the SAME delivery again (the idempotent contract) and it answers with '
+        'the SAME job, never a second one',
+        proc.returncode == 77
+        and (plugin_dir / 'barrier').exists()
+        and (len(jobs_at_crash), len(json.loads(jobs_file.read_text()))) == (1, 1)
+        and second_look.get('job') == first_job
+        and branch['status'] == 'accepted'
+        and branch['receipt']['ref'] == second_look.get('job'),
+        (proc.returncode, jobs_at_crash, second_look, branch),
     )
 
-    # ---- §15 Plugin: disabled/uninstalled, wrong schema, callback timeout, another brain; never broadcast ----
-    hpl, tpl, _ = f.create(
-        '/b1',
-        name='Plugin lỗi',
-        target='',
-        text='',
-        level='full',
-        actions=[
+    # ---- §15 Plugin: missing, wrong schema, slow callback, other brain; never broadcast ----
+    hook_bad, token_bad, _ = action_hook(
+        f,
+        'Plugin lỗi',
+        [
             {'id': 'gone', 'kind': 'plugin', 'plugin': 'not-installed', 'handler': 'x'},
             {'id': 'typed', 'kind': 'plugin', 'plugin': 'poscake-zalo', 'handler': 'typed'},
         ],
     )
-    c, r = await f.accept(hpl['id'], tpl, b'{}', 'application/json', '')
+    _, reply = await push(f, hook_bad, token_bad)
     await f.wait_idle()
-    bs = {b['action_id']: b for b in st.get(r['event_id'])['branches']}
-    hob, tob, _ = f.create(
-        '/b2', name='Brain khác', target='', text='', level='full', actions=[POSCAKE_ACTIONS[1]]
-    )
-    n_jobs = len(PLUGIN_JOBS)
-    c, r2 = await f.accept(hob['id'], tob, b'{}', 'application/json', '')
+    by_action = {branch['action_id']: branch for branch in event(st, reply)['branches']}
+    hook_b2, token_b2, _ = action_hook(f, 'Brain khác', [POSCAKE_ACTIONS[1]], brain='/b2')
+    jobs_before = len(PLUGIN_JOBS)
+    _, other_brain = await push(f, hook_b2, token_b2)
     await f.wait_idle()
     check(
-        "§15 Plugin: uninstalled or off -> blocked; an event that does not fit the handler's schema -> dead, the "
-        'handler never called; a plugin of another brain is never found, nothing is broadcast',
-        bs['gone']['status'] == 'blocked'
-        and bs['typed']['status'] == 'failed'
-        and 'schema' in bs['typed']['detail']
-        and st.get(r2['event_id'])['branches'][0]['status'] == 'blocked'
-        and len(PLUGIN_JOBS) == n_jobs,
+        '§15 Plugin: an uninstalled or disabled plugin is blocked; an event outside the handler '
+        'schema is dead and the handler is not called; a plugin from another brain is never found '
+        'and nothing is broadcast',
+        (by_action['gone']['status'], by_action['typed']['status']) == ('blocked', 'failed')
+        and 'schema' in by_action['typed']['detail']
+        and event(st, other_brain)['branches'][0]['status'] == 'blocked'
+        and len(PLUGIN_JOBS) == jobs_before,
     )
-    import threading
+    release_slow = threading.Event()
+    slow_calls = []
 
-    gate = threading.Event()
-    calls_slow = []
-
-    def slow(env, ctx):
-        calls_slow.append(env['delivery_id'])
-        gate.wait(10)
+    def slow_plugin(env, ctx):
+        slow_calls.append(env['delivery_id'])
+        release_slow.wait(10)
         return {'status': 'completed'}
 
-    old_t = wa.PLUGIN_TIMEOUT_S
+    saved_timeout = wa.PLUGIN_TIMEOUT_S
     wa.PLUGIN_TIMEOUT_S = 0.2
-    fs = make(
-        plugin_handler=lambda b, s, n: {
-            'handler': slow,
-            'ctx': None,
-            'min_mode': 'readonly',
-            'schema': None,
-            'ai': False,
-            'idempotent': False,
-        }
+    fs = make(plugin_handler=lambda b, s, n: plugin_spec(slow_plugin, 'readonly', idempotent=False))
+    hook_slow, token_slow, _ = action_hook(
+        fs, 'Chậm', [{'id': 'p', 'kind': 'plugin', 'plugin': 'poscake-zalo', 'handler': 'slow'}]
     )
-    hsl, tsl, _ = fs.create(
-        '/b1',
-        name='Chậm',
-        target='',
-        text='',
-        level='full',
-        actions=[{'id': 'p', 'kind': 'plugin', 'plugin': 'poscake-zalo', 'handler': 'slow'}],
-    )
-    c, r = await fs.accept(hsl['id'], tsl, b'{}', 'application/json', '')
+    _, reply = await push(fs, hook_slow, token_slow)
     await fs.wait_idle()
-    st_s = fs.store()
-    b1 = st_s.get(r['event_id'])['branches'][0]
-    st_s.retry(r['event_id'])
+    slow_store = fs.store()
+    timed_out = event(slow_store, reply)['branches'][0]
+    slow_store.retry(reply['event_id'])
     fs._kick()
     await fs.wait_idle()
-    b2 = st_s.get(r['event_id'])['branches'][0]
-    gate.set()
-    wa.PLUGIN_TIMEOUT_S = old_t
+    retried_slow = event(slow_store, reply)['branches'][0]
+    release_slow.set()
+    wa.PLUGIN_TIMEOUT_S = saved_timeout
     await asyncio.sleep(0.3)
     check(
-        "§15 Plugin: a callback that times out is unknown; the owner's retry does not start beside the old call "
-        'still running (one call in flight per delivery)',
-        b1['status'] == 'unknown'
-        and len(calls_slow) == 1
-        and b2['status'] == 'retry'
-        and 'still running' in b2['detail'],
-        (b1['status'], b2, calls_slow),
+        "§15 Plugin: a callback past its timeout is unknown; the owner's retry does not start next "
+        'to the call that is still running (one call in flight per delivery)',
+        timed_out['status'] == 'unknown'
+        and len(slow_calls) == 1
+        and retried_slow['status'] == 'retry'
+        and 'still running' in retried_slow['detail'],
+        (timed_out['status'], retried_slow, slow_calls),
     )
 
-    # ---- §15 Tool: schema, min_mode and readiness through the dispatcher; the payload chooses neither tool nor level ----
-    htl, ttl, _ = f.create(
-        '/b1',
-        name='Tool',
-        target='',
-        text='',
-        level='auto',
-        actions=[
-            {
-                'id': 'zalo',
-                'kind': 'tool',
-                'tool': 'zalo_send_message',
-                'approve': False,
-                'args': {
-                    'threadId': '{{payload.thread}}',
-                    'message': 'Đơn {{payload.id}} đã nhận',
-                    'items': '{{payload.items}}',
-                },
-            }
-        ],
-    )
+    # ---- §15 Tool: schema, min_mode and readiness go through the dispatcher ----
+    zalo_args = {
+        'threadId': '{{payload.thread}}',
+        'message': 'Đơn {{payload.id}} đã nhận',
+        'items': '{{payload.items}}',
+    }
+    zalo = {
+        'id': 'zalo',
+        'kind': 'tool',
+        'tool': 'zalo_send_message',
+        'approve': False,
+        'args': zalo_args,
+    }
+    hook_tool, token_tool, _ = action_hook(f, 'Tool', [zalo], level='auto')
     TOOL_CALLS.clear()
-    c, r = await f.accept(
-        htl['id'],
-        ttl,
-        body_of(
-            {'thread': 't-1', 'id': 55, 'items': [1, 2], 'tool': 'naota_run_tool', 'level': 'full'}
-        ),
-        'application/json',
-        '',
-    )
-    c2, r2 = await f.accept(htl['id'], ttl, body_of({'id': 56}), 'application/json', '')
+    sneaky = {'thread': 't-1', 'id': 55, 'items': [1, 2], 'tool': 'naota_run_tool', 'level': 'full'}
+    await push(f, hook_tool, token_tool, body_of(sneaky))
+    _, missing_field = await push(f, hook_tool, token_tool, body_of({'id': 56}))
     await f.wait_idle()
-    bad_meta = ''
+    meta_error = ''
+    meta_tool = {
+        'id': 't',
+        'kind': 'tool',
+        'tool': 'naota_run_tool',
+        'args': {'name': '{{payload.tool}}'},
+    }
     try:
-        wa.validate(
-            [
-                {
-                    'id': 't',
-                    'kind': 'tool',
-                    'tool': 'naota_run_tool',
-                    'args': {'name': '{{payload.tool}}'},
-                }
-            ]
-        )
-    except wa.ActionError as e:
-        bad_meta = str(e)
+        wa.validate([meta_tool])
+    except wa.ActionError as exc:
+        meta_error = str(exc)
     check(
-        "§15 Tool: called through the dispatcher at the hook's level; arguments from {{payload.x}} keep their type; a "
-        'missing field stops the call; the payload cannot choose the tool or raise the level; meta-tools refused',
+        "§15 Tool: the call goes through the dispatcher at the hook's level; {{payload.x}} keeps "
+        'its type; a missing field stops the call; the payload can neither pick the tool nor lift '
+        'the level; meta-tools are refused',
         len(TOOL_CALLS) == 1
-        and TOOL_CALLS[0]['name'] == 'zalo_send_message'
-        and TOOL_CALLS[0]['level'] == 'auto'
+        and (TOOL_CALLS[0]['name'], TOOL_CALLS[0]['level']) == ('zalo_send_message', 'auto')
         and TOOL_CALLS[0]['args']
         == {'threadId': 't-1', 'message': 'Đơn 55 đã nhận', 'items': [1, 2]}
-        and st.get(r2['event_id'])['branches'][0]['status'] == 'failed'
-        and 'name the tool itself' in bad_meta,
-        (TOOL_CALLS, st.get(r2['event_id'])['branches']),
+        and event(st, missing_field)['branches'][0]['status'] == 'failed'
+        and 'name the tool itself' in meta_error,
+        (TOOL_CALLS, event(st, missing_field)['branches']),
     )
 
-    # ---- §15 AI: quota waits; a lost dispatch is not run twice; a partial result with an error is not done ----
-    hai, tai, _ = f.create('/b1', name='AI', target='task', text='x', ai_per_hour=1)
+    # ---- §15 AI: quota makes it wait; a lost dispatch never runs twice; partial is not done ----
+    hook_ai, token_ai, _ = task_hook(f, 'AI', ai_per_hour=1)
     MODEL['calls'] = 0
-    c, r1 = await f.accept(hai['id'], tai, b'{}', 'application/json', '')
-    c, r2 = await f.accept(hai['id'], tai, b'{}', 'application/json', '')
+    await push(f, hook_ai, token_ai)
+    _, over_quota = await push(f, hook_ai, token_ai)
     await f.wait_idle()
-    b2 = st.get(r2['event_id'])['branches'][0]
+    waiting = event(st, over_quota)['branches'][0]
     check(
-        '§15 AI / §16.4: past the AI quota the event waits (accepted, not lost, not a model call)',
+        '§15 AI / §16.4: beyond the AI quota the event waits: accepted, kept, and not sent to the '
+        'model',
         MODEL['calls'] == 1
-        and b2['status'] == 'retry'
-        and b2['dispatched_at'] == 0
-        and st.get(r2['event_id'])['state'] == 'processing',
+        and (waiting['status'], waiting['dispatched_at']) == ('retry', 0)
+        and event(st, over_quota)['state'] == 'processing',
     )
     MODEL['answer'] = ('Đã làm một nửa', 'engine stopped')
-    hpart, tpart, _ = f.create('/b1', name='Một phần', target='task', text='x')
-    c, rp = await f.accept(hpart['id'], tpart, b'{}', 'application/json', '')
+    hook_half, token_half, _ = task_hook(f, 'Một phần')
+    _, half = await push(f, hook_half, token_half)
     await f.wait_idle()
     MODEL['answer'] = ('Đã xử lý.', '')
     check(
-        '§15 AI: a partial result with an error is not done (unknown: the owner decides)',
-        st.get(rp['event_id'])['status'] == 'unknown'
-        and 'partial' in st.get(rp['event_id'])['branches'][0]['detail'],
+        '§15 AI: a partial answer that came with an error is not done; it is unknown for the owner',
+        event(st, half)['status'] == 'unknown'
+        and 'partial' in event(st, half)['branches'][0]['detail'],
     )
-    # A dispatch whose worker died: the AI branch was handed to the engine, the lease ran out. Two workers recover it at
-    # once: neither starts a second task (an AI run is never retry-safe), the branch waits for the owner as unknown.
-    sai = Path(tempfile.mkdtemp(prefix='mx-ai-lost-'))
-    fai = make(sai)
-    hal, tal, _ = fai.create('/b1', name='AI mất', target='task', text='x')
-    c, ral = await fai.accept(hal['id'], tal, b'{}', 'application/json', 'ai-lost')
+    # The worker died after giving the AI branch to the engine and its lease ran out. Two workers
+    # pick it up together; an AI run is never retry-safe, so neither starts it again and the
+    # branch waits as unknown.
+    lost_dir = temp_state('ai-lost')
+    fai = make(lost_dir)
+    hook_lost, token_lost, _ = task_hook(fai, 'AI mất')
+    _, lost = await push(fai, hook_lost, token_lost, key='ai-lost')
     await fai.wait_idle()
     now = time.time()
-    sx = fai.store()
-    sx._db.execute(
-        "UPDATE events SET status='running', lease_until=?, dispatched_at=?, finished_at=0 WHERE id=?",
-        (now - 1, now - 5, ral['event_id']),
+    lost_store = fai.store()
+    lost_store._db.execute(
+        "UPDATE events SET status='running', lease_until=?, dispatched_at=?, finished_at=0 "
+        'WHERE id=?',
+        (now - 1, now - 5, lost['event_id']),
     )
-    sx._db.execute(
+    lost_store._db.execute(
         "UPDATE deliveries SET status='running', dispatched_at=? WHERE event_id=?",
-        (now - 5, ral['event_id']),
+        (now - 5, lost['event_id']),
     )
-    sx.close()
-    calls0 = MODEL['calls']
-    fa2, fb2 = make(sai), make(sai)
-    await asyncio.gather(fa2.sweep(), fb2.sweep())
-    await asyncio.gather(fa2.wait_idle(), fb2.wait_idle())
-    c_dup, r_dup = await fa2.accept(hal['id'], tal, b'{}', 'application/json', 'ai-lost')
-    await fa2.wait_idle()
-    bl = fa2.store().get(ral['event_id'])['branches'][0]
+    lost_store.close()
+    calls_before = MODEL['calls']
+    worker_a, worker_b = make(lost_dir), make(lost_dir)
+    await asyncio.gather(worker_a.sweep(), worker_b.sweep())
+    await asyncio.gather(worker_a.wait_idle(), worker_b.wait_idle())
+    dup_code, dup_reply = await push(worker_a, hook_lost, token_lost, key='ai-lost')
+    await worker_a.wait_idle()
+    lost_branch = event(worker_a.store(), lost)['branches'][0]
     check(
-        "§15 AI: a lost dispatch recovered by two workers at once, and the sender's retry with the same key, never "
-        'start a second task: the branch is unknown for the owner',
-        MODEL['calls'] == calls0
-        and bl['status'] == 'unknown'
-        and c_dup == 200
-        and r_dup['event_id'] == ral['event_id'],
-        (MODEL['calls'] - calls0, bl, c_dup),
+        '§15 AI: neither two workers recovering a lost dispatch together nor a sender retry with '
+        'the same key starts a second task; the branch stays unknown for the owner',
+        MODEL['calls'] == calls_before
+        and lost_branch['status'] == 'unknown'
+        and dup_code == 200
+        and dup_reply['event_id'] == lost['event_id'],
+        (MODEL['calls'] - calls_before, lost_branch, dup_code),
     )
 
-    # ---- §15 Chờ chủ ----
+    # ---- §15 Chờ chủ: things that need the owner wait ----
     MODEL['wf'] = ('Anh chọn mẫu A hay B?', '', True)
-    hwq, twq, _ = f.create('/b1', name='Hỏi', target='workflow', workflow='wf')
-    c, rq = await f.accept(hwq['id'], twq, b'{}', 'application/json', '')
-    hap, tap, _ = f.create(
-        '/b1',
-        name='Duyệt',
-        target='',
-        text='',
-        level='full',
-        actions=[{'id': 'zalo', 'kind': 'tool', 'tool': 'zalo_send_message', 'args': {'m': 'hi'}}],
-    )
+    hook_ask, token_ask, _ = f.create('/b1', name='Hỏi', target='workflow', workflow='wf')
+    _, asked = await push(f, hook_ask, token_ask)
+    needs_ok = {'id': 'zalo', 'kind': 'tool', 'tool': 'zalo_send_message', 'args': {'m': 'hi'}}
+    hook_appr, token_appr, _ = action_hook(f, 'Duyệt', [needs_ok])
     TOOL_CALLS.clear()
-    c, ra = await f.accept(hap['id'], tap, b'{}', 'application/json', '')
+    _, approval = await push(f, hook_appr, token_appr)
     await f.wait_idle()
     MODEL['wf'] = ('ok', '', False)
+    asked_ev = event(st, asked)
     check(
-        '§15 Chờ chủ: a workflow that needs a decision waits (never done); a tool that needs approval waits, not run',
-        st.get(rq['event_id'])['status'] == 'waiting'
-        and st.get(rq['event_id'])['state'] == 'waiting'
-        and st.get(ra['event_id'])['branches'][0]['state'] == 'waiting_approval'
+        '§15 Chờ chủ: a workflow waiting on a decision is never done, and a tool that needs '
+        'approval waits without running',
+        (asked_ev['status'], asked_ev['state']) == ('waiting', 'waiting')
+        and event(st, approval)['branches'][0]['state'] == 'waiting_approval'
         and not TOOL_CALLS,
     )
 
-    # ---- §15 Không AI / §16.2: filter + forward/plugin, with errors and the digest: zero model calls ----
+    # ---- §15 Không AI / §16.2: filter plus forward/plugin, errors and digest, no model call ----
     MODEL['calls'] = 0
     INCIDENTS.clear()
     HTTP['by_host']['down.example'] = 500
-    hna, tna, _ = f.create(
-        '/b1',
-        name='POSCake',
-        target='',
-        text='',
-        level='full',
+    hook_pos, token_pos, _ = action_hook(
+        f,
+        'POSCake',
+        [http_action('fw', 'https://down.example/h'), POSCAKE_ACTIONS[1]],
         rules=SPEC_RULES,
         notify='daily_digest',
-        actions=[{'id': 'fw', 'kind': 'http', 'url': 'https://down.example/h'}, POSCAKE_ACTIONS[1]],
     )
-    for i, o in enumerate((ORDER, dict(ORDER, id=1002), dict(ORDER, status=3))):
-        await f.accept(hna['id'], tna, body_of(o), 'application/json', f'na{i}')
+    orders = (ORDER, dict(ORDER, id=1002), dict(ORDER, status=3))
+    for n, order in enumerate(orders):
+        await push(f, hook_pos, token_pos, body_of(order), f'na{n}')
     await f.wait_idle()
-    _nd = next_digest(30)
-    f.clock = lambda: _nd
+    digest_at = next_digest(30)
+    f.clock = lambda: digest_at
     await f._digest()
     await f.deliver_notifications()
     f.clock = time.time
+    digest_sent = any(m['kind'] == 'digest' and 'POSCake' in m['text'] for m in SENT)
     check(
-        '§15 Không AI / §16.2: filter, forward and plugin with failures and the daily digest: no model call, no '
-        'incident triage (the hook has no AI action and triage is off)',
-        MODEL['calls'] == 0
-        and not INCIDENTS
-        and any('POSCake' in m['text'] and m['kind'] == 'digest' for m in SENT),
+        '§15 Không AI / §16.2: filter, forward and plugin, with failures and the daily digest, '
+        'make no model call and open no incident triage (no AI action here, triage off)',
+        MODEL['calls'] == 0 and not INCIDENTS and digest_sent,
         (MODEL['calls'], INCIDENTS),
     )
 
-    # ---- §15 Replay ----
-    HTTP['by_host']['rp.example'] = 200
-    HTTP['by_host']['rp2.example'] = 500
-    hrp, trp, _ = f.create(
-        '/b1',
-        name='Replay',
-        target='',
-        text='',
-        level='full',
-        actions=[
-            {'id': 'a', 'kind': 'http', 'url': 'https://rp.example/h'},
-            {'id': 'b', 'kind': 'http', 'url': 'https://rp2.example/h'},
-        ],
+    # ---- §15 Replay: retry keeps the success, replay shows the new config first ----
+    HTTP['by_host'].update({'rp.example': 200, 'rp2.example': 500})
+    replay_a = http_action('a', 'https://rp.example/h')
+    hook_rp, token_rp, _ = action_hook(
+        f, 'Replay', [replay_a, http_action('b', 'https://rp2.example/h')]
     )
     HITS.clear()
-    c, r = await f.accept(hrp['id'], trp, b'{"o": 1}', 'application/json', '')
+    _, replayed = await push(f, hook_rp, token_rp, b'{"o": 1}')
     await f.wait_idle()
     HTTP['by_host']['rp2.example'] = 200
-    st.retry(r['event_id'])
+    st.retry(replayed['event_id'])
     f._kick()
     await f.wait_idle()
-    n_a = sum(1 for x in HITS if x['host'] == 'rp.example')
-    f.update(hrp['id'], {'level': 'suggest'})
-    code, prev = f.replay_preview(r['event_id'])
-    f.update(
-        hrp['id'],
-        {'level': 'full', 'actions': [{'id': 'a', 'kind': 'http', 'url': 'https://rp.example/h'}]},
-    )
-    code2, prev2 = f.replay_preview(r['event_id'])
-    code3, conf = f.replay_confirm(r['event_id'])
+    first_a_calls = hits_to('rp.example')
+    f.update(hook_rp['id'], {'level': 'suggest'})
+    code_suggest, preview_suggest = f.replay_preview(replayed['event_id'])
+    f.update(hook_rp['id'], {'level': 'full', 'actions': [replay_a]})
+    _, preview_full = f.replay_preview(replayed['event_id'])
+    code_confirm, confirmed = f.replay_confirm(replayed['event_id'])
     await f.wait_idle()
-    ev = st.get(r['event_id'])
+    replay_ev = event(st, replayed)
     check(
-        '§15 Replay: retry never re-runs the action that succeeded; replay with the new configuration shows the new '
-        'generation, the current permission level and which actions would act again, then runs under new delivery ids',
-        n_a == 1
-        and code == 200
-        and prev['level'] == 'suggest'
-        and prev['generation'] == 2
-        and prev2['may_repeat'] == ['a']
-        and code3 == 200
-        and ev['generation'] == 2
-        and ev['branches'][0]['delivery_id'] == wa.delivery_id(r['event_id'], 'a', 2)
-        and sum(1 for x in HITS if x['host'] == 'rp.example') == 2,
-        (prev, prev2, conf),
+        '§15 Replay: a retry never runs the action that already worked; a replay on the new config '
+        'shows the new generation, the current level and which actions would act again, then runs '
+        'with fresh delivery ids',
+        first_a_calls == 1
+        and (code_suggest, code_confirm) == (200, 200)
+        and (preview_suggest['level'], preview_suggest['generation']) == ('suggest', 2)
+        and preview_full['may_repeat'] == ['a']
+        and replay_ev['generation'] == 2
+        and replay_ev['branches'][0]['delivery_id'] == wa.delivery_id(replayed['event_id'], 'a', 2)
+        and hits_to('rp.example') == 2,
+        (preview_suggest, preview_full, confirmed),
     )
 
-    # ---- §15 UI (API side): two tabs, masked customer data, pagination, simulate without side effects ----
-    hui, tui, _ = f.create('/b1', name='Hai tab', target='task', text='x')
-    rev = f._find_hook(hui['id'])['revision']
-    ra_ = await cl.post(
-        '/webhooks/update', json={'id': hui['id'], 'name': 'Tab 1', 'revision': rev}
-    )
-    rb_ = await cl.post(
-        '/webhooks/update', json={'id': hui['id'], 'name': 'Tab 2', 'revision': rev}
-    )
-    c, rm = await f.accept(hui['id'], tui, body_of(ORDER), 'application/json', '')
+    # ---- §15 UI (API side): two tabs, masked data, simulate leaves no trace ----
+    hook_ui, token_ui, _ = task_hook(f, 'Hai tab')
+    revision = f._find_hook(hook_ui['id'])['revision']
+    saves = [
+        await cl.post(
+            '/webhooks/update', json={'id': hook_ui['id'], 'name': tab, 'revision': revision}
+        )
+        for tab in ('Tab 1', 'Tab 2')
+    ]
+    _, masked = await push(f, hook_ui, token_ui, body_of(ORDER))
     await f.wait_idle()
-    det = (await cl.get(f"/webhooks/events/{rm['event_id']}")).json()['event']
-    n_ev = st._db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
-    sim = (await cl.post('/webhooks/simulate', json={'id': hk['id'], 'payload': ORDER})).json()
+    shown = (await cl.get(f"/webhooks/events/{masked['event_id']}")).json()['event']['payload']
+    count_events = 'SELECT COUNT(*) FROM events'
+    events_before = st._db.execute(count_events).fetchone()[0]
+    simulated = await cl.post('/webhooks/simulate', json={'id': keyed[0]['id'], 'payload': ORDER})
+    sim = simulated.json()
     check(
-        '§15 UI: two tabs editing one hook: the second save is refused (409), nothing overwritten; customer data '
-        'masked in the event view; simulate has no side effect',
-        ra_.status_code == 200
-        and rb_.status_code == 409
-        and f._find_hook(hui['id'])['name'] == 'Tab 1'
-        and 'Nguyễn Lan' not in det['payload']
-        and '0912345678' not in det['payload']
-        and st._db.execute('SELECT COUNT(*) FROM events').fetchone()[0] == n_ev
+        '§15 UI: when two tabs edit one hook the second save gets 409 and overwrites nothing; '
+        'customer data is masked in the event view; simulate changes nothing',
+        [r.status_code for r in saves] == [200, 409]
+        and f._find_hook(hook_ui['id'])['name'] == 'Tab 1'
+        and 'Nguyễn Lan' not in shown
+        and '0912345678' not in shown
+        and st._db.execute(count_events).fetchone()[0] == events_before
         and sim['ok'],
-        (ra_.status_code, rb_.status_code),
+        tuple(r.status_code for r in saves),
     )
 
-    # ---- §15 Thông báo ----
-    fail_send = {'n': 0}
+    # ---- §15 Thông báo: a failing notice is retried alone; one digest per period ----
+    send_tries = {'n': 0}
 
     async def flaky_send(chat_id, text, viec=None, web='', brain='', dedup=''):
-        fail_send['n'] += 1
-        return (False, 'down') if fail_send['n'] <= 2 else (True, '')
+        send_tries['n'] += 1
+        if send_tries['n'] > 2:
+            return True, ''
+        return False, 'down'
 
     fnt = make(send=flaky_send)
     HTTP['by_host']['nt.example'] = 400
-    hnt, tnt, _ = fnt.create(
-        '/b1',
-        name='Báo lỗi',
-        target='',
-        text='',
-        level='full',
-        actions=[{'id': 'x', 'kind': 'http', 'url': 'https://nt.example/h'}],
-    )
+    hook_nt, token_nt, _ = action_hook(fnt, 'Báo lỗi', [http_action('x', 'https://nt.example/h')])
     HITS.clear()
-    c, r = await fnt.accept(hnt['id'], tnt, b'{}', 'application/json', '')
+    _, noticed = await push(fnt, hook_nt, token_nt)
     await fnt.wait_idle()
-    for i in range(4):
-        fnt.clock = (lambda v: (lambda: v))(time.time() + 4000 * (i + 1))
+    for step in range(1, 5):
+        later_by = time.time() + 4000 * step
+        fnt.clock = lambda moment=later_by: moment
         await fnt.sweep()
     fnt.clock = time.time
     check(
-        '§15 Thông báo: a notice that fails is retried alone; the action is never run again for it',
-        sum(1 for x in HITS if x['host'] == 'nt.example') == 1
-        and fail_send['n'] == 3
-        and fnt.store().notifications(event_id=r['event_id'])[0]['status'] == 'sent',
+        '§15 Thông báo: a notice that fails to send is retried by itself; the action does not run '
+        'again because of it',
+        hits_to('nt.example') == 1
+        and send_tries['n'] == 3
+        and fnt.store().notifications(event_id=noticed['event_id'])[0]['status'] == 'sent',
     )
-    sdg = Path(tempfile.mkdtemp(prefix='mx-digest-'))
-    fd1 = make(sdg)
-    hdg, tdg, _ = fd1.create('/b1', name='Tóm tắt', target='task', text='x', notify='daily_digest')
-    await fd1.accept(hdg['id'], tdg, b'{}', 'application/json', '')
-    await fd1.wait_idle()
-    later = next_digest(10)
+    digest_dir = temp_state('digest')
+    before_restart = make(digest_dir)
+    hook_dg, token_dg, _ = task_hook(before_restart, 'Tóm tắt', notify='daily_digest')
+    await push(before_restart, hook_dg, token_dg)
+    await before_restart.wait_idle()
+    slot = next_digest(10)
     SENT.clear()
-    fd1.clock = lambda: later
-    await fd1._digest()
-    fd1.store().close()
-    fd2 = make(sdg)
-    fd2.clock = lambda: later + 60
-    await fd2._digest()
-    await fd2.deliver_notifications()
-    fd2._store and fd2.store().meta_del(f"digest_day:{hdg['id']}")  # even with the day marker lost
-    await fd2._digest()
-    await fd2.deliver_notifications()
+    before_restart.clock = lambda: slot
+    await before_restart._digest()
+    before_restart.store().close()
+    after_restart = make(digest_dir)
+    after_restart.clock = lambda: slot + 60
+    await after_restart._digest()
+    await after_restart.deliver_notifications()
+    if after_restart._store:
+        # Same again with the per-day marker gone.
+        after_restart.store().meta_del(f"digest_day:{hook_dg['id']}")
+    await after_restart._digest()
+    await after_restart.deliver_notifications()
+    digests = [m for m in SENT if m['kind'] == 'digest' and 'Tóm tắt' in m['text']]
     check(
-        '§15 Thông báo: a restart does not send two digests for one period (one outbox key per day)',
-        sum(1 for m in SENT if m['kind'] == 'digest' and 'Tóm tắt' in m['text']) == 1,
+        '§15 Thông báo: a restart never sends two digests for the same period (one outbox key a day)',
+        len(digests) == 1,
         SENT,
     )
 
-    # ---- §15 Tải: a blocked hook does not starve others; backlog and byte quota; SQL busy; disk full; retention ----
-    gate2 = asyncio.Event()
+    # ---- §15 Tải: no starving, backlog bytes, SQL busy, retention ----
+    slow_gate = asyncio.Event()
 
-    async def slow_task(brain, text, level):
+    async def gated_task(brain, text, level):
         MODEL['calls'] += 1
         if 'SLOWHOOK' in text:
-            await gate2.wait()
+            await slow_gate.wait()
         return 'ok', ''
 
-    fl = make(run_task=slow_task)
-    hsl1, tsl1, _ = fl.create('/b1', name='Chậm', target='task', text='SLOWHOOK')
-    hsl2, tsl2, _ = fl.create('/b1', name='Nhanh', target='task', text='fast')
-    for i in range(3):
-        await fl.accept(hsl1['id'], tsl1, b'{}', 'application/json', '')
-    t_start = time.monotonic()
-    fast = [await fl.accept(hsl2['id'], tsl2, b'{}', 'application/json', '') for _ in range(5)]
+    fl = make(run_task=gated_task)
+    hook_stuck, token_stuck, _ = task_hook(fl, 'Chậm', text='SLOWHOOK')
+    hook_quick, token_quick, _ = task_hook(fl, 'Nhanh', text='fast')
+    for _ in range(3):
+        await push(fl, hook_stuck, token_stuck)
+    clock_start = time.monotonic()
+    quick = [await push(fl, hook_quick, token_quick) for _ in range(5)]
+
+    def quick_all_done():
+        return all(event(fl.store(), reply)['status'] == 'done' for _, reply in quick)
+
     for _ in range(100):
-        if all(fl.store().get(x[1]['event_id'])['status'] == 'done' for x in fast):
+        if quick_all_done():
             break
         await asyncio.sleep(0.02)
-    starved = time.monotonic() - t_start
-    gate2.set()
+    waited = time.monotonic() - clock_start
+    slow_gate.set()
     await fl.wait_idle()
     check(
-        '§15 Tải: a hook stuck on a slow run does not starve another hook (its 5 events done while the first waits)',
-        all(fl.store().get(x[1]['event_id'])['status'] == 'done' for x in fast) and starved < 2,
-        starved,
+        '§15 Tải: one hook held up by a slow run does not starve another (its 5 events finish '
+        'while the first one waits)',
+        quick_all_done() and waited < 2,
+        waited,
     )
-    hbq, tbq, _ = f.create(
-        '/b1',
-        name='Byte',
-        target='task',
-        text='x',
-        limits={'backlog_mb': 1},
-    )
-    f.pause(hbq['id'], True)
-    codes = [
-        (await f.accept(hbq['id'], tbq, b'x' * 200_000, 'text/plain', ''))[0] for _ in range(7)
-    ]
-    f.pause(hbq['id'], False)
+    hook_bytes, token_bytes, _ = task_hook(f, 'Byte', limits={'backlog_mb': 1})
+    f.pause(hook_bytes['id'], True)
+    codes = []
+    for _ in range(7):
+        code, _ = await push(f, hook_bytes, token_bytes, b'x' * 200_000, ctype='text/plain')
+        codes.append(code)
+    f.pause(hook_bytes['id'], False)
     await f.wait_idle()
     check(
-        '§15 Tải: the byte quota of the backlog refuses with 429 before anything is stored',
+        '§15 Tải: once the backlog byte quota is reached the answer is 429, before anything is saved',
         codes[:5] == [202] * 5 and 429 in codes,
         codes,
     )
-    lock = sqlite3.connect(str(STATE / 'webhook_events.sqlite3'), timeout=1, isolation_level=None)
-    lock.execute('BEGIN EXCLUSIVE')
-    t_b = time.monotonic()
-    cbz, rbz = await f.accept(hbq['id'], tbq, b'{}', 'application/json', 'busy-1')
-    lock.execute('ROLLBACK')
-    lock.close()
-    check(
-        '§15 Tải: SQL busy past the finite timeout answers 503 (retry later), nothing stored',
-        cbz == 503
-        and rbz['code'] == 'store_busy'
-        and time.monotonic() - t_b < 15
-        and not st._db.execute("SELECT 1 FROM dedup WHERE idem_key='h:busy-1'").fetchone(),
-        (cbz, rbz),
+    blocker = sqlite3.connect(
+        str(STATE / 'webhook_events.sqlite3'), timeout=1, isolation_level=None
     )
-    sp2 = ws.Store(Path(tempfile.mkdtemp(prefix='mx-ret-')) / 'e.sqlite3')
-    old_t2 = time.time() - 400 * 86400
-    for s_ in ('queued', 'unknown', 'waiting', 'blocked', 'received', 'done'):
-        sp2._db.execute(
-            'INSERT INTO events(id, hook_id, received_at, body, body_sha, status, finished_at) VALUES(?,?,?,?,'
-            '?,?,?)',
-            (f'ev_{s_}', 'wh_r', old_t2, b'x', '', s_, old_t2 if s_ == 'done' else 0),
-        )
-    sp2.prune(keep_days={'wh_r': 1})
-    left = sorted(r[0] for r in sp2._db.execute('SELECT status FROM events'))
+    blocker.execute('BEGIN EXCLUSIVE')
+    busy_start = time.monotonic()
+    busy_code, busy_reply = await push(f, hook_bytes, token_bytes, key='busy-1')
+    blocker.execute('ROLLBACK')
+    blocker.close()
     check(
-        '§15 Tải: retention never deletes pending, unknown, waiting or blocked events',
-        left == sorted(['queued', 'unknown', 'waiting', 'blocked', 'received']),
-        left,
+        '§15 Tải: an SQL lock held past the bounded timeout gives 503 (try later) and stores nothing',
+        busy_code == 503
+        and busy_reply['code'] == 'store_busy'
+        and time.monotonic() - busy_start < 15
+        and not key_kept(st, 'busy-1'),
+        (busy_code, busy_reply),
+    )
+    old_store = ws.Store(temp_state('ret') / 'e.sqlite3')
+    long_ago = time.time() - 400 * 86400
+    insert_event = (
+        'INSERT INTO events(id, hook_id, received_at, body, body_sha, status, finished_at) '
+        'VALUES(?,?,?,?,?,?,?)'
+    )
+    kept_states = ['queued', 'unknown', 'waiting', 'blocked', 'received']
+    for status in kept_states + ['done']:
+        finished = long_ago if status == 'done' else 0
+        old_store._db.execute(
+            insert_event, (f'ev_{status}', 'wh_r', long_ago, b'x', '', status, finished)
+        )
+    old_store.prune(keep_days={'wh_r': 1})
+    remaining = sorted(row[0] for row in old_store._db.execute('SELECT status FROM events'))
+    check(
+        '§15 Tải: retention never removes events that are pending, unknown, waiting or blocked',
+        remaining == sorted(kept_states),
+        remaining,
     )
 
-    # ---- §15 Tương thích ----
-    smg = Path(tempfile.mkdtemp(prefix='mx-migrate-'))
-    legacy = {
-        'hooks': [
-            {
-                'id': 'wh_legacy',
-                'name': 'Lead cũ',
-                'brain': '/b1',
-                'target': 'task',
-                'text': 'Gọi lại',
-                'level': 'suggest',
-                'chat_id': 'web:1',
-                'enabled': True,
-                'token_hash': wt.hash_token('legacy-tok'),
-                'created_at': 1,
-                'seen_keys': ['k-old'],
-                'history': [{'run_id': 'x', 'status': 'done'}],
-            }
-        ]
+    # ---- §15 Tương thích: old hooks migrate and keep working; rollback ----
+    legacy_dir = temp_state('migrate')
+    legacy_hook = {
+        'id': 'wh_legacy',
+        'name': 'Lead cũ',
+        'brain': '/b1',
+        'target': 'task',
+        'text': 'Gọi lại',
+        'level': 'suggest',
+        'chat_id': 'web:1',
+        'enabled': True,
+        'token_hash': wt.hash_token('legacy-tok'),
+        'created_at': 1,
+        'seen_keys': ['k-old'],
+        'history': [{'run_id': 'x', 'status': 'done'}],
     }
-    (smg / 'webhooks.json').write_text(json.dumps(legacy), encoding='utf-8')
-    fm = make(smg)
-    h1 = fm._find_hook('wh_legacy')
-    rev1 = h1['revision']
-    fm.store().meta_del('hooks_migrated')
-    (smg / 'webhooks.json').write_text(json.dumps(legacy), encoding='utf-8')
-    fm._store.close()
-    fm._store = None
-    fm2 = make(smg)
-    h2_ = fm2._find_hook('wh_legacy')
+    legacy_file = legacy_dir / 'webhooks.json'
+    legacy_text = json.dumps({'hooks': [legacy_hook]})
+    legacy_file.write_text(legacy_text, encoding='utf-8')
+    migrated = make(legacy_dir)
+    first_pass = migrated._find_hook('wh_legacy')
+    first_revision = first_pass['revision']
+    migrated.store().meta_del('hooks_migrated')
+    legacy_file.write_text(legacy_text, encoding='utf-8')
+    migrated._store.close()
+    migrated._store = None
+    fm2 = make(legacy_dir)
+    second_pass = fm2._find_hook('wh_legacy')
     MODEL['calls'] = 0
-    cq, rq_ = await fm2.accept('wh_legacy', 'legacy-tok', b'{"a":1}', 'application/json', '')
+    legacy_code, legacy_reply = await fm2.accept('wh_legacy', 'legacy-tok', b'{"a":1}', JSON, '')
     await fm2.wait_idle()
-    app2 = FastAPI()
-    app2.include_router(fm2.router)
-    cl2 = httpx.AsyncClient(transport=httpx.ASGITransport(app=app2), base_url='http://t')
-    rq2 = await cl2.post('/hooks/wh_legacy?token=legacy-tok', content=b'{}')
+    cl2 = asgi_client(fm2)
+    via_query = await cl2.post('/hooks/wh_legacy?token=legacy-tok', content=b'{}')
     await fm2.wait_idle()
-    check(
-        '§15 Tương thích: migrating twice keeps the id, token, brain, level, chat and history; an old hook keeps '
-        'working (its ?token= URL too) and stays one AI action with no filter added',
-        h1['token_hash'] == h2_['token_hash'] == wt.hash_token('legacy-tok')
-        and h2_['brain'] == '/b1'
-        and h2_['level'] == 'suggest'
-        and h2_['chat_id'] == 'web:1'
-        and h2_['revision'] == rev1
-        and cq == 202
-        and rq2.status_code == 202
-        and MODEL['calls'] == 2
-        and not h2_.get('rules')
-        and (await fm2.accept('wh_legacy', 'legacy-tok', b'{}', 'application/json', 'k-old'))[0]
-        == 200,
+    same_hook = (
+        first_pass['token_hash'] == second_pass['token_hash'] == wt.hash_token('legacy-tok')
+        and (second_pass['brain'], second_pass['level'], second_pass['chat_id'])
+        == ('/b1', 'suggest', 'web:1')
+        and second_pass['revision'] == first_revision
     )
-    hnew, tnew, _ = fm2.create('/b1', name='Mới', target='task', text='x')
-    rq3 = await cl2.post(f"/hooks/{hnew['id']}?token={tnew}", content=b'{}')
     check(
-        '§10: a NEW hook does not accept the token in the URL (only older hooks keep ?token=)',
-        rq3.status_code == 401,
+        '§15 Tương thích: two migrations keep the id, token, brain, level, chat and history; the '
+        'old hook still works (with its ?token= URL as well) and stays one AI action with no '
+        'filter added',
+        same_hook
+        and (legacy_code, via_query.status_code, MODEL['calls']) == (202, 202, 2)
+        and not second_pass.get('rules')
+        and (await fm2.accept('wh_legacy', 'legacy-tok', b'{}', JSON, 'k-old'))[0] == 200,
     )
-    r_list = await cl2.get('/webhooks')
+    hook_new, token_new, _ = task_hook(fm2, 'Mới')
+    new_by_query = await cl2.post(f"/hooks/{hook_new['id']}?token={token_new}", content=b'{}')
     check(
-        '§15 Tương thích: the old admin API still answers (list, update, rotate, test)',
-        r_list.status_code == 200
+        '§10: a hook created NOW refuses a token in the URL (?token= is kept for older hooks only)',
+        new_by_query.status_code == 401,
+    )
+    listing = await cl2.get('/webhooks')
+    check(
+        '§15 Tương thích: the old admin API keeps answering (list, update, rotate, test)',
+        listing.status_code == 200
         and (await cl2.post('/webhooks/rotate', json={'id': 'wh_legacy'})).status_code == 200
         and (await cl2.post('/webhooks/test', json={'id': 'wh_legacy'})).status_code == 200,
     )
     await cl2.aclose()
-    import webhook_rollback as rb
-
     fm2.store()._db.execute(
         "UPDATE events SET status='running', lease_until=? WHERE id=?",
-        (time.time() + 600, rq_['event_id']),
+        (time.time() + 600, legacy_reply['event_id']),
     )
-    refused = rb.run(smg)
+    while_leased = rb.run(legacy_dir)
     fm2.store()._db.execute(
-        "UPDATE events SET status='unknown', lease_until=0 WHERE id=?", (rq_['event_id'],)
+        "UPDATE events SET status='unknown', lease_until=0 WHERE id=?",
+        (legacy_reply['event_id'],),
     )
-    fm2._store.close()
-    fm2._store = None
-    done_rb = rb.run(smg)
-    leg = json.loads((smg / 'webhooks.json').read_text(encoding='utf-8'))
-    fm3 = make(smg)
+    release_store(fm2)
+    rolled = rb.run(legacy_dir)
+    exported = json.loads(legacy_file.read_text(encoding='utf-8'))
+    fm3 = make(legacy_dir)
+    backlog = Path(rolled['out_dir']) / 'backlog.jsonl'
     check(
-        '§15 Tương thích / §13: the rollback tool refuses while a lease is live; with the server stopped it backs the '
-        'store up, exports the backlog, writes the legacy webhooks.json (a hook using new features switched off), and '
-        'the next start migrates it again; the new build never runs the old config beside its store',
-        not refused['ok']
-        and done_rb['ok']
-        and Path(done_rb['backup']).exists()
-        and (Path(done_rb['out_dir']) / 'backlog.jsonl').read_text().count(rq_['event_id']) == 1
-        and any(x['id'] == 'wh_legacy' and x['enabled'] for x in leg['hooks'])
+        '§15 Tương thích / §13: the rollback tool refuses while a lease is live; with the server '
+        'down it backs the store up, exports the backlog and writes the legacy webhooks.json (any '
+        'hook on new features turned off), and the next start migrates it again; the new build '
+        'never runs the old config next to its store',
+        not while_leased['ok']
+        and rolled['ok']
+        and Path(rolled['backup']).exists()
+        and backlog.read_text().count(legacy_reply['event_id']) == 1
+        and any(h['id'] == 'wh_legacy' and h['enabled'] for h in exported['hooks'])
         and fm3._find_hook('wh_legacy') is not None
-        and not (smg / 'webhooks.json').exists(),
-        (refused, done_rb),
+        and not legacy_file.exists(),
+        (while_leased, rolled),
     )
 
-    # ---- §16.1 / §16.5: every accepted event found after a restart with a clear state; the timeline explains ----
-    accepted = [
-        r[0] for r in st._db.execute("SELECT event_id FROM receipts WHERE result='accepted'")
-    ]
-    f.store().close()
-    f._store = None
+    # ---- §16.1 / §16.5: after a restart every accepted event is there and explained ----
+    accepted_sql = "SELECT event_id FROM receipts WHERE result='accepted'"
+    accepted = [row[0] for row in st._db.execute(accepted_sql)]
+    release_store(f)
     fz = make()
-    known = (
+    settled_states = {
         'received',
         'queued',
         'running',
@@ -1617,57 +1572,60 @@ async def matrix():
         'filtered',
         'invalid',
         'duplicate',
-    )
-    lost = [e for e in accepted if (fz.store().get(e) or {}).get('status') not in known]
+    }
+    lost = [
+        eid for eid in accepted if (fz.store().get(eid) or {}).get('status') not in settled_states
+    ]
     check(
-        '§16.1: every event answered 202 is found after a restart, each with a final or waiting state',
+        '§16.1: after a restart every event that got a 202 is found, each in a final or waiting state',
         len(accepted) > 50 and not lost,
         (len(accepted), lost[:5]),
     )
-    pev = fz.store().get(next(x for x in fz.store().page(hook_id=hfo['id'])['items'])['id'])
-    tl = wt.timeline(pev)
+    first_item = next(iter(fz.store().page(hook_id=hook_fan['id'])['items']))
+    steps = wt.timeline(fz.store().get(first_item['id']))
+
+    def has_step(name, needle=''):
+        return any(s['step'] == name and (not needle or needle in s['detail']) for s in steps)
+
     check(
-        '§16.5: the timeline says why it ran and which handler took it (with its job id)',
-        any(t['step'] == 'received' for t in tl)
-        and any(t['step'] == 'receipt' and 'job-' in t['detail'] for t in tl)
-        and any(t['step'] == 'result' for t in tl),
-        tl,
+        '§16.5: the timeline tells why the event ran and which handler took it (job id included)',
+        has_step('received') and has_step('receipt', 'job-') and has_step('result'),
+        steps,
     )
     await cl.aclose()
 
 
-# ---- §16.7: the real host app: the public door is /hooks/ only; admin, raw and replay need the login ----
+# ---- §16.7: the real host app; only /hooks/ is public, admin, raw and replay need a login ----
 os.environ['NAOTA_REQUIRE_LOGIN'] = '1'
 import main  # noqa: E402
 
 
 async def host():
-    guard = {'n': 0}
+    reached = {'n': 0}
 
-    def no_model(*a, **k):
-        guard['n'] += 1
+    def model_tripwire(*args, **kwargs):
+        reached['n'] += 1
         raise AssertionError('FAIL-FAST: a real model path was reached')
 
-    main.webhook_feature.deps.run_task = no_model
-    main.webhook_feature.deps.run_workflow = no_model
-    main.incident_desk.deps.ask = no_model
-    t = httpx.ASGITransport(app=main.app)
-    async with httpx.AsyncClient(transport=t, base_url='http://127.0.0.1:8000') as c:
-        hooks = await c.get('/webhooks')
-        raw = await c.get('/webhooks/events/ev_x', params={'raw': 1})
-        rep = await c.post('/webhooks/events/replay', json={'id': 'ev_x', 'confirm': True})
-        exp = await c.get('/webhooks/events/export', params={'body': 1, 'raw': 1})
-        pub = await c.post('/hooks/wh_unknown', content=b'{}')
+    main.webhook_feature.deps.run_task = model_tripwire
+    main.webhook_feature.deps.run_workflow = model_tripwire
+    main.incident_desk.deps.ask = model_tripwire
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:8000') as client:
+        guarded = [
+            await client.get('/webhooks'),
+            await client.get('/webhooks/events/ev_x', params={'raw': 1}),
+            await client.post('/webhooks/events/replay', json={'id': 'ev_x', 'confirm': True}),
+            await client.get('/webhooks/events/export', params={'body': 1, 'raw': 1}),
+        ]
+        public = await client.post('/hooks/wh_unknown', content=b'{}')
+    codes = [r.status_code for r in guarded] + [public.status_code]
     check(
-        '§16.7: with the login gate on, the admin, raw view, replay and export routes refuse an anonymous caller; the '
-        'public /hooks/ door answers (401 for an unknown hook), with no model path reached',
-        hooks.status_code in (401, 403)
-        and raw.status_code in (401, 403)
-        and rep.status_code in (401, 403)
-        and exp.status_code in (401, 403)
-        and pub.status_code == 401
-        and guard['n'] == 0,
-        (hooks.status_code, raw.status_code, rep.status_code, exp.status_code, pub.status_code),
+        '§16.7: behind the login gate an anonymous caller is refused on admin, raw view, replay '
+        'and export; the public /hooks/ door still answers (401 for an unknown hook) and no model '
+        'path is touched',
+        all(code in (401, 403) for code in codes[:4]) and codes[4] == 401 and reached['n'] == 0,
+        tuple(codes),
     )
 
 

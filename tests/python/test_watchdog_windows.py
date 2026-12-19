@@ -1,10 +1,11 @@
-"""Windows watchdog (naota-watchdog.ps1): the server once died silently and nothing on Windows restarted it.
+"""naota-watchdog.ps1 exists because the server once died quietly and Windows never restarted it.
 
     python tests/run.py watchdog_windows
 
-Static checks run everywhere. On Windows the real `naota-watchdog.ps1 check` also runs against a temporary state
-dir and a dead port, with the restart swapped for `echo` through NAOTA_WATCHDOG_KICK_CMD, so the counting,
-threshold, reset and stopped-on-purpose paths are the real code.
+The source checks run on any OS. On Windows the real `naota-watchdog.ps1 check` is also run
+against a throwaway state folder and a port nobody listens on, with the restart replaced by `echo`
+through NAOTA_WATCHDOG_KICK_CMD. That way counting, the threshold, the reset and the
+stopped-on-purpose path are all exercised in the real script.
 """
 
 from _paths import ROOT  # noqa: E402,F401
@@ -16,122 +17,137 @@ import sys
 import tempfile
 from pathlib import Path
 
-_fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+    detail = f'  [{extra}]' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-PS1 = ROOT / 'naota-watchdog.ps1'
-VBS = ROOT / 'naota-watchdog.vbs'
-BAT = ROOT / 'naota-watchdog.bat'
+def repo_text(name):
+    return (ROOT / name).read_text(encoding='utf-8')
+
+
+SCRIPTS = {
+    name: ROOT / name for name in ('naota-watchdog.ps1', 'naota-watchdog.vbs', 'naota-watchdog.bat')
+}
+PS1 = SCRIPTS['naota-watchdog.ps1']
+
 check(
     'naota-watchdog.ps1/.vbs/.bat exist at the repo root',
-    PS1.exists() and VBS.exists() and BAT.exists(),
+    all(path.exists() for path in SCRIPTS.values()),
 )
 
-src = PS1.read_text(encoding='utf-8')
-for name, path in (
-    ('naota-watchdog.ps1', PS1),
-    ('naota-watchdog.vbs', VBS),
-    ('naota-watchdog.bat', BAT),
-):
-    raw = path.read_bytes()
+ps1_text = PS1.read_text(encoding='utf-8')
+for name, path in SCRIPTS.items():
     check(
         f'{name} is plain ASCII (PowerShell 5.1 and wscript read the ANSI code page)',
-        all(b < 128 for b in raw),
+        all(byte < 128 for byte in path.read_bytes()),
     )
 check(
-    'install/uninstall/check/status all present',
-    all(f'"{k}"' in src for k in ('install', 'uninstall', 'check')) and 'default' in src,
+    'the install, uninstall, check and default actions are all there',
+    all(f'"{action}"' in ps1_text for action in ('install', 'uninstall', 'check'))
+    and 'default' in ps1_text,
 )
 check(
-    'per-user scheduled task, repeats every minute and resumes at logon (no admin)',
-    'Register-ScheduledTask' in src
-    and '-RepetitionInterval (New-TimeSpan -Minutes 1)' in src
-    and '-AtLogOn' in src,
+    'a per-user task repeats every minute and comes back at logon, no admin needed',
+    'Register-ScheduledTask' in ps1_text
+    and '-RepetitionInterval (New-TimeSpan -Minutes 1)' in ps1_text
+    and '-AtLogOn' in ps1_text,
 )
 check(
-    'task runs through the hidden vbs runner, not a visible powershell window',
-    'naota-watchdog.vbs' in src and ', 0, True' in VBS.read_text(encoding='utf-8'),
+    'the task goes through the hidden vbs launcher, never a visible PowerShell window',
+    'naota-watchdog.vbs' in ps1_text and ', 0, True' in repo_text('naota-watchdog.vbs'),
 )
-check('restarts through start-naota.vbs (kills a hung server too)', 'start-naota.vbs' in src)
-check('honours NAOTA_PORT and NAOTA_STATE_DIR', 'NAOTA_PORT' in src and 'NAOTA_STATE_DIR' in src)
 check(
-    'stays out of a running update (update_state.json, only while fresh)',
-    'update_state.json' in src and 'AddMinutes(-15)' in src,
+    'a restart goes through start-naota.vbs, which also kills a hung server',
+    'start-naota.vbs' in ps1_text,
+)
+check(
+    'NAOTA_PORT and NAOTA_STATE_DIR are respected',
+    'NAOTA_PORT' in ps1_text and 'NAOTA_STATE_DIR' in ps1_text,
+)
+check(
+    'a running update is left alone (update_state.json, only while recent)',
+    'update_state.json' in ps1_text and 'AddMinutes(-15)' in ps1_text,
 )
 
-stop = (ROOT / 'stop-naota.ps1').read_text(encoding='utf-8')
-start = (ROOT / 'start-naota.vbs').read_text(encoding='utf-8')
-check('stop-naota.ps1 leaves the stopped-on-purpose marker', 'stopped-on-purpose' in stop)
+stop_script = repo_text('stop-naota.ps1')
+start_script = repo_text('start-naota.vbs')
+check('stop-naota.ps1 writes the stopped-on-purpose marker', 'stopped-on-purpose' in stop_script)
 check(
-    'start-naota.vbs removes the marker after its own stop step',
-    'stopped-on-purpose' in start
-    and start.index('stop-naota.bat') < start.index('DeleteFile marker'),
+    'start-naota.vbs deletes the marker only after its own stop step',
+    'stopped-on-purpose' in start_script
+    and start_script.index('stop-naota.bat') < start_script.index('DeleteFile marker'),
 )
 check(
-    'install.ps1 installs the watchdog with autostart',
-    'naota-watchdog.ps1' in (ROOT / 'install.ps1').read_text(encoding='utf-8'),
+    'install.ps1 sets the watchdog up to start on its own',
+    'naota-watchdog.ps1' in repo_text('install.ps1'),
 )
 
 
-def _free_port():
-    s = socket.socket()
-    s.bind(('127.0.0.1', 0))
-    port = s.getsockname()[1]
-    s.close()
+def unused_port():
+    probe = socket.socket()
+    probe.bind(('127.0.0.1', 0))
+    port = probe.getsockname()[1]
+    probe.close()
     return port
 
 
-ps = shutil.which('powershell') if os.name == 'nt' else None
-if ps:
-    dead_port = str(_free_port())
+def read_miss_count(state_dir):
+    return (Path(state_dir) / 'watchdog-fails').read_text(encoding='ascii').strip()
 
-    def run(state_dir):
+
+powershell = shutil.which('powershell') if os.name == 'nt' else None
+if powershell:
+    closed_port = str(unused_port())
+
+    def run_check(state_dir):
         env = dict(
             os.environ,
-            NAOTA_PORT=dead_port,
+            NAOTA_PORT=closed_port,
             NAOTA_STATE_DIR=state_dir,
             NAOTA_WATCHDOG_FAILS='3',
             NAOTA_WATCHDOG_KICK_CMD='echo KICKED',
         )
-        p = subprocess.run(
-            [ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(PS1), 'check'],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=120,
-        )
-        return p.stdout + p.stderr
+        command = [
+            powershell,
+            '-NoProfile',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            str(PS1),
+            'check',
+        ]
+        done = subprocess.run(command, capture_output=True, text=True, env=env, timeout=120)
+        return done.stdout + done.stderr
 
-    def fails(state_dir):
-        return (Path(state_dir) / 'watchdog-fails').read_text(encoding='ascii').strip()
-
-    with tempfile.TemporaryDirectory() as td:
-        outs = [run(td) for _ in range(3)]
-        check('misses 1 and 2 only count', 'KICKED' not in outs[0] + outs[1], outs[1])
+    with tempfile.TemporaryDirectory() as state_dir:
+        outputs = [run_check(state_dir) for _ in range(3)]
         check(
-            'miss 3 restarts and resets the count',
-            'KICKED' in outs[2] and fails(td) == '0',
-            outs[2],
+            'misses 1 and 2 are only counted', 'KICKED' not in outputs[0] + outputs[1], outputs[1]
         )
-    with tempfile.TemporaryDirectory() as td:
-        (Path(td) / 'stopped-on-purpose').write_text('x', encoding='ascii')
-        out = ''.join(run(td) for _ in range(4))
-        check('stopped on purpose: never restarts', 'KICKED' not in out and fails(td) == '0', out)
+        check(
+            'miss 3 restarts the server and zeroes the count',
+            'KICKED' in outputs[2] and read_miss_count(state_dir) == '0',
+            outputs[2],
+        )
+    with tempfile.TemporaryDirectory() as state_dir:
+        (Path(state_dir) / 'stopped-on-purpose').write_text('x', encoding='ascii')
+        combined = ''.join(run_check(state_dir) for _ in range(4))
+        check(
+            'stopped on purpose: no restart ever',
+            'KICKED' not in combined and read_miss_count(state_dir) == '0',
+            combined,
+        )
 else:
     print('skip (not Windows): live check runs only where powershell is available')
 
 print()
-if _fails:
-    print(f'{len(_fails)} test(s) FAILED: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} test(s) FAILED: ' + ', '.join(failures))
     sys.exit(1)
 print('All Windows watchdog tests passed.')

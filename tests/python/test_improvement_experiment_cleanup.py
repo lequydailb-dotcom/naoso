@@ -1,7 +1,7 @@
-"""A stop only counts as done once execution is truly excluded and cleanup is proven.
+"""A stop is finished only when execution is really shut out and the cleanup is proven.
 
-Covers the brain-wide execution lock and the journal-checked attempt cleanup of the
-trial workspace.
+This covers the execution lock that spans a whole brain and the attempt cleanup of the trial
+workspace, which is checked against its journal.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -17,17 +17,42 @@ import winproc
 
 import test_improvement_sandbox as sandbox_fixture
 
-OVERSIZED_JOURNAL = b' ' * 16385
+TOO_BIG = b' ' * 16385
 
-# A second Python process takes the brain-a runner lock, says 'locked', then holds it
-# until it reads a line from stdin.
-FOREIGN_LOCK_HOLDER = (
-    'import sys\nfrom pathlib import Path\nfrom improvement_sandbox import TrialWorkspace\n'
-    'workspace=TrialWorkspace(Path(sys.argv[1]))\n'
-    "held=workspace.acquire_execution('brain-a','foreign-worker',1)\n"
-    "assert held is not None\nprint('locked',flush=True)\n"
-    'try:\n sys.stdin.readline()\nfinally:\n workspace.release_execution(held)\n'
+# Run in a second Python process: it takes the brain-a runner lock, prints 'locked', and keeps
+# the lock until a line arrives on stdin.
+LOCK_HOLDER = '\n'.join(
+    [
+        'import sys',
+        'from pathlib import Path',
+        'from improvement_sandbox import TrialWorkspace',
+        'space = TrialWorkspace(Path(sys.argv[1]))',
+        "grip = space.acquire_execution('brain-a', 'foreign-worker', 1)",
+        'assert grip is not None',
+        "print('locked', flush=True)",
+        'try:',
+        '    sys.stdin.readline()',
+        'finally:',
+        '    space.release_execution(grip)',
+        '',
+    ]
 )
+
+
+def break_hash(record):
+    record.update(input_hash='0' * 64)
+
+
+def break_trial(record):
+    record['receipt'].update(trial_id='other')
+
+
+def add_extra(record):
+    record.update(untrusted=True)
+
+
+def invent_state(record):
+    record.update(state='invented')
 
 
 class ExperimentCleanupTests(unittest.TestCase):
@@ -36,128 +61,133 @@ class ExperimentCleanupTests(unittest.TestCase):
         self.sandbox.setUp()
         self.workspace = self.sandbox.workspaces
 
-    def lock_and_cleanup(self):
-        lock_brain = getattr(self.workspace, 'acquire_brain_execution', None)
-        proven_cleanup = getattr(self.workspace, 'cleanup_proven', None)
-        self.assertTrue(callable(lock_brain), 'Brain-only execution lock is absent')
-        self.assertTrue(callable(proven_cleanup), 'Verified attempt cleanup is absent')
-        return lock_brain, proven_cleanup
+    # Helpers
 
-    def prepare(self, trial_id):
-        return self.workspace.prepare(trial_id, 1, self.sandbox.request())
+    def tools(self):
+        """The brain lock and the proven cleanup, failing the test when either is missing."""
+        brain_lock = getattr(self.workspace, 'acquire_brain_execution', None)
+        cleanup = getattr(self.workspace, 'cleanup_proven', None)
+        self.assertTrue(callable(brain_lock), 'Brain-only execution lock is absent')
+        self.assertTrue(callable(cleanup), 'Verified attempt cleanup is absent')
+        return brain_lock, cleanup
 
-    def journal_of(self, trial_id):
-        return self.workspace._paths(trial_id, 1)[1]
+    def receipt_for(self, trial):
+        return self.workspace.prepare(trial, 1, self.sandbox.request())
 
-    def rewrite_journal(self, trial_id, edit):
-        journal = self.journal_of(trial_id)
-        record = json.loads(journal.read_bytes())
-        edit(record)
-        journal.write_text(json.dumps(record), encoding='utf-8')
-        return journal
+    def journal(self, trial):
+        return self.workspace._paths(trial, 1)[1]
 
-    def assert_lock_free(self, lock_brain, brain_id='brain-a'):
-        handle = lock_brain(brain_id)
-        self.assertIsNotNone(handle)
-        handle.close()
+    def tamper(self, trial, change):
+        path = self.journal(trial)
+        record = json.loads(path.read_bytes())
+        change(record)
+        path.write_text(json.dumps(record), encoding='utf-8')
+        return path
 
-    def test_brain_lock_uses_the_actual_runner_lock_without_a_attempt_run_identity(self):
-        lock_brain, _ = self.lock_and_cleanup()
-        runner_lock = self.workspace.acquire_execution('brain-a', 'runner', 1)
-        self.assertIsNotNone(runner_lock)
-        try:
-            # A runner on brain-a blocks the brain lock there, but not on brain-b.
-            self.assertIsNone(lock_brain('brain-a'))
-            self.assert_lock_free(lock_brain, 'brain-b')
-        finally:
-            self.workspace.release_execution(runner_lock)
-        self.assert_lock_free(lock_brain)
+    def expect_free(self, brain_lock, brain='brain-a'):
+        grip = brain_lock(brain)
+        self.assertIsNotNone(grip)
+        grip.close()
 
-    def test_tidy_preserves_a_valid_cleaned_journal_and_prevents_replay(self):
-        lock_brain, proven_cleanup = self.lock_and_cleanup()
-        receipt = self.prepare('trial-a')
-        brain_lock = lock_brain('brain-a')
-        try:
-            # Running it twice is fine: the second call sees the cleaned journal.
-            self.assertTrue(proven_cleanup('trial-a', 1, receipt))
-            self.assertTrue(proven_cleanup('trial-a', 1, receipt))
-        finally:
-            brain_lock.close()
-        attempt_dir, journal = self.workspace._paths('trial-a', 1)
-        self.assertFalse(attempt_dir.exists())
-        self.assertEqual(
-            json.loads(journal.read_bytes()),
-            {'state': 'cleaned', 'input_hash': receipt['input_hash'], 'receipt': receipt},
-        )
-        # The kept journal stops the same attempt from being prepared again.
-        with self.assertRaisesRegex(ValueError, 'trial_workspace_conflict'):
-            self.prepare('trial-a')
-
-    def test_absent_attempt_is_success_but_busy_lifetime_is_not(self):
-        _, proven_cleanup = self.lock_and_cleanup()
-        self.assertTrue(proven_cleanup('never-materialized', 1, None))
-        receipt = self.prepare('busy-attempt')
-        lifetime_lock = self.workspace._try_lifetime_lock('.lifetimes', 'busy-attempt:1')
-        try:
-            self.assertFalse(proven_cleanup('busy-attempt', 1, receipt))
-            self.assertTrue(Path(receipt['path']).exists())
-        finally:
-            lifetime_lock.close()
-
-    def test_damaged_or_wrong_journal_cannot_be_relabelled_as_clean(self):
-        _, proven_cleanup = self.lock_and_cleanup()
-        damage_by_name = {
-            'hash': lambda record: record.update(input_hash='0' * 64),
-            'trial': lambda record: record['receipt'].update(trial_id='other'),
-            'path': lambda record: record['receipt'].update(path=str(self.sandbox.root)),
-            'extra': lambda record: record.update(untrusted=True),
-            'state': lambda record: record.update(state='invented'),
-        }
-        for name, damage in damage_by_name.items():
-            with self.subTest(suffix=name):
-                trial_id = 'bad-' + name
-                receipt = self.prepare(trial_id)
-                journal = self.rewrite_journal(trial_id, damage)
-                damaged_bytes = journal.read_bytes()
-                with self.assertRaises(ValueError):
-                    proven_cleanup(trial_id, 1, receipt)
-                # Refused without touching either the journal or the workspace.
-                self.assertEqual(journal.read_bytes(), damaged_bytes)
-                self.assertTrue(Path(receipt['path']).exists())
-
-    def test_durable_receipt_mismatch_and_oversized_journal_fail_closed(self):
-        _, proven_cleanup = self.lock_and_cleanup()
-        receipt = self.prepare('trial-a')
-        mismatched = copy.deepcopy(receipt)
-        mismatched['effective_hash'] = '0' * 64
-        with self.assertRaises(ValueError):
-            proven_cleanup('trial-a', 1, mismatched)
-        self.journal_of('trial-a').write_bytes(OVERSIZED_JOURNAL)
-        with self.assertRaises(ValueError):
-            proven_cleanup('trial-a', 1, receipt)
+    def expect_kept(self, receipt):
         self.assertTrue(Path(receipt['path']).exists())
 
-    def test_prepared_before_sql_receipt_commit_is_cleaned_using_its_exact_journal(self):
-        _, proven_cleanup = self.lock_and_cleanup()
-        receipt = self.prepare('precommit')
-        # No SQL receipt yet: the journal alone identifies what to remove.
-        self.assertTrue(proven_cleanup('precommit', 1, None))
+    # Tests
+
+    def test_the_brain_lock_is_the_runner_lock_itself_with_no_run_identity(self):
+        brain_lock, _ = self.tools()
+        runner = self.workspace.acquire_execution('brain-a', 'runner', 1)
+        self.assertIsNotNone(runner)
+        try:
+            # A runner on brain-a blocks that brain's lock and leaves brain-b alone.
+            self.assertIsNone(brain_lock('brain-a'))
+            self.expect_free(brain_lock, 'brain-b')
+        finally:
+            self.workspace.release_execution(runner)
+        self.expect_free(brain_lock)
+
+    def test_cleanup_keeps_a_valid_cleaned_journal_that_blocks_a_replay(self):
+        brain_lock, cleanup = self.tools()
+        receipt = self.receipt_for('trial-a')
+        grip = brain_lock('brain-a')
+        try:
+            # Doing it twice is fine, the second call finds the journal already cleaned.
+            for _ in range(2):
+                self.assertTrue(cleanup('trial-a', 1, receipt))
+        finally:
+            grip.close()
+        folder, path = self.workspace._paths('trial-a', 1)
+        self.assertFalse(folder.exists())
+        wanted = {'state': 'cleaned', 'input_hash': receipt['input_hash'], 'receipt': receipt}
+        self.assertEqual(json.loads(path.read_bytes()), wanted)
+        # Because the journal stays, the same attempt cannot be prepared a second time.
+        with self.assertRaisesRegex(ValueError, 'trial_workspace_conflict'):
+            self.receipt_for('trial-a')
+
+    def test_a_missing_attempt_counts_as_clean_while_a_busy_one_does_not(self):
+        _, cleanup = self.tools()
+        self.assertTrue(cleanup('never-materialized', 1, None))
+        receipt = self.receipt_for('busy-attempt')
+        busy = self.workspace._try_lifetime_lock('.lifetimes', 'busy-attempt:1')
+        try:
+            self.assertFalse(cleanup('busy-attempt', 1, receipt))
+            self.expect_kept(receipt)
+        finally:
+            busy.close()
+
+    def test_a_damaged_or_foreign_journal_is_never_relabelled_clean(self):
+        _, cleanup = self.tools()
+
+        def point_elsewhere(record):
+            record['receipt'].update(path=str(self.sandbox.root))
+
+        damages = [
+            ('hash', break_hash),
+            ('trial', break_trial),
+            ('path', point_elsewhere),
+            ('extra', add_extra),
+            ('state', invent_state),
+        ]
+        for label, damage in damages:
+            with self.subTest(suffix=label):
+                trial = f'bad-{label}'
+                receipt = self.receipt_for(trial)
+                path = self.tamper(trial, damage)
+                bad_bytes = path.read_bytes()
+                self.assertRaises(ValueError, cleanup, trial, 1, receipt)
+                # The refusal leaves both the journal and the workspace as they were.
+                self.assertEqual(path.read_bytes(), bad_bytes)
+                self.expect_kept(receipt)
+
+    def test_a_receipt_mismatch_or_an_oversized_journal_fails_closed(self):
+        _, cleanup = self.tools()
+        receipt = self.receipt_for('trial-a')
+        wrong = copy.deepcopy(receipt)
+        wrong['effective_hash'] = '0' * 64
+        self.assertRaises(ValueError, cleanup, 'trial-a', 1, wrong)
+        self.journal('trial-a').write_bytes(TOO_BIG)
+        self.assertRaises(ValueError, cleanup, 'trial-a', 1, receipt)
+        self.expect_kept(receipt)
+
+    def test_an_attempt_prepared_before_its_sql_receipt_is_cleaned_from_its_journal(self):
+        _, cleanup = self.tools()
+        receipt = self.receipt_for('precommit')
+        # With no SQL receipt yet, the journal alone says what has to go.
+        self.assertTrue(cleanup('precommit', 1, None))
         self.assertFalse(Path(receipt['path']).exists())
 
-    def test_legacy_abort_tidy_cannot_mask_an_invalid_journal_before_halt_proof(self):
-        receipt = self.prepare('invalid-before-cancel')
-        journal = self.rewrite_journal(
-            'invalid-before-cancel', lambda record: record.update(state='untrusted')
-        )
-        with self.assertRaises(ValueError):
-            self.workspace.cleanup('invalid-before-cancel', 1)
-        self.assertTrue(Path(receipt['path']).exists())
-        self.assertEqual(json.loads(journal.read_bytes())['state'], 'untrusted')
+    def test_the_old_abort_cleanup_cannot_hide_a_broken_journal_before_proof(self):
+        trial = 'invalid-before-cancel'
+        receipt = self.receipt_for(trial)
+        path = self.tamper(trial, lambda record: record.update(state='untrusted'))
+        self.assertRaises(ValueError, self.workspace.cleanup, trial, 1)
+        self.expect_kept(receipt)
+        self.assertEqual(json.loads(path.read_bytes())['state'], 'untrusted')
 
-    def test_foreign_process_holds_the_same_brain_execution_lock(self):
-        lock_brain, _ = self.lock_and_cleanup()
-        holder = subprocess.Popen(
-            [sys.executable, '-c', FOREIGN_LOCK_HOLDER, str(self.workspace.root)],
+    def test_a_lock_held_by_another_process_blocks_the_same_brain(self):
+        brain_lock, _ = self.tools()
+        child = subprocess.Popen(
+            [sys.executable, '-c', LOCK_HOLDER, str(self.workspace.root)],
             cwd=SERVER,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -166,15 +196,15 @@ class ExperimentCleanupTests(unittest.TestCase):
             creationflags=winproc.no_window(),
         )
         try:
-            self.assertEqual(holder.stdout.readline().strip(), 'locked')
-            self.assertIsNone(lock_brain('brain-a'))
-            holder.communicate('release\n', timeout=10)
-            self.assertEqual(holder.returncode, 0)
+            self.assertEqual(child.stdout.readline().strip(), 'locked')
+            self.assertIsNone(brain_lock('brain-a'))
+            child.communicate('release\n', timeout=10)
+            self.assertEqual(child.returncode, 0)
         finally:
-            if holder.poll() is None:
-                holder.kill()
-                holder.communicate(timeout=10)
-        self.assert_lock_free(lock_brain)
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=10)
+        self.expect_free(brain_lock)
 
 
 if __name__ == '__main__':

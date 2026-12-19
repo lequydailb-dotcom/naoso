@@ -1,21 +1,23 @@
 """The partner identity in a ChatGPT Live realtime request, checked without launching Codex.
 
 What runs here is the real builder behind `thread/realtime/start`, not just the text formatter.
-Whether the remote model actually obeys the prompt is outside what this can show.
-
-    python tests/python/test_voice_persona_payload.py
+Whether the remote model actually obeys the prompt is outside what this can show. Run the file
+directly; it raises on the first failed check.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
+import types
+from unittest import mock
 
 import voice_live
 import voice_persona
 
 
 def check(label, condition):
-    if not condition:
-        raise AssertionError(label)
-    print('ok  ' + label)
+    if condition:
+        print('ok  ' + label)
+        return
+    raise AssertionError(label)
 
 
 def no_app_server(*args, **kwargs):
@@ -23,12 +25,10 @@ def no_app_server(*args, **kwargs):
 
 
 PARTNER = 'Milo'
-partner_block = voice_persona.identity_block(
-    PARTNER,
-    'Customer support assistant at ABC Company',
-    'Be transparent that you are an AI assistant. Never claim to be human.',
-    'Speak clearly and respectfully.',
-)
+PARTNER_ROLE = 'Customer support assistant at ABC Company'
+PARTNER_RULES = 'Be transparent that you are an AI assistant. Never claim to be human.'
+PARTNER_STYLE = 'Speak clearly and respectfully.'
+partner_block = voice_persona.identity_block(PARTNER, PARTNER_ROLE, PARTNER_RULES, PARTNER_STYLE)
 partner_prompt = voice_persona.apply(voice_live.CHATGPT_LIVE_PROMPT, PARTNER, partner_block)
 
 
@@ -70,23 +70,16 @@ def check_start_params():
     )
 
 
-class _FakeProvider:
-    def __init__(self):
-        self.system = voice_live.CHATGPT_LIVE_PROMPT
-
-
 def check_memory_index():
     # A partner call must not carry the main Brain's memory index, which has nothing to do with
     # the partner; the partner's own instructions and memory already sit inside the persona.
     memory_passed = []
-    real_factory = voice_live._make_provider
 
     def recording_factory(cfg, system, recognition_lang, memory_index):
         memory_passed.append(memory_index)
-        return _FakeProvider()
+        return types.SimpleNamespace(system=voice_live.CHATGPT_LIVE_PROMPT)
 
-    voice_live._make_provider = recording_factory
-    try:
+    with mock.patch.object(voice_live, '_make_provider', recording_factory):
         voice_live.make_provider(
             {}, memory_index='Unrelated main Brain context', persona=(PARTNER, partner_block)
         )
@@ -96,8 +89,6 @@ def check_memory_index():
             'ordinary Naota call retains its global memory index',
             memory_passed[-1] == 'Normal Naota memory',
         )
-    finally:
-        voice_live._make_provider = real_factory
 
 
 def check_second_agent():

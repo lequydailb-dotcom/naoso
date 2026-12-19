@@ -1,13 +1,12 @@
-"""With "Mọi tin" (reply_when = always) a wordless group photo earns its own turn.
+"""In "Mọi tin" mode (reply_when = always) a group photo without words gets a turn of its own.
 
-    python tests/run.py zalo_photo_gather      (no network)
+    python tests/run.py zalo_photo_gather      (offline)
 
-Until now a bare photo in a group was only kept for the sender's next text, whatever the mode,
-so "Mọi tin" let it slide. In that mode alone, the photos one person posts back to back are now
-collected and handed to the bot as a single turn once they pause for PHOTO_GATHER_S. If that
-person types something in the meantime, the text takes the photo along and the collected turn is
-dropped, so the bot never replies twice. The other modes are unchanged
-(tests/python/test_zalo_anh_tron_nhom.py covers them).
+Before, a bare group photo was only held for the sender's next text in every mode, so "Mọi tin"
+silently ignored it. Now, in that mode only, photos one person posts in a row are gathered and given
+to the bot as one turn after a PHOTO_GATHER_S pause. If the same person writes something first, the
+text takes the photo with it and the gathered turn is cancelled, so the bot never answers twice. The
+other modes behave as before (tests/python/test_zalo_anh_tron_nhom.py covers them).
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -35,156 +34,169 @@ def check(name, cond, detail=''):
         failures.append(name)
 
 
-class RecordingPolicy:
-    """Stands in for the reply policy; only remembers which photos were stashed for later."""
+class PhotoMemory:
+    """A stand-in reply policy that only notes which photos were kept for a later text."""
 
     def __init__(self):
-        self.remembered = []
+        self.kept = []
 
     def nho_anh(self, meta):
-        self.remembered.append(meta)
+        self.kept.append(meta)
 
     def prepare(self, text, meta):
         return None
 
 
-def group_photo(n, sender='u7', **overrides):
-    url = f'https://f21-zpc.zdn.vn/jpg/p{n}.jpg'
-    event = {
+def photo_in_group(number, sender='u7', **changes):
+    url = f'https://f21-zpc.zdn.vn/jpg/p{number}.jpg'
+    return {
         'chat_type': 'group',
         'message_type': 'image',
         'text': url,
         'external_chat_id': 'g1',
-        'external_message_id': f'm{n}',
+        'external_message_id': f'm{number}',
         'sender_id': sender,
         'sender_name': 'Lan',
         'sender_type': 'customer',
         'created_at': time.time(),
         'metadata': {'image_url': url},
+        **changes,
     }
-    event.update(overrides)
-    return event
 
 
-def build_transport(mode):
-    policy = RecordingPolicy()
+def new_transport(mode):
+    memory = PhotoMemory()
     transport = Transport(
-        'conn-1', [], lambda *a: None, policy=policy, cfg_fn=lambda: {'reply_when': mode}
+        'conn-1', [], lambda *a: None, policy=memory, cfg_fn=lambda: {'reply_when': mode}
     )
-    return transport, policy
+    return transport, memory
 
 
-def capture_turns(transport):
-    """The collected turn re-enters xu_ly; swap that for a recorder instead of a real answer."""
-    turns = []
+def record_gathered_turns(transport):
+    """A gathered turn comes back through xu_ly; record it there instead of answering."""
+    gathered = []
 
     async def record(event):
-        turns.append(event)
+        gathered.append(event)
 
     transport.xu_ly = record
-    return turns
+    return gathered
 
 
 zp.PHOTO_GATHER_S = 0.05
 
 
-async def feed(mode, events, settle=0.2):
-    transport, policy = build_transport(mode)
-    for event in events:
-        await Transport.xu_ly(transport, event)
-    turns = capture_turns(transport)
-    await asyncio.sleep(settle)
-    return transport, policy, turns
-
-
-def run_feed(mode, events):
-    return asyncio.run(feed(mode, events))
-
-
-# ---- 1. "Mọi tin": three photos in a row become one turn, with the last photo and a count ----
-transport, policy, turns = run_feed('always', [group_photo(1), group_photo(2), group_photo(3)])
-check('always: three bare photos make exactly one turn', len(turns) == 1, turns)
-batch_meta = (turns[0].get('metadata') or {}) if turns else {}
-check(
-    'always: the turn holds the count and the last photo',
-    batch_meta.get('photo_batch') == 3 and batch_meta.get('image_url', '').endswith('p3.jpg'),
-    batch_meta,
-)
-earlier_photos = [(item['url'][-6:], item['msg']) for item in batch_meta.get('more_images', [])]
-check(
-    'always: the turn holds the earlier photos as well',
-    earlier_photos == [('p1.jpg', 'm1'), ('p2.jpg', 'm2')],
-    batch_meta,
-)
-check(
-    'always: every photo is still kept for a text that may follow',
-    len(policy.remembered) == 3,
-    policy.remembered,
-)
-check('always: nothing remains queued', transport._photo_batch == {}, transport._photo_batch)
-
-# ---- 2. Two people posting photos get a turn each ----
-_, _, turns = run_feed('always', [group_photo(1), group_photo(2, sender='u8'), group_photo(3)])
-per_sender = sorted((e['sender_id'], e['metadata']['photo_batch']) for e in turns)
-check('always: photos are collected per person', per_sender == [('u7', 2), ('u8', 1)], per_sender)
-
-
-# ---- 3. A text from the same person cancels their collected turn ----
-async def text_follows_photo():
-    transport, _ = build_transport('always')
-    await Transport.xu_ly(transport, group_photo(1))
-    await Transport.xu_ly(transport, group_photo(2, sender='u8'))
-    # This is what xu_ly does when u7's text arrives; the source check below proves it.
-    transport._drop_photo_batch('g1', 'u7')
-    turns = capture_turns(transport)
+async def post_photos(mode, photos):
+    transport, memory = new_transport(mode)
+    for photo in photos:
+        await Transport.xu_ly(transport, photo)
+    gathered = record_gathered_turns(transport)
     await asyncio.sleep(0.2)
-    return turns
+    return transport, memory, gathered
 
 
-turns = asyncio.run(text_follows_photo())
-check(
-    'always: a text from that person cancels only their collected photos',
-    [e['sender_id'] for e in turns] == ['u8'],
-    turns,
-)
-channel_source = (SERVER / 'channels' / 'zalo_personal.py').read_text(encoding='utf-8')
-check(
-    'a group text from someone with collected photos cancels them',
-    'and self._photo_batch' in channel_source
-    and "and not md0.get('photo_batch')" in channel_source
-    and "self._drop_photo_batch(thread, ev.get('sender_id'))" in channel_source,
-)
+def posted(mode, photos):
+    return asyncio.run(post_photos(mode, photos))
 
-# ---- 4. Every other mode only keeps the photo for the next text ----
-for mode in ('auto', 'mention', ''):
-    mode_label = mode or '(none)'
-    transport, policy, turns = run_feed(mode, [group_photo(1), group_photo(2)])
-    check(
-        f'mode {mode_label}: bare photos get no turn',
-        turns == [] and transport._photo_batch == {},
-        turns,
+
+def three_photos_one_turn():
+    transport, memory, gathered = posted(
+        'always', [photo_in_group(1), photo_in_group(2), photo_in_group(3)]
     )
-    check(f'mode {mode_label}: the photo is still kept', len(policy.remembered) == 2)
+    check('always: three bare photos give exactly one turn', len(gathered) == 1, gathered)
+    meta = (gathered[0].get('metadata') or {}) if gathered else {}
+    check(
+        'always: that turn carries the count and the latest photo',
+        meta.get('photo_batch') == 3 and meta.get('image_url', '').endswith('p3.jpg'),
+        meta,
+    )
+    earlier = [(item['url'][-6:], item['msg']) for item in meta.get('more_images', [])]
+    check(
+        'always: it carries the earlier photos too',
+        earlier == [('p1.jpg', 'm1'), ('p2.jpg', 'm2')],
+        meta,
+    )
+    check(
+        'always: each photo is still kept for a text that may come',
+        len(memory.kept) == 3,
+        memory.kept,
+    )
+    check('always: nothing is left waiting', transport._photo_batch == {}, transport._photo_batch)
 
-# ---- 5. The bot's own photo and a stale photo trigger nothing ----
-import zalo_personal_channel as zc  # noqa: E402
 
-zc._ID_MINH['conn-1'] = {'uid': 'u-bot'}
-stale_time = time.time() - zc.TUOI_TOI_DA - 5
-_, policy, turns = run_feed(
-    'always', [group_photo(1, sender='u-bot'), group_photo(2, created_at=stale_time)]
-)
+def one_turn_per_person():
+    _transport, _memory, gathered = posted(
+        'always', [photo_in_group(1), photo_in_group(2, sender='u8'), photo_in_group(3)]
+    )
+    counts = sorted((event['sender_id'], event['metadata']['photo_batch']) for event in gathered)
+    check('always: photos are gathered person by person', counts == [('u7', 2), ('u8', 1)], counts)
+
+
+async def photos_then_text_from_u7():
+    transport, _memory = new_transport('always')
+    await Transport.xu_ly(transport, photo_in_group(1))
+    await Transport.xu_ly(transport, photo_in_group(2, sender='u8'))
+    # What xu_ly does once u7's text arrives; the source check after this proves that wiring.
+    transport._drop_photo_batch('g1', 'u7')
+    gathered = record_gathered_turns(transport)
+    await asyncio.sleep(0.2)
+    return gathered
+
+
+CHANNEL_SOURCE = (SERVER / 'channels' / 'zalo_personal.py').read_text(encoding='utf-8')
+
+
+def text_cancels_gathered_photos():
+    gathered = asyncio.run(photos_then_text_from_u7())
+    check(
+        "always: a text from one person cancels that person's gathered photos only",
+        [event['sender_id'] for event in gathered] == ['u8'],
+        gathered,
+    )
+    check(
+        'a group text from someone with gathered photos cancels them',
+        'and self._photo_batch' in CHANNEL_SOURCE
+        and "and not md0.get('photo_batch')" in CHANNEL_SOURCE
+        and "self._drop_photo_batch(thread, ev.get('sender_id'))" in CHANNEL_SOURCE,
+    )
+
+
+def other_modes_only_keep():
+    for mode in ('auto', 'mention', ''):
+        label = mode or '(none)'
+        transport, memory, gathered = posted(mode, [photo_in_group(1), photo_in_group(2)])
+        check(
+            f'mode {label}: bare photos get no turn',
+            gathered == [] and transport._photo_batch == {},
+            gathered,
+        )
+        check(f'mode {label}: the photo is kept all the same', len(memory.kept) == 2)
+
+
+def own_and_stale_photos():
+    import zalo_personal_channel as zc
+
+    zc._ID_MINH['conn-1'] = {'uid': 'u-bot'}
+    too_old = time.time() - zc.TUOI_TOI_DA - 5
+    _transport, memory, gathered = posted(
+        'always', [photo_in_group(1, sender='u-bot'), photo_in_group(2, created_at=too_old)]
+    )
+    check(
+        "always: the bot's own photo and an old photo start no turn",
+        gathered == [] and memory.kept == [],
+        (gathered, memory.kept),
+    )
+
+
+three_photos_one_turn()
+one_turn_per_person()
+text_cancels_gathered_photos()
+other_modes_only_keep()
+own_and_stale_photos()
 check(
-    "always: neither the bot's own photo nor a stale one starts a turn",
-    turns == [] and policy.remembered == [],
-    (turns, policy.remembered),
-)
-
-# ---- 6. The collected turn is phrased so the bot can read it ----
-check(
-    'the collected turn reads as N photos without words',
-    "return f'[{pooled} ảnh, không kèm lời nhắn]', None" in channel_source
-    and "'[Một ảnh, không kèm lời nhắn]'" in channel_source,
+    'the gathered turn tells the bot it is N photos with no words',
+    "return f'[{pooled} ảnh, không kèm lời nhắn]', None" in CHANNEL_SOURCE
+    and "'[Một ảnh, không kèm lời nhắn]'" in CHANNEL_SOURCE,
 )
 
 print()

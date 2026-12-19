@@ -1,21 +1,25 @@
-"""Việc nền không tự mọc lung tung, nhất là ở giọng nói.
+"""Background jobs must not sprout on their own, least of all from voice.
 
     python tests/python/test_viec_nen_khong_moc_lung_tung.py
 
-Lỗi đã gặp: ở giao diện giọng nói cứ nói đến chữ việc là nó đi tạo việc ngầm,
-cơ chế tạo việc khó hiểu và hay làm sai. Audit ra bốn chỗ, test này khoá cả bốn:
+The bug: in the voice interface, any mention of the word for "job" made it spin up a hidden
+job, and the way jobs got created was hard to follow and often wrong. The audit found four
+spots, and this file locks all four:
 
-1. Bộ nhận lệnh "dừng việc nền" bắt nhầm câu hỏi thường ("Thôi được rồi, quảng cáo đang chạy
-   thế nào?", "tắt nhạc nền đi"): câu bị nuốt, Naota đáp "không có việc nền nào".
-2. Luật của bộ não giọng liệt kê "giao việc" như một thứ phải đẩy đi, không nói rõ nhắc tới
-   chữ "việc" KHÔNG phải lời nhờ, và không bảo hỏi lại khi không chắc.
-3. "Đừng giao lại việc trùng" chỉ là lời dặn model; máy chủ không chặn trùng, không chặn dồn.
-4. Kết quả việc nền về khung chat không mang trạng thái để vẽ thẻ, và dòng trống bị xoá sạch
-   thành bức tường chữ.
+1. The "stop background job" detector swallowed ordinary questions ("Thôi được rồi, quảng cáo
+   đang chạy thế nào?", "tắt nhạc nền đi"): the line was eaten and Naota answered that no
+   background job was running.
+2. The voice brain's rules listed "handing out jobs" as something to push along, never said
+   that MENTIONING a job is not a request, and never said to ask back when unsure.
+3. "Do not hand out a duplicate job" was only advice to the model; the server blocked neither
+   duplicates nor a pile-up.
+4. Background results reached the chat box with no status to draw a card from, and blank
+   lines were stripped out into a wall of text.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import json
 import re
 import sys
 
@@ -25,14 +29,20 @@ import channel_context  # noqa: E402
 fails = []
 
 
-def check(ten, dk, them=''):
-    print(('ok   ' if dk else 'FAIL ') + ten + ('' if dk or not them else f'  [{them}]'))
-    if not dk:
-        fails.append(ten)
+def check(name, cond, extra=''):
+    if cond:
+        print('ok   ' + name)
+        return
+    fails.append(name)
+    print('FAIL ' + name + (f'  [{extra}]' if extra else ''))
 
 
-# ---- 1. Lệnh dừng: không nuốt câu thường ----
-NUOT_NHAM = [
+def between(text, start, end):
+    return text[text.index(start) : text.index(end)]
+
+
+# --- 1. the stop order must not eat ordinary lines ---
+ORDINARY = [
     'Thôi được rồi, quảng cáo đang chạy thế nào?',
     'Bỏ qua chuyện đó, nền tảng nào bán tốt nhất?',
     'tắt nhạc nền đi',
@@ -41,9 +51,7 @@ NUOT_NHAM = [
     'Stop, nền tảng Shopee thế nào',
     'dừng lại, chiến dịch đang chạy có ổn không',
 ]
-for c in NUOT_NHAM:
-    check('KHÔNG nuốt câu thường: ' + c, vb.la_lenh_dung_viec(c) is False)
-VAN_LA_LENH = [
+REAL_STOPS = [
     'tạm dừng cái việc tìm kiếm ngầm đi nhé',
     'tắt việc tìm kiếm đang chạy',
     'dừng việc nền',
@@ -53,81 +61,93 @@ VAN_LA_LENH = [
     'stop the background task',
     'Thôi, dừng việc ngầm đi.',
 ]
-for c in VAN_LA_LENH:
-    check('vẫn nhận lệnh dừng thật: ' + c, vb.la_lenh_dung_viec(c) is True)
+for line in ORDINARY:
+    check('an ordinary line is NOT swallowed: ' + line, vb.la_lenh_dung_viec(line) is False)
+for line in REAL_STOPS:
+    check('a real stop order is still taken: ' + line, vb.la_lenh_dung_viec(line) is True)
 
-# ---- 2. Luật của bộ não giọng ----
-P = vb.SYSTEM_PROMPT
-check('luật: chỉ giao khi thật sự là lời nhờ', 'CHỈ GIAO khi câu đó thật sự là lời nhờ' in P)
-check("luật: nhắc chữ 'việc' không phải lời nhờ", "Nhắc tới chữ 'việc'" in P and 'KHÔNG' in P)
-check('luật: không chắc thì hỏi lại', 'HỎI LẠI một' in P)
-check('luật: mỗi lời nhờ chỉ giao MỘT lần', 'MỘT lần: câu nói tiếp' in P)
+# --- 2. the voice brain's rules ---
+rules = vb.SYSTEM_PROMPT
 check(
-    "luật cũ 'giao việc' không còn đứng như một loại dữ liệu cần đẩy đi",
-    'ký ức dài hạn, giao việc, nhắc hẹn' not in P,
+    'rule: hand out only when it really is a request',
+    'CHỈ GIAO khi câu đó thật sự là lời nhờ' in rules,
 )
 check(
-    'khuôn cũ các test khác dựa vào vẫn còn',
-    'MỘT câu xác nhận' in P
-    and 'chạy NỀN' in P
-    and 'tự đứng được' in P
-    and 'KHÔNG giao việc mới' in P,
+    "rule: mentioning 'job' is not a request",
+    "Nhắc tới chữ 'việc'" in rules and 'KHÔNG' in rules,
+)
+check('rule: unsure means ask back', 'HỎI LẠI một' in rules)
+check('rule: each request is handed out ONCE', 'MỘT lần: câu nói tiếp' in rules)
+check(
+    "the old 'handing out jobs' rule no longer stands as a kind of data to push along",
+    'ký ức dài hạn, giao việc, nhắc hẹn' not in rules,
+)
+OLD_SHAPE = ('MỘT câu xác nhận', 'chạy NỀN', 'tự đứng được', 'KHÔNG giao việc mới')
+check(
+    'the old shape other tests rely on is still there',
+    all(piece in rules for piece in OLD_SHAPE),
 )
 
-# ---- 3. Chốt ở máy chủ: không trùng, không dồn ----
+# --- 3. server-side lock: no duplicates, no pile-up ---
+POS_JOB = 'Tổng hợp doanh thu hôm nay từ POS'
 vb._PENDING.clear()
-vb.note_task_start('s1', 'Tổng hợp doanh thu hôm nay từ POS')
+vb.note_task_start('s1', POS_JOB)
 check(
-    'việc gần giống việc đang chạy thì là TRÙNG',
-    vb.viec_trung('s1', 'tổng hợp doanh thu hôm nay từ POS.')
-    == 'Tổng hợp doanh thu hôm nay từ POS',
+    'a job close to a running one is a DUPLICATE',
+    vb.viec_trung('s1', 'tổng hợp doanh thu hôm nay từ POS.') == POS_JOB,
 )
-check('việc khác hẳn thì không trùng', vb.viec_trung('s1', 'Đọc email mới nhất') is None)
-check(
-    'phiên khác không bị tính trùng',
-    vb.viec_trung('s2', 'Tổng hợp doanh thu hôm nay từ POS') is None,
-)
-check('chưa đủ số việc thì chưa dồn', vb.day_viec_nen('s1') is False)
-for i in range(vb.VIEC_NEN_TOI_DA - 1):
-    vb.note_task_start('s1', f'việc {i}')
-check('đủ số việc tối đa thì chặn nhận thêm', vb.day_viec_nen('s1') is True)
+check('a quite different job is no duplicate', vb.viec_trung('s1', 'Đọc email mới nhất') is None)
+check('another session is not counted as a duplicate', vb.viec_trung('s2', POS_JOB) is None)
+check('below the job limit there is no pile-up yet', vb.day_viec_nen('s1') is False)
+for n in range(vb.VIEC_NEN_TOI_DA - 1):
+    vb.note_task_start('s1', f'việc {n}')
+check('at the job limit no more are taken', vb.day_viec_nen('s1') is True)
 vb._PENDING.clear()
 
 MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
-voice = MAIN[MAIN.index('async def run_voice_turn(') : MAIN.index('async def _voice_bg_task(')]
-i_chot = voice.find('voice_brain.viec_trung(conv_sid, ask)')
-i_giao = voice.find('_nho_viec_nen_giong(conv_sid, asyncio.create_task(_voice_bg_task(')
-check('main: kiểm trùng/dồn TRƯỚC khi giao việc nền', 0 < i_chot < i_giao, f'{i_chot} {i_giao}')
-check('main: dồn việc cũng chặn', 'voice_brain.day_viec_nen(conv_sid)' in voice)
+voice = between(MAIN, 'async def run_voice_turn(', 'async def _voice_bg_task(')
+gate_at = voice.find('voice_brain.viec_trung(conv_sid, ask)')
+hand_at = voice.find('_nho_viec_nen_giong(conv_sid, asyncio.create_task(_voice_bg_task(')
 check(
-    'main: lịch sử gửi model giọng đã bóc khối ẩn',
+    'main: duplicates and pile-up are checked BEFORE the job goes out',
+    0 < gate_at < hand_at,
+    f'{gate_at} {hand_at}',
+)
+check('main: a pile-up is blocked too', 'voice_brain.day_viec_nen(conv_sid)' in voice)
+check(
+    'main: history sent to the voice model has its hidden blocks stripped',
     'strip_control_blocks(m.get("content") or "")' in voice,
 )
 
-# ---- 4. Kết quả mang trạng thái để vẽ thẻ ----
-m = re.search(r'def khoi_viec\(viec\) -> str:[\s\S]*?\n\n\n', MAIN)
-check('nhấc được khoi_viec', m is not None)
-ns = {'json': __import__('json')}
-exec(m.group(0) if m else '', ns)
-k = ns['khoi_viec']({'kind': 'task', 'status': 'done', 'title': 'Lấy giá -->x', 'id': 't1'})
-check('khối đúng khuôn NAOTA_VIEC', k.startswith('<!-- NAOTA_VIEC: {') and k.endswith(' -->'), k)
-check("tên việc chứa '-->' không làm vỡ khối", k.count('-->') == 1, k)
+# --- 4. results carry a status to draw the card from ---
+found = re.search(r'def khoi_viec\(viec\) -> str:[\s\S]*?\n\n\n', MAIN)
+check('khoi_viec can be lifted out', found is not None)
+space = {'json': json}
+exec(found.group(0) if found else '', space)
+card_block = space['khoi_viec']
+block = card_block({'kind': 'task', 'status': 'done', 'title': 'Lấy giá -->x', 'id': 't1'})
 check(
-    'strip_control_blocks bóc khối cho Telegram/Zalo/hòm thư',
-    channel_context.strip_control_blocks(k + '\nKết quả') == 'Kết quả',
+    'the block has the NAOTA_VIEC shape',
+    block.startswith('<!-- NAOTA_VIEC: {') and block.endswith(' -->'),
+    block,
 )
-check('viec rỗng thì không có khối', ns['khoi_viec'](None) == '' and ns['khoi_viec']({}) == '')
+check("a job title holding '-->' does not break the block", block.count('-->') == 1, block)
+check(
+    'strip_control_blocks removes the block for Telegram/Zalo/the inbox',
+    channel_context.strip_control_blocks(block + '\nKết quả') == 'Kết quả',
+)
+check('no job, no block', card_block(None) == '' and card_block({}) == '')
 # #1737: the chat card shows a warning instead of a green "done" when the automatic check could not run.
-k = ns['khoi_viec'](
+block = card_block(
     {'kind': 'task', 'status': 'done', 'title': 'x', 'id': 't2', 'acceptance_check': 'unverified'}
 )
 check(
     'the block carries acceptance_check so the chat card can warn',
-    '"acceptance_check": "unverified"' in k,
-    k,
+    '"acceptance_check": "unverified"' in block,
+    block,
 )
 check(
-    'push_to_chat gắn khối SAU khi bóc (không tự bóc mất)',
+    'push_to_chat adds the block AFTER stripping (it does not strip its own block)',
     re.search(
         r'body = channel_context\.strip_control_blocks\(text or \"\"\)\.strip\(\)[\s\S]{0,400}'
         r'job_card = khoi_viec\(viec\)',
@@ -136,66 +156,76 @@ check(
     is not None,
 )
 check(
-    'kênh web nhận bản riêng cho thẻ',
+    'the web channel gets its own copy for the card',
     'push_to_chat(sid, (web or text) if viec else text, viec=viec)' in MAIN,
 )
-bg = MAIN[MAIN.index('async def _voice_bg_task(') : MAIN.index('async def _start_resumed_turn(')]
+voice_job = between(MAIN, 'async def _voice_bg_task(', 'async def _start_resumed_turn(')
 check(
-    'việc nền giọng: kết quả mang thẻ',
-    'push_to_chat(conv_sid, result or empty_note, viec=card_state)' in bg
-    and 'empty_note = "(việc nền xong nhưng không có nội dung)"' in bg,
+    'voice background job: the result carries the card',
+    'push_to_chat(conv_sid, result or empty_note, viec=card_state)' in voice_job
+    and 'empty_note = "(việc nền xong nhưng không có nội dung)"' in voice_job,
 )
 check(
-    'việc nền giọng: lỗi không còn in tên lớp ngoại lệ Python ra khung chat',
-    'Việc nền lỗi: {type(e).__name__}' not in bg,
+    'voice background job: an error no longer prints the Python exception class into chat',
+    'Việc nền lỗi: {type(e).__name__}' not in voice_job,
 )
-check('việc nền giọng: bị dừng cũng là thẻ', 'viec=dict(card_state, status="cancelled")' in bg)
-check('giao việc bằng giọng: lưu dòng giao để mở lại còn thấy', '"status": "giao"' in voice)
+check(
+    'voice background job: a stopped job is a card too',
+    'viec=dict(card_state, status="cancelled")' in voice_job,
+)
+check(
+    'handing out by voice: the hand-out line is saved so reopening still shows it',
+    '"status": "giao"' in voice,
+)
 
-# Kanban: giữ dòng trống, kèm thẻ + bản web
+# Kanban: blank lines kept, with the card and the web copy.
 sys.path.insert(0, str(SERVER))
 import tasks as tasks_mod  # noqa: E402
 
-gui = []
+sent = []
 
 
-async def _bat(chat_id, text, **kw):
-    gui.append((text, kw))
+async def capture(chat_id, text, **kw):
+    sent.append((text, kw))
 
 
 class _D:
-    report = staticmethod(_bat)
+    report = staticmethod(capture)
 
 
 class _F:
     deps = _D()
 
 
-ket = 'Đoạn một.\n\n- ý a\n- ý b\n\n\n\n## Tiêu đề\nĐoạn hai.'
-asyncio.run(
-    tasks_mod.TasksFeature._report(
-        _F(),
-        {'title': 'Tổng hợp', 'status': 'done', 'result': ket, 'chat_id': 'web:abc', 'id': 't9'},
-    )
-)
-text, kw = gui[0]
-check('kết quả giữ dòng trống giữa các đoạn', 'Đoạn một.\n\n- ý a' in text, repr(text))
-check('chuỗi dòng trống dài gộp về một', '\n\n\n' not in text)
+result_text = 'Đoạn một.\n\n- ý a\n- ý b\n\n\n\n## Tiêu đề\nĐoạn hai.'
+task = {
+    'title': 'Tổng hợp',
+    'status': 'done',
+    'result': result_text,
+    'chat_id': 'web:abc',
+    'id': 't9',
+}
+asyncio.run(tasks_mod.TasksFeature._report(_F(), task))
+text, kw = sent[0]
+web = kw.get('web', '')
+check('the result keeps blank lines between paragraphs', 'Đoạn một.\n\n- ý a' in text, repr(text))
+check('long runs of blank lines collapse to one', '\n\n\n' not in text)
 check(
-    'kèm thông tin thẻ việc',
+    'the job card details come along',
     kw.get('viec', {}).get('status') == 'done' and kw['viec'].get('id') == 't9',
 )
 check(
-    "bản web bỏ câu đầu emoji và câu 'xem ở trang Việc'",
-    "Việc 'Tổng hợp'" not in kw.get('web', '')
-    and 'trang Việc' not in kw.get('web', '')
-    and kw.get('web', '').startswith('Đoạn một.'),
+    "the web copy drops the emoji opener and the 'see the Tasks page' line",
+    "Việc 'Tổng hợp'" not in web and 'trang Việc' not in web and web.startswith('Đoạn một.'),
     kw.get('web'),
 )
-check('bản đầy đủ (hòm thư) vẫn giữ tiêu đề', 'Tổng hợp' in text)
+check('the full copy (inbox) still keeps the title', 'Tổng hợp' in text)
 
-# Luồng Cộng sự: có cổng "chỉ khi chủ bảo"
-check('Cộng sự: việc nền chỉ khi chủ bảo rõ', 'Việc nền (`naota_task`) CHỈ khi chủ bảo' in MAIN)
+# The Partner flow has its "only when the owner says so" gate.
+check(
+    'Partner: background jobs only when the owner says so plainly',
+    'Việc nền (`naota_task`) CHỈ khi chủ bảo' in MAIN,
+)
 
 print(f'\n{len(fails)} FAIL' if fails else '\nTất cả xanh')
 sys.exit(1 if fails else 0)

@@ -1,37 +1,35 @@
-"""Regression: việc nền phải HIỆN RA, và lời hứa suông phải bị đính chính.
+"""Regression: background work has to SHOW, and an empty promise has to be corrected.
 
-Lỗi thật (khung chat):
+The real report, from the chat box: with super saving mode on, Naota often answered with a
+promise and then never reported back. With an agent running in the background there was no way
+to tell whether it was really running. Claude shows background work at the top of the
+conversation; here nothing showed, and nothing ran either.
 
-    Đang bật chức năng siêu tiết kiệm, nhiều khi nó trả lời như này nhưng không hề báo
-     lại chút nào cả. Và có agent chạy ngầm thì cũng không biết là nó đang chạy thật hay
-     không? Không giống như claude nếu đang chạy ngầm thì vẫn có báo ở đầu hội thoại. Đây là
-     không thấy gì luôn và không chạy luôn.
+What Naota had said: "Em đang dò code để xem trong nhóm bot có lọc tin nhắn (theo mention,
+reply, hay AI tự quyết định) trước khi trả lời hay không, có kết quả em báo ngay." Then silence.
 
-Câu Naota nói: "Em đang dò code để xem trong nhóm bot có lọc tin nhắn (theo mention,
-reply, hay AI tự quyết định) trước khi trả lời hay không, có kết quả em báo ngay." Rồi hết.
+Three root causes, all guarded here:
 
-Ba gốc rễ, test này canh cả ba:
+  1. **Nobody caught the empty promise.** The old rule banned one sample sentence ("em sẽ đợi
+     các agent chạy xong rồi tổng hợp"), so "working on it, will report" slipped straight
+     through. The server now spots promises, compares them with REAL background work, and when
+     there is none it adds a correction right under the answer.
 
-  1. **Hứa suông không ai bắt.** Luật cũ chỉ cấm đúng một câu mẫu ("em sẽ đợi các agent chạy
-     xong rồi tổng hợp"), nên kiểu "đang làm, xong báo" lọt thẳng. Nay server tự dò lời hứa
-     rồi đối chiếu với việc nền THẬT, không có thì tự đính chính ngay dưới câu trả lời.
+  2. **Nothing visible was running.** The chat box said not a word about background work. There
+     is now a `/background` endpoint and a status strip in the chat box.
 
-  2. **Không thấy gì đang chạy.** Khung chat không hiện một chữ nào về việc nền. Nay có
-     endpoint `/background` + dải trạng thái trong khung chat.
+  3. **Nothing ran.** Kanban orchestration defaults to `off`, so work handed out from chat sat
+     still forever. The `naota-task` plugin had a warning line for this, but its gate was wrong
+     (`not view.get("orchestration")`, while the value is the string "off", always truthy), so
+     it NEVER printed, and `op=add` even promised "Việc chạy nền. Kết quả tự về".
 
-  3. **Không chạy luôn.** Điều phối Kanban mặc định `off`, nên việc giao từ chat nằm im vô
-     thời hạn. Plugin `naota-task` có sẵn một dòng cảnh báo cho chuyện này, nhưng cổng viết
-     sai (`not view.get("orchestration")` - mà giá trị là chuỗi "off", luôn truthy) nên nó
-     CHƯA TỪNG in ra lần nào, và `op=add` thì còn hứa thẳng "Việc chạy nền. Kết quả tự về".
-
-Chạy:
+Run:
     python tests/python/test_viec_nen_hien_ra.py
 """
 
 import json
 import os
 import re
-import sys
 import tempfile
 
 from _paths import ROOT, SERVER, DASHBOARD, SYSTEM  # noqa: E402,F401
@@ -42,300 +40,317 @@ import background_status as bg  # noqa: E402
 import channel_context  # noqa: E402
 
 fails = []
+CHAT = 'web:s1'
 
 
 def check(name: str, condition: bool) -> None:
-    print(('PASS: ' if condition else 'FAIL: ') + name)
-    if not condition:
+    if condition:
+        print('PASS: ' + name)
+    else:
+        print('FAIL: ' + name)
         fails.append(name)
 
 
-# ─────────── 1. Bắt lời hứa "xong em báo" ───────────
-# Câu NGUYÊN VĂN của ca thật - đây là ca phải bắt được, không được trượt.
-CAU_THAT = (
+def view(tasks=(), loops=(), reminders=(), mode='off', **extra):
+    return bg.active_view(
+        list(tasks), list(loops), list(reminders), chat_id=CHAT, orchestration=mode, **extra
+    )
+
+
+def read(folder, *parts):
+    return folder.joinpath(*parts).read_text(encoding='utf-8')
+
+
+# --- 1. catching the "will report when done" promise ---
+# The REAL sentence from the report, word for word: this one must be caught, no slipping.
+REAL_SENTENCE = (
     'Em đang dò code để xem trong nhóm bot có lọc tin nhắn (theo mention, reply, hay '
     'AI tự quyết định) trước khi trả lời hay không, có kết quả em báo ngay.'
 )
-check('bắt được ĐÚNG câu của ca thật', bool(bg.detect_promise(CAU_THAT)))
+check('catches EXACTLY the sentence of the real case', bool(bg.detect_promise(REAL_SENTENCE)))
 
-for cau in [
+PROMISES = [
     'Ok anh, em sẽ báo lại ngay khi xong nhé.',
     'Anh chờ em một chút, em kiểm tra rồi nói anh.',
     'Em đang kiểm tra lại cấu hình, xong em báo anh.',
     'Em sẽ đợi các agent chạy nền hoàn tất rồi tổng hợp cho anh.',
     'Để em chạy thử rồi cập nhật cho anh sau.',
     "I'll get back to you once the check finishes.",
-]:
-    check(f'bắt lời hứa: {cau[:44]}…', bool(bg.detect_promise(cau)))
+]
+for sentence in PROMISES:
+    check(f'catches a promise: {sentence[:44]}…', bool(bg.detect_promise(sentence)))
 
-# Không được bắt nhầm. Cảnh báo thừa dán dưới một câu trả lời đúng làm người dùng mất tin vào
-# chính dòng cảnh báo đó - hỏng nặng hơn là thiếu.
-for cau in [
+# No false catches. A needless warning under a correct answer teaches the user to distrust the
+# warning itself, which is worse than missing one.
+NOT_PROMISES = [
     'Doanh thu tuần này 42 triệu, tăng 12% so với tuần trước. Anh nên tăng ngân sách quảng cáo.',
     'Em đã báo kết quả ở trên rồi ạ.',
     'Em đã giao 3 việc nền, kết quả sẽ tự hiện ở đây khi xong.',
     'Anh báo em biết khi nào cần chạy lại nhé.',
     'Nhóm bot lọc tin nhắn theo mention, code nằm ở telegram_bot.py dòng 240.',
     'Em không kiểm tra được vì chưa đấu MCP Gmail.',
-]:
-    check(f'KHÔNG bắt nhầm: {cau[:44]}…', not bg.detect_promise(cau))
+]
+for sentence in NOT_PROMISES:
+    check(f'NO false catch: {sentence[:44]}…', not bg.detect_promise(sentence))
 
+quoted = "Đoạn cũ ghi vậy:\n```\nreply = 'xong em báo anh'\n```\nEm đã sửa rồi."
 check(
-    'bỏ qua lời hứa nằm trong khối mã (model dán lại code, không phải nó hứa)',
-    not bg.detect_promise("Đoạn cũ ghi vậy:\n```\nreply = 'xong em báo anh'\n```\nEm đã sửa rồi."),
+    'a promise inside a code block is ignored (the model pasted code, it did not promise)',
+    not bg.detect_promise(quoted),
 )
-
 check(
-    'dấu tiếng Việt không làm trượt mẫu (đ/Đ phải map tay, NFKD không phân rã)',
+    'Vietnamese marks do not make the pattern miss (đ/Đ mapped by hand, NFKD does not split it)',
     bool(bg.detect_promise('em đang dò lại rồi báo anh')),
 )
 
 
-# ─────────── 2. Đối chiếu với việc nền THẬT ───────────
-TASK_CHAY = {'id': 't_1', 'title': 'So sánh skill', 'status': 'running', 'chat_id': 'web:s1'}
-TASK_CHO = {'id': 't_2', 'title': 'Rà log', 'status': 'triage', 'chat_id': 'web:s1'}
-LOOP = {'slug': 'canh-doanh-thu', 'name': 'Canh doanh thu', 'enabled': True, 'owner_chat': 'web:s1'}
-REM = {'id': 'r_1', 'label': 'Uống thuốc', 'chat_id': 'web:s1', 'due_at': 100.0}
+# --- 2. compared with REAL background work ---
+RUNNING = {'id': 't_1', 'title': 'So sánh skill', 'status': 'running', 'chat_id': CHAT}
+QUEUED = {'id': 't_2', 'title': 'Rà log', 'status': 'triage', 'chat_id': CHAT}
+LOOP = {'slug': 'canh-doanh-thu', 'name': 'Canh doanh thu', 'enabled': True, 'owner_chat': CHAT}
+REMINDER = {'id': 'r_1', 'label': 'Uống thuốc', 'chat_id': CHAT, 'due_at': 100.0}
 
-v_rong = bg.active_view([], [], [], chat_id='web:s1', orchestration='off')
-check('không có việc nào → count 0', v_rong['count'] == 0)
-check('không có việc nào → đúng là hứa suông', not bg.has_pending_work(v_rong))
+nothing = view()
+check('no work at all -> count 0', nothing['count'] == 0)
+check('no work at all -> it really is an empty promise', not bg.has_pending_work(nothing))
 
-v_chay = bg.active_view([TASK_CHAY], [], [], chat_id='web:s1', orchestration='auto')
-check('có việc đang chạy → count 1', v_chay['count'] == 1 and v_chay['running_count'] == 1)
-check('việc đang chạy → KHÔNG cảnh báo hứa suông', bg.has_pending_work(v_chay))
-check('việc khớp chat_id được đánh dấu mine', v_chay['items'][0]['mine'] is True)
+running = view([RUNNING], mode='auto')
+check('work running -> count 1', running['count'] == 1 and running['running_count'] == 1)
+check('work running -> NO empty-promise warning', bg.has_pending_work(running))
+check('work with a matching chat_id is marked mine', running['items'][0]['mine'] is True)
 
-v_khac = bg.active_view(
-    [{**TASK_CHAY, 'chat_id': 'web:s9'}], [], [], chat_id='web:s1', orchestration='auto'
-)
+elsewhere = view([{**RUNNING, 'chat_id': 'web:s9'}], mode='auto')
 check(
-    'việc của hội thoại KHÁC vẫn hiện nhưng không mine',
-    v_khac['count'] == 1 and v_khac['mine_count'] == 0,
+    'work of ANOTHER conversation still shows, just not as mine',
+    elsewhere['count'] == 1 and elsewhere['mine_count'] == 0,
 )
 
-# Ca đắt nhất của cả bản này: việc đã giao, nằm trong hàng đợi, mà điều phối tắt.
-v_ket = bg.active_view([TASK_CHO], [], [], chat_id='web:s1', orchestration='off')
-check('điều phối TẮT: việc xếp hàng bị đếm là ĐỨNG IM', v_ket['stalled_count'] == 1)
+# The costliest case of this release: work handed out, queued, with orchestration off.
+stuck = view([QUEUED])
+check('orchestration OFF: queued work counts as STANDING STILL', stuck['stalled_count'] == 1)
 check(
-    'điều phối TẮT: việc xếp hàng KHÔNG cứu được lời hứa (nó sẽ không chạy)',
-    not bg.has_pending_work(v_ket),
+    'orchestration OFF: queued work does NOT rescue the promise (it will not run)',
+    not bg.has_pending_work(stuck),
 )
-v_auto = bg.active_view([TASK_CHO], [], [], chat_id='web:s1', orchestration='auto')
-check('điều phối AUTO: việc xếp hàng thì có chạy thật', bg.has_pending_work(v_auto))
-check('điều phối AUTO: không còn đếm là đứng im', v_auto['stalled_count'] == 0)
+moving = view([QUEUED], mode='auto')
+check('orchestration AUTO: queued work does run', bg.has_pending_work(moving))
+check('orchestration AUTO: no longer counted as standing still', moving['stalled_count'] == 0)
 
-# Loop và nhắc hẹn chạy bằng scheduler riêng, không phụ thuộc điều phối Kanban.
+# Loops and reminders run on their own scheduler, independent of Kanban orchestration.
 check(
-    'loop đang bật thì tính là có việc nền dù điều phối tắt',
-    bg.has_pending_work(bg.active_view([], [LOOP], [], chat_id='web:s1', orchestration='off')),
+    'an enabled loop counts as background work even with orchestration off',
+    bg.has_pending_work(view(loops=[LOOP])),
 )
+check('a reminder waiting for its time counts too', bg.has_pending_work(view(reminders=[REMINDER])))
 check(
-    'nhắc hẹn chờ tới giờ cũng tính',
-    bg.has_pending_work(bg.active_view([], [], [REM], chat_id='web:s1', orchestration='off')),
-)
-check(
-    'loop đã TẮT thì không tính',
-    not bg.has_pending_work(
-        bg.active_view([], [{**LOOP, 'enabled': False}], [], chat_id='web:s1', orchestration='off')
-    ),
+    'a DISABLED loop does not count',
+    not bg.has_pending_work(view(loops=[{**LOOP, 'enabled': False}])),
 )
 
-v_tron = bg.active_view(
-    [TASK_CHO, TASK_CHAY], [LOOP], [REM], chat_id='web:s1', orchestration='auto'
-)
+mixed = view([QUEUED, RUNNING], [LOOP], [REMINDER], mode='auto')
 check(
-    'việc của hội thoại này xếp trước, đang chạy trước việc chờ',
-    v_tron['items'][0]['status'] == 'running',
+    "this conversation's work comes first, running before waiting",
+    mixed['items'][0]['status'] == 'running',
 )
 
 
-# ─────────── 2b. Mức của dải: chỉ CẮT NGANG khung chat khi đáng ───────────
-# Lỗi đã gặp tiếp: dải hiển thị 9 việc nền, người dùng không muốn
-# nó cắt ngang khung chat. Chín cái đó là chín NHẮC HẸN đang đợi tới giờ - không chạy,
-# không hỏng, không cần ai làm gì. Dải sinh ra để trả lời "ngay lúc này có gì đang chạy cho tôi
-# không"; nhắc hẹn chờ tới giờ trả lời "không", và "không" thì phải im lặng.
-CHIN_NHAC = [
-    {'id': f'r_{i}', 'label': f'Nhắc {i}', 'chat_id': 'web:s1', 'due_at': 1e9} for i in range(9)
+# --- 2b. the strip level: only CUT INTO the chat box when it is worth it ---
+# The next bug: the strip showed 9 background jobs and the user did not want it cutting into the
+# chat. Those nine were nine REMINDERS waiting for their time: not running, not broken, needing
+# nobody. The strip answers "is anything running for me right now"; a waiting reminder answers
+# "no", and "no" has to stay quiet.
+nine_reminders = [
+    {'id': f'r_{n}', 'label': f'Nhắc {n}', 'chat_id': CHAT, 'due_at': 1e9} for n in range(9)
 ]
-v_nhac = bg.active_view([], [], CHIN_NHAC, chat_id='web:s1', orchestration='off')
-check('9 nhắc hẹn chờ tới giờ → mức idle (dải ẩn hẳn)', v_nhac['level'] == 'idle')
-check('9 nhắc hẹn vẫn được đếm, chỉ là không hiện', v_nhac['count'] == 9)
-check(
-    'loop đang bật mà chưa tới giờ cũng là idle',
-    bg.active_view([], [LOOP], [], chat_id='web:s1', orchestration='off')['level'] == 'idle',
-)
-check('có việc đang chạy → mức run', v_chay['level'] == 'run')
-check('việc vừa giao mà điều phối tắt → mức stall', v_ket['level'] == 'stall')
-check('điều phối auto thì việc xếp hàng không còn là stall', v_auto['level'] == 'idle')
+waiting = view(reminders=nine_reminders)
+check('9 reminders waiting -> level idle (strip fully hidden)', waiting['level'] == 'idle')
+check('the 9 reminders are still counted, just not shown', waiting['count'] == 9)
+check('an enabled loop not yet due is idle too', view(loops=[LOOP])['level'] == 'idle')
+check('work running -> level run', running['level'] == 'run')
+check('work just handed out with orchestration off -> level stall', stuck['level'] == 'stall')
+check('with orchestration auto, queued work is no longer stall', moving['level'] == 'idle')
 
-# Backlog cũ KHÔNG được sơn vàng khung chat mãi mãi: dải nào hiện suốt thì thành dải không ai
-# đọc, và lúc có việc hỏng thật cũng chẳng ai nhìn.
-CU = {
+# An old backlog must NOT paint the chat box yellow forever: a strip that always shows becomes a
+# strip nobody reads, and then a real failure goes unseen too.
+FORGOTTEN = {
     'id': 't_cu',
     'title': 'Việc để quên',
     'status': 'todo',
-    'chat_id': 'web:s1',
+    'chat_id': CHAT,
     'created_at': 1_000.0,
     'updated_at': 1_000.0,
 }
-v_cu = bg.active_view([CU], [], [], chat_id='web:s1', orchestration='off', now=1_000_000.0)
-check('việc xếp hàng từ lâu không còn tính là đứng im', v_cu['stalled_count'] == 0)
-check('việc xếp hàng từ lâu → dải ẩn', v_cu['level'] == 'idle')
-MOI = {**CU, 'created_at': 999_000.0, 'updated_at': 999_000.0}
-v_moi = bg.active_view([MOI], [], [], chat_id='web:s1', orchestration='off', now=1_000_000.0)
+NOW = 1_000_000.0
+old = view([FORGOTTEN], now=NOW)
+check('work queued long ago no longer counts as standing still', old['stalled_count'] == 0)
+check('work queued long ago -> strip hidden', old['level'] == 'idle')
+fresh = view([{**FORGOTTEN, 'created_at': 999_000.0, 'updated_at': 999_000.0}], now=NOW)
 check(
-    'việc vừa giao trong ngày thì vẫn báo là đứng im',
-    v_moi['stalled_count'] == 1 and v_moi['level'] == 'stall',
+    'work handed out today still reports as standing still',
+    fresh['stalled_count'] == 1 and fresh['level'] == 'stall',
 )
 check(
-    'mục đứng im được đánh dấu sẵn để dải khỏi đoán lại luật',
-    v_moi['items'][0]['stalled'] is True and v_nhac['items'][0]['stalled'] is False,
+    'standing-still entries come pre-marked so the strip need not guess the rule',
+    fresh['items'][0]['stalled'] is True and waiting['items'][0]['stalled'] is False,
 )
 
 note = bg.promise_note('off')
-check('dòng đính chính nói rõ KHÔNG có việc nền nào', 'KHÔNG đặt việc nền nào' in note)
-check('dòng đính chính nêu luôn chuyện điều phối tắt', 'trang Nhiệm vụ' in note)  # the Tasks page
-check('dòng đính chính không dùng em dash (luật CLAUDE.md)', '\u2014' not in note)
+check('the correction says plainly there is NO background work', 'KHÔNG đặt việc nền nào' in note)
 check(
-    'promise_note khi điều phối auto thì không đổ lỗi cho điều phối',
+    'the correction also names orchestration being off', 'trang Nhiệm vụ' in note
+)  # the Tasks page
+check('the correction has no em dash (CLAUDE.md rule)', '\u2014' not in note)
+check(
+    'with orchestration auto, promise_note does not blame orchestration',
     'trang Việc' not in bg.promise_note('auto'),
 )
-# Dòng này đọc giữa dòng chat nên phải NGẮN: bản cũ ba đoạn làm người đọc không hiểu gì
-# Giữ trần để lần sau có ai nới câu thì test chặn lại.
-check('đính chính ngắn, đọc là hiểu', len(bg.promise_note('auto')) <= 260)
-check('đính chính vẫn chỉ được việc cần làm tiếp', 'làm luôn' in note and 'giao việc nền' in note)
-
-
-# ─────────── 3. Server: endpoint + móc nối ───────────
-MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
-check('main.py có endpoint /background', '@app.get("/background")' in MAIN)
+# This line is read mid-chat so it must be SHORT: the old three-paragraph version lost readers.
+# The ceiling stays so a later edit that pads the sentence gets stopped here.
+check('the correction is short and clear', len(bg.promise_note('auto')) <= 260)
 check(
-    '/background nhận chat_id để đánh dấu việc của đúng khung chat',
+    'the correction still points at what to do next', 'làm luôn' in note and 'giao việc nền' in note
+)
+
+
+# --- 3. server: endpoint and hooks ---
+MAIN = read(SERVER, 'main.py')
+check('main.py has the /background endpoint', '@app.get("/background")' in MAIN)
+check(
+    '/background takes chat_id to mark the work of the right chat box',
     re.search(r'def background_active\(.*?chat_id: str = Query', MAIN, re.S) is not None,
 )
 check(
-    'dashboard: lượt xong thì kiểm lời hứa rồi đẩy đính chính vào đúng phiên',
+    'dashboard: when a turn ends the promise is checked and the correction goes to the right session',
     '_canh_bao_hua_suong(' in MAIN and 'await push_to_chat(t.sid, warning)' in MAIN,
 )
-check(
-    'telegram: đính chính nối vào cuối tin nhắn (tin chưa gửi đi)',
-    '_append_note(out, await _canh_bao_hua_suong(brain, str(chat_id or ""), out.get("text") or "", runtime_trace))'
-    in MAIN,
+TELEGRAM_HOOK = (
+    '_append_note(out, await _canh_bao_hua_suong(brain, str(chat_id or ""), '
+    'out.get("text") or "", runtime_trace))'
 )
+check('telegram: the correction is appended to the message (not yet sent)', TELEGRAM_HOOK in MAIN)
 check(
-    'bot chuyên trách KHÔNG bị dán đính chính nội bộ',
+    'dedicated bots do NOT get the internal correction pasted on',
     'if not bot and isinstance(out, dict):' in MAIN,
 )
 check(
-    'đọc kho việc lỗi thì im lặng chứ không cảnh báo bừa',
+    'if the task store cannot be read it stays quiet instead of warning at random',
     re.search(r'except Exception:\s*\n\s*return \"\"\s*# không đọc được kho việc', MAIN),
 )
 
 
-# ─────────── 4. Prompt: cấm hẹn suông ở MỌI kênh ───────────
-BLOCK_WEB = channel_context.build_channel_block('dashboard', {'session_id': 's1'})
-BLOCK_TG = channel_context.build_channel_block('telegram', {'chat_id': '42'})
-BLOCK_CLI = channel_context.build_channel_block('cli', {})
-for ten, blk in (('web', BLOCK_WEB), ('telegram', BLOCK_TG), ('cli', BLOCK_CLI)):
-    # The prompt is English since 2026-11-15 and its sample promises are English; the rule says it covers
-    # every language and form of address, while the detector of section 1 still catches em/anh/chị/tôi.
+# --- 4. prompt: empty promises are banned on EVERY channel ---
+blocks = {
+    'web': channel_context.build_channel_block('dashboard', {'session_id': 's1'}),
+    'telegram': channel_context.build_channel_block('telegram', {'chat_id': '42'}),
+    'cli': channel_context.build_channel_block('cli', {}),
+}
+for channel, text in blocks.items():
+    # The prompt has been English since 2026-11-15 with English sample promises; the rule says it
+    # covers every language and form of address, and section 1's detector still catches em/anh/chị/tôi.
     check(
-        f"{ten}: prompt cấm hứa 'có kết quả mình báo ngay'",
-        "I'll report as soon as I have the result" in blk
-        and 'DO NOT PROMISE WHAT YOU CANNOT DO' in blk,
+        f"{channel}: prompt bans 'I'll report as soon as I have the result'",
+        "I'll report as soon as I have the result" in text
+        and 'DO NOT PROMISE WHAT YOU CANNOT DO' in text,
     )
     check(
-        f'{ten}: prompt nói rõ luật áp cho MỌI biến thể xưng hô',
-        'in any language and any form of address' in blk,
+        f'{channel}: prompt says the rule covers EVERY form of address',
+        'in any language and any form of address' in text,
     )
     check(
-        f'{ten}: prompt bắt thuật đúng kết quả tool khi điều phối tắt',
-        'says orchestration is OFF' in blk,
+        f'{channel}: prompt requires relaying the tool result when orchestration is off',
+        'says orchestration is OFF' in text,
     )
 check(
-    'web: prompt nói rõ server tự kiểm lời hứa', 'the server paste a correction line' in BLOCK_WEB
+    'web: prompt says the server checks promises itself',
+    'the server paste a correction line' in blocks['web'],
 )
 
 
-# ─────────── 5. Plugin naota-task: cổng điều phối phải ĐÚNG ───────────
-PLUGIN = (SYSTEM / 'plugins' / 'naota-task' / 'plugin.py').read_text(encoding='utf-8')
+# --- 5. naota-task plugin: the orchestration gate must be RIGHT ---
+PLUGIN = read(SYSTEM, 'plugins', 'naota-task', 'plugin.py')
 check(
-    'bỏ cổng sai `not view.get("orchestration")` (chuỗi \'off\' luôn truthy)',
+    'the wrong gate `not view.get("orchestration")` is gone (the string \'off\' is always truthy)',
     'not view.get("orchestration")' not in PLUGIN,
 )
-check("cổng mới so đúng với 'auto'", '== "auto"' in PLUGIN)
+check("the new gate compares with 'auto'", '== "auto"' in PLUGIN)
 check(
-    "op=add chỉ hứa 'kết quả tự về' khi điều phối THẬT SỰ chạy",
+    "op=add only promises 'kết quả tự về' when orchestration REALLY runs",
     re.search(r'if _dieu_phoi_chay\(muc\):\s*\n\s*ra\.append\(\"Việc chạy nền', PLUGIN) is not None,
 )
-check('op=add cảnh báo khi điều phối tắt', '_CANH_BAO_DIEU_PHOI.format(muc=muc)' in PLUGIN)
-check('cảnh báo dặn model đừng hứa việc đang chạy', 'đừng hứa là việc đang chạy' in PLUGIN)
+check('op=add warns when orchestration is off', '_CANH_BAO_DIEU_PHOI.format(muc=muc)' in PLUGIN)
+check(
+    'the warning tells the model not to promise the work is running',
+    'đừng hứa là việc đang chạy' in PLUGIN,
+)
 
 
-# ─────────── 6. Dashboard: dải trạng thái ───────────
-HTML = (DASHBOARD / 'index.html').read_text(encoding='utf-8')
-STRIP = (DASHBOARD / 'background-strip.js').read_text(encoding='utf-8')
-APPJS = (DASHBOARD / 'app.js').read_text(encoding='utf-8')
-CONSOLE = (DASHBOARD / 'console.js').read_text(encoding='utf-8')
-CSS = (DASHBOARD / 'style.css').read_text(encoding='utf-8')
-# Câu tiếng Việt của dải dời vào từ điển i18n, .js chỉ còn gọi khoá.
-# Nên soi CẢ HAI vế: dải gọi đúng khoá, và khoá đó trong vi.json nói đúng câu.
-_VI = json.loads((DASHBOARD / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+# --- 6. dashboard: the status strip ---
+HTML = read(DASHBOARD, 'index.html')
+STRIP = read(DASHBOARD, 'background-strip.js')
+APPJS = read(DASHBOARD, 'app.js')
+CONSOLE = read(DASHBOARD, 'console.js')
+CSS = read(DASHBOARD, 'style.css')
+# The strip's Vietnamese sentences moved into the i18n dictionary and the .js only calls keys,
+# so both halves are checked: the strip calls the right key, and that key in vi.json says it.
+VI = json.loads(read(DASHBOARD, 'i18n', 'vi.json'))
 
 check(
-    'index.html có ô dải việc nền, mặc định ẩn',
+    'index.html has the background strip slot, hidden by default',
     'id="bgStrip"' in HTML and re.search(r'id="bgStrip"[^>]*hidden', HTML) is not None,
 )
 check(
-    'index.html nạp background-strip.js SAU app.js',
+    'index.html loads background-strip.js AFTER app.js',
     HTML.index('background-strip.js') > HTML.index('app.js?v='),
 )
-# The strip lives in the header status line, shown on every page, so the chat page no longer borrows it.
+# The strip sits in the header status line on every page, so the chat page no longer borrows it.
 check(
-    'dải nằm ở dòng trạng thái trên cùng, mọi trang đều thấy',
+    'the strip sits in the top status line, visible on every page',
     re.search(r'id="statusLine"[\s\S]{0,300}id="bgStrip"', HTML) is not None
     and '"bgStrip"' not in CONSOLE,
 )
+strip_pins = [
+    ('the strip asks /background with brain + chat_id', ["'/background?brain='", 'chat_id=']),
+    ('the strip uses the web: prefix just as _notify_owner expects', ["'web:' + session"]),
+    ('the strip hides fully when there is no work', ['return clearStrip();', 'box.hidden = true']),
+    (
+        'the strip also hides when only work waiting for its time is left (level idle)',
+        [
+            "const visibleLevel = level === 'run' || level === 'stall';",
+            '!items.length || !visibleLevel',
+        ],
+    ),
+    (
+        'the strip draws only the work behind that level, not the whole queue',
+        ["isRun ? item.status === 'running' : !!item.stalled"],
+    ),
+    ('the strip has a chip ceiling', ['MAX_CHIP']),
+    (
+        'the deciding part is a pure function, testable in node (tests/js/test_dai_viec_nen.js)',
+        ['module.exports = { quyetDinh: quyetDinh'],
+    ),
+]
+for label, needles in strip_pins:
+    check(label, all(n in STRIP for n in needles))
 check(
-    'dải hỏi /background kèm brain + chat_id',
-    "'/background?brain='" in STRIP and 'chat_id=' in STRIP,
-)
-check('dải dùng tiền tố web: đúng như _notify_owner mong đợi', "'web:' + session" in STRIP)
-check('dải ẩn hẳn khi không có việc nào', 'return clearStrip();' in STRIP and 'box.hidden = true' in STRIP)
-check(
-    'dải ẩn luôn khi chỉ còn việc chờ tới giờ (mức idle)',
-    "const visibleLevel = level === 'run' || level === 'stall';" in STRIP
-    and '!items.length || !visibleLevel' in STRIP,
-)
-check(
-    'dải chỉ vẽ đúng việc gây ra mức đó, không đổ cả hàng đợi',
-    "isRun ? item.status === 'running' : !!item.stalled" in STRIP,
-)
-check('dải có trần số chip', 'MAX_CHIP' in STRIP)
-check(
-    'phần quyết định là hàm thuần, test bằng node được (tests/js/test_dai_viec_nen.js)',
-    'module.exports = { quyetDinh: quyetDinh' in STRIP,
-)
-check(
-    'dải nói thẳng khi việc KHÔNG tự chạy',
+    'the strip says plainly when work will NOT run by itself',
     'bgs.dau_stall' in STRIP
-    and 'KHÔNG tự chạy' in _VI.get('bgs.dau_stall', '')
+    and 'KHÔNG tự chạy' in VI.get('bgs.dau_stall', '')
     and 'bgs.warn_xep_hang' in STRIP
-    and 'AI tự vận hành' in _VI.get('bgs.warn_xep_hang', ''),
+    and 'AI tự vận hành' in VI.get('bgs.warn_xep_hang', ''),
 )
 check(
-    'dải không vẽ lại DOM khi trạng thái không đổi (đỡ nháy)',
+    'the strip does not redraw the DOM when nothing changed (less flicker)',
     'lastKey' in STRIP and 'if (stateKey === lastKey) return refreshAges();' in STRIP,
 )
 check(
-    'app.js làm tươi dải khi lượt xong và khi việc nền báo về',
+    'app.js refreshes the strip when a turn ends and when background work reports',
     APPJS.count('window.NaotaBackground.refresh()') >= 2,
 )
 check(
-    'app.js dọn dải khi đổi/mở hội thoại khác', APPJS.count('window.NaotaBackground.reset()') >= 2
+    'app.js clears the strip when switching or opening another conversation',
+    APPJS.count('window.NaotaBackground.reset()') >= 2,
 )
-check('CSS có hai tông run/stall', '.bg-run' in CSS and '.bg-stall' in CSS)
+check('CSS has the two tones run/stall', '.bg-run' in CSS and '.bg-stall' in CSS)
 
 
 if fails:

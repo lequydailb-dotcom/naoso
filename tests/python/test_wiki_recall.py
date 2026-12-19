@@ -1,10 +1,11 @@
-"""naota_wiki: the brain's wiki/ and sources/ searched instead of read whole.
+"""Checks for naota_wiki, the tool that searches a brain's wiki/ and sources/ folders.
 
-    python tests/python/test_wiki_recall.py      (no network, no engine)
+    python tests/python/test_wiki_recall.py      (offline, no model engine)
 
-A question about the wiki used to read wiki/index.md (about 20,000 characters for 200 pages) and then whole pages.
-The tool searches an index of both folders, follows [[links]] one hop, reads one section of a page, gives a compact
-map, and says what a budget cut left out.
+Before this tool, a wiki question meant loading wiki/index.md (roughly 20,000 characters once a
+brain holds 200 pages) and then whole pages on top. Now the tool keeps an index of both folders,
+follows a [[link]] one hop, returns a single section of a page, draws a short map, and reports
+what it dropped when a budget forced a cut.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -21,380 +22,443 @@ os.environ.pop('NAOTA_WIKI_RECALL', None)
 
 import wiki_recall as wr  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'\n     {str(detail)[:400]}'))
-    if not cond:
-        fails.append(name)
+def expect(label, passed, detail=''):
+    if passed:
+        print('ok   ' + label)
+        return
+    print('FAIL ' + label + f'\n     {str(detail)[:400]}')
+    failures.append(label)
 
 
-def write(root: Path, rel: str, text: str):
-    p = root / rel
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding='utf-8')
+def put_note(root: Path, relative: str, body: str):
+    target = root / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(body, encoding='utf-8')
 
 
-BRAIN = Path(tempfile.mkdtemp(prefix='naota-wiki-brain-'))
-STATE = Path(tempfile.mkdtemp(prefix='naota-wiki-db-'))
-
-write(
-    BRAIN,
-    '07 - Wiki/Pareto.md',
-    '---\ntype: wiki\n---\n# Pareto\n\nNguyên lý 80/20 trong bán hàng.\n\n'
-    '## Áp dụng\n\n80% doanh thu đến từ 20% khách. Chăm kỹ nhóm khách này.\n\n'
-    '## Giới hạn\n\nKhông phải lúc nào cũng đúng tỉ lệ 80/20.\n',
-)
-write(
-    BRAIN,
-    '07 - Wiki/marketing/Phễu 8+2.md',
-    '# Phễu 8+2\n\nPhễu gồm 8 bước nuôi dưỡng và 2 bước chốt đơn hàng. Liên quan [[Pareto]], '
-    '[[07 - Wiki/marketing/Email nuôi dưỡng|chuỗi email]] và [[Trang chưa có]].\n',
-)
-write(
-    BRAIN,
-    '07 - Wiki/marketing/Email nuôi dưỡng.md',
-    '# Email nuôi dưỡng\n\nMỗi email một ý, gửi cách nhau 2 ngày. Xem [[Phễu 8+2#Bước chốt]].\n',
-)
-write(
-    BRAIN, '07 - Wiki/Mồ côi.md', '# Mồ côi\n\nTrang này không link tới đâu về chủ đề quạt trần.\n'
-)
-write(BRAIN, '07 - Wiki/index.md', '# Index\n\n- [[Pareto]] nước mắm đặc biệt\n')
-write(BRAIN, '07 - Wiki/log.md', '## [2026-12-01] ingest | nước mắm đặc biệt\n')
-write(BRAIN, '07 - Wiki/_open-questions.md', '- nước mắm đặc biệt?\n')
-write(BRAIN, '07 - Wiki/.hidden/Ẩn.md', '# Ẩn\n\nnước mắm đặc biệt\n')
-write(
-    BRAIN,
-    'sources/sach-80-20.md',
-    '---\ntype: source\n---\n# Sách 80/20\n\nTóm tắt sách về nguyên lý Pareto: 80% kết quả từ 20% nguyên nhân. '
-    'Ghi chú thêm [[Pareto]] và [[2026-12-01]].\n',
-)
-write(BRAIN, '01 - Daily Log/2026-12-01.md', '# Nhật ký\n\nnước mắm đặc biệt trong nhật ký\n')
-write(BRAIN, '07 - Wiki/notes.txt', 'nước mắm đặc biệt\n')
+def temp_dir(prefix):
+    return Path(tempfile.mkdtemp(prefix=prefix))
 
 
-def tool(args, root=BRAIN, state=STATE):
+def first_passage(answer):
+    return next((row for row in answer.splitlines() if row.startswith('[')), '')
+
+
+BRAIN = temp_dir('naota-wiki-brain-')
+DB_DIR = temp_dir('naota-wiki-db-')
+WIKI = BRAIN / '07 - Wiki'
+MARKER = 'nước mắm đặc biệt'
+
+# The sample brain. The phrase in MARKER only lives in files the index must skip.
+SAMPLE_NOTES = {
+    '07 - Wiki/Pareto.md': (
+        '---\ntype: wiki\n---\n# Pareto\n\nNguyên lý 80/20 trong bán hàng.\n\n## Áp dụng\n\n'
+        '80% doanh thu đến từ 20% khách. Chăm kỹ nhóm khách này.\n\n## Giới hạn\n\n'
+        'Không phải lúc nào cũng đúng tỉ lệ 80/20.\n'
+    ),
+    '07 - Wiki/marketing/Phễu 8+2.md': (
+        '# Phễu 8+2\n\nPhễu gồm 8 bước nuôi dưỡng và 2 bước chốt đơn hàng. '
+        'Liên quan [[Pareto]], [[07 - Wiki/marketing/Email nuôi dưỡng|chuỗi email]] '
+        'và [[Trang chưa có]].\n'
+    ),
+    '07 - Wiki/marketing/Email nuôi dưỡng.md': (
+        '# Email nuôi dưỡng\n\nMỗi email một ý, gửi cách nhau 2 ngày. '
+        'Xem [[Phễu 8+2#Bước chốt]].\n'
+    ),
+    '07 - Wiki/Mồ côi.md': '# Mồ côi\n\nTrang này không link tới đâu về chủ đề quạt trần.\n',
+    '07 - Wiki/index.md': f'# Index\n\n- [[Pareto]] {MARKER}\n',
+    '07 - Wiki/log.md': f'## [2026-12-01] ingest | {MARKER}\n',
+    '07 - Wiki/_open-questions.md': f'- {MARKER}?\n',
+    '07 - Wiki/.hidden/Ẩn.md': f'# Ẩn\n\n{MARKER}\n',
+    'sources/sach-80-20.md': (
+        '---\ntype: source\n---\n# Sách 80/20\n\nTóm tắt sách về nguyên lý Pareto: '
+        '80% kết quả từ 20% nguyên nhân. Ghi chú thêm [[Pareto]] và [[2026-12-01]].\n'
+    ),
+    '01 - Daily Log/2026-12-01.md': f'# Nhật ký\n\n{MARKER} trong nhật ký\n',
+    '07 - Wiki/notes.txt': f'{MARKER}\n',
+}
+for relative, body in SAMPLE_NOTES.items():
+    put_note(BRAIN, relative, body)
+
+
+def tool(args, root=BRAIN, state=DB_DIR):
     return wr.run_tool(str(root), args, state)
 
 
-# ============================================================
-# 1. What gets indexed
-# ============================================================
-files, truncated = wr.scan(BRAIN)
-rels = {f.rel for f in files}
-check(
-    'wiki pages and sources are indexed, with their kind',
-    {f.rel: f.kind for f in files}.get('07 - Wiki/Pareto.md') == 'wiki'
-    and {f.rel: f.kind for f in files}.get('sources/sach-80-20.md') == 'source',
-    sorted(rels),
+def try_symlink(target, link):
+    """Make a symlink; False where the OS refuses (Windows without the privilege)."""
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        return False
+    return True
+
+
+# ---- Part 1: which files the index takes ----
+indexed, was_truncated = wr.scan(BRAIN)
+kind_by_path = {item.rel: item.kind for item in indexed}
+indexed_paths = set(kind_by_path)
+expect(
+    'pages in wiki/ and sources/ are indexed and tagged by kind',
+    kind_by_path.get('07 - Wiki/Pareto.md') == 'wiki'
+    and kind_by_path.get('sources/sach-80-20.md') == 'source',
+    sorted(indexed_paths),
 )
-check(
-    'index.md, log.md, _-prefixed, hidden and non-.md files are not indexed',
-    not any(
-        r.endswith(('index.md', 'log.md', '_open-questions.md', 'notes.txt')) or '/.hidden/' in r
-        for r in rels
-    ),
-    sorted(rels),
+skipped_tails = ('index.md', 'log.md', '_open-questions.md', 'notes.txt')
+expect(
+    'index.md, log.md, files starting with _, hidden folders and non-.md files stay out',
+    not any(path.endswith(skipped_tails) or '/.hidden/' in path for path in indexed_paths),
+    sorted(indexed_paths),
 )
-check(
-    'notes outside wiki/ and sources/ are not indexed',
-    not any(r.startswith('01 - Daily Log') for r in rels),
+expect(
+    'notes in other folders of the brain stay out',
+    not any(path.startswith('01 - Daily Log') for path in indexed_paths),
 )
-check(
-    'a brain with no wiki/ or sources/ folder is not given one',
-    not wr.layer_dirs(Path(tempfile.mkdtemp())) and not truncated,
+expect(
+    'scanning a brain without wiki/ or sources/ does not invent those folders',
+    not wr.layer_dirs(temp_dir('naota-wiki-bare-')) and not was_truncated,
 )
 
-s = tool({'op': 'search', 'query': 'nước mắm đặc biệt'})
-check('text only in skipped files is never found', 'Nothing in wiki/ or sources/' in s, s)
+answer = tool({'op': 'search', 'query': MARKER})
+expect(
+    'text found only in skipped files never shows up',
+    'Nothing in wiki/ or sources/' in answer,
+    answer,
+)
 
-outside = Path(tempfile.mkdtemp(prefix='naota-wiki-outside-')) / 'secret.md'
-outside.write_text('# Secret\n\nmật khẩu ngân hàng 123456\n', encoding='utf-8')
-try:
-    os.symlink(outside, BRAIN / '07 - Wiki' / 'Liên kết.md')
-    linked = True
-except (OSError, NotImplementedError):  # Windows without the symlink right
-    linked = False
-if linked:
-    check(
-        'a note that is a symlink out of the brain is never indexed',
-        '07 - Wiki/Liên kết.md' not in {f.rel for f in wr.scan(BRAIN)[0]},
+secret = temp_dir('naota-wiki-outside-') / 'secret.md'
+secret.write_text('# Secret\n\nmật khẩu ngân hàng 123456\n', encoding='utf-8')
+escape_link = WIKI / 'Liên kết.md'
+if try_symlink(secret, escape_link):
+    expect(
+        'a symlink pointing outside the brain is left out of the index',
+        '07 - Wiki/Liên kết.md' not in {item.rel for item in wr.scan(BRAIN)[0]},
     )
-    check(
-        'nor found by a search',
+    expect(
+        'its text cannot be found by searching',
         '123456' not in tool({'op': 'search', 'query': 'mật khẩu ngân hàng'}),
     )
-    check('nor read by name', tool({'op': 'read', 'page': 'Liên kết'}).startswith('ERROR'))
-    (BRAIN / '07 - Wiki' / 'Liên kết.md').unlink()
+    expect(
+        'and it cannot be read by name',
+        tool({'op': 'read', 'page': 'Liên kết'}).startswith('ERROR'),
+    )
+    escape_link.unlink()
 
-# One odd file skips that file only; the tool keeps working for the rest of the brain.
-odd = []
-try:
-    os.symlink(BRAIN / '07 - Wiki' / 'Vòng B.md', BRAIN / '07 - Wiki' / 'Vòng A.md')
-    os.symlink(BRAIN / '07 - Wiki' / 'Vòng A.md', BRAIN / '07 - Wiki' / 'Vòng B.md')
-    odd += [BRAIN / '07 - Wiki' / 'Vòng A.md', BRAIN / '07 - Wiki' / 'Vòng B.md']
-except (OSError, NotImplementedError):
-    pass
-if os.name != 'nt':  # a name that is not UTF-8, as unzipped from a legacy-encoded archive on Linux
-    raw = os.path.join(os.fsencode(BRAIN / '07 - Wiki'), b'cu\xe1 ma\xff.md')
-    with open(raw, 'wb') as fh:
-        fh.write('# Cũ\n\nghi chú tên lạ\n'.encode('utf-8'))
-    odd.append(raw)
-if odd:
-    check(
-        'a symlink loop or a name that is not UTF-8 does not break the tool',
+# A broken file should only cost that one file; the rest of the brain still answers.
+troublemakers = []
+loop_a, loop_b = WIKI / 'Vòng A.md', WIKI / 'Vòng B.md'
+if try_symlink(loop_b, loop_a) and try_symlink(loop_a, loop_b):
+    troublemakers += [loop_a, loop_b]
+if os.name != 'nt':  # Linux keeps raw bytes in names, e.g. after unzipping a legacy archive
+    bad_name = os.path.join(os.fsencode(WIKI), b'cu\xe1 ma\xff.md')
+    with open(bad_name, 'wb') as handle:
+        handle.write('# Cũ\n\nghi chú tên lạ\n'.encode('utf-8'))
+    troublemakers.append(bad_name)
+if troublemakers:
+    expect(
+        'symlink loops and names that are not UTF-8 do not stop the tool',
         tool({'op': 'map'}).startswith('Knowledge map:')
         and 'passages' in tool({'op': 'search', 'query': 'Pareto'}),
     )
-    for x in odd:
-        os.unlink(x)
+    for path in troublemakers:
+        os.unlink(path)
 
-# ============================================================
-# 2. op=search
-# ============================================================
-s = tool({'op': 'search', 'query': 'Pareto 80/20'})
-lines = s.splitlines()
-check('search lists passages best first', 'passages from wiki/ and sources/' in lines[0], s[:300])
-first_hit = next((ln for ln in lines if ln.startswith('[')), '')
-check(
-    'a wiki page ranks ahead of the source saying the same thing',
-    'Pareto' in first_hit and 'Sách' not in first_hit,
-    first_hit,
+# ---- Part 2: searching ----
+answer = tool({'op': 'search', 'query': 'Pareto 80/20'})
+top = first_passage(answer)
+expect(
+    'results are passages, best match first',
+    'passages from wiki/ and sources/' in answer.splitlines()[0],
+    answer[:300],
 )
-check(
-    'each passage carries an id and its line range',
-    first_hit.split(']')[0][1:].isdigit() and '(lines ' in first_hit,
+expect(
+    'a wiki page outranks a source that says the same',
+    'Pareto' in top and 'Sách' not in top,
+    top,
 )
-check(
-    'related pages come one [[link]] hop away',
-    'Linked to these notes' in s and 'Phễu 8+2' in s,
-    s[-300:],
+expect(
+    'every passage shows its id and which lines it covers',
+    top.split(']')[0][1:].isdigit() and '(lines ' in top,
 )
-
-s = tool({'op': 'search', 'query': 'don hang chot'})
-check('a query typed without accents finds accented words, đ included', 'Phễu 8+2' in s, s[:200])
-
-s = tool({'op': 'search', 'query': 'zzqx khôngcó'})
-check('a miss says the wiki does not cover it', 'does not cover it' in s, s)
-check('an empty query is an error', tool({'op': 'search', 'query': ' '}).startswith('ERROR'))
-check('an unknown op is an error', tool({'op': 'delete'}).startswith('ERROR'))
-check('no brain folder is an error', wr.run_tool('', {'op': 'map'}, STATE).startswith('ERROR'))
-
-# ============================================================
-# 3. The budget cut is honest
-# ============================================================
-items = [('first', 'A' * 900), ('second', 'B' * 900), ('third', 'C' * 900)]
-cut = wr.render_budget('Head:', items, 1500)
-check(
-    'the best item is always kept, even past the budget',
-    'A' * 900 in cut and 'B' * 900 not in cut,
-    cut[:200],
-)
-check(
-    'the cut names what it left out and the size that fetches it all',
-    'second' in cut and 'third' in cut and 'max_chars=' in cut,
-    cut[-300:],
-)
-whole = wr.render_budget('Head:', items, 24000)
-check(
-    'nothing is cut when it fits',
-    all(x * 900 in whole for x in 'ABC') and 'max_chars=' not in whole,
+expect(
+    'pages one [[link]] away are suggested too',
+    'Linked to these notes' in answer and 'Phễu 8+2' in answer,
+    answer[-300:],
 )
 
-big = Path(tempfile.mkdtemp(prefix='naota-wiki-big-'))
-for i in range(40):
-    write(
-        big,
-        f'wiki/Trang {i}.md',
-        f'# Trang {i}\n\n' + f'quạt trần tiết kiệm điện mẫu {i}. ' * 40 + '\n',
-    )
-s = tool({'op': 'search', 'query': 'quạt trần tiết kiệm điện', 'limit': 20}, root=big)
-check('a search answer stays inside its default budget', len(s) <= wr.SEARCH_MAX + 400, len(s))
-check('and says what it cut', 'max_chars=' in s or 'narrow' in s, s[-300:])
+answer = tool({'op': 'search', 'query': 'don hang chot'})
+expect(
+    'a query without Vietnamese accents (đ too) still matches', 'Phễu 8+2' in answer, answer[:200]
+)
 
-# ============================================================
-# 4. op=read
-# ============================================================
-s = tool({'op': 'read', 'page': '[[Pareto#Áp dụng]]'})
-check(
-    'a [[Page#Section]] link reads just that section',
-    '80% doanh thu' in s and 'Không phải lúc nào' not in s,
-    s,
+answer = tool({'op': 'search', 'query': 'zzqx khôngcó'})
+expect('no match is reported as the wiki not covering it', 'does not cover it' in answer, answer)
+expect('a blank query is refused', tool({'op': 'search', 'query': ' '}).startswith('ERROR'))
+expect('an op the tool does not know is refused', tool({'op': 'delete'}).startswith('ERROR'))
+expect(
+    'a missing brain path is refused', wr.run_tool('', {'op': 'map'}, DB_DIR).startswith('ERROR')
 )
-check(
-    'the section answer says where it sits in the file',
-    'lines ' in s and '07 - Wiki/Pareto.md' in s,
-)
-s = tool({'op': 'read', 'page': 'Pareto', 'section': 'gioi han'})
-check(
-    'a section is matched without accents',
-    'Không phải lúc nào' in s and '80% doanh thu' not in s,
-    s,
-)
-s = tool({'op': 'read', 'page': 'Pareto', 'section': 'Không có mục này'})
-check('an unknown section lists the headings', s.startswith('ERROR') and 'Áp dụng' in s, s)
-s = tool({'op': 'read', 'page': 'Pareto'})
-check(
-    'a short page reads whole, with its links both ways',
-    'Nguyên lý 80/20' in s and 'Linked from:' in s,
-    s,
-)
-s = tool({'op': 'read', 'page': '07 - Wiki/marketing/Phễu 8+2.md'})
-check('a page is found by its path too', '8 bước nuôi dưỡng' in s and 'Links to:' in s, s)
-s = tool({'op': 'read', 'page': 'Không tồn tại'})
-check('an unknown page is an error, not a guess', s.startswith('ERROR') and 'no note' in s, s)
 
-long_page = '# Dài\n\nMở đầu ngắn.\n\n' + ''.join(
-    f'## Mục {i}\n\n' + f'Nội dung mục {i} rất dài. ' * 120 + '\n\n' for i in range(12)
+# ---- Part 3: cutting to a budget, and saying so ----
+blocks = [('first', 'A' * 900), ('second', 'B' * 900), ('third', 'C' * 900)]
+trimmed = wr.render_budget('Head:', blocks, 1500)
+expect(
+    'the top block survives even when it alone passes the budget',
+    'A' * 900 in trimmed and 'B' * 900 not in trimmed,
+    trimmed[:200],
 )
-write(BRAIN, '07 - Wiki/Dài.md', long_page)
-s = tool({'op': 'read', 'page': 'Dài'})
-check(
-    'a long page with no section named gives its outline instead',
-    'outline' in s and '## Mục 3' in s and 'Nội dung mục 3' not in s,
-    s[:400],
+expect(
+    'the cut lists the dropped blocks and the max_chars that would keep them',
+    'second' in trimmed and 'third' in trimmed and 'max_chars=' in trimmed,
+    trimmed[-300:],
 )
-check('the outline keeps the opening text under the H1 title', 'Mở đầu ngắn.' in s, s[:400])
-s = tool({'op': 'read', 'page': 'Dài', 'section': 'Mục 3'})
-check('then one part of it reads alone', 'Nội dung mục 3' in s and 'Nội dung mục 4' not in s)
+roomy = wr.render_budget('Head:', blocks, 24000)
+expect(
+    'with room for everything nothing is dropped',
+    all(letter * 900 in roomy for letter in 'ABC') and 'max_chars=' not in roomy,
+)
 
-write(BRAIN, 'sources/băng ghi âm.md', 'băng ghi âm cuộc họp ' * 5000)  # one 100,000-character line
-s = tool({'op': 'read', 'page': 'băng ghi âm', 'max_chars': 1500})
-check(
-    'a first line longer than the budget is cut inside, not returned whole',
-    len(s) <= 1500 + 300 and 'Cut inside line 1' in s,
-    (len(s), s[-300:]),
-)
-(BRAIN / 'sources/băng ghi âm.md').unlink()
+crowded = temp_dir('naota-wiki-big-')
+for number in range(40):
+    filler = f'quạt trần tiết kiệm điện mẫu {number}. ' * 40
+    put_note(crowded, f'wiki/Trang {number}.md', f'# Trang {number}\n\n' + filler + '\n')
+answer = tool({'op': 'search', 'query': 'quạt trần tiết kiệm điện', 'limit': 20}, root=crowded)
+expect('a busy search keeps to the default budget', len(answer) <= wr.SEARCH_MAX + 400, len(answer))
+expect('and tells what was left out', 'max_chars=' in answer or 'narrow' in answer, answer[-300:])
 
-hit = tool({'op': 'search', 'query': 'chăm kỹ nhóm khách'})
-cid = next((ln.split(']')[0][1:] for ln in hit.splitlines() if ln.startswith('[')), '')
-s = tool({'op': 'read', 'id': cid})
-check(
-    'a passage reads by its id with the text around it',
-    f'Passage {cid}' in s and 'Chăm kỹ' in s,
-    s[:300],
+# ---- Part 4: reading ----
+answer = tool({'op': 'read', 'page': '[[Pareto#Áp dụng]]'})
+expect(
+    'a [[Page#Section]] link returns that section alone',
+    '80% doanh thu' in answer and 'Không phải lúc nào' not in answer,
+    answer,
 )
-check('a wrong id says to search again', 'search again' in tool({'op': 'read', 'id': 999999}))
+expect(
+    'a section reply names the file and the lines it came from',
+    'lines ' in answer and '07 - Wiki/Pareto.md' in answer,
+)
+answer = tool({'op': 'read', 'page': 'Pareto', 'section': 'gioi han'})
+expect(
+    'section names match with accents left off',
+    'Không phải lúc nào' in answer and '80% doanh thu' not in answer,
+    answer,
+)
+answer = tool({'op': 'read', 'page': 'Pareto', 'section': 'Không có mục này'})
+expect(
+    'asking for a missing section lists the real headings',
+    answer.startswith('ERROR') and 'Áp dụng' in answer,
+    answer,
+)
+answer = tool({'op': 'read', 'page': 'Pareto'})
+expect(
+    'a short page comes back whole with incoming and outgoing links',
+    'Nguyên lý 80/20' in answer and 'Linked from:' in answer,
+    answer,
+)
+answer = tool({'op': 'read', 'page': '07 - Wiki/marketing/Phễu 8+2.md'})
+expect(
+    'a page can be named by its file path',
+    '8 bước nuôi dưỡng' in answer and 'Links to:' in answer,
+    answer,
+)
+answer = tool({'op': 'read', 'page': 'Không tồn tại'})
+expect(
+    'a page that does not exist is refused rather than guessed',
+    answer.startswith('ERROR') and 'no note' in answer,
+    answer,
+)
 
-# ============================================================
-# 5. op=map
-# ============================================================
-(BRAIN / 'attachments').mkdir()
-(BRAIN / 'attachments' / 'anh-1.jpg').write_bytes(b'\xff\xd8')
-(BRAIN / 'attachments' / 'bao-cao.pdf').write_bytes(b'%PDF')
-write(
+chapters = ''.join(
+    f'## Mục {n}\n\n' + f'Nội dung mục {n} rất dài. ' * 120 + '\n\n' for n in range(12)
+)
+put_note(BRAIN, '07 - Wiki/Dài.md', '# Dài\n\nMở đầu ngắn.\n\n' + chapters)
+answer = tool({'op': 'read', 'page': 'Dài'})
+expect(
+    'a long page read without a section gives an outline, not the body',
+    'outline' in answer and '## Mục 3' in answer and 'Nội dung mục 3' not in answer,
+    answer[:400],
+)
+expect(
+    'that outline still carries the intro under the title', 'Mở đầu ngắn.' in answer, answer[:400]
+)
+answer = tool({'op': 'read', 'page': 'Dài', 'section': 'Mục 3'})
+expect(
+    'a section of the long page can then be read by itself',
+    'Nội dung mục 3' in answer and 'Nội dung mục 4' not in answer,
+)
+
+recording = BRAIN / 'sources/băng ghi âm.md'
+recording.write_text('băng ghi âm cuộc họp ' * 5000, encoding='utf-8')  # 100,000 chars, one line
+answer = tool({'op': 'read', 'page': 'băng ghi âm', 'max_chars': 1500})
+expect(
+    'a single line longer than the budget gets cut mid-line',
+    len(answer) <= 1500 + 300 and 'Cut inside line 1' in answer,
+    (len(answer), answer[-300:]),
+)
+recording.unlink()
+
+passage_id = first_passage(tool({'op': 'search', 'query': 'chăm kỹ nhóm khách'})).split(']')[0][1:]
+answer = tool({'op': 'read', 'id': passage_id})
+expect(
+    'reading by passage id returns it with its surroundings',
+    f'Passage {passage_id}' in answer and 'Chăm kỹ' in answer,
+    answer[:300],
+)
+expect(
+    'an id that does not exist asks for a new search',
+    'search again' in tool({'op': 'read', 'id': 999999}),
+)
+
+# ---- Part 5: the map ----
+attachments = BRAIN / 'attachments'
+attachments.mkdir()
+(attachments / 'anh-1.jpg').write_bytes(b'\xff\xd8')
+(attachments / 'bao-cao.pdf').write_bytes(b'%PDF')
+put_note(
     BRAIN,
     'sources/ảnh chụp.md',
     '# Ảnh chụp\n\n![[anh-1.jpg]] và [[bao-cao.pdf]] và ![[khong-co.png]]\n',
 )
-s = tool({'op': 'map'})
-check(
-    'the map counts pages, sources and links',
-    s.startswith('Knowledge map:') and 'wiki pages' in s,
-    s,
+knowledge_map = tool({'op': 'map'})
+expect(
+    'the map opens with counts of pages, sources and links',
+    knowledge_map.startswith('Knowledge map:') and 'wiki pages' in knowledge_map,
+    knowledge_map,
 )
-check('the map stays compact', len(s) <= wr.MAP_MAX, len(s))
-check(
-    'the map names the most linked page first, by its short name',
-    'Most linked: Phễu 8+2 (3), Pareto (2)' in s,
-    s,
+expect('the map is short', len(knowledge_map) <= wr.MAP_MAX, len(knowledge_map))
+expect(
+    'the most linked page leads, shown by its short name',
+    'Most linked: Phễu 8+2 (3), Pareto (2)' in knowledge_map,
+    knowledge_map,
 )
-check('the map lists orphan wiki pages', 'Orphans' in s and 'Mồ côi' in s, s)
-check('the map lists broken links', 'Broken links' in s and '[[trang chưa có]]' in s, s)
-check('a link to a note elsewhere in the brain is not broken', '2026-12-01' not in s, s)
-check(
-    'an embed of an image or a PDF that exists is not broken',
-    'anh-1.jpg' not in s and 'bao-cao.pdf' not in s,
-    s,
+expect(
+    'wiki pages nobody links to are listed',
+    'Orphans' in knowledge_map and 'Mồ côi' in knowledge_map,
+    knowledge_map,
 )
-check('an embed of a file that does not exist is broken', '[[khong-co.png]]' in s, s)
-check('folders are grouped two levels deep', '07 - Wiki/marketing 2' in s, s)
+expect(
+    'links to missing pages are listed',
+    'Broken links' in knowledge_map and '[[trang chưa có]]' in knowledge_map,
+    knowledge_map,
+)
+expect(
+    'a link to a note in another folder is not counted broken',
+    '2026-12-01' not in knowledge_map,
+    knowledge_map,
+)
+expect(
+    'embedded images and PDFs that exist are not counted broken',
+    'anh-1.jpg' not in knowledge_map and 'bao-cao.pdf' not in knowledge_map,
+    knowledge_map,
+)
+expect(
+    'an embed of a missing file is counted broken',
+    '[[khong-co.png]]' in knowledge_map,
+    knowledge_map,
+)
+expect(
+    'folders are summed up to two levels deep',
+    '07 - Wiki/marketing 2' in knowledge_map,
+    knowledge_map,
+)
 
-empty = Path(tempfile.mkdtemp(prefix='naota-wiki-empty-'))
-check('a brain with no notes says so', tool({'op': 'map'}, root=empty) == wr.NO_NOTES)
-
-# ============================================================
-# 6. Incremental sync
-# ============================================================
-e = wr.engine(STATE)
-t = time.time()
-e.sync(BRAIN)
-check('an unchanged brain syncs fast', time.time() - t < 1.0)
-write(BRAIN, '07 - Wiki/Mồ côi.md', '# Mồ côi\n\nGiờ có nhắc [[Pareto]] và chuyện máy lọc nước.\n')
-s = tool({'op': 'search', 'query': 'máy lọc nước'})
-check('an edited page is searched with its new text', 'Mồ côi' in s, s[:200])
-s = tool({'op': 'map'})
-check("an edited page's links are updated", 'Pareto (3)' in s, s)
-check(
-    'a page that links out but that no note links to is still an orphan',
-    'Mồ côi' in s.split('Orphans', 1)[-1].split('\n', 1)[0],
-    s,
+expect(
+    'an empty brain says it has no notes',
+    tool({'op': 'map'}, root=temp_dir('naota-wiki-empty-')) == wr.NO_NOTES,
 )
-(BRAIN / '07 - Wiki/Mồ côi.md').unlink()
-check(
-    'a deleted page is gone from search',
+
+# ---- Part 6: keeping the index up to date ----
+index_engine = wr.engine(DB_DIR)
+started = time.time()
+index_engine.sync(BRAIN)
+expect('syncing a brain with no changes is quick', time.time() - started < 1.0)
+put_note(
+    BRAIN, '07 - Wiki/Mồ côi.md', '# Mồ côi\n\nGiờ có nhắc [[Pareto]] và chuyện máy lọc nước.\n'
+)
+answer = tool({'op': 'search', 'query': 'máy lọc nước'})
+expect('a page edited after indexing is searched by its new text', 'Mồ côi' in answer, answer[:200])
+knowledge_map = tool({'op': 'map'})
+expect('the edit updates the link counts', 'Pareto (3)' in knowledge_map, knowledge_map)
+orphan_row = knowledge_map.split('Orphans', 1)[-1].split('\n', 1)[0]
+expect('linking out does not stop a page being an orphan', 'Mồ côi' in orphan_row, knowledge_map)
+(WIKI / 'Mồ côi.md').unlink()
+expect(
+    'a page removed from disk drops out of search',
     'Nothing' in tool({'op': 'search', 'query': 'máy lọc nước'}),
 )
 
-# ============================================================
-# 7. Wiring: hub, engine clip, switch, skills
-# ============================================================
+# ---- Part 7: how the tool is plugged in ----
 os.environ['NAOTA_WIKI_RECALL'] = '0'
-check('NAOTA_WIKI_RECALL=0 turns the tool off', not wr.tool_available())
+expect('setting NAOTA_WIKI_RECALL=0 switches the tool off', not wr.tool_available())
 os.environ.pop('NAOTA_WIKI_RECALL', None)
-check('the tool is on by default', wr.tool_available())
+expect('without the variable the tool is on', wr.tool_available())
 
-spec, entry = wr.build(str(BRAIN), STATE)
-check('the tool is read-only', entry['effect'] == 'read' and entry['required_mode'] == 'readonly')
-check('the tool is not a core tool', not entry.get('hat_nhan') and not spec.get('hat_nhan'))
-out = asyncio.run(entry['call']({'op': 'map'}))
-check('the route entry answers through a thread', out.startswith('Knowledge map:'), out[:100])
+spec, route_entry = wr.build(str(BRAIN), DB_DIR)
+expect(
+    'the tool only reads',
+    route_entry['effect'] == 'read' and route_entry['required_mode'] == 'readonly',
+)
+expect(
+    'the tool is not in the core set', not route_entry.get('hat_nhan') and not spec.get('hat_nhan')
+)
+reply = asyncio.run(route_entry['call']({'op': 'map'}))
+expect(
+    'the route entry replies (via a worker thread)', reply.startswith('Knowledge map:'), reply[:100]
+)
 
 import mcp_hub  # noqa: E402
 
 
-def reachable(mode, **kw):
-    """naota_wiki is in the brain's tool list: shown directly, or in the pool the tool search finds it in."""
-    _t, route = asyncio.run(
-        mcp_hub.discover_all(mode, vault_root=str(BRAIN), force_refresh=True, **kw)
+def wiki_tool_reachable(mode, **options):
+    """True when naota_wiki is offered directly or turns up through the tool search."""
+    _tools, routes = asyncio.run(
+        mcp_hub.discover_all(mode, vault_root=str(BRAIN), force_refresh=True, **options)
     )
-    if 'naota_wiki' in route:
+    if 'naota_wiki' in routes:
         return True
-    search = route.get('naota_search_tools')
-    return bool(search) and '"naota_wiki"' in str(asyncio.run(search['call']({'query': 'wiki'})))
+    finder = routes.get('naota_search_tools')
+    return bool(finder) and '"naota_wiki"' in str(asyncio.run(finder['call']({'query': 'wiki'})))
 
 
-check("the owner's chats get naota_wiki", reachable('full'))
-check('the read-only level gets it too', reachable('suggest'))
-check('a customer bot never gets it', not reachable('full', for_bot=True))
+expect('owner chats can use naota_wiki', wiki_tool_reachable('full'))
+expect('so can the read-only level', wiki_tool_reachable('suggest'))
+expect('customer-facing bots cannot', not wiki_tool_reachable('full', for_bot=True))
 
 import engine  # noqa: E402
 
-check(
-    'API engines do not clip it at 8,000 characters (it cuts itself)',
+expect(
+    'API engines leave its output unclipped at 8,000 chars (the tool trims itself)',
     'naota_wiki' in engine.CAT_RONG,
 )
 
-qw = (ROOT / '.claude/skills/query-wiki/SKILL.md').read_text(encoding='utf-8')
-check(
-    'query-wiki searches with naota_wiki before reading files',
-    qw.index('naota_wiki') < qw.index('Không có tool `naota_wiki`'),
+
+def repo_text(relative):
+    return (ROOT / relative).read_text(encoding='utf-8')
+
+
+query_skill = repo_text('.claude/skills/query-wiki/SKILL.md')
+expect(
+    'the query-wiki skill tries naota_wiki before opening files',
+    query_skill.index('naota_wiki') < query_skill.index('Không có tool `naota_wiki`'),
 )
-lw = (ROOT / '.claude/skills/lint-wiki/SKILL.md').read_text(encoding='utf-8')
-check('lint-wiki starts from the map', 'naota_wiki` op=map' in lw)
-DASHES = (chr(0x2014), chr(0x2013))  # em and en dash, never in this repo
-for p in (
+expect(
+    'the lint-wiki skill begins with the map',
+    'naota_wiki` op=map' in repo_text('.claude/skills/lint-wiki/SKILL.md'),
+)
+BANNED_DASHES = (chr(0x2014), chr(0x2013))  # em dash and en dash are banned in the repo
+for relative in (
     'server/wiki_recall.py',
     '.claude/skills/query-wiki/SKILL.md',
     '.claude/skills/lint-wiki/SKILL.md',
 ):
-    check(
-        f'no em or en dash in {p}',
-        not any(ch in (ROOT / p).read_text(encoding='utf-8') for ch in DASHES),
+    expect(
+        f'{relative} has no em or en dash',
+        not any(dash in repo_text(relative) for dash in BANNED_DASHES),
     )
 
-e.close()
-print(f"\n{'ALL OK' if not fails else str(len(fails)) + ' FAIL'}")
-sys.exit(1 if fails else 0)
+index_engine.close()
+print(f"\n{'ALL OK' if not failures else str(len(failures)) + ' FAIL'}")
+sys.exit(1 if failures else 0)

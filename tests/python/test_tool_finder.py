@@ -1,11 +1,11 @@
-"""tool_finder: the ranking behind naota_search_tools in the lazy tier.
+"""tool_finder: how naota_search_tools ranks tools in the lazy tier.
 
-    python tests/run.py tool_finder
+Run with `python tests/run.py tool_finder`.
 
-Each case below is a request the old word count got wrong on a real brain (2026-11-19): a Vietnamese request
-against English tool descriptions, a syllable of a phrase matching an account label, the skill loader winning
-every search on description length, three accounts returning the same tool three times, a name without its
-source prefix.
+Every case here is a request the old word count got wrong on a real brain (2026-11-19): a
+Vietnamese request matched against English tool descriptions, one syllable of a phrase matching an
+account label, the skill loader winning every search because its description is long, three
+accounts returning the same tool three times, and a tool name given without its source prefix.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -16,31 +16,31 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-toolfind
 
 import tool_finder  # noqa: E402
 
-_fails = []
+failed = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failed.append(name)
 
 
-def tool(ns, name, desc, label=''):
+def entry(namespace, name, description, label=''):
     return {
-        'fn': f'{ns}__{name}',
+        'fn': f'{namespace}__{name}',
         'name': name,
-        'namespace': ns,
-        'label': label or ns,
-        'description': desc,
+        'namespace': namespace,
+        'label': label or namespace,
+        'description': description,
     }
 
 
-_SKILL_DESC = 'Load a skill by name and follow it. Skills: ' + ', '.join(
+# The skill loader lists 60 skills full of business words; it used to win on sheer length.
+SKILL_LOADER_TEXT = 'Load a skill by name and follow it. Skills: ' + ', '.join(
     f'skill-{i} for order report revenue cost history message post product customer'
     for i in range(60)
 )
-
-POS_TOOLS = [
+POS_TOOLS = (
     ('pos_describe', 'Describe this POS connection and shop.'),
     ('pos_address', 'Look up provinces, districts and communes for an address.'),
     ('pos_auto_voice', 'Toggle the automatic voice announcement on new orders.'),
@@ -53,156 +53,144 @@ POS_TOOLS = [
     ('pos_list_products', 'List products and variations with price and stock.'),
     ('pos_inventory', 'Inventory and stock per warehouse.'),
     ('pos_list_customers', 'List customers with phone and total spent.'),
-]
+)
+ZALO_TOOLS = (
+    ('zalo_send_typing', 'Show the typing indicator in a Zalo thread.'),
+    ('zalo_send_message', 'Send a text message to a Zalo user or group thread.'),
+    ('zalo_get_history', 'Get the message history of a Zalo thread, newest first.'),
+    ('zalo_list_threads', 'List recent Zalo conversations (threads).'),
+)
+SINGLE_SOURCE_TOOLS = (
+    (
+        'google-ads',
+        'ads_campaign_report',
+        'Campaign performance report: cost, clicks, conversions.',
+        'Google Ads',
+    ),
+    ('google-ads', 'ads_list_campaigns', 'List campaigns of the Google Ads account.', 'Google Ads'),
+    (
+        'google-sheets',
+        'sheets_get_values',
+        'Read cell values from a Google Sheets spreadsheet.',
+        'Google Sheets',
+    ),
+    (
+        'google-sheets',
+        'sheets_append',
+        'Append rows to a Google Sheets spreadsheet.',
+        'Google Sheets',
+    ),
+    ('naota', 'naota_use_skill', SKILL_LOADER_TEXT, 'Naota'),
+    ('naota', 'naota_search_tools', 'Search tools.', 'Naota'),
+)
 
 
-def _pool():
-    pool = []
-    for shop, label in (
-        ('pos-qcb', 'Quán Cá Biển'),
-        ('pos-ngocthu', 'Ngọc Thu'),
-        ('pos-ab', 'AB Store'),
-    ):
-        for name, desc in POS_TOOLS:
-            pool.append(tool(shop, name, desc, label))
-    for acc, label in (('zalo-hoa', 'Shop Hoa'), ('zalo-anh', 'Minh Anh')):
-        pool += [
-            tool(acc, 'zalo_send_typing', 'Show the typing indicator in a Zalo thread.', label),
-            tool(
-                acc,
-                'zalo_send_message',
-                'Send a text message to a Zalo user or group thread.',
-                label,
-            ),
-            tool(
-                acc,
-                'zalo_get_history',
-                'Get the message history of a Zalo thread, newest first.',
-                label,
-            ),
-            tool(acc, 'zalo_list_threads', 'List recent Zalo conversations (threads).', label),
-        ]
+def build_pool():
+    """Three POS shops, two Zalo accounts, Google Ads, Google Sheets and two Naota meta tools."""
+    shops = (('pos-qcb', 'Quán Cá Biển'), ('pos-ngocthu', 'Ngọc Thu'), ('pos-ab', 'AB Store'))
+    zalo_accounts = (('zalo-hoa', 'Shop Hoa'), ('zalo-anh', 'Minh Anh'))
+    pool = [entry(ns, name, text, label) for ns, label in shops for name, text in POS_TOOLS]
     pool += [
-        tool(
-            'google-ads',
-            'ads_campaign_report',
-            'Campaign performance report: cost, clicks, conversions.',
-            'Google Ads',
-        ),
-        tool(
-            'google-ads',
-            'ads_list_campaigns',
-            'List campaigns of the Google Ads account.',
-            'Google Ads',
-        ),
-        tool(
-            'google-sheets',
-            'sheets_get_values',
-            'Read cell values from a Google Sheets spreadsheet.',
-            'Google Sheets',
-        ),
-        tool(
-            'google-sheets',
-            'sheets_append',
-            'Append rows to a Google Sheets spreadsheet.',
-            'Google Sheets',
-        ),
-        tool('naota', 'naota_use_skill', _SKILL_DESC, 'Naota'),
-        tool('naota', 'naota_search_tools', 'Search tools.', 'Naota'),
+        entry(ns, name, text, label) for ns, label in zalo_accounts for name, text in ZALO_TOOLS
     ]
+    pool += [entry(*spec) for spec in SINGLE_SOURCE_TOOLS]
     return pool
 
 
-POOL = _pool()
-IDX = tool_finder.Index(POOL)
+POOL = build_pool()
+INDEX = tool_finder.Index(POOL)
+EVERY_FN = [t['fn'] for t in POOL]
+BOTH_HISTORY_COPIES = ['zalo-anh__zalo_get_history', 'zalo-hoa__zalo_get_history']
 
 
-def top(query, k=3):
-    res = IDX.search(query)
-    return [t['fn'] for t, _s in res['hits'][:k]], res
+def ranked(query, k=3):
+    found = INDEX.search(query)
+    return [t['fn'] for t, _score in found['hits'][:k]], found
 
 
-# ---- Vietnamese request, English descriptions ----
-fns, res = top('Xem doanh thu hôm nay trên POS Quán Cá Biển')
-check('doanh thu + named shop: revenue tool first', fns[:1] == ['pos-qcb__pos_statistic_revenue'])
-check('doanh thu + named shop: stays inside that shop', all(f.startswith('pos-qcb__') for f in fns))
-check("'thu' of 'doanh thu' does not pick the account Ngọc Thu", 'pos-ngocthu' not in res['scope'])
+def namespaces(found):
+    return {t['namespace'] for t, _score in found['hits']}
 
-fns, _ = top('lấy lịch sử tin nhắn Zalo')
-check('lịch sử tin nhắn zalo: history tool first', fns and fns[0].endswith('__zalo_get_history'))
+
+# ---- a Vietnamese request against English descriptions ----
+best, found = ranked('Xem doanh thu hôm nay trên POS Quán Cá Biển')
+check('doanh thu + named shop: revenue tool first', best[:1] == ['pos-qcb__pos_statistic_revenue'])
 check(
-    'lịch sử tin nhắn zalo: typing indicator is not first', not fns[0].endswith('zalo_send_typing')
+    'doanh thu + named shop: stays inside that shop', all(fn.startswith('pos-qcb__') for fn in best)
+)
+check(
+    "'thu' of 'doanh thu' does not pick the account Ngọc Thu", 'pos-ngocthu' not in found['scope']
 )
 
-fns, _ = top('chi phí Google Ads tuần này')
-check('chi phí google ads: campaign report first', fns[:1] == ['google-ads__ads_campaign_report'])
-check('chi phí google ads: Sheets is not first', not fns[0].startswith('google-sheets'))
+best, _ = ranked('lấy lịch sử tin nhắn Zalo')
+check('lịch sử tin nhắn zalo: history tool first', best and best[0].endswith('__zalo_get_history'))
+check(
+    'lịch sử tin nhắn zalo: typing indicator is not first', not best[0].endswith('zalo_send_typing')
+)
 
-fns, _ = top('đơn hàng chưa giao')
-check('đơn hàng: an order tool first', fns and 'order' in fns[0])
+best, _ = ranked('chi phí Google Ads tuần này')
+check('chi phí google ads: campaign report first', best[:1] == ['google-ads__ads_campaign_report'])
+check('chi phí google ads: Sheets is not first', not best[0].startswith('google-sheets'))
 
-# ---- the skill loader no longer wins on description length ----
-for q in ('doanh thu POS', 'chi phí quảng cáo Google Ads', 'đơn hàng hôm nay'):
-    fns, _ = top(q)
-    check(f"'{q}': naota_use_skill is not first", fns and fns[0] != 'naota__naota_use_skill')
+best, _ = ranked('đơn hàng chưa giao')
+check('đơn hàng: an order tool first', best and 'order' in best[0])
 
-# ---- meta tools are never results ----
+# ---- a long description no longer makes the skill loader win ----
+for query in ('doanh thu POS', 'chi phí quảng cáo Google Ads', 'đơn hàng hôm nay'):
+    best, _ = ranked(query)
+    check(f"'{query}': naota_use_skill is not first", best and best[0] != 'naota__naota_use_skill')
+
+# ---- meta tools are never returned ----
+meta_hits = INDEX.search('search tools')['hits']
 check(
     'meta tool naota_search_tools never listed',
-    all(t['fn'] != 'naota__naota_search_tools' for t, _s in IDX.search('search tools')['hits']),
+    all(t['fn'] != 'naota__naota_search_tools' for t, _score in meta_hits),
 )
 
-# ---- exact name ----
-fns, _ = top('zalo_get_history', k=5)
-check(
-    "exact tool name: every account's copy, nothing else",
-    sorted(fns) == ['zalo-anh__zalo_get_history', 'zalo-hoa__zalo_get_history'],
-)
+# ---- an exact tool name ----
+best, _ = ranked('zalo_get_history', k=5)
+check("exact tool name: every account's copy, nothing else", sorted(best) == BOTH_HISTORY_COPIES)
 
-# ---- naming only a source lists it ----
-res = IDX.search('zalo')
-check('only a source named: browse mode', res['browse'] is True)
+# ---- naming just a source lists that source ----
+found = INDEX.search('zalo')
+check('only a source named: browse mode', found['browse'] is True)
 check(
-    "only a source named: lists that source's tools",
-    {t['namespace'] for t, _s in res['hits']} == {'zalo-hoa', 'zalo-anh'},
+    "only a source named: lists that source's tools", namespaces(found) == {'zalo-hoa', 'zalo-anh'}
 )
-res = IDX.search('google ads')
+found = INDEX.search('google ads')
 check(
     "'google ads': only Google Ads tools, not Sheets",
-    res['hits'] and {t['namespace'] for t, _s in res['hits']} == {'google-ads'},
+    found['hits'] and namespaces(found) == {'google-ads'},
 )
 
-# ---- empty and nonsense ----
-check('empty query: no hits', IDX.search('')['hits'] == [])
-check('nonsense query: no hits', IDX.search('zzzxxqqq')['hits'] == [])
+# ---- empty and nonsense queries ----
+check('empty query: no hits', INDEX.search('')['hits'] == [])
+check('nonsense query: no hits', INDEX.search('zzzxxqqq')['hits'] == [])
 
-# ---- spelling ----
-fns, res = top('lịch sử tin nhắn zlao')
+# ---- spelling slips ----
+best, found = ranked('lịch sử tin nhắn zlao')
 check(
     "misspelt source 'zlao': history tool still first",
-    fns and fns[0].endswith('__zalo_get_history'),
+    best and best[0].endswith('__zalo_get_history'),
 )
-res = IDX.search('doanh thu Quan Ca Bien')
-check('source named without diacritics still scopes to it', res['scope'] == ['pos-qcb'])
+found = INDEX.search('doanh thu Quan Ca Bien')
+check('source named without diacritics still scopes to it', found['scope'] == ['pos-qcb'])
 
-# ---- identical tools of several accounts are grouped ----
-res = IDX.search('doanh thu POS')
-groups = tool_finder.group_hits(res['hits'])
+# ---- the same tool on several accounts is grouped ----
+groups = tool_finder.group_hits(INDEX.search('doanh thu POS')['hits'])
 check(
     "three shops' revenue tool: one group of three",
-    any(len(g) == 3 and g[0]['name'] == 'pos_statistic_revenue' for g in groups),
+    any(len(group) == 3 and group[0]['name'] == 'pos_statistic_revenue' for group in groups),
 )
 
-# ---- names for naota_run_tool ----
-fns_all = [t['fn'] for t in POOL]
-s = tool_finder.suggest_names('zalo_get_history', fns_all)
+# ---- name suggestions for naota_run_tool ----
 check(
     "suggest_names: bare tool name -> every account's copy",
-    sorted(s) == ['zalo-anh__zalo_get_history', 'zalo-hoa__zalo_get_history'],
+    sorted(tool_finder.suggest_names('zalo_get_history', EVERY_FN)) == BOTH_HISTORY_COPIES,
 )
-s = tool_finder.suggest_names('google-ads__ads_campain_report', fns_all)
-check('suggest_names: typo -> the real name', s[:1] == ['google-ads__ads_campaign_report'])
-check('suggest_names: empty -> []', tool_finder.suggest_names('', fns_all) == [])
+typo_fix = tool_finder.suggest_names('google-ads__ads_campain_report', EVERY_FN)
+check('suggest_names: typo -> the real name', typo_fix[:1] == ['google-ads__ads_campaign_report'])
+check('suggest_names: empty -> []', tool_finder.suggest_names('', EVERY_FN) == [])
 
 # ---- text helpers ----
 check('fold drops diacritics and đ', tool_finder.fold('Quán Cá Biển đơn') == 'quan ca bien don')
@@ -211,7 +199,7 @@ check(
     tool_finder.words('getOrderHistory zalo_send') == ['get', 'order', 'history', 'zalo', 'send'],
 )
 
-if _fails:
-    print(f'\n{len(_fails)} FAILED')
+if failed:
+    print(f'\n{len(failed)} FAILED')
     raise SystemExit(1)
 print('\nall ok')

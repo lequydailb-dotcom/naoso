@@ -1,19 +1,19 @@
-"""Zalo OA channel: a dedicated bot answers a Zalo Official Account's inbox.
+"""The Zalo OA channel: a dedicated bot answers the inbox of a Zalo Official Account.
 
     python tests/run.py zalo_oa
 
-No network: Zalo's OAuth and OpenAPI hosts are faked with httpx.MockTransport. What is guarded,
-in order of what would hurt most if it broke:
+Offline: Zalo's OAuth and OpenAPI hosts are played by an httpx.MockTransport. The guarantees, the
+most damaging breakage first:
 
-  1. The webhook is a PUBLIC URL. A POST no known OA secret key signed is refused before any bot
+  1. The webhook URL is PUBLIC. A POST that no known OA secret key signed is rejected before any bot
      sees it; the signature is sha256(app_id + body + timestamp + OA secret key).
-  2. Tokens rotate and a refresh token works once. Every new pair is written to the account store
-     at once, two callers never refresh one account at the same time, and checking a pasted token
-     (which spends it) hands the newer pair to the account saved right after.
-  3. Events reach the bot of the OA they were sent to; the OA's own messages and follow events
-     are skipped; Zalo's retries of one message are answered once.
-  4. One full turn: the answer goes back to the sender as a plain-text consultation message.
-  5. The channel is in the registry as a bot channel with a webhook; domain verification works.
+  2. Tokens rotate and each refresh token works only once. Every new pair is saved to the account
+     store immediately, one account is never refreshed by two callers at once, and checking a pasted
+     token (which uses it up) passes the newer pair to the account saved right after.
+  3. An event goes to the bot of the OA it was addressed to; the OA's own messages and follow events
+     are skipped; Zalo resending one message gets one answer.
+  4. A full turn: the answer returns to the sender as a plain-text consultation message.
+  5. The registry lists the channel as a bot channel with a webhook; domain verification works.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -42,541 +42,592 @@ import channels  # noqa: E402
 import chatbot_store  # noqa: E402
 import zalo_oa_bot as zo  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, ok, detail=''):
     print(('ok   ' if ok else 'FAIL ') + name + ('' if ok else f'  [{detail}]'))
     if not ok:
-        _fails.append(name)
-
-
-def run(coro):
-    return asyncio.run(coro)
+        failures.append(name)
 
 
 APP_ID = '4321987654321098765'
 APP_SECRET = 'AbCdEfGhIjKlMnOpQrSt'
 OA_SECRET = 'ZyXwVuTsRqPoNmLkJiHg'
 OA_ID = '100000000000000001'
-USER = '2000000000000001'
-REFRESH0 = 'r0_' + 'x' * 120
+CUSTOMER = '2000000000000001'
+FIRST_REFRESH = 'r0_' + 'x' * 120
+PASTED = f'{APP_ID} {APP_SECRET}\n{OA_SECRET} {FIRST_REFRESH}'
+TIMESTAMP = '1700000000000'
 
-# ---- Fake Zalo ---------------------------------------------------------------------------
-state = {'refresh': REFRESH0, 'n': 0, 'access': '', 'sent': [], 'bad_access': set(), 'delay': 0.0}
+# ---- The fake Zalo servers ---------------------------------------------------------------------
+zalo_side = {
+    'refresh': FIRST_REFRESH,
+    'n': 0,
+    'access': '',
+    'sent': [],
+    'bad_access': set(),
+    'delay': 0.0,
+}
 
 
-async def zalo(req):
-    if req.url.host == 'oauth.zaloapp.com':
-        form = dict(x.split('=', 1) for x in req.content.decode().split('&'))
-        if state['delay']:
-            await asyncio.sleep(state['delay'])
-        if req.headers.get('secret_key') != APP_SECRET or form.get('app_id') != APP_ID:
-            return httpx.Response(
-                200, json={'error': -14014, 'error_description': 'Invalid secret key'}
-            )
-        if form.get('refresh_token') != state['refresh']:
-            return httpx.Response(
-                200, json={'error': -14020, 'error_description': 'Invalid refresh token'}
-            )
-        state['n'] += 1
-        state['access'] = f"a{state['n']}_" + 'y' * 80
-        state['refresh'] = f"r{state['n']}_" + 'z' * 120
-        return httpx.Response(
-            200,
-            json={
-                'access_token': state['access'],
-                'refresh_token': state['refresh'],
-                'expires_in': '90000',
-            },
-        )
-    tok = req.headers.get('access_token', '')
-    if tok != state['access'] or tok in state['bad_access']:
-        return httpx.Response(200, json={'error': -216, 'message': 'Access token is invalid'})
-    if req.url.path == '/v2.0/oa/getoa':
+def zalo_error(code, text, field='error_description'):
+    return httpx.Response(200, json={'error': code, field: text})
+
+
+async def oauth_host(request):
+    form = dict(pair.split('=', 1) for pair in request.content.decode().split('&'))
+    if zalo_side['delay']:
+        await asyncio.sleep(zalo_side['delay'])
+    if request.headers.get('secret_key') != APP_SECRET or form.get('app_id') != APP_ID:
+        return zalo_error(-14014, 'Invalid secret key')
+    if form.get('refresh_token') != zalo_side['refresh']:
+        return zalo_error(-14020, 'Invalid refresh token')
+    zalo_side['n'] += 1
+    zalo_side['access'] = f"a{zalo_side['n']}_" + 'y' * 80
+    zalo_side['refresh'] = f"r{zalo_side['n']}_" + 'z' * 120
+    pair = {
+        'access_token': zalo_side['access'],
+        'refresh_token': zalo_side['refresh'],
+        'expires_in': '90000',
+    }
+    return httpx.Response(200, json=pair)
+
+
+def openapi_host(request):
+    token = request.headers.get('access_token', '')
+    if token != zalo_side['access'] or token in zalo_side['bad_access']:
+        return zalo_error(-216, 'Access token is invalid', field='message')
+    path = request.url.path
+    if path == '/v2.0/oa/getoa':
         return httpx.Response(
             200, json={'error': 0, 'data': {'oa_id': OA_ID, 'name': 'Nước mắm Cô Ba'}}
         )
-    if req.url.path == '/v3.0/oa/user/detail':
-        return httpx.Response(
-            200, json={'error': 0, 'data': {'user_id': USER, 'display_name': 'Chị Lan'}}
-        )
-    if req.url.path == '/v3.0/oa/message/cs':
-        state['sent'].append(json.loads(req.content))
-        return httpx.Response(200, json={'error': 0, 'data': {'message_id': 'm1', 'user_id': USER}})
+    if path == '/v3.0/oa/user/detail':
+        profile = {'user_id': CUSTOMER, 'display_name': 'Chị Lan'}
+        return httpx.Response(200, json={'error': 0, 'data': profile})
+    if path == '/v3.0/oa/message/cs':
+        zalo_side['sent'].append(json.loads(request.content))
+        receipt = {'message_id': 'm1', 'user_id': CUSTOMER}
+        return httpx.Response(200, json={'error': 0, 'data': receipt})
     return httpx.Response(404, json={'error': -1, 'message': 'not faked'})
 
 
-_RealClient = httpx.AsyncClient
+async def fake_zalo(request):
+    if request.url.host == 'oauth.zaloapp.com':
+        return await oauth_host(request)
+    return openapi_host(request)
 
 
-def _client(**kw):
-    kw.pop('transport', None)
-    return _RealClient(transport=httpx.MockTransport(zalo), **kw)
+RealAsyncClient = httpx.AsyncClient
 
 
-zo.httpx = types.SimpleNamespace(AsyncClient=_client, Timeout=httpx.Timeout)
+def client_on_fake_zalo(**kwargs):
+    kwargs.pop('transport', None)
+    return RealAsyncClient(transport=httpx.MockTransport(fake_zalo), **kwargs)
 
-# ============================================================
-# 1. Credentials
-# ============================================================
-pasted = f'{APP_ID} {APP_SECRET}\n{OA_SECRET} {REFRESH0}'
-cr = zo.split_credentials(pasted)
-check(
-    'pasted credentials split by shape, short keys in order',
-    (cr['app_id'], cr['app_secret'], cr['oa_secret'], cr['refresh_token'])
-    == (APP_ID, APP_SECRET, OA_SECRET, REFRESH0),
-    cr,
-)
-cr2 = zo.split_credentials(f'oa_secret={OA_SECRET} {REFRESH0} app_secret={APP_SECRET} {APP_ID}')
-check(
-    'key=value parts are read by name',
-    cr2['oa_secret'] == OA_SECRET and cr2['app_secret'] == APP_SECRET,
-    cr2,
-)
-back = zo.split_credentials(zo.dump_credentials({**cr, 'access_token': 't', 'expires_at': 123.0}))
-check(
-    'JSON written after a refresh reads back',
-    back['access_token'] == 't' and back['expires_at'] == 123.0 and back['oa_secret'] == OA_SECRET,
-    back,
-)
-check(
-    'missing OA secret key is named',
-    zo.missing_parts(zo.split_credentials(f'{APP_ID} {APP_SECRET} {REFRESH0}'))
-    == ['OA secret key'],
-)
 
-check(
-    'window error reads as words',
-    'khung' in zo._explain_error(-230) or 'window' in zo._explain_error(-230),
-)
-check("unknown code keeps Zalo's message", zo._explain_error(-9999, 'boom') == 'boom (-9999)')
+def fake_httpx_module():
+    return types.SimpleNamespace(AsyncClient=client_on_fake_zalo, Timeout=httpx.Timeout)
 
-# ============================================================
-# 2. Webhook signature
-# ============================================================
-body = json.dumps(
+
+zo.httpx = fake_httpx_module()
+
+
+def credential_parsing():
+    parts = zo.split_credentials(PASTED)
+    check(
+        'a pasted string is split by the shape of each piece, short keys in order',
+        (parts['app_id'], parts['app_secret'], parts['oa_secret'], parts['refresh_token'])
+        == (APP_ID, APP_SECRET, OA_SECRET, FIRST_REFRESH),
+        parts,
+    )
+    named = zo.split_credentials(
+        f'oa_secret={OA_SECRET} {FIRST_REFRESH} app_secret={APP_SECRET} {APP_ID}'
+    )
+    check(
+        'key=value pieces are taken by their name',
+        named['oa_secret'] == OA_SECRET and named['app_secret'] == APP_SECRET,
+        named,
+    )
+    round_trip = zo.split_credentials(
+        zo.dump_credentials({**parts, 'access_token': 't', 'expires_at': 123.0})
+    )
+    check(
+        'the JSON saved after a refresh parses back',
+        round_trip['access_token'] == 't'
+        and round_trip['expires_at'] == 123.0
+        and round_trip['oa_secret'] == OA_SECRET,
+        round_trip,
+    )
+    check(
+        'a missing OA secret key is named',
+        zo.missing_parts(zo.split_credentials(f'{APP_ID} {APP_SECRET} {FIRST_REFRESH}'))
+        == ['OA secret key'],
+    )
+    window_message = zo._explain_error(-230)
+    check(
+        'the reply-window error is explained in words',
+        'khung' in window_message or 'window' in window_message,
+    )
+    check(
+        "an unknown code keeps Zalo's own message",
+        zo._explain_error(-9999, 'boom') == 'boom (-9999)',
+    )
+
+
+WEBHOOK_BODY = json.dumps(
     {
         'app_id': APP_ID,
         'event_name': 'user_send_text',
-        'timestamp': '1700000000000',
-        'sender': {'id': USER},
+        'timestamp': TIMESTAMP,
+        'sender': {'id': CUSTOMER},
         'recipient': {'id': OA_ID},
         'message': {'msg_id': 'mid1', 'text': 'Giá bao nhiêu ạ?'},
     },
     ensure_ascii=False,
 ).encode()
-mac = hashlib.sha256((APP_ID + body.decode() + '1700000000000' + OA_SECRET).encode()).hexdigest()
-keys = [(APP_ID, OA_SECRET)]
-check('documented signature accepted', zo.verify_signature(body, 'mac=' + mac, keys))
-check(
-    'HMAC variant accepted',
-    zo.verify_signature(body, hmac.new(OA_SECRET.encode(), body, hashlib.sha256).hexdigest(), keys),
-)
-check('wrong secret refused', not zo.verify_signature(body, 'mac=' + mac, [(APP_ID, 'nope' * 5)]))
-check(
-    "another app's secret refused",
-    not zo.verify_signature(body, 'mac=' + mac, [('111111', OA_SECRET)]),
-)
-check('empty signature refused', not zo.verify_signature(body, '', keys))
-check(
-    'tampered body refused',
-    not zo.verify_signature(body.replace(b'bao', b'bau'), 'mac=' + mac, keys),
-)
-check('no accounts = nothing accepted', not zo.verify_signature(body, 'mac=' + mac, []))
-
-# ============================================================
-# 3. Registry
-# ============================================================
-s = channels.spec('zalo_oa')
-check('zalo_oa is a bot channel in the registry', s is not None and s.kind == 'bot')
-check(
-    'zalo_oa carries a bot, private only, sends text and files',
-    s
-    and s.nl('bot')
-    and not s.nl('nhom')
-    and s.nl('gui_chu')
-    and s.nl('gui_file')
-    and s.nl('tra_loi_tu_naota'),
-    s and s.nang_luc,
-)
-ui = {k['id']: k for k in channels.cho_giao_dien()}
-check(
-    'UI entry carries the webhook path', ui.get('zalo_oa', {}).get('webhook') == '/zalo-oa/webhook'
-)
-check('bot store accepts zalo_oa', 'zalo_oa' in chatbot_store.KENH, chatbot_store.KENH)
-check('a Zalo user id passes the chat id check', bool(chatbot_store._CHAT_ID_RE.match(USER)))
-
-# ============================================================
-# 4. Token rotation
-# ============================================================
-r = run(zo.check_credentials(pasted))
-check(
-    'checking the paste refreshes once and reads the OA',
-    r.get('ok')
-    and r.get('username') == OA_ID
-    and r.get('bot_name') == 'Nước mắm Cô Ba'
-    and state['n'] == 1,
-    (r, state['n']),
-)
-r = run(zo.check_credentials(pasted))
-check(
-    'checking the same paste again does not spend a refresh token',
-    r.get('ok') and state['n'] == 1,
-    (r, state['n']),
-)
-
-aid, loi = channel_accounts.create_account(
-    {'channel': 'zalo_oa', 'token': pasted, 'external_id': OA_ID}
-)
-check('account saved with the pasted string', aid and not loi, loi)
-cr = zo.KEEPER.load(aid)
-stored = zo.split_credentials(channel_accounts.get_token(aid))
-check(
-    'first read swaps in the rotated pair and writes it to the store',
-    cr['refresh_token'] == state['refresh']
-    and stored['refresh_token'] == state['refresh']
-    and stored['oa_secret'] == OA_SECRET
-    and stored['oa_id'] == OA_ID,
-    stored,
-)
-
-tok, _, err = run(zo.KEEPER.access_token(aid))
-check(
-    'a fresh access token is used without refreshing',
-    tok == state['access'] and state['n'] == 1,
-    (err, state['n']),
-)
-
-# Expire it: two callers at once must cause ONE refresh (a second would use a dead refresh token).
-channel_accounts.update_account(
-    aid, {'token': zo.dump_credentials({**stored, 'expires_at': time.time() - 5})}
-)
-state['delay'] = 0.05
+SIGNATURE = hashlib.sha256(
+    (APP_ID + WEBHOOK_BODY.decode() + TIMESTAMP + OA_SECRET).encode()
+).hexdigest()
 
 
-async def both():
-    return await asyncio.gather(zo.KEEPER.access_token(aid), zo.KEEPER.access_token(aid))
+def webhook_signature():
+    known = [(APP_ID, OA_SECRET)]
+    header = 'mac=' + SIGNATURE
+    verify = zo.verify_signature
+    check('the documented signature passes', verify(WEBHOOK_BODY, header, known))
+    hmac_variant = hmac.new(OA_SECRET.encode(), WEBHOOK_BODY, hashlib.sha256).hexdigest()
+    check('the HMAC form passes too', verify(WEBHOOK_BODY, hmac_variant, known))
+    check('a wrong secret fails', not verify(WEBHOOK_BODY, header, [(APP_ID, 'nope' * 5)]))
+    check("another app's secret fails", not verify(WEBHOOK_BODY, header, [('111111', OA_SECRET)]))
+    check('an empty signature fails', not verify(WEBHOOK_BODY, '', known))
+    check('an altered body fails', not verify(WEBHOOK_BODY.replace(b'bao', b'bau'), header, known))
+    check('with no accounts nothing passes', not verify(WEBHOOK_BODY, header, []))
 
 
-res = run(both())
-state['delay'] = 0.0
-check(
-    'concurrent callers share one refresh',
-    state['n'] == 2
-    and res[0][0] == res[1][0] == state['access']
-    and not res[0][2]
-    and not res[1][2],
-    (state['n'], [x[2] for x in res]),
-)
-check(
-    'the rotated refresh token is in the store',
-    zo.split_credentials(channel_accounts.get_token(aid))['refresh_token'] == state['refresh'],
-)
-
-tok, _, err = run(zo.KEEPER.access_token('', fallback=pasted))
-check(
-    'no account id: never refreshes (could not save the new pair)',
-    not tok and err and state['n'] == 2,
-    err,
-)
-
-dead = run(zo.check_credentials(f"{APP_ID} {APP_SECRET} {OA_SECRET} {'q' * 100}"))
-check(
-    'a spent refresh token is refused with a reason',
-    not dead.get('ok') and 'refresh' in dead.get('error', '').lower(),
-    dead,
-)
-
-# ============================================================
-# 5. Webhook routing and one full turn
-# ============================================================
+def registry_entry():
+    spec = channels.spec('zalo_oa')
+    check('the registry lists zalo_oa as a bot channel', spec is not None and spec.kind == 'bot')
+    check(
+        'zalo_oa has a bot, private chats only, and sends text and files',
+        spec
+        and spec.nl('bot')
+        and not spec.nl('nhom')
+        and spec.nl('gui_chu')
+        and spec.nl('gui_file')
+        and spec.nl('tra_loi_tu_naota'),
+        spec and spec.nang_luc,
+    )
+    by_id = {entry['id']: entry for entry in channels.cho_giao_dien()}
+    check(
+        'the dashboard entry gives the webhook path',
+        by_id.get('zalo_oa', {}).get('webhook') == '/zalo-oa/webhook',
+    )
+    check('the bot store accepts zalo_oa', 'zalo_oa' in chatbot_store.KENH, chatbot_store.KENH)
+    check('a Zalo user id is a valid chat id', bool(chatbot_store._CHAT_ID_RE.match(CUSTOMER)))
 
 
-class Probe(zo.ZaloOABot):
+def token_rotation():
+    """Returns the saved account id used by the later sections."""
+    result = asyncio.run(zo.check_credentials(PASTED))
+    check(
+        'checking the paste refreshes once and reads the OA profile',
+        result.get('ok')
+        and result.get('username') == OA_ID
+        and result.get('bot_name') == 'Nước mắm Cô Ba'
+        and zalo_side['n'] == 1,
+        (result, zalo_side['n']),
+    )
+    result = asyncio.run(zo.check_credentials(PASTED))
+    check(
+        'checking the same paste a second time spends no refresh token',
+        result.get('ok') and zalo_side['n'] == 1,
+        (result, zalo_side['n']),
+    )
+
+    account_id, error = channel_accounts.create_account(
+        {'channel': 'zalo_oa', 'token': PASTED, 'external_id': OA_ID}
+    )
+    check('the account is saved with the pasted string', account_id and not error, error)
+    loaded = zo.KEEPER.load(account_id)
+    saved = zo.split_credentials(channel_accounts.get_token(account_id))
+    check(
+        'the first load swaps in the rotated pair and writes it back to the store',
+        loaded['refresh_token'] == zalo_side['refresh']
+        and saved['refresh_token'] == zalo_side['refresh']
+        and saved['oa_secret'] == OA_SECRET
+        and saved['oa_id'] == OA_ID,
+        saved,
+    )
+
+    token, _expiry, error = asyncio.run(zo.KEEPER.access_token(account_id))
+    check(
+        'a still-valid access token is used without a refresh',
+        token == zalo_side['access'] and zalo_side['n'] == 1,
+        (error, zalo_side['n']),
+    )
+
+    # Once it expires, two callers at the same time must trigger ONE refresh (the second would
+    # present a refresh token that is already spent).
+    expired = zo.dump_credentials({**saved, 'expires_at': time.time() - 5})
+    channel_accounts.update_account(account_id, {'token': expired})
+    zalo_side['delay'] = 0.05
+
+    async def two_callers():
+        return await asyncio.gather(
+            zo.KEEPER.access_token(account_id), zo.KEEPER.access_token(account_id)
+        )
+
+    first, second = asyncio.run(two_callers())
+    zalo_side['delay'] = 0.0
+    check(
+        'simultaneous callers share a single refresh',
+        zalo_side['n'] == 2
+        and first[0] == second[0] == zalo_side['access']
+        and not first[2]
+        and not second[2],
+        (zalo_side['n'], [first[2], second[2]]),
+    )
+    check(
+        'the store holds the rotated refresh token',
+        zo.split_credentials(channel_accounts.get_token(account_id))['refresh_token']
+        == zalo_side['refresh'],
+    )
+
+    token, _expiry, error = asyncio.run(zo.KEEPER.access_token('', fallback=PASTED))
+    check(
+        'without an account id it never refreshes (the new pair could not be saved)',
+        not token and error and zalo_side['n'] == 2,
+        error,
+    )
+
+    spent = asyncio.run(zo.check_credentials(f"{APP_ID} {APP_SECRET} {OA_SECRET} {'q' * 100}"))
+    check(
+        'a used-up refresh token is refused with a reason',
+        not spent.get('ok') and 'refresh' in spent.get('error', '').lower(),
+        spent,
+    )
+    return account_id
+
+
+class RecordingBot(zo.ZaloOABot):
     def __init__(self):
-        super().__init__(pasted, '', None, giau_trang_thai=True)
-        self.got = []
-        self.staff = []
+        super().__init__(PASTED, '', None, giau_trang_thai=True)
+        self.customer_events = []
+        self.staff_events = []
 
     async def _safe_event(self, ev):
-        self.got.append(ev)
+        self.customer_events.append(ev)
 
     async def _safe_staff(self, ev):
-        self.staff.append(ev)
+        self.staff_events.append(ev)
 
 
-async def _route():
-    a, b = Probe(), Probe()
+async def route_events():
+    ours, other = RecordingBot(), RecordingBot()
     zo._REGISTRY.clear()
-    zo._REGISTRY.update({OA_ID: a, '999': b})
-    ev = json.loads(body)
-    n = await zo.handle_webhook(ev)
-    # 2026-11-18: what the OA itself sends (a staff member in the OA app) goes to the staff path of THAT OA's bot.
-    n += await zo.handle_webhook(
-        {**ev, 'event_name': 'oa_send_text', 'sender': {'id': OA_ID}, 'recipient': {'id': USER}}
+    zo._REGISTRY.update({OA_ID: ours, '999': other})
+    event = json.loads(WEBHOOK_BODY)
+    routed = await zo.handle_webhook(event)
+    # Since 2026-11-18 a message the OA itself sends (staff in the OA app) goes to that OA bot's staff path.
+    staff_message = {
+        **event,
+        'event_name': 'oa_send_text',
+        'sender': {'id': OA_ID},
+        'recipient': {'id': CUSTOMER},
+    }
+    routed += await zo.handle_webhook(staff_message)
+    routed += await zo.handle_webhook(
+        {'event_name': 'follow', 'oa_id': OA_ID, 'follower': {'id': CUSTOMER}}
     )
-    n += await zo.handle_webhook({'event_name': 'follow', 'oa_id': OA_ID, 'follower': {'id': USER}})
     await asyncio.sleep(0)
     zo._REGISTRY.clear()
-    return n, a.got, b.got, a.staff, b.staff
+    return routed, ours, other
 
 
-n, got_a, got_b, staff_a, staff_b = run(_route())
-check(
-    'customer text reaches the bot of that OA only',
-    n == 2 and len(got_a) == 1 and got_b == [],
-    (n, got_a, got_b),
-)
-check(
-    'an oa_send_* event reaches the staff path of the OA that sent it',
-    len(staff_a) == 1 and staff_b == [],
-    (staff_a, staff_b),
-)
+def webhook_routing():
+    routed, ours, other = asyncio.run(route_events())
+    check(
+        'a customer text reaches only the bot of that OA',
+        routed == 2 and len(ours.customer_events) == 1 and other.customer_events == [],
+        (routed, ours.customer_events, other.customer_events),
+    )
+    check(
+        'an oa_send_* event reaches the staff path of the OA that sent it',
+        len(ours.staff_events) == 1 and other.staff_events == [],
+        (ours.staff_events, other.staff_events),
+    )
 
 
-async def _turn():
+async def one_turn(account_id):
     seen = {}
-    state['sent'].clear()
+    zalo_side['sent'].clear()
 
     async def answer(text, meta, progress):
-        seen['text'], seen['meta'] = text, dict(meta)
+        seen['text'] = text
+        seen['meta'] = dict(meta)
         return {'text': '**Dạ** chai 500ml giá 85.000đ ạ.'}
 
-    bot = zo.ZaloOABot(pasted, '', answer, giau_trang_thai=True, account_id=aid)
-    ev = json.loads(body)
-    await bot._on_event(ev)
-    await bot._on_event(ev)  # Zalo retry
-    for t in list(bot._current.values()):
-        await t
+    bot = zo.ZaloOABot(PASTED, '', answer, giau_trang_thai=True, account_id=account_id)
+    event = json.loads(WEBHOOK_BODY)
+    await bot._on_event(event)
+    await bot._on_event(event)  # Zalo sends it again
+    for task in list(bot._current.values()):
+        await task
     if bot._client:
         await bot._client.aclose()
     return seen
 
 
-real = zo.httpx
-seen = {}
-try:
-    zo.httpx = types.SimpleNamespace(AsyncClient=_client, Timeout=httpx.Timeout)
-    # The turn creates its client through httpx.AsyncClient inside the module too.
-    seen = run(_turn())
-finally:
-    zo.httpx = real
-check(
-    'customer text and meta handed to the bot',
-    seen.get('text') == 'Giá bao nhiêu ạ?'
-    and seen['meta'].get('platform') == 'zalo_oa'
-    and seen['meta'].get('chat_id') == USER
-    and seen['meta'].get('user_name') == 'Chị Lan',
-    seen,
-)
-check(
-    'answer sent once, plain text, to the sender, as a consultation message',
-    state['sent']
-    == [{'recipient': {'user_id': USER}, 'message': {'text': 'Dạ chai 500ml giá 85.000đ ạ.'}}],
-    state['sent'],
-)
+def full_turn(account_id):
+    previous = zo.httpx
+    seen = {}
+    try:
+        # The turn opens its own client through the module's httpx.AsyncClient as well.
+        zo.httpx = fake_httpx_module()
+        seen = asyncio.run(one_turn(account_id))
+    finally:
+        zo.httpx = previous
+    check(
+        'the bot receives the customer text and the turn details',
+        seen.get('text') == 'Giá bao nhiêu ạ?'
+        and seen['meta'].get('platform') == 'zalo_oa'
+        and seen['meta'].get('chat_id') == CUSTOMER
+        and seen['meta'].get('user_name') == 'Chị Lan',
+        seen,
+    )
+    expected = [
+        {'recipient': {'user_id': CUSTOMER}, 'message': {'text': 'Dạ chai 500ml giá 85.000đ ạ.'}}
+    ]
+    check(
+        'the answer goes out once, as plain text, to the sender, as a consultation message',
+        zalo_side['sent'] == expected,
+        zalo_side['sent'],
+    )
 
-# A token Zalo suddenly calls invalid is refreshed once and the send repeated.
-state['bad_access'].add(state['access'])
-n0 = state['n']
-ok, err = run(
-    zo.ZaloOABot('', '', None, giau_trang_thai=True, account_id=aid).send_text(USER, 'Dạ')
-)
-check('-216 on send refreshes and retries once', ok and state['n'] == n0 + 1, (ok, err, state['n']))
-
-# 5b. Shared links and photos: a link card left only the caption in the inbox, and
-# four customer photos were saved as 0-byte files.
-check(
-    'a link under url is read with its title',
-    zo.link_text({'url': 'https://shop.vn/sp', 'title': 'Kem', 'thumbnail': 'https://z/t.jpg'})
-    == '[link: https://shop.vn/sp | Kem]',
-)
-check(
-    'a link under another key or nested is still read',
-    'https://shop.vn/a'
-    in zo.link_text({'data': {'href': 'https://shop.vn/a'}, 'description': 'Mô tả'}),
-)
-check(
-    'a thumbnail alone is not taken for the link',
-    zo.link_text({'thumbnail': 'https://z/t.jpg'}) == '',
-)
+    # Zalo suddenly rejecting the access token leads to one refresh and one repeat of the send.
+    zalo_side['bad_access'].add(zalo_side['access'])
+    refreshes_before = zalo_side['n']
+    sender = zo.ZaloOABot('', '', None, giau_trang_thai=True, account_id=account_id)
+    ok, error = asyncio.run(sender.send_text(CUSTOMER, 'Dạ'))
+    check(
+        '-216 while sending refreshes and retries once',
+        ok and zalo_side['n'] == refreshes_before + 1,
+        (ok, error, zalo_side['n']),
+    )
 
 
-class FakeResp:
+def link_reading():
+    # A shared link once left only its caption in the inbox.
+    check(
+        'a link under url is read with its title',
+        zo.link_text({'url': 'https://shop.vn/sp', 'title': 'Kem', 'thumbnail': 'https://z/t.jpg'})
+        == '[link: https://shop.vn/sp | Kem]',
+    )
+    check(
+        'a link under another key, or nested, is found as well',
+        'https://shop.vn/a'
+        in zo.link_text({'data': {'href': 'https://shop.vn/a'}, 'description': 'Mô tả'}),
+    )
+    check(
+        'a thumbnail by itself is not mistaken for the link',
+        zo.link_text({'thumbnail': 'https://z/t.jpg'}) == '',
+    )
+
+
+class CannedResponse:
     def __init__(self, content, status=200, ctype='image/jpeg'):
-        self.content, self.status_code, self.headers = content, status, {'content-type': ctype}
+        self.content = content
+        self.status_code = status
+        self.headers = {'content-type': ctype}
 
     def raise_for_status(self):
         if self.status_code >= 400:
             raise RuntimeError(f'HTTP {self.status_code}')
 
 
-class FakeCDN:
-    """Empty to a bare request, the photo to a browser-like one (what Zalo's file server did)."""
+class PickyFileServer:
+    """Answers a bare request with nothing and a browser-like one with the photo, as Zalo's did."""
 
     def __init__(self, empty_always=False):
-        self.calls, self.empty_always = [], empty_always
+        self.calls = []
+        self.empty_always = empty_always
 
     async def get(self, url, headers=None, **kw):
         self.calls.append((url, bool(headers)))
         if self.empty_always or not headers:
-            return FakeResp(b'')
-        return FakeResp(b'\xff\xd8photo')
+            return CannedResponse(b'')
+        return CannedResponse(b'\xff\xd8photo')
 
 
-async def _no_wait(_s):
+async def skip_wait(_seconds):
     return None
 
 
-zo._sleep = _no_wait  # the wait before re-fetching an empty photo costs nothing here
-dl_dir = Path(tempfile.mkdtemp(prefix='zo-dl-'))
-pb = zo.ZaloOABot(pasted, '', None, giau_trang_thai=True, download_dir=str(dl_dir))
-cdn = FakeCDN()
-t = run(pb._attachment_text(cdn, {'type': 'image', 'payload': {'url': 'https://zdn/p.jpg'}}, USER))
-saved = list(dl_dir.glob('*'))
-check(
-    'an empty first answer is retried as a browser and the photo saved',
-    len(saved) == 1 and saved[0].stat().st_size > 0 and str(saved[0]) in t,
-    (t, cdn.calls),
-)
-cdn = FakeCDN(empty_always=True)
-t = run(
-    pb._attachment_text(
-        cdn,
-        {
-            'type': 'image',
-            'payload': {'url': 'https://zdn/q.jpg', 'thumbnail': 'https://zdn/q_t.jpg'},
-        },
-        USER,
-    )
-)
-check(
-    "an image that stays empty writes no 0-byte file and keeps Zalo's address",
-    len(list(dl_dir.glob('*'))) == 1 and 'https://zdn/q.jpg' in t,
-    t,
-)
-check(
-    'the thumbnail is tried before giving up',
-    any(u == 'https://zdn/q_t.jpg' for u, _ in cdn.calls),
-    cdn.calls,
-)
-t = run(
-    pb._attachment_text(FakeCDN(), {'type': 'link', 'payload': {'href': 'https://shop.vn/b'}}, USER)
-)
-check('a link attachment reaches the bot text', 'https://shop.vn/b' in t, t)
-t = run(
-    pb._event_text(
-        FakeCDN(),
-        {
-            'event_name': 'user_send_link',
-            'message': {
-                'text': 'Đây e nha',
-                'attachments': [{'type': 'link', 'payload': {'url': 'https://shop.vn/c'}}],
-            },
-        },
-        USER,
-    )
-)
-check('caption and link arrive together', 'Đây e nha' in t and 'https://shop.vn/c' in t, t)
+def photo_downloads():
+    # Four customer photos were once saved as 0-byte files.
+    zo._sleep = skip_wait  # waiting before a second try at an empty photo is free here
+    download_dir = Path(tempfile.mkdtemp(prefix='zo-dl-'))
+    bot = zo.ZaloOABot(PASTED, '', None, giau_trang_thai=True, download_dir=str(download_dir))
 
-# ============================================================
-# 6. Endpoints (TestClient)
-# ============================================================
+    def attachment_text(server, attachment):
+        return asyncio.run(bot._attachment_text(server, attachment, CUSTOMER))
+
+    server = PickyFileServer()
+    text = attachment_text(server, {'type': 'image', 'payload': {'url': 'https://zdn/p.jpg'}})
+    saved = list(download_dir.glob('*'))
+    check(
+        'an empty first answer is retried like a browser and the photo is saved',
+        len(saved) == 1 and saved[0].stat().st_size > 0 and str(saved[0]) in text,
+        (text, server.calls),
+    )
+    server = PickyFileServer(empty_always=True)
+    payload = {'url': 'https://zdn/q.jpg', 'thumbnail': 'https://zdn/q_t.jpg'}
+    text = attachment_text(server, {'type': 'image', 'payload': payload})
+    check(
+        "a photo that stays empty leaves no 0-byte file and keeps Zalo's address",
+        len(list(download_dir.glob('*'))) == 1 and 'https://zdn/q.jpg' in text,
+        text,
+    )
+    check(
+        'the thumbnail is tried before giving up',
+        any(url == 'https://zdn/q_t.jpg' for url, _browser in server.calls),
+        server.calls,
+    )
+    text = attachment_text(
+        PickyFileServer(), {'type': 'link', 'payload': {'href': 'https://shop.vn/b'}}
+    )
+    check('a link attachment ends up in the bot text', 'https://shop.vn/b' in text, text)
+    link_event = {
+        'event_name': 'user_send_link',
+        'message': {
+            'text': 'Đây e nha',
+            'attachments': [{'type': 'link', 'payload': {'url': 'https://shop.vn/c'}}],
+        },
+    }
+    text = asyncio.run(bot._event_text(PickyFileServer(), link_event, CUSTOMER))
+    check(
+        'the caption and the link arrive together',
+        'Đây e nha' in text and 'https://shop.vn/c' in text,
+        text,
+    )
+
+
+credential_parsing()
+webhook_signature()
+registry_entry()
+oa_account = token_rotation()
+webhook_routing()
+full_turn(oa_account)
+link_reading()
+photo_downloads()
+
+# ---- HTTP endpoints, through TestClient ---------------------------------------------------------
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 client = TestClient(main.app, base_url='http://localhost')
-handled = []
-orig_handle = zo.handle_webhook
+handed_over = []
+genuine_handle = zo.handle_webhook
 
 
-async def fake_handle(payload):
-    handled.append(payload)
+async def record_handle(payload):
+    handed_over.append(payload)
     return 1
 
 
-zo.handle_webhook = fake_handle
+def post_webhook(content, signature=None):
+    headers = {'X-ZEvent-Signature': signature} if signature is not None else None
+    return client.post('/zalo-oa/webhook', content=content, headers=headers)
+
+
+zo.handle_webhook = record_handle
 try:
-    # Unsigned or badly signed: dropped, never handed over, but answered 200. Zalo's "Kiểm tra" test
-    # needs 200 OK and comes before Naota can know the OA secret key (Zalo shows it after the save).
-    r = client.post('/zalo-oa/webhook', content=body, headers={'X-ZEvent-Signature': 'mac=00'})
+    # Unsigned or wrongly signed posts are dropped yet answered 200: Zalo's "Kiểm tra" button needs a
+    # 200 and runs before Naota can know the OA secret key (Zalo only reveals it after saving).
+    reply = post_webhook(WEBHOOK_BODY, 'mac=00')
     check(
-        'POST with a bad signature is dropped with 200',
-        r.status_code == 200 and r.json().get('events') == 0 and not handled,
-        (r.status_code, r.text),
+        'a POST with a bad signature is dropped with a 200',
+        reply.status_code == 200 and reply.json().get('events') == 0 and not handed_over,
+        (reply.status_code, reply.text),
     )
-    r = client.post('/zalo-oa/webhook', content=body)
+    reply = post_webhook(WEBHOOK_BODY)
     check(
-        'POST without a signature is dropped with 200',
-        r.status_code == 200 and not handled,
-        r.status_code,
+        'a POST without a signature is dropped with a 200',
+        reply.status_code == 200 and not handed_over,
+        reply.status_code,
     )
-    r = client.post('/zalo-oa/webhook', content=b'{"app_id":"999","event_name":"user_send_text"}')
+    reply = post_webhook(b'{"app_id":"999","event_name":"user_send_text"}')
     check(
-        "Zalo's setup test (no account knows this app yet) gets 200",
-        r.status_code == 200 and not handled,
-        r.status_code,
+        "Zalo's setup test, for an app no account knows yet, gets a 200",
+        reply.status_code == 200 and not handed_over,
+        reply.status_code,
     )
-    r = client.post('/zalo-oa/webhook', content=b'')
-    check('an empty test POST gets 200', r.status_code == 200 and not handled, r.status_code)
-    r = client.post('/zalo-oa/webhook', content=body, headers={'X-ZEvent-Signature': 'mac=' + mac})
+    reply = post_webhook(b'')
     check(
-        "POST signed with the account's OA secret key is handed over",
-        r.status_code == 200 and len(handled) == 1,
-        (r.status_code, r.text),
+        'an empty test POST gets a 200',
+        reply.status_code == 200 and not handed_over,
+        reply.status_code,
+    )
+    reply = post_webhook(WEBHOOK_BODY, 'mac=' + SIGNATURE)
+    check(
+        "a POST signed with the account's OA secret key is handed over",
+        reply.status_code == 200 and len(handed_over) == 1,
+        (reply.status_code, reply.text),
     )
 finally:
-    zo.handle_webhook = orig_handle
+    zo.handle_webhook = genuine_handle
 
-r = client.get('/channels/webhook-info', params={'channel': 'zalo_oa'})
+reply = client.get('/channels/webhook-info', params={'channel': 'zalo_oa'})
 check(
-    'webhook-info gives the Zalo OA address',
-    r.status_code == 200
-    and r.json()['webhook_url'].endswith('/zalo-oa/webhook')
-    and r.json().get('site_verify') is True,
-    r.text,
+    'webhook-info returns the Zalo OA address',
+    reply.status_code == 200
+    and reply.json()['webhook_url'].endswith('/zalo-oa/webhook')
+    and reply.json().get('site_verify') is True,
+    reply.text,
 )
-check('a normal address carries no tailnet warning', not r.json().get('warning'), r.text)
+check('an ordinary address has no tailnet warning', not reply.json().get('warning'), reply.text)
 check(
     'a Tailscale .ts.net address warns that Zalo cannot reach it',
     '.ts.net' in main._tailnet_only_warning('https://srv1.tail1234.ts.net/zalo-oa/webhook'),
 )
 check(
-    'a public domain gets no tailnet warning',
+    'a public domain has no tailnet warning',
     main._tailnet_only_warning('https://example.com/zalo-oa/webhook') == '',
 )
-r = client.get('/zalo_verifierABCdef123456.html')
-check('an unknown verifier file is 404', r.status_code == 404, r.status_code)
-r = client.post('/zalo-oa/site-verification', json={'code': 'zalo_verifierABCdef123456.html'})
+VERIFIER_PATH = '/zalo_verifierABCdef123456.html'
+reply = client.get(VERIFIER_PATH)
+check('an unknown verifier file is a 404', reply.status_code == 404, reply.status_code)
+reply = client.post('/zalo-oa/site-verification', json={'code': 'zalo_verifierABCdef123456.html'})
 check(
-    'saving the verifier from its file name',
-    r.status_code == 200 and r.json().get('code') == 'ABCdef123456',
-    r.text,
+    'the verifier can be saved from its file name',
+    reply.status_code == 200 and reply.json().get('code') == 'ABCdef123456',
+    reply.text,
 )
-r = client.get('/zalo_verifierABCdef123456.html')
+reply = client.get(VERIFIER_PATH)
 check(
-    'the saved verifier file carries the meta tag',
-    r.status_code == 200
-    and 'content="ABCdef123456"' in r.text
-    and 'zalo-platform-site-verification' in r.text,
-    r.text,
+    'the saved verifier file contains the meta tag',
+    reply.status_code == 200
+    and 'content="ABCdef123456"' in reply.text
+    and 'zalo-platform-site-verification' in reply.text,
+    reply.text,
 )
 check(
-    'meta tag paste is read too',
+    'a pasted meta tag is understood too',
     zo.parse_site_code('<meta name="zalo-platform-site-verification" content="QWErty98765" />')
     == 'QWErty98765',
 )
-r = client.post('/zalo-oa/site-verification', json={'code': '!!'})
-check('garbage verifier code is refused', r.status_code == 400)
+reply = client.post('/zalo-oa/site-verification', json={'code': '!!'})
+check('a junk verifier code is refused', reply.status_code == 400)
 check(
-    'verifier path is public, nested paths are not',
+    'the verifier path is public while nested paths are not',
     'path.startswith("/zalo_verifier")'
     in open(os.path.join(SERVER, 'main.py'), encoding='utf-8').read(),
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('all ok')

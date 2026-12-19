@@ -1,7 +1,7 @@
-"""The updater's backup of local edits, exercised against a real Git repository.
+"""How the updater backs up the owner's local edits, checked on a real Git repository.
 
-Two promises: a backup that conflicts with the new release is kept (never dropped), and a
-rollback to the old code brings the owner's edits back and only then clears the backup.
+It must keep a backup that clashes with the new release instead of throwing it away, and when it
+rolls back to the old code it must put the edits back first and clear the backup only after that.
 """
 
 import os
@@ -21,117 +21,127 @@ import updater  # noqa: E402
 
 OLD_SHA = 'a' * 40
 BACKUP_OID = 'b' * 40
+CLEAN = SimpleNamespace(returncode=0, stdout='', stderr='')
 
 
 def git(repo, *args):
-    proc = subprocess.run(
-        ['git', *args], cwd=repo, capture_output=True, text=True, encoding='utf-8', errors='replace'
+    done = subprocess.run(
+        ['git', *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
     )
-    assert proc.returncode == 0, (args, proc.stderr, proc.stdout)
-    return proc.stdout.strip()
+    assert done.returncode == 0, (args, done.stderr, done.stdout)
+    return done.stdout.strip()
 
 
-def commit_file(repo, path, text, message):
-    path.write_text(text, encoding='utf-8')
-    git(repo, 'add', path.name)
+def save_and_commit(repo, target, body, message):
+    target.write_text(body, encoding='utf-8')
+    git(repo, 'add', target.name)
     git(repo, 'commit', '-m', message)
 
 
-def new_repo(folder):
-    git(folder, 'init')
-    git(folder, 'config', 'user.name', 'Naota Test')
-    git(folder, 'config', 'user.email', 'naota-test@example.invalid')
+def fresh_repo(where):
+    git(where, 'init')
+    for key, value in (('user.name', 'Naota Test'), ('user.email', 'naota-test@example.invalid')):
+        git(where, 'config', key, value)
 
 
-# Part 1: stash, conflicting restore, then a rollback that restores cleanly.
-with tempfile.TemporaryDirectory(prefix='naota-updater-stash-') as temp:
-    repo = Path(temp)
-    new_repo(repo)
-    config_file = repo / 'config.txt'
-    commit_file(repo, config_file, 'base\n', 'base')
+def stash_ref(repo):
+    return git(repo, 'rev-parse', 'refs/stash')
 
-    saved_root = updater.ROOT
+
+# First half: real stash, a restore that clashes, then a rollback where the restore succeeds.
+with tempfile.TemporaryDirectory(prefix='naota-updater-stash-') as folder:
+    repo = Path(folder)
+    fresh_repo(repo)
+    cfg = repo / 'config.txt'
+    save_and_commit(repo, cfg, 'base\n', 'base')
+
+    real_root = updater.ROOT
     updater.ROOT = repo
     try:
-        config_file.write_text('local change\n', encoding='utf-8')
-        backup_oid, error = updater.stash_local_changes()
-        assert not error and len(backup_oid) == 40, (backup_oid, error)
-        assert config_file.read_text(encoding='utf-8') == 'base\n'
-        assert git(repo, 'rev-parse', 'refs/stash') == backup_oid
+        cfg.write_text('local change\n', encoding='utf-8')
+        oid, err = updater.stash_local_changes()
+        assert not err and len(oid) == 40, (oid, err)
+        assert cfg.read_text(encoding='utf-8') == 'base\n'
+        assert stash_ref(repo) == oid
 
-        # The release rewrites the very same line, so putting the backup back must conflict.
-        commit_file(repo, config_file, 'release change\n', 'release')
-        restored, error = updater.restore_local_changes(backup_oid)
-        assert not restored and error
-        assert config_file.read_text(encoding='utf-8') == 'release change\n'
+        # The release edits that same line, so applying the backup on top has to clash.
+        save_and_commit(repo, cfg, 'release change\n', 'release')
+        back, err = updater.restore_local_changes(oid)
+        assert not back and err
+        assert cfg.read_text(encoding='utf-8') == 'release change\n'
         assert git(repo, 'status', '--porcelain') == ''
-        assert git(repo, 'rev-parse', 'refs/stash') == backup_oid
-        assert updater.drop_update_stash(backup_oid, restored) is False
-        assert git(repo, 'rev-parse', 'refs/stash') == backup_oid
+        assert stash_ref(repo) == oid
+        assert updater.drop_update_stash(oid, back) is False
+        assert stash_ref(repo) == oid
 
-        # Rolling back to the original commit lets the backup apply without trouble.
+        # After going back to the first commit the backup applies cleanly and can be dropped.
         git(repo, 'reset', '--hard', 'HEAD~1')
-        restored, error = updater.restore_local_changes(backup_oid)
-        assert restored and not error
-        assert config_file.read_text(encoding='utf-8') == 'local change\n'
-        assert updater.drop_update_stash(backup_oid, restored) is True
+        back, err = updater.restore_local_changes(oid)
+        assert back and not err
+        assert cfg.read_text(encoding='utf-8') == 'local change\n'
+        assert updater.drop_update_stash(oid, back) is True
         assert git(repo, 'stash', 'list') == ''
     finally:
-        updater.ROOT = saved_root
+        updater.ROOT = real_root
 
 
-# Part 2: the real updater.main() decisions, with every side effect replaced.
+# Second half: the decisions inside updater.main(), with every side effect stubbed out.
 def run_updater(health_answers, restore_answers):
-    """Drive updater.main() without stopping or starting any real server."""
-    recorded_state = {}
-    drops = []
-    next_restore = iter(restore_answers)
-    next_health = iter(health_answers)
+    """Call updater.main() while no real server is stopped or started."""
+    state = {}
+    dropped = []
+    restores = iter(restore_answers)
+    probes = iter(health_answers)
 
-    def only_git_reset(command):
+    def reset_only(command):
         assert command[:2] == ['git', 'reset'], command
-        return SimpleNamespace(returncode=0, stdout='', stderr='')
+        return CLEAN
 
-    def record_drop(oid, restored):
-        drops.append((oid, restored))
+    def note_drop(oid, restored):
+        dropped.append((oid, restored))
         return True
 
-    argv = ['updater.py', '--old-sha', OLD_SHA, '--old-version', '1.0.0', '--target', '2.0.0']
-    fakes = dict(
+    stubs = dict(
         service_mode=lambda: 'nohup',
         stop_server=lambda *a: None,
         start_server=lambda *a: None,
-        set_aside_runtime_state=lambda: {},  # leaves this checkout's own files alone
+        set_aside_runtime_state=lambda: {},  # this checkout's own files stay untouched
         stash_local_changes=lambda: (BACKUP_OID, ''),
-        restore_local_changes=lambda oid: next(next_restore),
-        drop_update_stash=record_drop,
-        merge_release=lambda: (SimpleNamespace(returncode=0, stdout='', stderr=''), True),
-        run=only_git_reset,
+        restore_local_changes=lambda oid: next(restores),
+        drop_update_stash=note_drop,
+        merge_release=lambda: (CLEAN, True),
+        run=reset_only,
         pip_install=lambda: SimpleNamespace(returncode=0),
-        poll_health=lambda *a: next(next_health),
+        poll_health=lambda *a: next(probes),
         read_current_version=lambda: '2.0.0',
         _head_hien_tai=lambda: OLD_SHA,
     )
+    argv = ['updater.py', '--old-sha', OLD_SHA, '--old-version', '1.0.0', '--target', '2.0.0']
     with (
         patch.object(sys, 'argv', argv),
-        patch.multiple(updater, **fakes),
+        patch.multiple(updater, **stubs),
         patch.object(updater.time, 'sleep', lambda _: None),
-        patch.object(updater.us, 'write_state', recorded_state.update),
+        patch.object(updater.us, 'write_state', state.update),
         patch.object(updater.us, 'record_boot_version', lambda version: None),
     ):
-        exit_code = updater.main()
-    return exit_code, recorded_state, drops
+        code = updater.main()
+    return code, state, dropped
 
 
-# Healthy new version, but the backup will not go back on: report it and keep the backup.
-exit_code, state, drops = run_updater([True], [(False, 'conflict')])
-assert exit_code == 1 and state['result'] == 'error'
+# The new version is healthy but the backup will not apply: say so and hold on to the backup.
+code, state, dropped = run_updater([True], [(False, 'conflict')])
+assert code == 1 and state['result'] == 'error'
 assert state['stashed'] is True and 'git stash' in state['error']
-assert drops == [], 'Conflicting backup must never be dropped on success'
+assert dropped == [], 'Conflicting backup must never be dropped on success'
 
-# New version unhealthy: roll back, the backup then applies and is dropped.
-exit_code, state, drops = run_updater([False, True], [(False, 'conflict'), (True, '')])
-assert exit_code == 0 and state['result'] == 'rolled_back'
-assert state['stashed'] is False and drops == [(BACKUP_OID, True)]
+# The new version fails its health check: roll back, the backup now applies and gets dropped.
+code, state, dropped = run_updater([False, True], [(False, 'conflict'), (True, '')])
+assert code == 0 and state['result'] == 'rolled_back'
+assert state['stashed'] is False and dropped == [(BACKUP_OID, True)]
 
 print('TẤT CẢ PASS: updater stash an toàn khi khôi phục xung đột và rollback')

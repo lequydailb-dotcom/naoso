@@ -1,26 +1,32 @@
-"""Việc nền của bộ não giọng không được chết lặng.
+"""Background jobs handed out by the voice brain must never die without a word.
 
     python tests/run.py viec_nen_giong
 
-Lỗi đã gặp: giao hai việc, Naota nói "đang chạy nền, kết quả sẽ tự hiện", rồi không
-bao giờ có gì hiện ra. Hỏi lại thì nó vẫn báo "đang chạy" vì sổ việc chưa bao giờ được gạch tên.
+The bug: two jobs were handed out, Naota said "running in the background, the result will
+show up on its own", and nothing ever showed up. Asked again, it still said "running",
+because the job ledger never had the entries crossed off.
 
-Gốc: `asyncio.create_task(_voice_bg_task(...))` THẢ TRÔI, không gán vào đâu. asyncio chỉ giữ
-tham chiếu YẾU tới task đang chờ (asyncio.all_tasks dùng WeakSet), nên bộ gom rác có thể nuốt
-task ngay giữa chừng: không kết quả, không lỗi, không cả `note_task_done`. Chính repo này đã
-biết bẫy đó ở `_UPDATE_TASKS` và `_PUSH_TASKS`, riêng chỗ việc nền của giọng thì bỏ sót.
+Root cause: `asyncio.create_task(_voice_bg_task(...))` was fired and forgotten. asyncio only
+keeps a WEAK reference to a pending task (asyncio.all_tasks is a WeakSet), so the garbage
+collector could swallow the task mid-run: no result, no error, not even `note_task_done`. The
+repo already knew that trap from `_UPDATE_TASKS` and `_PUSH_TASKS`; the voice job path alone
+had missed it.
 
-Hai lỗ thứ cấp cùng đợt: `await push_to_chat(...)` nằm NGOÀI try/finally nên việc bị huỷ là im
-lặng tuyệt đối; và không có hạn giờ nên bộ não chính treo là task nằm đó vĩnh viễn.
+Two smaller holes from the same round: `await push_to_chat(...)` sat OUTSIDE the try/finally,
+so a cancelled job was fully silent, and there was no time limit, so a stuck main brain left
+the task hanging forever.
 
-Test soi NGUỒN (những nhánh này nằm trong một hàm lồng trong endpoint WebSocket, không nhấc ra
-gọi trực tiếp được) cộng chạy thật sổ việc nền để chắc gạch tên hai lần không vỡ.
+The checks read the SOURCE (these branches live in a function nested inside the WebSocket
+endpoint and cannot be called on their own), plus a real run of the job ledger to make sure
+crossing a job off twice does not break it.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import asyncio
 import os
 import re
 import tempfile
+from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-bgtask-'))
 
@@ -30,194 +36,195 @@ _fails = []
 
 
 def check(name, cond, extra=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or extra is None else f'  [{extra}]'))
-    if not cond:
-        _fails.append(name)
+    if cond:
+        print('ok   ' + name)
+        return
+    _fails.append(name)
+    print('FAIL ' + name + ('' if extra is None else f'  [{extra}]'))
 
 
-src = open(os.path.join(ROOT, 'server', 'main.py'), encoding='utf-8').read()
+def found(pattern, text, flags=0):
+    return re.search(pattern, text, flags) is not None
 
-# ---- 1. Giữ ref mạnh cho task việc nền ----
+
+src = Path(ROOT, 'server', 'main.py').read_text(encoding='utf-8')
+
+# --- 1. the background task is held by a strong reference ---
 check(
-    'CANARY: không còn create_task thả trôi cho _voice_bg_task',
-    not re.search(r'^\s*asyncio\.create_task\(_voice_bg_task\(', src, re.M),
+    'CANARY: no fire-and-forget create_task left for _voice_bg_task',
+    not found(r'^\s*asyncio\.create_task\(_voice_bg_task\(', src, re.M),
 )
 check(
-    'task việc nền được giao thẳng cho sổ giữ ref (không thả trôi)',
-    re.search(r'_nho_viec_nen_giong\(conv_sid, asyncio\.create_task\(_voice_bg_task\(', src)
-    is not None,
+    'the job task goes straight into the ledger that holds a reference (not left floating)',
+    found(r'_nho_viec_nen_giong\(conv_sid, asyncio\.create_task\(_voice_bg_task\(', src),
 )
 check(
-    '_VOICE_BG_TASKS khai báo ở cấp module, gom THEO PHIÊN (để huỷ đúng phiên)',
-    re.search(r'^_VOICE_BG_TASKS: dict = \{\}', src, re.M) is not None,
+    '_VOICE_BG_TASKS is declared at module level, grouped BY SESSION (to cancel the right one)',
+    found(r'^_VOICE_BG_TASKS: dict = \{\}', src, re.M),
 )
 check(
-    'sổ tự dọn khi task xong, không giữ ref chết',
-    re.search(r'task\.add_done_callback\(forget\)', src) is not None,
+    'the ledger cleans itself when a task ends, no dead references kept',
+    found(r'task\.add_done_callback\(forget\)', src),
 )
 
-# ---- 2. Mọi đường ra đều báo về khung chat ----
-body = (
-    re.search(r'async def _voice_bg_task\([\s\S]*?\n        async def _start_resumed_turn', src)
-    or ['']
-)[0]
-check('tìm được thân _voice_bg_task', bool(body))
+# --- 2. every way out reports back to the chat ---
+hit = re.search(r'async def _voice_bg_task\([\s\S]*?\n        async def _start_resumed_turn', src)
+body = hit.group(0) if hit else ''
+check('the body of _voice_bg_task is found', bool(body))
 check(
-    'có hạn giờ, không treo im vô hạn',
+    'there is a time limit, no silent endless hang',
     'asyncio.wait_for(' in body and 'timeout=VOICE_BG_TIMEOUT' in body,
 )
 check(
-    'quá hạn thì nói thật bằng lời, không im',
+    'past the limit it says so in words, it does not go quiet',
     'asyncio.TimeoutError' in body and 'chưa xong nên em dừng lại' in body,
 )
 check(
-    'bị HUỶ cũng báo về khung chat rồi mới ném tiếp',
-    re.search(r'except asyncio\.CancelledError:[\s\S]{0,300}push_to_chat\([\s\S]{0,200}raise', body)
-    is not None,
+    'a CANCELLED job still reports to the chat before re-raising',
+    found(r'except asyncio\.CancelledError:[\s\S]{0,300}push_to_chat\([\s\S]{0,200}raise', body),
 )
 check(
-    'lỗi thường vẫn đẩy câu lỗi về chat (câu người đọc, không in tên lớp ngoại lệ)',
+    'an ordinary error still sends a readable line to chat (no exception class name)',
     'Chưa làm được việc này' in body and 'card_state["status"] = "failed"' in body,
 )
 check(
-    'gạch tên trong sổ việc ở finally (mọi đường ra)',
-    re.search(r'finally:\s*\n\s*voice_brain\.note_task_done\(conv_sid, request\)', body)
-    is not None,
+    'the ledger entry is crossed off in finally (every way out)',
+    found(r'finally:\s*\n\s*voice_brain\.note_task_done\(conv_sid, request\)', body),
 )
-check(
-    'hạn giờ đặt ở cấp module, đọc được', re.search(r'^VOICE_BG_TIMEOUT = ', src, re.M) is not None
-)
+check('the time limit lives at module level, readable', found(r'^VOICE_BG_TIMEOUT = ', src, re.M))
 
-# ---- 3. Sổ việc nền: gạch tên hai lần không vỡ ----
-# Nhánh CancelledError gọi note_task_done rồi finally gọi lần nữa. Phải chịu được.
+# --- 3. the job ledger: crossing off twice does not break ---
+# The CancelledError branch calls note_task_done, then finally calls it again. That must hold.
 SID = 'phien-thu'
-vb.note_task_start(SID, 'tổng hợp việc hôm nay')
-vb.note_task_start(SID, 'kiểm tra tiến độ')
-check('hai việc vào sổ', len(vb.pending_tasks(SID)) == 2)
-check('có việc thì có dòng ghi chú cho bộ não giọng', bool(vb.pending_note(SID)))
-vb.note_task_done(SID, 'tổng hợp việc hôm nay')
-vb.note_task_done(SID, 'tổng hợp việc hôm nay')  # gọi lần hai (đường huỷ) không được vỡ
-check('gạch tên hai lần vẫn đúng một việc còn lại', len(vb.pending_tasks(SID)) == 1)
-vb.note_task_done(SID, 'kiểm tra tiến độ')
+SUMMARY_JOB = 'tổng hợp việc hôm nay'
+PROGRESS_JOB = 'kiểm tra tiến độ'
+for job in (SUMMARY_JOB, PROGRESS_JOB):
+    vb.note_task_start(SID, job)
+check('two jobs enter the ledger', len(vb.pending_tasks(SID)) == 2)
+check('jobs pending means a note line for the voice brain', bool(vb.pending_note(SID)))
+for _ in range(2):  # the second call (the cancel path) must not break anything
+    vb.note_task_done(SID, SUMMARY_JOB)
+check('crossed off twice, exactly one job is left', len(vb.pending_tasks(SID)) == 1)
+vb.note_task_done(SID, PROGRESS_JOB)
 check(
-    'hết việc thì sổ sạch, không còn báo đang chạy',
+    'no jobs left: the ledger is clean and nothing claims to be running',
     vb.pending_tasks(SID) == [] and vb.pending_note(SID) == '',
 )
 
-# ---- 4. Việc nền của giọng là THẺ THẬT trên trang Việc ----
-# Yêu cầu: việc ngầm chạy thì cập nhật vào trang việc luôn, vì hiện tại đang không
-# cập nhật. Trước đó loại việc này chỉ sống trong bộ nhớ tiến trình: xong là bay hơi, không
-# để lại dấu, và trong lúc chạy không nhìn thấy ở đâu để biết còn sống hay đã chết.
+# --- 4. a voice background job is a REAL card on the Tasks page ---
+# The ask: a hidden job should update the Tasks page as it runs, because it did not. Before,
+# these jobs lived only in process memory: gone once finished, no trace left, and while they ran
+# there was nowhere to see whether they were alive or dead.
 import background_status as bs  # noqa: E402
 from task_store import TaskStore  # noqa: E402
 
-v_khong = bs.active_view([], [], [], chat_id='web:abc')
-check('chưa có việc gì: dải ẩn', v_khong['level'] == 'idle' and v_khong.get('voice_count') == 0)
+CHAT = 'web:abc'
+empty = bs.active_view([], [], [], chat_id=CHAT)
+check(
+    'nothing yet: the strip is hidden', empty['level'] == 'idle' and empty.get('voice_count') == 0
+)
 
-# `voice_tasks` giờ CHỈ để đếm việc còn sống trong tiến trình, KHÔNG sinh mục riêng nữa: mỗi
-# việc đã là một thẻ Kanban, thêm mục nữa là đếm đôi cùng một việc trên dải trạng thái.
-the_giong = {
+# `voice_tasks` now ONLY counts jobs alive in the process and creates no entry of its own: each
+# job is already a Kanban card, and another entry would count one job twice on the status strip.
+voice_card = {
     'id': 't_v1',
-    'title': 'tổng hợp việc hôm nay',
+    'title': SUMMARY_JOB,
     'status': 'running',
-    'chat_id': 'web:abc',
+    'chat_id': CHAT,
     'created_by': 'voice',
 }
-v = bs.active_view(
-    [the_giong],
-    [],
-    [],
-    chat_id='web:abc',
-    voice_tasks=[{'request': 'tổng hợp việc hôm nay', 'at': 1700000000.0}],
-)
-check('một việc = MỘT mục, không đếm đôi', v['count'] == 1 and v['running_count'] == 1)
-check('vẫn đếm riêng được số việc nền của giọng (cho câu hỏi thăm)', v['voice_count'] == 1)
-check('là việc CỦA khung chat này', v['mine_count'] == 1)
+alive = [{'request': SUMMARY_JOB, 'at': 1700000000.0}]
+view = bs.active_view([voice_card], [], [], chat_id=CHAT, voice_tasks=alive)
+check('one job = ONE entry, no double count', view['count'] == 1 and view['running_count'] == 1)
 check(
-    'has_pending_work thấy nó (hết bị dán nhầm cảnh báo hứa suông)', bs.has_pending_work(v) is True
+    'voice background jobs can still be counted apart (for the check-in question)',
+    view['voice_count'] == 1,
+)
+check('it belongs to THIS chat', view['mine_count'] == 1)
+check(
+    'has_pending_work sees it (no more false empty-promise warnings)',
+    bs.has_pending_work(view) is True,
 )
 
-# ---- 5. Vòng đời thẻ: tạo đang chạy -> đóng, và điều phối KHÔNG được nhặt lên chạy lại ----
-kho = TaskStore(__import__('pathlib').Path(os.environ['NAOTA_STATE_DIR']) / 'kanban-thu.sqlite3')
-ROOT_THU = '/brain/thu'
-tid = kho.enqueue(
-    ROOT_THU,
-    title='tổng hợp việc hôm nay',
-    intent='tổng hợp việc hôm nay',
-    status='running',
-    created_by='voice',
-    chat_id='web:abc',
-)
-t = kho.get_task(tid)
-check('thẻ tạo ra ở trạng thái ĐANG CHẠY', t['status'] == 'running')
-check(
-    'thẻ ghi rõ do giọng giao và thuộc khung chat nào',
-    t['created_by'] == 'voice' and t['chat_id'] == 'web:abc',
-)
-check(
-    'ĐIỀU PHỐI KHÔNG NHẶT thẻ đang chạy lên chạy lại (chống chạy hai lần)',
-    kho.next_candidate(ROOT_THU) is None,
-)
-check(
-    'reclaim_stale không đụng tới (thẻ chưa từng có hạn giữ chỗ)',
-    kho.reclaim_stale(ROOT_THU, set()) == 0 and kho.get_task(tid)['status'] == 'running',
-)
+# --- 5. card lifecycle: created running, then closed, and the orchestrator must NOT rerun it ---
+store = TaskStore(Path(os.environ['NAOTA_STATE_DIR']) / 'kanban-thu.sqlite3')
+BRAIN_ROOT = '/brain/thu'
 
-# Xong: đóng thẻ kèm kết quả, dù chưa bao giờ có worker nào giữ chỗ.
-kho.complete(tid, '', 'Hôm nay anh đã sửa ngắt lời và việc nền.')
-t = kho.get_task(tid)
-check(
-    'việc xong thì thẻ sang XONG và giữ kết quả',
-    t['status'] == 'done' and 'ngắt lời' in (t['result'] or ''),
-)
 
-# Hỏng: phải là CHẶN chứ không phải xong. Thẻ xanh cho một việc thất bại là nói dối.
-tid2 = kho.enqueue(
-    ROOT_THU,
-    title='việc sẽ hỏng',
-    intent='việc sẽ hỏng',
-    status='running',
-    created_by='voice',
-    chat_id='web:abc',
-)
-kho.block(tid2, '', 'voice_bg', 'quá hạn giờ')
-t2 = kho.get_task(tid2)
-check(
-    'việc hỏng thì thẻ sang CHẶN kèm lý do thật',
-    t2['status'] == 'blocked' and 'quá hạn' in (t2['block_reason'] or ''),
-)
-kho.close()
-
-# ---- 6. main.py nối đúng vòng đời ấy ----
-check(
-    'tạo thẻ ngay khi nhận việc, trạng thái running, đánh dấu created_by=voice',
-    re.search(
-        r'tasks_feature\.store\.enqueue\([\s\S]{0,260}status=\"running\", created_by=\"voice\"', src
+def voice_card_for(title):
+    return store.enqueue(
+        BRAIN_ROOT,
+        title=title,
+        intent=title,
+        status='running',
+        created_by='voice',
+        chat_id=CHAT,
     )
-    is not None,
+
+
+first = voice_card_for(SUMMARY_JOB)
+card = store.get_task(first)
+check('the card is created RUNNING', card['status'] == 'running')
+check(
+    'the card says the voice handed it out and which chat it belongs to',
+    card['created_by'] == 'voice' and card['chat_id'] == CHAT,
 )
 check(
-    'mọi đường ra đều đóng thẻ (xong / lỗi / quá hạn / bị huỷ)',
+    'the ORCHESTRATOR does NOT pick a running card up again (no double run)',
+    store.next_candidate(BRAIN_ROOT) is None,
+)
+check(
+    'reclaim_stale leaves it alone (the card never had a lease)',
+    store.reclaim_stale(BRAIN_ROOT, set()) == 0 and store.get_task(first)['status'] == 'running',
+)
+
+# Done: the card closes with its result even though no worker ever held a lease on it.
+store.complete(first, '', 'Hôm nay anh đã sửa ngắt lời và việc nền.')
+card = store.get_task(first)
+check(
+    'a finished job moves the card to DONE and keeps the result',
+    card['status'] == 'done' and 'ngắt lời' in (card['result'] or ''),
+)
+
+# Failed: BLOCKED, not done. A green card for a failed job would be a lie.
+second = voice_card_for('việc sẽ hỏng')
+store.block(second, '', 'voice_bg', 'quá hạn giờ')
+card = store.get_task(second)
+check(
+    'a failed job moves the card to BLOCKED with the real reason',
+    card['status'] == 'blocked' and 'quá hạn' in (card['block_reason'] or ''),
+)
+store.close()
+
+# --- 6. main.py wires that same lifecycle ---
+check(
+    'the card is created as soon as the job arrives, status running, created_by=voice',
+    found(
+        r'tasks_feature\.store\.enqueue\([\s\S]{0,260}status=\"running\", created_by=\"voice\"', src
+    ),
+)
+check(
+    'every way out closes the card (done / error / timeout / cancelled)',
     len(re.findall(r'close_card\(', body)) >= 5,
 )
 check(
-    'hỏng thì đóng bằng block, xong mới complete',
+    'failure closes with block, only success uses complete',
     'tasks_feature.store.block(tid' in body and 'tasks_feature.store.complete(tid' in body,
 )
 check(
-    "khởi động lại thì dọn thẻ mồ côi, không để kẹt 'đang chạy' vĩnh viễn",
+    "a restart cleans orphan cards, none stuck on 'running' forever",
     '_don_the_viec_giong_mo_coi' in src
     and 'server khởi động lại nên việc nền không còn chạy' in src,
 )
 
-# ---- 7. "Dừng việc nền đi" là LỆNH, không phải một việc mới ----
-# Từng gặp vòng lặp cười ra nước mắt: bảo "tạm dừng cái việc tìm kiếm ngầm đi nhé"
-# thì Naota dạ vâng rồi GIAO THÊM một việc nền mang nội dung "dừng việc nền đang chạy"; nói
-# lần nữa lại đẻ thêm một việc nữa. Gốc: luật của bộ não giọng bảo "cần hành động thì giao bộ
-# não chính", mà dừng việc nghe đúng là một hành động.
-LENH = [
-    'tạm dừng cái việc tìm kiếm ngầm đi nhé',  # câu thật
-    'tắt việc tìm kiếm đang chạy',  # câu thật
+# --- 7. "stop the background job" is an ORDER, not a new job ---
+# A loop seen for real: told "tạm dừng cái việc tìm kiếm ngầm đi nhé", Naota agreed and then
+# handed out ANOTHER background job reading "stop the running background job"; saying it again
+# spawned one more. Root cause: the voice brain's rule said "anything needing action goes to the
+# main brain", and stopping a job sounds exactly like an action.
+STOP_ORDERS = [
+    'tạm dừng cái việc tìm kiếm ngầm đi nhé',  # said for real
+    'tắt việc tìm kiếm đang chạy',  # said for real
     'dừng việc nền',
     'huỷ tác vụ đang chạy',
     'thôi bỏ việc ngầm đi',
@@ -225,83 +232,82 @@ LENH = [
     'stop the background task',
     'cancel background work',
 ]
-KHONG_PHAI = [
-    'dừng việc nhập liệu lại',  # "dừng" + "việc" nhưng không phải việc nền
-    'việc nền chạy tới đâu rồi',  # hỏi tiến độ, không phải bảo dừng
+NOT_ORDERS = [
+    'dừng việc nhập liệu lại',  # "stop" + "job" but not a background job
+    'việc nền chạy tới đâu rồi',  # asks for progress, does not say stop
     'cho anh xem việc nền',
     'dừng lại',
-    'thôi',  # cụm dừng LỜI NÓI, đã có luật riêng ở voice-turn.js
+    'thôi',  # stops the SPEECH; voice-turn.js has its own rule for that
     'tìm giúp anh tin tức hôm nay',
     'tạo việc nền mới',
 ]
-for c in LENH:
-    check('nhận là lệnh dừng: ' + c, vb.la_lenh_dung_viec(c) is True)
-for c in KHONG_PHAI:
-    check('KHÔNG nhận nhầm: ' + c, vb.la_lenh_dung_viec(c) is False)
+is_stop = vb.la_lenh_dung_viec
+for phrase in STOP_ORDERS:
+    check('taken as a stop order: ' + phrase, is_stop(phrase) is True)
+for phrase in NOT_ORDERS:
+    check('NOT mistaken for one: ' + phrase, is_stop(phrase) is False)
+check('an empty line is not an order', is_stop('') is False and is_stop(None) is False)
 check(
-    'câu rỗng không phải lệnh',
-    vb.la_lenh_dung_viec('') is False and vb.la_lenh_dung_viec(None) is False,
+    'SYSTEM_PROMPT forbids handing out a job to stop a job',
+    'KHÔNG giao việc mới' in vb.SYSTEM_PROMPT,
 )
 
-check('SYSTEM_PROMPT cấm giao việc để đi dừng việc', 'KHÔNG giao việc mới' in vb.SYSTEM_PROMPT)
-
-# Sổ việc nền theo PHIÊN: huỷ đúng phiên đang nói, không đụng phiên khác.
-import asyncio  # noqa: E402
-
-reg = re.search(r'def _nho_viec_nen_giong\([\s\S]*?\n    return cancelled\n', src)
-check('nhấc được cặp hàm sổ việc nền theo phiên', reg is not None)
-ns = {'_VOICE_BG_TASKS': {}}
-exec(compile(reg.group(0) if reg else '', '<reg>', 'exec'), ns)
+# The background ledger is per SESSION: cancel the session that is speaking, leave others alone.
+ledger = re.search(r'def _nho_viec_nen_giong\([\s\S]*?\n    return cancelled\n', src)
+check('the pair of per-session ledger functions can be lifted out', ledger is not None)
+space = {'_VOICE_BG_TASKS': {}}
+exec(compile(ledger.group(0) if ledger else '', '<reg>', 'exec'), space)
+remember = space.get('_nho_viec_nen_giong')
+cancel_session = space.get('huy_viec_nen_giong')
 
 
-async def _thu_huy():
-    async def _lau():
+async def try_cancel():
+    async def slow():
         await asyncio.sleep(30)
 
-    t1 = asyncio.create_task(_lau())
-    t2 = asyncio.create_task(_lau())
-    khac = asyncio.create_task(_lau())
-    ns['_nho_viec_nen_giong']('phien-A', t1)
-    ns['_nho_viec_nen_giong']('phien-A', t2)
-    ns['_nho_viec_nen_giong']('phien-B', khac)
+    mine = [asyncio.create_task(slow()) for _ in range(2)]
+    other = asyncio.create_task(slow())
+    for task in mine:
+        remember('phien-A', task)
+    remember('phien-B', other)
     await asyncio.sleep(0)
-    n = ns['huy_viec_nen_giong']('phien-A')
+    count = cancel_session('phien-A')
     await asyncio.sleep(0.05)
-    da_huy = t1.cancelled() and t2.cancelled()
-    con_song = not khac.done()
-    khac.cancel()
+    all_cancelled = all(task.cancelled() for task in mine)
+    other_alive = not other.done()
+    other.cancel()
     try:
-        await khac
+        await other
     except asyncio.CancelledError:
         pass
-    return n, da_huy, con_song, dict(ns['_VOICE_BG_TASKS'])
+    return count, all_cancelled, other_alive, dict(space['_VOICE_BG_TASKS'])
 
 
-_n, _huy, _con, _so = asyncio.run(_thu_huy())
-check('huỷ đúng số việc của phiên đang nói', _n == 2, _n)
-check('hai việc của phiên đó đã bị huỷ thật', _huy is True)
-check('việc của PHIÊN KHÁC không bị đụng tới', _con is True)
-check('phiên đã huỷ hết thì xoá khỏi sổ, không rò bộ nhớ', 'phien-A' not in _so)
+count, all_cancelled, other_alive, left = asyncio.run(try_cancel())
+check('cancels exactly the jobs of the speaking session', count == 2, count)
+check('both jobs of that session really are cancelled', all_cancelled is True)
+check('a job of ANOTHER session is left alone', other_alive is True)
+check(
+    'a session with nothing left is removed from the ledger, no memory leak', 'phien-A' not in left
+)
 
 check(
-    'lưới 1: chặn ngay đầu lượt, không hỏi model',
-    re.search(
+    'net 1: stopped at the start of the turn, the model is not asked',
+    found(
         r'if voice_brain\.la_lenh_dung_viec\(user_message\):[\s\S]{0,500}'
         r'huy_viec_nen_giong\(conv_sid\)',
         src,
-    )
-    is not None,
+    ),
 )
 check(
-    'lưới 2: model vẫn cố giao việc để dừng việc thì cũng chặn',
-    re.search(
+    'net 2: if the model still hands out a job to stop a job, that is stopped too',
+    found(
         r'if voice_brain\.la_lenh_dung_viec\(ask\):[\s\S]{0,500}' r'huy_viec_nen_giong\(conv_sid\)',
         src,
-    )
-    is not None,
+    ),
 )
 check(
-    'không có việc nào đang chạy thì nói thật, không giả vờ đã dừng',
+    'nothing running: it says so honestly, it does not pretend to have stopped anything',
     'Hiện không có việc nền nào đang chạy đâu.' in src,
 )
 

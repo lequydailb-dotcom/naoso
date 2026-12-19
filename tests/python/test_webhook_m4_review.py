@@ -1,26 +1,30 @@
-"""fixes from the independent review of webhook platform M4 (signatures, secrets, tools, approval), each red
-before the fix.
+"""Regression checks for the independent review of webhook platform M4 (signatures, secrets, tools
+and approval). Each check was red before its fix. No network and no model; run it with
+`python tests/run.py webhook_m4_review`.
 
-    python tests/run.py webhook_m4_review      (no network, no model)
-
-P1 a client-sent {"$secret": ...} reference read (and could delete) ANOTHER hook's secrets, across brains;
-P1 a broken MCP call after it was sent was reported "failed" (certainly not done) instead of unknown;
-P2 POST /webhooks ignored `verify` (and accepted provider poscake);
-P2 approval was read from the event snapshot, not the hook of now;
-P2 approving a branch of an event that ended unknown did nothing; an approval racing the end of a run left the event
-   stuck forever;
-P2 a tool of a hook whose brain folder is gone ran in the default brain;
-P2 a captured provider delivery replayed with a fresh Idempotency-Key was a new event;
-P3 vault errors as 500s; no cross-process lock; simulate ignored a logged event's _event; uppercase hex signatures;
-   a renamed masked header silently dropped; meta-tools as action tools.
+Covered findings:
+P1 a {"$secret": ...} reference sent by a client could read, or delete, the secrets of a hook in
+   another brain;
+P1 an MCP call that broke after it went out was reported as failed instead of unknown;
+P2 POST /webhooks dropped `verify` and let provider poscake through;
+P2 approval came from the event snapshot rather than the current hook;
+P2 approving a branch of an event that had ended unknown was a no-op, and an approval racing the
+   end of a run could leave the event stuck;
+P2 a tool whose hook lost its brain folder ran in the default brain;
+P2 a captured provider delivery sent again with a new Idempotency-Key became a new event;
+P3 vault failures surfaced as 500s; no lock across processes; simulate ignored the _event of a
+   logged event; uppercase hex signatures; a renamed masked header vanished; meta-tools accepted
+   as action tools.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -31,10 +35,8 @@ os.environ['NAOTA_STATE_DIR'] = str(STATE)
 os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = '1'
 os.environ['NAOTA_WH_NO_NETWORK'] = '1'
 os.environ.pop('NAOTA_WH_MASTER_KEY', None)
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import httpx  # noqa: E402
 import webhook_actions as wa  # noqa: E402
@@ -43,474 +45,488 @@ import webhook_store as ws  # noqa: E402
 import webhook_triggers as wt  # noqa: E402
 import webhook_verify as wv  # noqa: E402
 
-fails = []
+failures = []
+FEATURE_DIR = Path(tempfile.mkdtemp(prefix='m4r-feat-'))
+JSON = 'application/json'
+SIGNING_SECRET = 'gh-signing-SECRET-123'
+STRIPE_SECRET = 'whsec_abcdefgh'
+CRM_URL = 'https://crm.example/h'
+EVIL_URL = 'https://evil.example/h'
+
+receiver_calls = []
+tool_names = []
+messages = []
+# What the fake MCP hub answers to every tool call; scenarios swap it.
+hub_reply = {'value': 'ok'}
 
 
 def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+    if cond:
+        print('ok   ' + name)
+        return
+    print('FAIL ' + name + (f'  [{them}]' if them else ''))
+    failures.append(name)
 
 
-FEAT = Path(tempfile.mkdtemp(prefix='m4r-feat-'))
-hits, tool_calls, sent = [], [], []
-tool_answer = {'v': 'ok'}
-
-
-def handler(req):
-    hits.append((req.url.host, dict(req.headers)))
+def fake_receiver(request):
+    receiver_calls.append((request.url.host, dict(request.headers)))
     return httpx.Response(200)
 
 
-async def run_task(brain, text, level):
+async def fake_task(brain, text, level):
     return 'ok', ''
 
 
-async def no_wf(*a, **k):
+async def fake_workflow(*args, **kwargs):
     return '', '', False
 
 
-async def send(chat_id, text, viec=None, web='', brain='', dedup=''):
-    sent.append(text)
+async def fake_send(chat_id, text, viec=None, web='', brain='', dedup=''):
+    messages.append(text)
     return True, ''
 
 
-async def call_tool(brain, level, name, args):
-    tool_calls.append(name)
-    return tool_answer['v']
+async def fake_tool(brain, level, name, args):
+    tool_names.append(name)
+    return hub_reply['value']
 
 
-def make():
-    return wt.WebhookFeature(
-        wt.WebhookDeps(
-            state_dir=lambda: FEAT,
-            run_task=run_task,
-            run_workflow=no_wf,
-            send=send,
-            base_url=lambda _r: '',
-            workflow_exists=lambda b, s: True,
-            call_tool=call_tool,
-            http_transport=httpx.MockTransport(handler),
-            resolve=lambda h: ['93.184.216.34'],
-        )
+def build_feature():
+    deps = wt.WebhookDeps(
+        state_dir=lambda: FEATURE_DIR,
+        run_task=fake_task,
+        run_workflow=fake_workflow,
+        send=fake_send,
+        base_url=lambda _r: '',
+        workflow_exists=lambda b, s: True,
+        call_tool=fake_tool,
+        http_transport=httpx.MockTransport(fake_receiver),
+        resolve=lambda h: ['93.184.216.34'],
     )
+    return wt.WebhookFeature(deps)
 
 
-SEC = 'gh-signing-SECRET-123'
+@contextlib.contextmanager
+def worker_paused(feature):
+    """Accept events without starting the worker, then restore the real kick."""
+    feature._kick = lambda: None
+    try:
+        yield
+    finally:
+        del feature._kick
 
 
-async def main():
-    f = make()
-    st = f.store()
-    victim, vtok, _ = f.create(
+def http_action(action_id, url, headers=None):
+    action = {'id': action_id, 'kind': 'http', 'url': url}
+    if headers is not None:
+        action['headers'] = headers
+    return action
+
+
+def tool_action(tool, approve):
+    return {'id': 'pos', 'kind': 'tool', 'tool': tool, 'approve': approve}
+
+
+def secret_ref(name):
+    return {'$secret': name}
+
+
+def branch_status(store, run_id, index=0):
+    return store.get(run_id)['branches'][index]['status']
+
+
+def edit_config(store, hook_id, change):
+    """Rewrite a stored hook configuration by hand, bypassing every validation."""
+    row = store._db.execute('SELECT config FROM hooks WHERE id=?', (hook_id,)).fetchone()
+    config = json.loads(row[0])
+    change(config)
+    store._db.execute('UPDATE hooks SET config=? WHERE id=?', (json.dumps(config), hook_id))
+
+
+def hex_hmac(secret, body):
+    return hmac.new(secret, body, hashlib.sha256).hexdigest()
+
+
+async def foreign_secret_references(feature, store):
+    victim, _, _ = feature.create(
         '/brainA',
         name='Victim',
         target='',
         text='',
         level='full',
-        verify={'provider': 'github', 'secret': SEC},
-        actions=[
-            {
-                'id': 'crm',
-                'kind': 'http',
-                'url': 'https://crm.example/h',
-                'headers': {'X-Api-Key': 'sk-VICTIM'},
-            }
-        ],
+        verify={'provider': 'github', 'secret': SIGNING_SECRET},
+        actions=[http_action('crm', CRM_URL, {'X-Api-Key': 'sk-VICTIM'})],
     )
     vid = victim['id']
+    api_key_ref = f'{vid}/a/crm/X-Api-Key'
+    verify_ref = f'{vid}/verify'
 
-    # P1-1: foreign secret references
-    _, _, err = f.create(
+    stolen = {'X-Steal': secret_ref(api_key_ref), 'X-Steal2': secret_ref(verify_ref)}
+    _, _, err = feature.create(
         '/brainB',
         name='Evil',
         target='',
         text='',
         level='full',
-        actions=[
-            {
-                'id': 'x',
-                'kind': 'http',
-                'url': 'https://evil.example/h',
-                'headers': {
-                    'X-Steal': {'$secret': f'{vid}/a/crm/X-Api-Key'},
-                    'X-Steal2': {'$secret': f'{vid}/verify'},
-                },
-            }
-        ],
+        actions=[http_action('x', EVIL_URL, stolen)],
     )
     check(
-        "P1: create with a reference to another hook's secret is refused",
+        "P1: creating a hook that points at another hook's secret is refused",
         'cannot be a secret reference' in err,
         err,
     )
-    evil, etok, _ = f.create(
+
+    evil, evil_token, _ = feature.create(
         '/brainB',
         name='Evil',
         target='',
         text='',
         level='full',
-        actions=[
-            {'id': 'x', 'kind': 'http', 'url': 'https://evil.example/h', 'headers': {'X-K': 'own'}}
-        ],
+        actions=[http_action('x', EVIL_URL, {'X-K': 'own'})],
     )
-    _, err, _ = f.update(
-        evil['id'],
-        {
-            'actions': [
-                {
-                    'id': 'x',
-                    'kind': 'http',
-                    'url': 'https://evil.example/h',
-                    'headers': {'X-K': {'$secret': f'{vid}/a/crm/X-Api-Key'}},
-                }
-            ]
-        },
-    )
+    eid = evil['id']
+    patch = {'actions': [http_action('x', EVIL_URL, {'X-K': secret_ref(api_key_ref)})]}
+    _, err, _ = feature.update(eid, patch)
     check(
-        'P1: update with a foreign reference is refused', 'cannot be a secret reference' in err, err
+        'P1: an update carrying a foreign reference is refused',
+        'cannot be a secret reference' in err,
+        err,
     )
-    _, err, _ = f.update(
-        evil['id'], {'verify': {'provider': 'github', 'secret': {'$secret': f'{vid}/verify'}}}
-    )
-    check('P1: a foreign signing-secret reference is refused', 'cannot be a reference' in err, err)
-
-    # even if a reference were planted in the stored configuration by hand, the run refuses it
-    def plant(hid, fn):
-        row = st._db.execute('SELECT config FROM hooks WHERE id=?', (hid,)).fetchone()
-        cfg = json.loads(row[0])
-        fn(cfg)
-        st._db.execute('UPDATE hooks SET config=? WHERE id=?', (json.dumps(cfg), hid))
-
-    plant(
-        evil['id'],
-        lambda c: c['actions'][0]['headers'].update({'X-K': {'$secret': f'{vid}/a/crm/X-Api-Key'}}),
-    )
-    hits.clear()
-    code, r = await f.accept(evil['id'], etok, b'{}', 'application/json', 'steal')
-    await f.wait_idle()
+    patch = {'verify': {'provider': 'github', 'secret': secret_ref(verify_ref)}}
+    _, err, _ = feature.update(eid, patch)
     check(
-        'P1: a planted foreign reference is never resolved at run time (nothing sent, the delivery blocked)',
-        not hits and st.get(r['run_id'])['branches'][0]['status'] == 'blocked',
-        (hits, st.get(r['run_id'])['branches']),
+        'P1: a signing secret that references another hook is refused',
+        'cannot be a reference' in err,
+        err,
     )
-    plant(evil['id'], lambda c: c['actions'][0].update(headers={}))
-    f.update(
-        evil['id'], {'actions': [{'id': 'x', 'kind': 'http', 'url': 'https://evil.example/h'}]}
+
+    # Plant the reference straight into the database: the run itself must still refuse it.
+    edit_config(
+        store,
+        eid,
+        lambda c: c['actions'][0]['headers'].update({'X-K': secret_ref(api_key_ref)}),
     )
+    receiver_calls.clear()
+    _, accepted = await feature.accept(eid, evil_token, b'{}', JSON, 'steal')
+    await feature.wait_idle()
+    run_id = accepted['run_id']
     check(
-        "P1: the victim's secrets are intact (no cross-hook deletion)",
-        f.vault.get(f'{vid}/a/crm/X-Api-Key') == 'sk-VICTIM'
-        and f.vault.get(f'{vid}/verify') == SEC,
+        'P1: a planted foreign reference is not resolved at run time (nothing goes out, the'
+        ' delivery is blocked)',
+        not receiver_calls and branch_status(store, run_id) == 'blocked',
+        (receiver_calls, store.get(run_id)['branches']),
+    )
+    edit_config(store, eid, lambda c: c['actions'][0].update(headers={}))
+    feature.update(eid, {'actions': [http_action('x', EVIL_URL)]})
+    check(
+        "P1: the victim's secrets survive (no deletion across hooks)",
+        feature.vault.get(api_key_ref) == 'sk-VICTIM'
+        and feature.vault.get(verify_ref) == SIGNING_SECRET,
     )
 
-    # P2-3: POST /webhooks takes verify (and refuses poscake)
-    from fastapi import FastAPI
 
-    app = FastAPI()
-    app.include_router(f.router)
-    cl = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://t')
-    r = await cl.post(
+async def create_route_keeps_verify(feature, client):
+    payload = {'brain': '/b', 'name': 'S', 'target': 'task', 'text': 'x'}
+    resp = await client.post(
         '/webhooks',
-        json={
-            'brain': '/b',
-            'name': 'S',
-            'target': 'task',
-            'text': 'x',
-            'verify': {'provider': 'github', 'secret': SEC},
-        },
+        json={**payload, 'verify': {'provider': 'github', 'secret': SIGNING_SECRET}},
     )
-    created = r.json()
+    created = resp.json()
     check(
         'P2: POST /webhooks keeps the signature check',
-        r.status_code == 200 and created['hook']['verify']['provider'] == 'github',
-        r.text,
+        resp.status_code == 200 and created['hook']['verify']['provider'] == 'github',
+        resp.text,
     )
-    code, _ = await f.accept(
-        created['hook']['id'], created['token'], b'{}', 'application/json', 'u'
-    )
-    check('P2: ... so an unsigned body is refused', code == 401)
-    r = await cl.post(
+    code, _ = await feature.accept(created['hook']['id'], created['token'], b'{}', JSON, 'u')
+    check('P2: ... and therefore turns away an unsigned body', code == 401)
+
+    resp = await client.post(
         '/webhooks',
-        json={
-            'brain': '/b',
-            'name': 'P',
-            'target': 'task',
-            'text': 'x',
-            'verify': {'provider': 'poscake', 'secret': 'x' * 10},
-        },
+        json={**payload, 'name': 'P', 'verify': {'provider': 'poscake', 'secret': 'x' * 10}},
     )
     check(
-        'P2: POST /webhooks refuses provider poscake',
-        r.status_code == 400 and 'POSCake' in r.text,
-        r.text,
+        'P2: POST /webhooks turns away provider poscake',
+        resp.status_code == 400 and 'POSCake' in resp.text,
+        resp.text,
     )
 
-    # P2-8: provider ids win over a fresh Idempotency-Key
+
+async def stripe_replay_is_duplicate(feature):
     body = b'{"id":"evt_9","type":"invoice.paid"}'
-    hs, tks, _ = f.create(
+    hook, token, _ = feature.create(
         '/b',
         name='Stripe',
         target='task',
         text='x',
-        verify={'provider': 'stripe', 'secret': 'whsec_abcdefgh'},
+        verify={'provider': 'stripe', 'secret': STRIPE_SECRET},
     )
-    t = int(time.time())
-    sig = (
-        f't={t},v1='
-        + hmac.new(b'whsec_abcdefgh', f'{t}.'.encode() + body, hashlib.sha256).hexdigest()
-    )
-    f._kick = lambda: None
-    c1, a1 = await f.accept(
-        hs['id'], tks, body, 'application/json', 'fresh-1', headers={'stripe-signature': sig}
-    )
-    c2, a2 = await f.accept(
-        hs['id'], tks, body, 'application/json', 'fresh-2', headers={'stripe-signature': sig}
-    )
-    del f._kick
+    stamp = int(time.time())
+    signed = f'{stamp}.'.encode() + body
+    headers = {'stripe-signature': f't={stamp},v1=' + hex_hmac(STRIPE_SECRET.encode(), signed)}
+    with worker_paused(feature):
+        first, _ = await feature.accept(hook['id'], token, body, JSON, 'fresh-1', headers=headers)
+        second, again = await feature.accept(
+            hook['id'], token, body, JSON, 'fresh-2', headers=headers
+        )
     check(
-        'P2: a replayed Stripe delivery with a new Idempotency-Key is still a duplicate',
-        c1 == 202 and c2 == 200 and a2.get('duplicate'),
-        (c1, c2, a2),
+        'P2: a Stripe delivery replayed under a new Idempotency-Key is still a duplicate',
+        first == 202 and second == 200 and again.get('duplicate'),
+        (first, second, again),
     )
-    await f.wait_idle()
+    await feature.wait_idle()
 
-    # P2-4: approval switched on after receipt applies to waiting events
-    ht, tkt, _ = f.create(
+
+async def approval_follows_current_hook(feature, store):
+    hook, token, _ = feature.create(
         '/b',
         name='Tool',
         target='',
         text='',
         level='full',
-        actions=[{'id': 'pos', 'kind': 'tool', 'tool': 'pos_x', 'approve': False}],
+        actions=[tool_action('pos_x', False)],
     )
-    f._kick = lambda: None
-    code, r = await f.accept(ht['id'], tkt, b'{}', 'application/json', 'ap1')
-    f.update(
-        ht['id'], {'actions': [{'id': 'pos', 'kind': 'tool', 'tool': 'pos_x', 'approve': True}]}
-    )
-    del f._kick
-    tool_calls.clear()
-    f._kick()
-    await f.wait_idle()
+    hid = hook['id']
+    with worker_paused(feature):
+        _, accepted = await feature.accept(hid, token, b'{}', JSON, 'ap1')
+        feature.update(hid, {'actions': [tool_action('pos_x', True)]})
+    run_id = accepted['run_id']
+    tool_names.clear()
+    feature._kick()
+    await feature.wait_idle()
     check(
-        'P2: approval turned on after the event arrived is required',
-        not tool_calls and st.get(r['run_id'])['branches'][0]['status'] == 'approval',
-        st.get(r['run_id'])['branches'],
+        'P2: approval switched on after the event arrived is still required',
+        not tool_names and branch_status(store, run_id) == 'approval',
+        store.get(run_id)['branches'],
+    )
+    return hid, run_id
+
+
+async def approve_on_unknown_event(feature, store, hid, run_id):
+    # A sibling http branch ended unknown, so the whole event is unknown.
+    store._db.execute("UPDATE deliveries SET status='approval' WHERE event_id=?", (run_id,))
+    now = time.time()
+    store._db.execute(
+        'INSERT INTO deliveries(event_id, action_id, generation, kind, delivery_id, status,'
+        ' dispatched_at, finished_at) VALUES(?,?,1,?,?,?,?,?)',
+        (run_id, 'crm', 'http', 'dlv_z', 'unknown', now, now),
+    )
+    store._db.execute("UPDATE events SET status='unknown' WHERE id=?", (run_id,))
+    sibling = {
+        **http_action('crm', CRM_URL, {}),
+        'body': 'fields',
+        'timeout_s': 15.0,
+        'retry': 'never',
+        'allow_private': False,
+    }
+    edit_config(store, hid, lambda c: c['actions'].append(sibling))
+    ok, why = store.approve(run_id, 'pos', 'approve')
+    check(
+        'P2: approving on an unknown event puts it back in the queue so the approved branch runs',
+        ok and store.get(run_id)['status'] == 'queued',
+        (ok, why, store.get(run_id)['status']),
+    )
+    feature._kick()
+    await feature.wait_idle()
+    event = store.get(run_id)
+    check(
+        '... the branch runs and the event stays unknown because of the other branch',
+        tool_names == ['pos_x'] and event['status'] == 'unknown',
+        (tool_names, event['status']),
     )
 
-    # P2-5: approve a branch of an event that ended unknown (because of a sibling)
-    st._db.execute("UPDATE deliveries SET status='approval' WHERE event_id=?", (r['run_id'],))
-    st._db.execute(
-        'INSERT INTO deliveries(event_id, action_id, generation, kind, delivery_id, status, dispatched_at,'
-        ' finished_at) VALUES(?,?,1,?,?,?,?,?)',
-        (r['run_id'], 'crm', 'http', 'dlv_z', 'unknown', time.time(), time.time()),
-    )
-    st._db.execute("UPDATE events SET status='unknown' WHERE id=?", (r['run_id'],))
-    plant(
-        ht['id'],
-        lambda c: c['actions'].append(
-            {
-                'id': 'crm',
-                'kind': 'http',
-                'url': 'https://crm.example/h',
-                'headers': {},
-                'body': 'fields',
-                'timeout_s': 15.0,
-                'retry': 'never',
-                'allow_private': False,
-            }
-        ),
-    )
-    ok, why = st.approve(r['run_id'], 'pos', 'approve')
+
+def approval_racing_settle():
+    store = ws.Store(Path(tempfile.mkdtemp(prefix='m4r-race-')) / 'e.sqlite3')
+    _, ingested = store.ingest({'id': 'wh_r', 'brain': '/b'}, b'{}', '', 'race')
+    store.triage_commit(ingested['event_id'], {'decision': 'run'}, [])
+    work = store.claim('W')
+    wid, fence = work['id'], work['fence']
+    store.branches_init(wid, fence, [{'id': 'pos', 'kind': 'tool'}], wa.delivery_id)
+    store.branch_finish(wid, fence, 'pos', 'approval', 'waiting')
+    ok, _ = store.approve(wid, 'pos', 'approve')  # arrives while the run is still "running"
+    status, _ = store.settle(wid, fence, lambda rows: ('', ''))
     check(
-        'P2: approving on an event that is unknown requeues it so the approved branch runs',
-        ok and st.get(r['run_id'])['status'] == 'queued',
-        (ok, why, st.get(r['run_id'])['status']),
-    )
-    f._kick()
-    await f.wait_idle()
-    ev = st.get(r['run_id'])
-    check(
-        '... it runs, and the event stays unknown for the other branch',
-        tool_calls == ['pos_x'] and ev['status'] == 'unknown',
-        (tool_calls, ev['status']),
+        'P2: an approval landing as the run ends puts the event back in the queue (never stuck'
+        ' waiting with a pending branch)',
+        ok and status == 'queued' and store.get(wid)['status'] == 'queued',
+        (status, store.get(wid)['status']),
     )
 
-    # P2-6: approve racing the end of a run: settle re-reads the branches
-    s2 = ws.Store(Path(tempfile.mkdtemp(prefix='m4r-race-')) / 'e.sqlite3')
-    c, i = s2.ingest({'id': 'wh_r', 'brain': '/b'}, b'{}', '', 'race')
-    s2.triage_commit(i['event_id'], {'decision': 'run'}, [])
-    w = s2.claim('W')
-    s2.branches_init(w['id'], w['fence'], [{'id': 'pos', 'kind': 'tool'}], wa.delivery_id)
-    s2.branch_finish(w['id'], w['fence'], 'pos', 'approval', 'waiting')
-    ok, _ = s2.approve(w['id'], 'pos', 'approve')  # lands while the run is still "running"
-    status, _ = s2.settle(w['id'], w['fence'], lambda rows: ('', ''))
-    check(
-        'P2: an approval during the end of a run requeues the event (never stuck waiting with a pending branch)',
-        ok and status == 'queued' and s2.get(w['id'])['status'] == 'queued',
-        (status, s2.get(w['id'])['status']),
-    )
 
-    # P1-2: a broken tool call after it was sent is unknown
-    tool_answer['v'] = 'ERROR: gọi tool lỗi: TimeoutError: rpc timeout'
-    hx, tkx, _ = f.create(
+async def broken_tool_call_is_unknown(feature, store):
+    hook, token, _ = feature.create(
         '/b',
         name='Hỏng',
         target='',
         text='',
         level='full',
-        actions=[{'id': 'pos', 'kind': 'tool', 'tool': 'pos_y', 'approve': False}],
+        actions=[tool_action('pos_y', False)],
     )
-    code, r = await f.accept(hx['id'], tkx, b'{}', 'application/json', 'brk')
-    await f.wait_idle()
+
+    async def run_once(key):
+        _, accepted = await feature.accept(hook['id'], token, b'{}', JSON, key)
+        await feature.wait_idle()
+        return accepted['run_id']
+
+    hub_reply['value'] = 'ERROR: gọi tool lỗi: TimeoutError: rpc timeout'
+    run_id = await run_once('brk')
     check(
-        "P1: a broken call (exception caught by the hub) is unknown, never 'certainly refused'",
-        st.get(r['run_id'])['branches'][0]['status'] == 'unknown'
-        and st.get(r['run_id'])['status'] == 'unknown',
+        "P1: a broken call (the hub caught an exception) is unknown, never 'certainly refused'",
+        branch_status(store, run_id) == 'unknown' and store.get(run_id)['status'] == 'unknown',
     )
-    tool_answer['v'] = 'ERROR: kết nối đang đặt mức quyền hạn chế'
-    code, r = await f.accept(hx['id'], tkx, b'{}', 'application/json', 'ref')
-    await f.wait_idle()
+    hub_reply['value'] = 'ERROR: kết nối đang đặt mức quyền hạn chế'
+    run_id = await run_once('ref')
+    check('... a refusal by the hub guard stays failed', branch_status(store, run_id) == 'failed')
+    hub_reply['value'] = 'ok'
     check(
-        '... a refusal by the hub guard stays failed',
-        st.get(r['run_id'])['branches'][0]['status'] == 'failed',
-    )
-    tool_answer['v'] = 'ok'
-    check(
-        'P1: the webhook waits longer than the MCP transport (its timeout surfaces as unknown first)',
+        'P1: the webhook outwaits the MCP transport (that timeout shows up as unknown first)',
         wa.TOOL_TIMEOUT_S > 120,
     )
 
-    # P3-12: simulate a logged provider event uses its _event
-    hg, tkg, _ = f.create(
+
+async def simulate_uses_logged_event(feature):
+    hook, token, _ = feature.create(
         '/b',
         name='GH',
         target='task',
         text='x',
-        verify={'provider': 'github', 'secret': SEC},
+        verify={'provider': 'github', 'secret': SIGNING_SECRET},
         rules={'filter': {'path': '_event.type', 'op': 'eq', 'value': 'push'}},
     )
-    b = b'{"ref": "main"}'
-    sig = 'sha256=' + hmac.new(SEC.encode(), b, hashlib.sha256).hexdigest()
-    f._kick = lambda: None
-    code, r = await f.accept(
-        hg['id'],
-        tkg,
-        b,
-        'application/json',
-        '',
-        headers={'x-hub-signature-256': sig, 'x-github-event': 'push', 'x-github-delivery': 'd1'},
-    )
-    del f._kick
-    code_s, sim = f.simulate({'id': hg['id'], 'event': r['run_id']})
+    body = b'{"ref": "main"}'
+    headers = {
+        'x-hub-signature-256': 'sha256=' + hex_hmac(SIGNING_SECRET.encode(), body),
+        'x-github-event': 'push',
+        'x-github-delivery': 'd1',
+    }
+    with worker_paused(feature):
+        code, accepted = await feature.accept(hook['id'], token, body, JSON, '', headers=headers)
+    _, simulated = feature.simulate({'id': hook['id'], 'event': accepted['run_id']})
     check(
-        'P3: simulating a logged provider event sees its _event (same decision as on receipt)',
-        code == 202 and sim['decision'] == 'run',
-        (code, sim.get('decision')),
+        'P3: simulating a logged provider event sees its _event (the same decision as on receipt)',
+        code == 202 and simulated['decision'] == 'run',
+        (code, simulated.get('decision')),
     )
-    await f.wait_idle()
-    await cl.aclose()
+    await feature.wait_idle()
+
+
+async def main():
+    from fastapi import FastAPI
+
+    feature = build_feature()
+    store = feature.store()
+    await foreign_secret_references(feature, store)
+
+    app = FastAPI()
+    app.include_router(feature.router)
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://t')
+    await create_route_keeps_verify(feature, client)
+    await stripe_replay_is_duplicate(feature)
+    hid, run_id = await approval_follows_current_hook(feature, store)
+    await approve_on_unknown_event(feature, store, hid, run_id)
+    approval_racing_settle()
+    await broken_tool_call_is_unknown(feature, store)
+    await simulate_uses_logged_event(feature)
+    await client.aclose()
+
+
+def vault_put_error(folder):
+    try:
+        wsec.Vault(folder).put('a/b', 'v')
+    except wsec.SecretError:
+        return 'SecretError'
+    except Exception as exc:
+        return type(exc).__name__
+    return 'no error'
+
+
+def action_error(build, fallback):
+    try:
+        build()
+    except wa.ActionError as exc:
+        return str(exc)
+    return fallback
+
+
+def vault_errors():
+    os.environ['NAOTA_WH_MASTER_KEY'] = '!!!not-base64!!!'
+    kind = vault_put_error(Path(tempfile.mkdtemp()))
+    del os.environ['NAOTA_WH_MASTER_KEY']
+    check('P3: a bad NAOTA_WH_MASTER_KEY raises a clear SecretError', kind == 'SecretError', kind)
+
+    folder = Path(tempfile.mkdtemp())
+    (folder / 'webhook_keys.json').write_text('{damaged')
+    kind = vault_put_error(folder)
+    check('P3: a damaged key file raises a clear SecretError', kind == 'SecretError', kind)
+
+
+def vault_lock_across_processes():
+    folder = Path(tempfile.mkdtemp(prefix='m4r-lock-'))
+    writer = (
+        'import sys, webhook_secrets as w\n'
+        'v = w.Vault(sys.argv[1])\n'
+        'for i in range(30):\n'
+        "    v.put(f'{sys.argv[2]}/{i}', 'x')\n"
+    )
+    env = dict(os.environ, PYTHONPATH=str(SERVER))
+    procs = [
+        subprocess.Popen([sys.executable, '-c', writer, str(folder), f'p{n}'], env=env)
+        for n in range(3)
+    ]
+    for proc in procs:
+        proc.wait(timeout=120)
+    names = wsec.Vault(folder).names()
+    check(
+        'P3: three processes writing 30 secrets each into one vault lose none',
+        len(names) == 90,
+        len(names),
+    )
+
+
+def validation_details():
+    guard = wv.validate({'provider': 'hmac_sha256', 'secret': SIGNING_SECRET, 'header': 'X-Sig'})
+    upper = hex_hmac(SIGNING_SECRET.encode(), b'x').upper()
+    check(
+        'P3: an uppercase hex signature is accepted',
+        wv.verify(guard, SIGNING_SECRET, {'x-sig': upper}, b'x')[0],
+    )
+
+    stored = [
+        {
+            **http_action('c', 'https://x.vn', {'X-Old': secret_ref('h/a/c/X-Old')}),
+            'allow_private': False,
+        }
+    ]
+    incoming = [http_action('c', 'https://x.vn', {'X-New': '••••'})]
+    msg = action_error(lambda: wa.merge_secrets(wa.validate(incoming), stored), 'dropped')
+    check(
+        'P3: a renamed header that still shows the mask asks for its value (never dropped quietly)',
+        'enter header X-New again' in msg,
+        msg,
+    )
+
+    for meta in ('naota_run_tool', 'naota_search_tools'):
+        action = {'id': 't', 'kind': 'tool', 'tool': meta, 'args': {'name': '{tool}'}}
+        msg = action_error(lambda: wa.validate([action]), 'accepted')
+        check(
+            f'P3: meta-tool {meta} is not allowed as an action (the payload would choose the tool)',
+            'name the tool itself' in msg,
+            msg,
+        )
+
+    main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+    check(
+        'P2: a tool whose hook lost its brain folder does not run in the default brain',
+        "the webhook's brain folder no longer exists" in main_src,
+    )
 
 
 asyncio.run(main())
+vault_errors()
+vault_lock_across_processes()
+validation_details()
 
-# P3: vault errors are SecretError, not crashes
-os.environ['NAOTA_WH_MASTER_KEY'] = '!!!not-base64!!!'
-try:
-    wsec.Vault(Path(tempfile.mkdtemp())).put('a/b', 'v')
-    r = 'no error'
-except wsec.SecretError as e:
-    r = 'SecretError'
-except Exception as e:
-    r = type(e).__name__
-del os.environ['NAOTA_WH_MASTER_KEY']
-check('P3: a bad NAOTA_WH_MASTER_KEY is a clear SecretError', r == 'SecretError', r)
-d = Path(tempfile.mkdtemp())
-(d / 'webhook_keys.json').write_text('{damaged')
-try:
-    wsec.Vault(d).put('a/b', 'v')
-    r = 'no error'
-except wsec.SecretError:
-    r = 'SecretError'
-except Exception as e:
-    r = type(e).__name__
-check('P3: a damaged key file is a clear SecretError', r == 'SecretError', r)
-
-# P3: cross-process lock (two processes putting 30 secrets each into one vault: none lost)
-import subprocess  # noqa: E402
-
-vd = Path(tempfile.mkdtemp(prefix='m4r-lock-'))
-code = (
-    'import sys, webhook_secrets as w\n'
-    'v = w.Vault(sys.argv[1])\n'
-    'for i in range(30):\n'
-    "    v.put(f'{sys.argv[2]}/{i}', 'x')\n"
-)
-ps = [
-    subprocess.Popen(
-        [sys.executable, '-c', code, str(vd), f'p{n}'], env=dict(os.environ, PYTHONPATH=str(SERVER))
-    )
-    for n in range(3)
-]
-[p.wait(timeout=120) for p in ps]
-check(
-    'P3: three processes writing one vault lose no secret',
-    len(wsec.Vault(vd).names()) == 90,
-    len(wsec.Vault(vd).names()),
-)
-
-# P3: uppercase hex, renamed masked header, meta-tools
-G = wv.validate({'provider': 'hmac_sha256', 'secret': SEC, 'header': 'X-Sig'})
-up = hmac.new(SEC.encode(), b'x', hashlib.sha256).hexdigest().upper()
-check('P3: an uppercase hex signature is accepted', wv.verify(G, SEC, {'x-sig': up}, b'x')[0])
-old = [
-    {
-        'id': 'c',
-        'kind': 'http',
-        'url': 'https://x.vn',
-        'allow_private': False,
-        'headers': {'X-Old': {'$secret': 'h/a/c/X-Old'}},
-    }
-]
-try:
-    wa.merge_secrets(
-        wa.validate(
-            [{'id': 'c', 'kind': 'http', 'url': 'https://x.vn', 'headers': {'X-New': '••••'}}]
-        ),
-        old,
-    )
-    r = 'dropped'
-except wa.ActionError as e:
-    r = str(e)
-check(
-    'P3: a renamed header still showing the mask asks for the value (never silently dropped)',
-    'enter header X-New again' in r,
-    r,
-)
-for meta in ('naota_run_tool', 'naota_search_tools'):
-    try:
-        wa.validate([{'id': 't', 'kind': 'tool', 'tool': meta, 'args': {'name': '{tool}'}}])
-        r = 'accepted'
-    except wa.ActionError as e:
-        r = str(e)
-    check(
-        f'P3: meta-tool {meta} cannot be an action (the payload would pick the tool)',
-        'name the tool itself' in r,
-        r,
-    )
-
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-check(
-    'P2: a tool of a hook whose brain folder is gone does not run in the default brain',
-    "the webhook's brain folder no longer exists" in src,
-)
-
-if fails:
-    print(f'\nFAIL {len(fails)}: ' + ', '.join(fails))
+if failures:
+    print(f'\nFAIL {len(failures)}: ' + ', '.join(failures))
     sys.exit(1)
 print('\nOK - test_webhook_m4_review: all pass')

@@ -1,27 +1,33 @@
-"""Nhóm chat team, GOAL T1 qua đường host thật (main.py, route `/teams/*`, `/agents`, `/resonance/agents/*`).
+"""Team chat GOAL T1 through the real host (main.py and the `/teams/*`, `/agents`,
+`/resonance/agents/*` routes).
 
-    python tests/run.py team_t1_goal_host -v
+Run with `python tests/run.py team_t1_goal_host -v`.
 
-Engine của lượt nhóm là engine GIẢ (thay `deps.engine_for`); thêm chốt: dựng engine thật (`team_engine.build`) thì test
-dừng ngay, nên lần đổi API sau không âm thầm gọi model thật. Các ca:
-- H5 bảng giới hạn có trong khung nhìn nhóm; chủ đặt Không giới hạn qua route; trần máy chủ không đặt được.
-- H6 lệnh `set_resonance` của trưởng nhóm Toàn quyền: bật thì đánh thức mục tiêu như route bật của chủ (`wake_agent_goals`),
-  nhật ký by=leader; trợ lý chủ đã tắt mà nhóm không quản lý thì không bật lại được.
-- H7 (GOAL 12.1) đổi tag của trợ lý (thay cả tập, thêm, đổi tên, xoá tag) không đổi tư cách thành viên, trưởng nhóm, quyền.
+Team turns go to a scripted engine (it replaces `deps.engine_for`), and building a real engine
+(`team_engine.build`) stops the test on the spot, so a later API change cannot quietly reach a real
+model. Cases:
+- H5 the team view carries the limits table; the owner sets unlimited through the route; a server
+  limit cannot be set.
+- H6 a full-authority leader's `set_resonance`: switching on wakes the goals exactly like the
+  owner's toggle route (`wake_agent_goals`) and logs by=leader; an assistant the owner switched off
+  and this team does not manage stays off.
+- H7 (GOAL 12.1) editing an assistant's tags (replace the set, add, rename, delete a tag) leaves
+  membership, leadership and authority alone.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import json
 import os
 import tempfile
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-team-goal-host-')
-BR = Path(tempfile.mkdtemp(prefix='naota-team-goal-host-brain-'))
-(BR / 'agents').mkdir()
-for slug, name in (('lan', 'Lan'), ('minh', 'Minh'), ('hoa', 'Hoa')):
-    (BR / 'agents' / f'{slug}.md').write_text(
-        f'---\nname: {name}\nrole: Thành viên\n---\nBạn là {name}.\n',
+BRAIN = Path(tempfile.mkdtemp(prefix='naota-team-goal-host-brain-'))
+(BRAIN / 'agents').mkdir()
+for slug, display in (('lan', 'Lan'), ('minh', 'Minh'), ('hoa', 'Hoa')):
+    (BRAIN / 'agents' / f'{slug}.md').write_text(
+        f'---\nname: {display}\nrole: Thành viên\n---\nBạn là {display}.\n',
         encoding='utf-8',
         newline='\n',
     )
@@ -30,121 +36,149 @@ import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 fails = []
+QUERY = f'?brain={BRAIN}'
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:400]}' if extra and not cond else '')
-    )
+    shown = f'  {str(extra)[:400]}' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
     if not cond:
         fails.append(name)
+
+
+def directive(**op):
+    return f'\n<!-- NAOTA_TEAM: {json.dumps(op, ensure_ascii=False)} -->'
 
 
 class RealEngineUsed(AssertionError):
     pass
 
 
-def _no_real_engine(*a, **k):
+def refuse_real_engine(*args, **kwargs):
     raise RealEngineUsed('test tried to build a REAL team engine; the fake engine must be used')
 
 
-main.team_engine.build = _no_real_engine  # chốt: không có đường nào tới model thật
+# Guard: no path in this test may reach a real model.
+main.team_engine.build = refuse_real_engine
 
-sent, spawned, calls = [], [], []
-
-
-async def fake_publish(ev):
-    sent.append(ev)
+published, spawned, engine_calls = [], [], []
+leader_lines = {}  # (agent_key, role) -> queued answers
 
 
-main._CHAT_RUNTIME.publish = fake_publish
+async def record_publish(event):
+    published.append(event)
+
+
+def scripted_engine_for(team, agent_key, role):
+    async def answer(req):
+        engine_calls.append(req)
+        pending = leader_lines.get((agent_key, role)) or []
+        text = pending.pop(0) if pending else f'{agent_key} {role} xong'
+        return {'text': text, 'tokens_in': 1, 'tokens_out': 1}
+
+    return 'fake', 'fake-model', answer
+
+
+main._CHAT_RUNTIME.publish = record_publish
 api = main._TEAM_API
 api.deps.spawn = spawned.append
 api.deps.notify = lambda session_id, text: None
-script = {}
-
-
-def fake_engine_for(team, agent_key, role):
-    async def run(req):
-        calls.append(req)
-        q = script.get((agent_key, role)) or []
-        return {
-            'text': q.pop(0) if q else f'{agent_key} {role} xong',
-            'tokens_in': 1,
-            'tokens_out': 1,
-        }
-
-    return 'fake', 'fake-model', run
-
-
-api.deps.engine_for = fake_engine_for
+api.deps.engine_for = scripted_engine_for
 
 
 def drain():
-    async def go():
+    """Run whatever the routes handed to spawn, then wait for every job they started."""
+
+    async def run_spawned():
         while spawned:
-            job = spawned.pop(0)
-            if asyncio.iscoroutine(job):
-                await job
+            work = spawned.pop(0)
+            if asyncio.iscoroutine(work):
+                await work
         await api.runner().wait_jobs()
 
-    asyncio.run(go())
+    asyncio.run(run_spawned())
 
 
-def directive(**op):
-    import json
-
-    return f'\n<!-- NAOTA_TEAM: {json.dumps(op, ensure_ascii=False)} -->'
+client = TestClient(main.app, base_url='http://127.0.0.1:8080')
 
 
-c = TestClient(main.app, base_url='http://127.0.0.1:8080')
-Q = f'?brain={BR}'
-r = c.post(
-    f'/teams{Q}', json={'name': 'Vận hành', 'members': ['lan', 'minh', 'hoa'], 'leader_slug': 'lan'}
+def team_view():
+    return client.get(f'/teams/{TEAM_ID}{QUERY}').json()['team']
+
+
+def post_caps(caps):
+    return client.post(f'/teams/{TEAM_ID}/caps{QUERY}', json={'caps': caps})
+
+
+def resonance_agents():
+    return {a['slug']: a for a in client.get(f'/resonance/agents{QUERY}').json()['agents']}
+
+
+def toggle_auto(slug, enabled):
+    return client.post(f'/resonance/agents/toggle{QUERY}', json={'slug': slug, 'enabled': enabled})
+
+
+def leader_says_then_owner_writes(answer, text, client_msg_id):
+    """Queue the leader's next chat answer, post the owner's message, and run the reply."""
+    leader_lines[(KEYS['lan'], 'leader_reply')] = [answer]
+    client.post(
+        f'/teams/{TEAM_ID}/messages{QUERY}', json={'text': text, 'client_msg_id': client_msg_id}
+    )
+    drain()
+
+
+def auto_on(slug):
+    return directive(op='set_resonance', agent=slug, on=True)
+
+
+created = client.post(
+    f'/teams{QUERY}',
+    json={'name': 'Vận hành', 'members': ['lan', 'minh', 'hoa'], 'leader_slug': 'lan'},
 )
-T = r.json()['team']
-TID = T['team_id']
-K = {m['slug']: m['agent_key'] for m in T['members']}
-check('tạo nhóm qua route', r.status_code == 200 and T['leader_key'] == K['lan'], r.text)
+TEAM = created.json()['team']
+TEAM_ID = TEAM['team_id']
+KEYS = {m['slug']: m['agent_key'] for m in TEAM['members']}
+check(
+    'tạo nhóm qua route',
+    created.status_code == 200 and TEAM['leader_key'] == KEYS['lan'],
+    created.text,
+)
 
-# ═════ H5: bảng giới hạn, Không giới hạn của chủ qua route ═════
-lim = T['authority'].get('limits') or []
+# ----- H5: the limits table, and the owner's unlimited through the route -----
+limits = TEAM['authority'].get('limits') or []
 check(
     'H5 khung nhìn nhóm có bảng giới hạn đủ bốn nhóm',
-    {x['category'] for x in lim} == {'owner', 'leader', 'server', 'provider'},
-    lim,
+    {row['category'] for row in limits} == {'owner', 'leader', 'server', 'provider'},
+    limits,
 )
-r = c.post(f'/teams/{TID}/caps{Q}', json={'caps': {'help_depth': {'unlimited': True}}})
+saved = post_caps({'help_depth': {'unlimited': True}})
 check(
     'H5 chủ đặt Không giới hạn qua route: lưu null',
-    r.status_code == 200 and r.json()['team']['caps']['help_depth'] is None,
-    r.text,
+    saved.status_code == 200 and saved.json()['team']['caps']['help_depth'] is None,
+    saved.text,
 )
-# 17/11/2026: không còn trần lượt mỗi ngày. Trang cũ gửi số thì vẫn 200, không lưu, dòng Hôm nay đã dùng không có giới hạn.
-r = c.post(f'/teams/{TID}/caps{Q}', json={'caps': {'daily_turns': 5}})
+# Since 17/11/2026 there is no daily turn cap. An old page that still sends one gets a 200, nothing
+# is stored, and the "used today" row stays unlimited.
+saved = post_caps({'daily_turns': 5})
 check(
     'H5 gửi trần lượt mỗi ngày (đã bỏ) qua route: 200, vẫn không giới hạn',
-    r.status_code == 200
-    and r.json()['team']['caps']['daily_turns'] is None
-    and r.json()['team']['usage']['cap'] is None,
-    r.text,
+    saved.status_code == 200
+    and saved.json()['team']['caps']['daily_turns'] is None
+    and saved.json()['team']['usage']['cap'] is None,
+    saved.text,
 )
-r = c.post(f'/teams/{TID}/caps{Q}', json={'caps': {'running_jobs': 2}})
+saved = post_caps({'running_jobs': 2})
+# 17/11/2026: running_jobs has no cap at all.
 check(
     'H5 trần máy chủ (việc chạy cùng lúc mỗi nhóm) không đặt được qua route',
-    r.status_code in (400, 409)
-    and c.get(f'/teams/{TID}{Q}').json()['team']['caps']['running_jobs'] is None,
-    r.text,
-)  # 17/11/2026: no cap
-c.post(f'/teams/{TID}/caps{Q}', json={'caps': {'help_depth': 2}})
-
-# ═════ H6: set_resonance của trưởng nhóm đánh thức mục tiêu; luật quản lý ═════
-check(
-    'H6 chủ giao Minh cho nhóm quản lý',
-    c.post(f"/teams/{TID}/members/{K['minh']}/managed{Q}", json={'on': True}).status_code == 200,
+    saved.status_code in (400, 409) and team_view()['caps']['running_jobs'] is None,
+    saved.text,
 )
+post_caps({'help_depth': 2})
+
+# ----- H6: the leader's set_resonance wakes the goals; the managed-by rule -----
+managed = client.post(f"/teams/{TEAM_ID}/members/{KEYS['minh']}/managed{QUERY}", json={'on': True})
+check('H6 chủ giao Minh cho nhóm quản lý', managed.status_code == 200)
 grant = {
     'caps': {},
     'ceilings': {'task_turns': 24, 'task_steps': 12, 'help_depth': 3, 'daily_turns': 200},
@@ -152,178 +186,185 @@ grant = {
     'providers_unlimited': [],
     'billing': 'subscription',
 }
-r = c.post(f'/teams/{TID}/authority{Q}', json={'mode': 'full', 'grant': grant})
-AUTH_ID = r.json()['team']['authority']['authority']['id']
-check('H6 chủ bật Toàn quyền', r.status_code == 200, r.text)
+granted = client.post(f'/teams/{TEAM_ID}/authority{QUERY}', json={'mode': 'full', 'grant': grant})
+AUTHORITY_ID = granted.json()['team']['authority']['authority']['id']
+check('H6 chủ bật Toàn quyền', granted.status_code == 200, granted.text)
+# Switch Auto on and back off, so both assistants end up switched off by the owner.
 for slug in ('minh', 'hoa'):
-    c.post(f'/resonance/agents/toggle{Q}', json={'slug': slug, 'enabled': True})
-    c.post(f'/resonance/agents/toggle{Q}', json={'slug': slug, 'enabled': False})
-rs = main._resonance_store()
-woke = []
-_orig_wake = rs.wake_agent_goals
+    toggle_auto(slug, True)
+    toggle_auto(slug, False)
+
+resonance = main._resonance_store()
+woken = []
+real_wake = resonance.wake_agent_goals
 
 
-def _rec_wake(brain_id, agent_key, *a, **k):
-    woke.append(agent_key)
-    return _orig_wake(brain_id, agent_key, *a, **k)
+def recording_wake(brain_id, agent_key, *args, **kwargs):
+    woken.append(agent_key)
+    return real_wake(brain_id, agent_key, *args, **kwargs)
 
 
-rs.wake_agent_goals = _rec_wake
-
-
-def agents():
-    return {a['slug']: a for a in c.get(f'/resonance/agents{Q}').json()['agents']}
-
-
-check(
-    'H6 chủ đã tắt Auto của Minh và Hoa',
-    not agents()['minh']['enabled'] and not agents()['hoa']['enabled'],
-)
-script[(K['lan'], 'leader_reply')] = [
-    'Bật Auto cho Hoa.' + directive(op='set_resonance', agent='hoa', on=True)
-]
-c.post(f'/teams/{TID}/messages{Q}', json={'text': 'Bật Auto cho Hoa', 'client_msg_id': 'h1'})
-drain()
-check(
-    'H6 Hoa chỉ tham gia (nhóm không quản lý): trưởng nhóm Toàn quyền không bật lại được, không đánh thức gì',
-    not agents()['hoa']['enabled'] and K['hoa'] not in woke,
-    (agents()['hoa'], woke),
-)
-script[(K['lan'], 'leader_reply')] = [
-    'Bật Auto cho Minh.' + directive(op='set_resonance', agent='minh', on=True)
-]
-c.post(f'/teams/{TID}/messages{Q}', json={'text': 'Bật Auto cho Minh', 'client_msg_id': 'h2'})
-drain()
-ev = rs.agent_events(main._brain_key(str(BR)), K['minh'])
-check(
-    'H6 Minh do nhóm quản lý, Toàn quyền: bật được và mục tiêu được đánh thức NGAY (như route của chủ)',
-    agents()['minh']['enabled'] and woke == [K['minh']],
-    (agents()['minh'], woke),
-)
-# Kho Cộng hưởng ghi người làm dạng "<vai>:<by>" (Principal của host thay chủ), nên đuôi là leader:<mã>.
-check(
-    'H6 nhật ký: sự kiện bật của Cộng hưởng ghi by=leader:<mã trưởng nhóm>',
-    ev and ev[-1]['kind'] == 'enabled' and ev[-1]['by'].endswith(f"leader:{K['lan']}"),
-    ev[-2:],
-)
-check(
-    'H6 engine giả đã được dùng, không có lượt nào tới engine thật',
-    len(calls) >= 2 and all(t['engine'] == 'fake' for t in api.teams().turns(TID)),
-    [t['engine'] for t in api.teams().turns(TID)],
-)
-
-# ═════ H7: đổi tag không đổi tư cách thành viên, trưởng nhóm hay quyền (GOAL 4.1, 12.1) ═════
-
-
-def snapshot():
-    t = c.get(f'/teams/{TID}{Q}').json()['team']
-    auth = t['authority']['authority'] or {}
-    return {
-        'members': sorted(
-            (m['agent_key'], m['role'], m['status'], m['managed']) for m in t['members']
-        ),
-        'leader': t['leader_key'],
-        'mode': t['leader_mode'],
-        'auth': (auth.get('id'), auth.get('leader_key')),
-        'teams': sorted(x['team_id'] for x in c.get(f'/teams{Q}').json()['teams']),
-        'keys': {s: agents()[s]['agent_key'] for s in ('lan', 'minh', 'hoa')},
-    }
-
-
-before = snapshot()
-r1 = c.post(
-    '/capability/meta',
-    data={'kind': 'agent', 'slug': 'minh', 'brain': str(BR), 'add_tags': '["Marketing"]'},
-)
-r2 = c.post(
-    '/agents',
-    data={
-        'slug': 'lan',
-        'name': 'Lan',
-        'role': 'Thành viên',
-        'prompt': 'Bạn là Lan.',
-        'brain': str(BR),
-        'tags': '["Bán hàng", "Vận hành"]',
-    },
-)
-r3 = c.post(
-    '/agents/tags/rename', data={'brain': str(BR), 'from_tag': 'Marketing', 'to_tag': 'Tiếp thị'}
-)
-r4 = c.post('/agents/tags/delete', data={'brain': str(BR), 'tag': 'Vận hành'})
-check(
-    'H7 bốn thao tác tag thành công',
-    all(x.status_code == 200 for x in (r1, r2, r3, r4)),
-    [x.status_code for x in (r1, r2, r3, r4)],
-)
-tags_now = {
-    s: (main._read_md(BR / 'agents' / f'{s}.md')[0] or {}).get('tags') for s in ('lan', 'minh')
-}
-check(
-    'H7 tag đã đổi thật trên file trợ lý',
-    tags_now['lan'] == ['Bán hàng'] and tags_now['minh'] == ['Tiếp thị'],
-    tags_now,
-)
-after = snapshot()
-check(
-    'H7 đổi tag: thành viên, vai, trạng thái, nhóm quản lý không đổi',
-    after['members'] == before['members'],
-    (before['members'], after['members']),
-)
-check(
-    'H7 đổi tag: trưởng nhóm, chế độ quyền và dòng Toàn quyền không đổi',
-    (after['leader'], after['mode'], after['auth'])
-    == (before['leader'], before['mode'], before['auth'])
-    and after['auth'][0] == AUTH_ID,
-    (before, after),
-)
-check(
-    'H7 đổi tag: không tạo hay ghép nhóm nào, mã bền của trợ lý giữ nguyên',
-    after['teams'] == before['teams'] and after['keys'] == before['keys'],
-    (before, after),
-)
-
-# ═════ H8 (review T1 #5): bật Auto được ghi mà đánh thức lỗi, qua host thật ═════
-c.post(f'/resonance/agents/toggle{Q}', json={'slug': 'minh', 'enabled': False})
-
-
-def _boom_wake(brain_id, agent_key, *a, **k):
+def failing_wake(brain_id, agent_key, *args, **kwargs):
     raise RuntimeError('database is locked')
 
 
-rs.wake_agent_goals = _boom_wake
-script[(K['lan'], 'leader_reply')] = [
-    'Bật lại Auto cho Minh.' + directive(op='set_resonance', agent='minh', on=True)
-]
-c.post(f'/teams/{TID}/messages{Q}', json={'text': 'Bật lại Auto cho Minh', 'client_msg_id': 'h8'})
-drain()
-rs.wake_agent_goals = _rec_wake
-evs = api.teams().events(TID)
-last_lan = [
+resonance.wake_agent_goals = recording_wake
+
+current = resonance_agents()
+check(
+    'H6 chủ đã tắt Auto của Minh và Hoa',
+    not current['minh']['enabled'] and not current['hoa']['enabled'],
+)
+leader_says_then_owner_writes('Bật Auto cho Hoa.' + auto_on('hoa'), 'Bật Auto cho Hoa', 'h1')
+hoa = resonance_agents()['hoa']
+check(
+    'H6 Hoa chỉ tham gia (nhóm không quản lý): trưởng nhóm Toàn quyền không bật lại được, không đánh thức gì',
+    not hoa['enabled'] and KEYS['hoa'] not in woken,
+    (hoa, woken),
+)
+leader_says_then_owner_writes('Bật Auto cho Minh.' + auto_on('minh'), 'Bật Auto cho Minh', 'h2')
+minh_events = resonance.agent_events(main._brain_key(str(BRAIN)), KEYS['minh'])
+minh = resonance_agents()['minh']
+check(
+    'H6 Minh do nhóm quản lý, Toàn quyền: bật được và mục tiêu được đánh thức NGAY (như route của chủ)',
+    minh['enabled'] and woken == [KEYS['minh']],
+    (minh, woken),
+)
+# The resonance store records the actor as "<role>:<by>" (the host's Principal acts for the
+# owner), so the value ends in leader:<key>.
+check(
+    'H6 nhật ký: sự kiện bật của Cộng hưởng ghi by=leader:<mã trưởng nhóm>',
+    minh_events
+    and minh_events[-1]['kind'] == 'enabled'
+    and minh_events[-1]['by'].endswith(f"leader:{KEYS['lan']}"),
+    minh_events[-2:],
+)
+turn_engines = [t['engine'] for t in api.teams().turns(TEAM_ID)]
+check(
+    'H6 engine giả đã được dùng, không có lượt nào tới engine thật',
+    len(engine_calls) >= 2 and all(engine == 'fake' for engine in turn_engines),
+    turn_engines,
+)
+
+
+# ----- H7: tag edits change neither membership, leadership nor authority (GOAL 4.1, 12.1) -----
+def team_snapshot():
+    view = team_view()
+    authority = view['authority']['authority'] or {}
+    agents_now = resonance_agents()
+    return {
+        'members': sorted(
+            (m['agent_key'], m['role'], m['status'], m['managed']) for m in view['members']
+        ),
+        'leader': view['leader_key'],
+        'mode': view['leader_mode'],
+        'auth': (authority.get('id'), authority.get('leader_key')),
+        'teams': sorted(t['team_id'] for t in client.get(f'/teams{QUERY}').json()['teams']),
+        'keys': {slug: agents_now[slug]['agent_key'] for slug in ('lan', 'minh', 'hoa')},
+    }
+
+
+brain_form = {'brain': str(BRAIN)}
+snapshot_before = team_snapshot()
+tag_edits = (
+    client.post(
+        '/capability/meta',
+        data={'kind': 'agent', 'slug': 'minh', **brain_form, 'add_tags': '["Marketing"]'},
+    ),
+    client.post(
+        '/agents',
+        data={
+            'slug': 'lan',
+            'name': 'Lan',
+            'role': 'Thành viên',
+            'prompt': 'Bạn là Lan.',
+            **brain_form,
+            'tags': '["Bán hàng", "Vận hành"]',
+        },
+    ),
+    client.post(
+        '/agents/tags/rename', data={**brain_form, 'from_tag': 'Marketing', 'to_tag': 'Tiếp thị'}
+    ),
+    client.post('/agents/tags/delete', data={**brain_form, 'tag': 'Vận hành'}),
+)
+check(
+    'H7 bốn thao tác tag thành công',
+    all(resp.status_code == 200 for resp in tag_edits),
+    [resp.status_code for resp in tag_edits],
+)
+tags_on_disk = {
+    slug: (main._read_md(BRAIN / 'agents' / f'{slug}.md')[0] or {}).get('tags')
+    for slug in ('lan', 'minh')
+}
+check(
+    'H7 tag đã đổi thật trên file trợ lý',
+    tags_on_disk['lan'] == ['Bán hàng'] and tags_on_disk['minh'] == ['Tiếp thị'],
+    tags_on_disk,
+)
+snapshot_after = team_snapshot()
+check(
+    'H7 đổi tag: thành viên, vai, trạng thái, nhóm quản lý không đổi',
+    snapshot_after['members'] == snapshot_before['members'],
+    (snapshot_before['members'], snapshot_after['members']),
+)
+
+
+def leadership(snapshot):
+    return snapshot['leader'], snapshot['mode'], snapshot['auth']
+
+
+check(
+    'H7 đổi tag: trưởng nhóm, chế độ quyền và dòng Toàn quyền không đổi',
+    leadership(snapshot_after) == leadership(snapshot_before)
+    and snapshot_after['auth'][0] == AUTHORITY_ID,
+    (snapshot_before, snapshot_after),
+)
+check(
+    'H7 đổi tag: không tạo hay ghép nhóm nào, mã bền của trợ lý giữ nguyên',
+    snapshot_after['teams'] == snapshot_before['teams']
+    and snapshot_after['keys'] == snapshot_before['keys'],
+    (snapshot_before, snapshot_after),
+)
+
+# ----- H8 (T1 review #5): Auto is switched on and recorded even when the wake-up fails -----
+toggle_auto('minh', False)
+resonance.wake_agent_goals = failing_wake
+leader_says_then_owner_writes(
+    'Bật lại Auto cho Minh.' + auto_on('minh'), 'Bật lại Auto cho Minh', 'h8'
+)
+resonance.wake_agent_goals = recording_wake
+team_events = api.teams().events(TEAM_ID)
+event_kinds = [e['kind'] for e in team_events]
+leader_answer = [
     m
-    for m in c.get(f'/teams/{TID}/messages{Q}').json()['messages']
-    if m['author_kind'] == 'agent' and m['author_ref'] == K['lan']
+    for m in client.get(f'/teams/{TEAM_ID}/messages{QUERY}').json()['messages']
+    if m['author_kind'] == 'agent' and m['author_ref'] == KEYS['lan']
 ][-1]
+minh = resonance_agents()['minh']
 check(
     'H8 đánh thức lỗi: Auto của Minh VẪN bật (trạng thái thật, không cuộn lại)',
-    agents()['minh']['enabled'],
-    agents()['minh'],
+    minh['enabled'],
+    minh,
 )
 check(
     'H8 nhật ký nhóm có agent_set_resonance và agent_wake_failed kèm nguyên nhân',
-    [e['kind'] for e in evs].count('agent_wake_failed') == 1
-    and 'agent_set_resonance' in [e['kind'] for e in evs]
-    and 'locked' in next(e for e in evs if e['kind'] == 'agent_wake_failed')['after']['error'],
-    [(e['kind'], e.get('after')) for e in evs[:4]],
+    event_kinds.count('agent_wake_failed') == 1
+    and 'agent_set_resonance' in event_kinds
+    and 'locked'
+    in next(e for e in team_events if e['kind'] == 'agent_wake_failed')['after']['error'],
+    [(e['kind'], e.get('after')) for e in team_events[:4]],
 )
+notes = leader_answer['meta']['notes']
 check(
     'H8 ghi chú trên tin nói Auto đã bật, không báo lệnh thất bại',
-    any('Auto đã bật' in n for n in last_lan['meta']['notes'])
-    and not any('Không áp được lệnh' in n or 'lỗi' == n for n in last_lan['meta']['notes']),
-    last_lan['meta']['notes'],
+    any('Auto đã bật' in n for n in notes)
+    and not any('Không áp được lệnh' in n or 'lỗi' == n for n in notes),
+    notes,
 )
 
-# ═════ H9 (review T1 #7): NaN và vô cực qua route caps trả 4xx, không lưu, JSON trả về hợp lệ ═════
-caps0 = c.get(f'/teams/{TID}{Q}').json()['team']['caps']
+# ----- H9 (T1 review #7): NaN and infinity sent to the caps route get a 4xx, nothing is stored,
+# and the error reply is valid JSON -----
+caps_before = team_view()['caps']
 for raw in (
     '{"caps": {"busy_wait_s": NaN}}',
     '{"caps": {"task_turns": Infinity}}',
@@ -331,18 +372,20 @@ for raw in (
     '{"caps": {"mentions": 1e400}}',
     '{"caps": ["task_turns"]}',
 ):
-    r = c.post(f'/teams/{TID}/caps{Q}', content=raw, headers={'content-type': 'application/json'})
+    resp = client.post(
+        f'/teams/{TEAM_ID}/caps{QUERY}', content=raw, headers={'content-type': 'application/json'}
+    )
     try:
-        body_ok = r.json().get('ok') is False
+        error_json = resp.json().get('ok') is False
     except ValueError:
-        body_ok = False
+        error_json = False
     check(
         f'H9 caps {raw}: trả 4xx kèm JSON lỗi hợp lệ',
-        400 <= r.status_code < 500 and body_ok,
-        (r.status_code, r.text),
+        400 <= resp.status_code < 500 and error_json,
+        (resp.status_code, resp.text),
     )
-caps1 = c.get(f'/teams/{TID}{Q}').json()['team']['caps']
-check('H9 không giá trị hỏng nào được lưu', caps1 == caps0, (caps0, caps1))
+caps_after = team_view()['caps']
+check('H9 không giá trị hỏng nào được lưu', caps_after == caps_before, (caps_before, caps_after))
 
 print(f'\n{len(fails)} FAIL' if fails else '\nALL OK')
 raise SystemExit(1 if fails else 0)

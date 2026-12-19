@@ -1,12 +1,11 @@
-"""One full coding turn of an API engine inside a Coding session at Full-access level.
+"""An API engine completes one coding turn end to end, in a Coding session with Full access.
 
     python tests/run.py vong_lap_trinh_e2e
 
-A scripted model (standing in for httpx) calls, in order: search the code, read a range, edit one
-spot, run the tests in a terminal with a pipe, then answer. Every call goes down the REAL path:
-the engine's tool loop (`_cc_tool_loop`) -> `mcp_client.call_route` -> the hub's builtin routes
-built for the Coding session. This catches breakage at the seams between parts, which tests of
-each part on its own cannot see.
+A scripted model (in place of httpx) asks, in order, to search the code, read a range, edit one
+place, run the tests through a terminal pipe, and then answers. Each call travels the REAL path:
+the engine tool loop (`_cc_tool_loop`) to `mcp_client.call_route` to the hub builtin routes made
+for the Coding session. That shows breakage in the joins between parts, which per-part tests miss.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -14,16 +13,15 @@ import asyncio
 import json
 import os
 
-# The tool loop streams from the model by default. This file exercises the loop's logic on the
-# non-stream path (a faked client.post returning JSON), which remains the fallback. The streaming
-# path is covered by test_api_stream_vong.py.
+# By default the tool loop streams from the model. Here the loop runs on the non-stream fallback
+# (a fake client.post that returns JSON); streaming has its own file, test_api_stream_vong.py.
 os.environ['NAOTA_API_STREAM_TOOLS'] = '0'
 import sys
 import tempfile
 from pathlib import Path
 
-_TMP = tempfile.mkdtemp(prefix='naota-e2e-code-')
-os.environ['NAOTA_STATE_DIR'] = _TMP
+SANDBOX = tempfile.mkdtemp(prefix='naota-e2e-code-')
+os.environ['NAOTA_STATE_DIR'] = SANDBOX
 
 import coding_checkpoint  # noqa: E402
 import coding_terminal  # noqa: E402
@@ -31,14 +29,14 @@ import engine  # noqa: E402
 import mcp_hub  # noqa: E402
 from coding_ctx import CodingToolContext  # noqa: E402
 
-_fails = []
+failures = []
 SESSION = 'e2e'
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
 if os.name == 'nt' or not coding_terminal._git_bash():
@@ -46,26 +44,27 @@ if os.name == 'nt' or not coding_terminal._git_bash():
     print('OK - test_vong_lap_trinh_e2e: bỏ qua trên máy không có bash')
     sys.exit(0)
 
-VAULT = Path(_TMP) / 'brain'
-WORKSPACE = Path(_TMP) / 'du-an'
-TARGET = WORKSPACE / 'src' / 'tinh.py'
+VAULT = Path(SANDBOX) / 'brain'
+PROJECT = Path(SANDBOX) / 'du-an'
+SOURCE_FILE = PROJECT / 'src' / 'tinh.py'
 VAULT.mkdir()
-TARGET.parent.mkdir(parents=True)
-TARGET.write_text('def cong(a, b):\n    return a - b\n', encoding='utf-8')  # the bug to fix
+SOURCE_FILE.parent.mkdir(parents=True)
+# The planted bug: "cong" (add) subtracts.
+SOURCE_FILE.write_text('def cong(a, b):\n    return a - b\n', encoding='utf-8')
 
-coding_context = CodingToolContext(
+session_ctx = CodingToolContext(
     session_id=SESSION,
-    workspace_root=str(WORKSPACE),
-    workspace_roots=(str(WORKSPACE),),
+    workspace_root=str(PROJECT),
+    workspace_roots=(str(PROJECT),),
     permission_mode='full',
 )
 tools, route = mcp_hub._builtin_tools(
-    'full', str(VAULT), workspace_root=[str(WORKSPACE)], coding_ctx_cua_phien=coding_context
+    'full', str(VAULT), workspace_root=[str(PROJECT)], coding_ctx_cua_phien=session_ctx
 )
 coding_checkpoint.luot_moi(SESSION)
 
-# What the fake model asks for, one tool call per request, before it gives its final answer.
-SCRIPTED_CALLS = [
+# One tool call per model request, in this order, before the closing answer.
+PLANNED_CALLS = (
     ('naota_search_files', {'pattern': 'def cong'}),
     ('naota_read_file', {'path': 'src/tinh.py', 'offset': 1, 'limit': 50}),
     (
@@ -76,30 +75,29 @@ SCRIPTED_CALLS = [
         'naota_terminal',
         {'command': "cd src && python3 -c 'import tinh; print(tinh.cong(2, 3))' | tr -d '\\n'"},
     ),
-]
-CODING_TOOLKIT = {
+)
+EXPECTED_TOOLKIT = {
     'naota_read_file',
     'naota_edit_file',
     'naota_search_files',
     'naota_terminal',
     'naota_process',
 }
-requests_sent = []
+CLOSING_ANSWER = {'choices': [{'message': {'role': 'assistant', 'content': 'Đã sửa hàm cong.'}}]}
+posted_bodies = []
 
 
-def tool_call_reply(index, tool_name, arguments):
+def assistant_tool_call(index, name, arguments):
     call = {
         'id': f'c{index}',
         'type': 'function',
-        'function': {'name': tool_name, 'arguments': json.dumps(arguments)},
+        'function': {'name': name, 'arguments': json.dumps(arguments)},
     }
-    return {'choices': [{'message': {'role': 'assistant', 'content': None, 'tool_calls': [call]}}]}
+    message = {'role': 'assistant', 'content': None, 'tool_calls': [call]}
+    return {'choices': [{'message': message}]}
 
 
-FINAL_REPLY = {'choices': [{'message': {'role': 'assistant', 'content': 'Đã sửa hàm cong.'}}]}
-
-
-class FakeResponse:
+class CannedResponse:
     def __init__(self, payload):
         self._payload = payload
         self.status_code = 200
@@ -112,7 +110,9 @@ class FakeResponse:
         return None
 
 
-class ScriptedClient:
+class PlannedClient:
+    """httpx.AsyncClient double: each post returns the next planned tool call, then the answer."""
+
     def __init__(self, *args, **kwargs):
         pass
 
@@ -123,65 +123,60 @@ class ScriptedClient:
         return False
 
     async def post(self, url, headers=None, json=None):
-        requests_sent.append(json)
-        index = len(requests_sent) - 1
-        if index < len(SCRIPTED_CALLS):
-            return FakeResponse(tool_call_reply(index, *SCRIPTED_CALLS[index]))
-        return FakeResponse(FINAL_REPLY)
+        posted_bodies.append(json)
+        step = len(posted_bodies) - 1
+        if step < len(PLANNED_CALLS):
+            return CannedResponse(assistant_tool_call(step, *PLANNED_CALLS[step]))
+        return CannedResponse(CLOSING_ANSWER)
 
 
-engine.httpx.AsyncClient = ScriptedClient
+engine.httpx.AsyncClient = PlannedClient
 
 
-async def run_turn():
-    async def tool_loop():
+async def run_coding_turn():
+    messages = [{'role': 'user', 'content': 'sửa hàm cong'}]
+
+    async def loop():
         async for event in engine._cc_tool_loop(
-            'http://x',
-            {},
-            'm',
-            [{'role': 'user', 'content': 'sửa hàm cong'}],
-            tools,
-            route,
-            {},
-            'test',
+            'http://x', {}, 'm', messages, tools, route, {}, 'test'
         ):
             yield event
 
-    return [event async for event in engine.chay_trong_phien_coding(tool_loop)]
+    return [event async for event in engine.chay_trong_phien_coding(loop)]
 
 
-events = asyncio.run(run_turn())
-tool_results = [m['content'] for m in requests_sent[-1]['messages'] if m.get('role') == 'tool']
+events = asyncio.run(run_coding_turn())
+last_messages = posted_bodies[-1]['messages']
+outputs = [item['content'] for item in last_messages if item.get('role') == 'tool']
 
-called = [event['name'] for event in events if event.get('type') == 'tool_call']
-check('the model called all 4 tools', called == [name for name, _ in SCRIPTED_CALLS])
-check('the function is found in the repo', 'src/tinh.py:1:def cong' in tool_results[0])
-check('the read comes with line numbers', tool_results[1].startswith('1|def cong'))
+tool_names = [event['name'] for event in events if event.get('type') == 'tool_call']
+check('the model called all 4 tools', tool_names == [name for name, _ in PLANNED_CALLS])
+check('the function is found in the repo', 'src/tinh.py:1:def cong' in outputs[0])
+check('the read comes with line numbers', outputs[1].startswith('1|def cong'))
 check(
     'exactly one spot edited, with a diff',
-    tool_results[2].startswith('Đã sửa') and '+    return a + b' in tool_results[2],
+    outputs[2].startswith('Đã sửa') and '+    return a + b' in outputs[2],
 )
-check('the file on disk has changed', 'return a + b' in TARGET.read_text())
+check('the file on disk has changed', 'return a + b' in SOURCE_FILE.read_text())
 check(
     'the terminal handled the pipe and cd, and printed the fixed result',
-    tool_results[3].startswith('exit=0') and '5' in tool_results[3],
+    outputs[3].startswith('exit=0') and '5' in outputs[3],
 )
+answered = any(
+    event.get('type') == 'text' and 'Đã sửa' in event.get('content', '') for event in events
+)
+check('the turn ends with an answer', answered)
+restore_points = coding_checkpoint.danh_sach(SESSION)
+check('exactly one restore point for this turn', len(restore_points) == 1)
+before_edit = coding_checkpoint.diff_file(SESSION, restore_points[0]['id'], 'src/tinh.py')
 check(
-    'the turn ends with an answer',
-    any(e.get('type') == 'text' and 'Đã sửa' in e.get('content', '') for e in events),
+    'the restore point holds the version from BEFORE the edit', '-    return a - b' in before_edit
 )
-checkpoints = coding_checkpoint.danh_sach(SESSION)
-check('exactly one restore point for this turn', len(checkpoints) == 1)
-check(
-    'the restore point holds the version from BEFORE the edit',
-    '-    return a - b'
-    in coding_checkpoint.diff_file(SESSION, checkpoints[0]['id'], 'src/tinh.py'),
-)
-offered = {tool['function']['name'] for tool in requests_sent[0]['tools']}
-check('the tools offered to the model include the full coding kit', offered >= CODING_TOOLKIT)
+offered = {tool['function']['name'] for tool in posted_bodies[0]['tools']}
+check('the tools offered to the model include the full coding kit', offered >= EXPECTED_TOOLKIT)
 
 print()
-if _fails:
-    print(f'FAILED {len(_fails)}: {_fails}')
+if failures:
+    print(f'FAILED {len(failures)}: {failures}')
     sys.exit(1)
 print('OK - test_vong_lap_trinh_e2e: tất cả pass')

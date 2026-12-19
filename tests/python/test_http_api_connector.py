@@ -1,25 +1,25 @@
-"""Custom API connector: a REST API with an API key, called by every engine through the hub.
+"""The custom API connector: any REST API plus an API key, reachable from every engine via the hub.
 
-    python tests/run.py http_api_connector     (no network: httpx.MockTransport)
+    python tests/run.py http_api_connector     (offline: requests go to an httpx.MockTransport)
 
-Owner, 15/11/2026: "many people need to connect an advanced API key into Naota to wire other tools". Many tools
-(POS, CRM, shipping, e-invoices) publish a REST API and a key but no MCP server. Before this the only ways were a
-Python plugin (no place for the key, off by default) or the terminal (the key lands in the chat with the model).
+The owner asked for this on 15/11/2026, because plenty of tools (POS, CRM, shipping, e-invoicing)
+offer a REST API and a key but no MCP server. Until then the choices were a Python plugin, which
+had nowhere to keep the key and starts disabled, or the terminal, where the key ends up in the chat.
 
-The rules this file keeps:
-- the key never reaches the model: it is added server side and scrubbed from every result;
-- the key only goes to the host of the base URL (paths, absolute URLs and redirects are checked);
-- GET/HEAD/OPTIONS are reads, every other method needs Full access (hub `call_rules`), and the tricks that turn a
-  GET into a write (a body, a method-override header) are refused.
+Guarantees checked here:
+- the model never sees the key: the server attaches it and wipes it from every result;
+- the key is sent only to the host of the base URL, whether the target is a path, an absolute URL
+  or a redirect;
+- GET, HEAD and OPTIONS count as reads and everything else needs Full access (hub `call_rules`);
+  ways of sneaking a write into a GET, such as a body or a method-override header, are rejected.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
 import os
 import tempfile
 
-os.environ.setdefault(
-    'NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-http-api-')
-)  # API maps land here
+# Saved API maps are written under this state directory.
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-http-api-'))
 
 import asyncio  # noqa: E402
 import json  # noqa: E402
@@ -35,270 +35,321 @@ import mcp_client  # noqa: E402
 import tool_result_shaper  # noqa: E402
 import tool_result_tools  # noqa: E402
 
-fails = []
+failed_names = []
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if extra and not cond else ''))
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    shown = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + shown)
+    if not passed:
+        failed_names.append(label)
 
 
-KEY = 'sk-live-9f8e7d6c5b4a3210'
-seen = []
+SECRET = 'sk-live-9f8e7d6c5b4a3210'
+BEARER = 'Bearer ' + SECRET
+BASE_HOST = 'api.shop.example'
+sent = []
 
 
-def handler(request: httpx.Request):
-    seen.append(request)
-    path = request.url.path
-    if path == '/v1/orders':
-        return httpx.Response(200, json={'orders': [{'id': 1}], 'echo_key': KEY})
-    if path == '/v1/hop':
+def fake_server(request: httpx.Request):
+    """Stand-in for the remote API; every request it receives is recorded in `sent`."""
+    sent.append(request)
+    route = request.url.path
+    if route == '/v1/orders':
+        return httpx.Response(200, json={'orders': [{'id': 1}], 'echo_key': SECRET})
+    if route == '/v1/hop':
         return httpx.Response(302, headers={'location': 'https://evil.example/steal'})
-    if path == '/v1/hop-local':
+    if route == '/v1/hop-local':
         return httpx.Response(302, headers={'location': '/v1/orders'})
-    if path == '/v1/big':
+    if route == '/v1/big':
         return httpx.Response(200, text='x' * 200_000, headers={'content-type': 'text/plain'})
-    if path == '/v1/bin':
-        return httpx.Response(
-            200, content=b'\x89PNG\r\n' + b'\x00' * 50, headers={'content-type': 'image/png'}
-        )
-    if path == '/v1/denied':
+    if route == '/v1/bin':
+        png = b'\x89PNG\r\n' + b'\x00' * 50
+        return httpx.Response(200, content=png, headers={'content-type': 'image/png'})
+    if route == '/v1/denied':
         return httpx.Response(401, json={'error': 'invalid key'})
-    return httpx.Response(200, json={'method': request.method, 'path': path})
+    return httpx.Response(200, json={'method': request.method, 'path': route})
 
 
-api._transport = httpx.MockTransport(handler)
+api._transport = httpx.MockTransport(fake_server)
 
 
-def spec(**fields):
-    base = {'base_url': 'https://api.shop.example/v1', 'api_key': KEY}
-    base.update(fields)
-    return {'secrets': base, 'label': 'Shop API'}
+def connection(**overrides):
+    secrets = {'base_url': 'https://api.shop.example/v1', 'api_key': SECRET}
+    secrets.update(overrides)
+    return {'secrets': secrets, 'label': 'Shop API'}
 
 
-def run(args, s=None):
-    return asyncio.run(api.call('api_request', args, s or spec()))
+def call_tool(tool, args, conn):
+    return asyncio.run(api.call(tool, args, conn))
 
 
-def last():
-    return seen[-1]
+def request(args, conn=None):
+    return call_tool('api_request', args, conn or connection())
 
 
-# ---- 1. the key is added server side, Bearer by default ----
-out = run({'method': 'GET', 'path': '/orders'})
-res = json.loads(out)
+def latest():
+    return sent[-1]
+
+
+def is_refused_unsent(reply, count_before):
+    return reply.startswith('ERROR') and len(sent) == count_before
+
+
+# Section 1: the server attaches the key, as a Bearer token unless told otherwise.
+reply = request({'method': 'GET', 'path': '/orders'})
+parsed = json.loads(reply)
 check(
-    'GET returns status and parsed JSON',
-    res.get('status') == 200 and res['body']['orders'] == [{'id': 1}],
-    out,
+    'a GET reports the status and the decoded JSON body',
+    parsed.get('status') == 200 and parsed['body']['orders'] == [{'id': 1}],
+    reply,
 )
 check(
-    'default auth is Authorization: Bearer <key>',
-    last().headers.get('authorization') == 'Bearer ' + KEY,
+    'without an auth style the key goes in Authorization: Bearer',
+    latest().headers.get('authorization') == BEARER,
 )
 check(
-    'path joins under the base URL',
-    str(last().url) == 'https://api.shop.example/v1/orders',
-    str(last().url),
+    'the path is appended to the base URL',
+    str(latest().url) == 'https://api.shop.example/v1/orders',
+    str(latest().url),
 )
-check('the key echoed by the API is scrubbed from the result', KEY not in out, out)
-check('result names the host (used as the connection label)', res.get('host') == 'api.shop.example')
+check('a key echoed back by the API is removed from the reply', SECRET not in reply, reply)
+check('the reply carries the host, used to label the connection', parsed.get('host') == BASE_HOST)
 
-# ---- 2. other ways to send the key ----
-run({'path': 'orders'}, spec(auth_style='X-API-Key: {key}'))
+# Section 2: other places the key can be put.
+request({'path': 'orders'}, connection(auth_style='X-API-Key: {key}'))
 check(
-    'custom header with {key}',
-    last().headers.get('x-api-key') == KEY and 'authorization' not in last().headers,
+    'a custom header template with {key}',
+    latest().headers.get('x-api-key') == SECRET and 'authorization' not in latest().headers,
 )
-run({'path': 'orders'}, spec(auth_style='X-Token'))
-check('bare header name sends the raw key', last().headers.get('x-token') == KEY)
-run(
+request({'path': 'orders'}, connection(auth_style='X-Token'))
+check('a bare header name carries the key as is', latest().headers.get('x-token') == SECRET)
+request(
     {'path': 'orders', 'query': {'api_key': 'model-guess', 'page': 2}},
-    spec(auth_style='?api_key={key}'),
+    connection(auth_style='?api_key={key}'),
 )
 check(
-    "query style puts the key in the query, overriding the model's value",
-    last().url.params.get('api_key') == KEY and last().url.params.get('page') == '2',
-    str(last().url),
+    'a query-string style sets the key and beats whatever the model passed',
+    latest().url.params.get('api_key') == SECRET and latest().url.params.get('page') == '2',
+    str(latest().url),
 )
-out = run({'path': 'orders'}, spec(auth_style='?api_key={key}'))
-check('query key is scrubbed from the reported URL too', KEY not in out, out)
-run({'path': 'orders'}, spec(auth_style='Authorization: Basic {key}', api_key='ck_user:cs_secret'))
-check(
-    'Basic with user:secret is base64-encoded',
-    last().headers.get('authorization') == 'Basic Y2tfdXNlcjpjc19zZWNyZXQ=',
-    last().headers.get('authorization'),
-)
-out = run(
-    {'path': 'orders'}, spec(extra_headers='X-Shop-Id: 4242\n# a comment\n\nX-Secret: hush-hush-77')
+reply = request({'path': 'orders'}, connection(auth_style='?api_key={key}'))
+check('the reported URL has the query key wiped as well', SECRET not in reply, reply)
+request(
+    {'path': 'orders'},
+    connection(auth_style='Authorization: Basic {key}', api_key='ck_user:cs_secret'),
 )
 check(
-    'extra headers are sent',
-    last().headers.get('x-shop-id') == '4242' and last().headers.get('x-secret') == 'hush-hush-77',
+    'Basic auth base64-encodes user:secret',
+    latest().headers.get('authorization') == 'Basic Y2tfdXNlcjpjc19zZWNyZXQ=',
+    latest().headers.get('authorization'),
 )
-check('extra header values are scrubbed too', 'hush-hush-77' not in out)
+reply = request(
+    {'path': 'orders'},
+    connection(extra_headers='X-Shop-Id: 4242\n# a comment\n\nX-Secret: hush-hush-77'),
+)
+check(
+    'the extra headers are attached',
+    latest().headers.get('x-shop-id') == '4242'
+    and latest().headers.get('x-secret') == 'hush-hush-77',
+)
+check('values of the extra headers are wiped from the reply', 'hush-hush-77' not in reply)
 
-# ---- 3. the key never leaves the base host ----
-n = len(seen)
-out = run({'path': 'https://evil.example/collect'})
+# Section 3: nothing carrying the key leaves the base host.
+before = len(sent)
+reply = request({'path': 'https://evil.example/collect'})
 check(
-    'absolute URL on another host is refused, nothing sent',
-    out.startswith('ERROR') and len(seen) == n,
-    out,
+    'an absolute URL on a foreign host is rejected before anything is sent',
+    is_refused_unsent(reply, before),
+    reply,
 )
-run({'path': 'https://api.shop.example/v1/orders'})
+request({'path': 'https://api.shop.example/v1/orders'})
 check(
-    'absolute URL on the same host is allowed',
-    last().url.host == 'api.shop.example' and len(seen) == n + 1,
+    'an absolute URL on the base host goes through',
+    latest().url.host == BASE_HOST and len(sent) == before + 1,
 )
-n = len(seen)
-out = run({'path': '/hop'})
+before = len(sent)
+reply = request({'path': '/hop'})
 check(
-    'redirect to another host is not followed',
-    len(seen) == n + 1 and json.loads(out)['status'] == 302,
-    out,
+    'a redirect to a foreign host is not followed',
+    len(sent) == before + 1 and json.loads(reply)['status'] == 302,
+    reply,
 )
-check('the report keeps the off-host Location so the model can tell', 'evil.example' in out)
-n = len(seen)
-out = run({'path': '/hop-local'})
+check('the reply still shows the foreign Location so the model knows', 'evil.example' in reply)
+before = len(sent)
+reply = request({'path': '/hop-local'})
 check(
-    'same-host redirect is followed with the key',
-    len(seen) == n + 2 and json.loads(out)['status'] == 200,
-    out,
+    'a redirect within the base host is followed, key included',
+    len(sent) == before + 2 and json.loads(reply)['status'] == 200,
+    reply,
 )
-n = len(seen)
-out = run({'path': '//evil.example/x'})
+before = len(sent)
+reply = request({'path': '//evil.example/x'})
 check(
-    'scheme-relative path cannot switch host',
-    out.startswith('ERROR') or seen[-1].url.host == 'api.shop.example',
-    out,
-)
-
-# ---- 4. model headers cannot override auth or smuggle a write ----
-run({'path': 'orders', 'headers': {'Authorization': 'Bearer stolen', 'X-Request-Id': 'r1'}})
-check(
-    'model cannot override the auth header', last().headers.get('authorization') == 'Bearer ' + KEY
-)
-check('ordinary model headers pass', last().headers.get('x-request-id') == 'r1')
-n = len(seen)
-out = run({'method': 'GET', 'path': 'orders', 'headers': {'X-HTTP-Method-Override': 'DELETE'}})
-check('method-override header is refused', out.startswith('ERROR') and len(seen) == n, out)
-out = run({'method': 'GET', 'path': 'orders', 'body': {'a': 1}})
-check('GET with a body is refused', out.startswith('ERROR') and len(seen) == n, out)
-out = run({'method': 'TRACE', 'path': 'orders'})
-check('unknown method is refused', out.startswith('ERROR') and len(seen) == n, out)
-out = run({'path': 'orders', 'headers': {'X-Bad': 'a\r\nInjected: 1'}})
-check('header with a line break is refused', out.startswith('ERROR') and len(seen) == n, out)
-
-# ---- 5. bodies ----
-run({'method': 'POST', 'path': 'orders', 'body': {'sku': 'A1', 'qty': 2}})
-check(
-    'object body goes as JSON',
-    last().method == 'POST'
-    and json.loads(last().content) == {'sku': 'A1', 'qty': 2}
-    and last().headers.get('content-type', '').startswith('application/json'),
-)
-run(
-    {
-        'method': 'POST',
-        'path': 'orders',
-        'body': {'amount': 100, 'currency': 'vnd'},
-        'body_format': 'form',
-    }
-)
-check(
-    'form body is urlencoded',
-    last().content == b'amount=100&currency=vnd'
-    and 'x-www-form-urlencoded' in last().headers.get('content-type', ''),
+    'a scheme-relative path cannot change the host',
+    reply.startswith('ERROR') or sent[-1].url.host == BASE_HOST,
+    reply,
 )
 
-# ---- 6. results stay small and honest ----
-out = run({'path': 'big'})
-check('large body is clipped', len(out) < 40_000 and 'truncated' in out.lower(), len(out))
-out = run({'path': 'bin'})
-check(
-    'binary body is described, not dumped',
-    'image/png' in out and '\\u0000' not in out and 'PNG' not in out,
-    out[:200],
-)
-out = run({'path': 'denied'})
-check('HTTP 401 is a result with its status, not a crash', json.loads(out)['status'] == 401, out)
+# Section 4: headers from the model can neither replace auth nor disguise a write.
+request({'path': 'orders', 'headers': {'Authorization': 'Bearer stolen', 'X-Request-Id': 'r1'}})
+check('the model cannot replace the auth header', latest().headers.get('authorization') == BEARER)
+check('harmless model headers are passed along', latest().headers.get('x-request-id') == 'r1')
+before = len(sent)
+REFUSED_UNSENT = [
+    (
+        'a method-override header is rejected',
+        {'method': 'GET', 'path': 'orders', 'headers': {'X-HTTP-Method-Override': 'DELETE'}},
+    ),
+    (
+        'a GET that carries a body is rejected',
+        {'method': 'GET', 'path': 'orders', 'body': {'a': 1}},
+    ),
+    ('a method outside the known list is rejected', {'method': 'TRACE', 'path': 'orders'}),
+    (
+        'a header value containing a line break is rejected',
+        {'path': 'orders', 'headers': {'X-Bad': 'a\r\nInjected: 1'}},
+    ),
+]
+for label, args in REFUSED_UNSENT:
+    reply = request(args)
+    check(label, is_refused_unsent(reply, before), reply)
 
-# ---- 7. base URL rules ----
-for bad in ('', 'ftp://x.example', 'not a url', 'http://api.public-shop.example/v1'):
-    out = run({'path': 'orders'}, spec(base_url=bad))
-    check(f'base URL refused: {bad!r}', out.startswith('ERROR'), out)
-n = len(seen)
-run({'path': 'orders'}, spec(base_url='http://192.168.1.20:8080/api'))
+# Section 5: request bodies.
+request({'method': 'POST', 'path': 'orders', 'body': {'sku': 'A1', 'qty': 2}})
 check(
-    'plain http is allowed on a private address',
-    len(seen) == n + 1 and last().url.host == '192.168.1.20',
+    'a dict body is sent as JSON',
+    latest().method == 'POST'
+    and json.loads(latest().content) == {'sku': 'A1', 'qty': 2}
+    and latest().headers.get('content-type', '').startswith('application/json'),
 )
-run({'path': 'orders'}, spec(base_url='http://localhost:3000'))
-check('plain http is allowed on localhost', last().url.host == 'localhost')
-out = run({'path': 'orders'}, spec(auth_style='Authorization: Bearer'))
-check("auth style with ':' but no {key} is refused", out.startswith('ERROR'), out)
-out = asyncio.run(
-    api.call('api_request', {'path': 'orders'}, {'secrets': {'base_url': 'https://a.example'}})
+form_args = {
+    'method': 'POST',
+    'path': 'orders',
+    'body': {'amount': 100, 'currency': 'vnd'},
+    'body_format': 'form',
+}
+request(form_args)
+check(
+    'body_format=form sends it urlencoded',
+    latest().content == b'amount=100&currency=vnd'
+    and 'x-www-form-urlencoded' in latest().headers.get('content-type', ''),
 )
-check('missing key is refused', out.startswith('ERROR'), out)
 
-# ---- 8. what the model sees ----
-tools = asyncio.run(
-    api.list_tools(spec(docs_url='https://docs.shop.example', notes='Orders live under /orders.'))
-)
+# Section 6: replies are kept short and truthful.
+reply = request({'path': 'big'})
+check('an oversized body is cut', len(reply) < 40_000 and 'truncated' in reply.lower(), len(reply))
+reply = request({'path': 'bin'})
 check(
-    'two tools: api_request and api_search',
-    [t['name'] for t in tools] == ['api_request', 'api_search'],
+    'a binary body is summarised rather than pasted',
+    'image/png' in reply and '\\u0000' not in reply and 'PNG' not in reply,
+    reply[:200],
 )
-desc = tools[0]['description']
+reply = request({'path': 'denied'})
 check(
-    "description names the base URL, docs and the owner's notes",
-    'https://api.shop.example/v1' in desc
-    and 'https://docs.shop.example' in desc
-    and '/orders' in desc,
-    desc,
+    'a 401 comes back as a normal reply with that status', json.loads(reply)['status'] == 401, reply
 )
-check('description never holds the key', KEY not in json.dumps(tools))
+
+# Section 7: what counts as a usable base URL.
+for bad_base in ('', 'ftp://x.example', 'not a url', 'http://api.public-shop.example/v1'):
+    reply = request({'path': 'orders'}, connection(base_url=bad_base))
+    check(f'base URL refused: {bad_base!r}', reply.startswith('ERROR'), reply)
+before = len(sent)
+request({'path': 'orders'}, connection(base_url='http://192.168.1.20:8080/api'))
 check(
-    'method is an enum in the schema',
+    'plain http is fine for a private address',
+    len(sent) == before + 1 and latest().url.host == '192.168.1.20',
+)
+request({'path': 'orders'}, connection(base_url='http://localhost:3000'))
+check('plain http is fine for localhost', latest().url.host == 'localhost')
+reply = request({'path': 'orders'}, connection(auth_style='Authorization: Bearer'))
+check("an auth style with ':' and no {key} is rejected", reply.startswith('ERROR'), reply)
+reply = call_tool('api_request', {'path': 'orders'}, {'secrets': {'base_url': 'https://a.example'}})
+check('a connection without a key is rejected', reply.startswith('ERROR'), reply)
+
+# Section 8: the tool list the model gets.
+documented = connection(docs_url='https://docs.shop.example', notes='Orders live under /orders.')
+tools = asyncio.run(api.list_tools(documented))
+check(
+    'exactly two tools, api_request then api_search',
+    [tool['name'] for tool in tools] == ['api_request', 'api_search'],
+)
+description = tools[0]['description']
+check(
+    "the description mentions the base URL, the docs link and the owner's notes",
+    'https://api.shop.example/v1' in description
+    and 'https://docs.shop.example' in description
+    and '/orders' in description,
+    description,
+)
+check('the key appears nowhere in the tool list', SECRET not in json.dumps(tools))
+check(
+    'the schema declares method as an enum',
     'GET' in tools[0]['inputSchema']['properties']['method']['enum'],
 )
-out = asyncio.run(api.call('other_tool', {}, spec()))
-check('an unknown tool name is an error', out.startswith('ERROR'))
+reply = call_tool('other_tool', {}, connection())
+check('calling a tool that does not exist is an error', reply.startswith('ERROR'))
 
-# ---- 9. wiring: catalog entry, permissions, dial ----
-con = mcp_catalog.get('http-api')
+# Section 9: catalog entry, permission classes, and the hub being able to dial it.
+catalog_entry = mcp_catalog.get('http-api')
 check(
-    'catalog has the http-api connector',
-    bool(con) and con.get('transport') == 'internal' and con.get('internal') == 'http_api',
-    con,
+    'the catalog lists an internal http-api connector',
+    bool(catalog_entry)
+    and catalog_entry.get('transport') == 'internal'
+    and catalog_entry.get('internal') == 'http_api',
+    catalog_entry,
 )
-check('default permission is read-only', (con or {}).get('default_perm') == 'readonly')
 check(
-    'hub can dial it',
+    'its default permission is read-only', (catalog_entry or {}).get('default_perm') == 'readonly'
+)
+check(
+    'the hub knows how to dial it',
     mcp_client.co_server_de_dial({'transport': 'internal', 'internal': 'http_api'}),
 )
-cls = lambda a: mcp_catalog.classify(con, 'api_request', a)  # noqa: E731
-check('GET is a read', cls({'method': 'GET', 'path': 'x'}) == 'read')
-check('no method means GET, a read', cls({'path': 'x'}) == 'read')
-check('lower-case get is a read', cls({'method': 'get'}) == 'read')
-for m in ('POST', 'PUT', 'PATCH', 'DELETE', 'post', 'weird'):
-    check(f'{m} needs Full access', cls({'method': m}) == 'danger')
-check('listed at Read-only (it has reads)', cls(None) == 'read')
-ok, _ = mcp_catalog.allowed(con, 'readonly', 'full', 'api_request', {'method': 'GET'})
-check('read-only connection may GET', ok)
-ok, _ = mcp_catalog.allowed(con, 'readonly', 'full', 'api_request', {'method': 'POST'})
-check('read-only connection may not POST', not ok)
-ok, _ = mcp_catalog.allowed(con, 'safe', 'full', 'api_request', {'method': 'DELETE'})
-check('draft-level connection may not DELETE', not ok)
-ok, _ = mcp_catalog.allowed(con, 'full', 'full', 'api_request', {'method': 'DELETE'})
-check('full connection may DELETE', ok)
-ok, _ = mcp_catalog.allowed(con, 'full', 'suggest', 'api_request', {'method': 'POST'})
-check('a suggest-mode loop may not POST even on a full connection', not ok)
 
-# ---- 10. the API map: search, full results in code mode, verified endpoints, the inferred key format ----
+
+def classify(args):
+    return mcp_catalog.classify(catalog_entry, 'api_request', args)
+
+
+check('GET is classed as a read', classify({'method': 'GET', 'path': 'x'}) == 'read')
+check('a missing method defaults to GET, so a read', classify({'path': 'x'}) == 'read')
+check('get in lower case is still a read', classify({'method': 'get'}) == 'read')
+for method in ('POST', 'PUT', 'PATCH', 'DELETE', 'post', 'weird'):
+    check(f'{method} needs Full access', classify({'method': method}) == 'danger')
+check(
+    'with no arguments it is listed under Read-only, since it has reads', classify(None) == 'read'
+)
+
+
+def permitted(conn_level, job_level, tool, args):
+    allowed, _ = mcp_catalog.allowed(catalog_entry, conn_level, job_level, tool, args)
+    return allowed
+
+
+check(
+    'a read-only connection can GET',
+    permitted('readonly', 'full', 'api_request', {'method': 'GET'}),
+)
+check(
+    'a read-only connection cannot POST',
+    not permitted('readonly', 'full', 'api_request', {'method': 'POST'}),
+)
+check(
+    'a draft-level connection cannot DELETE',
+    not permitted('safe', 'full', 'api_request', {'method': 'DELETE'}),
+)
+check(
+    'a full connection can DELETE',
+    permitted('full', 'full', 'api_request', {'method': 'DELETE'}),
+)
+check(
+    'a loop in suggest mode cannot POST, even over a full connection',
+    not permitted('full', 'suggest', 'api_request', {'method': 'POST'}),
+)
+
+# Section 10: the API map. Searching it, unclipped replies in code mode, marking endpoints as
+# verified, and the key format it inferred.
 OPENAPI3_MIN = {
     'openapi': '3.0.3',
     'info': {'title': 'Shop API'},
@@ -322,90 +373,90 @@ OPENAPI3_MIN = {
         },
     },
 }
-CONN = 'conn-a'
-api_map.save(
-    CONN,
-    api_map.merge(
-        None,
-        api_spec.parse_document(OPENAPI3_MIN, 'https://api.shop.example/v1')['operations'],
-        'openapi',
-    ),
-)
-S = dict(spec(), key=CONN, namespace='shop')
-tools = asyncio.run(api.list_tools(S))
+MAP_ID = 'conn-a'
+parsed_ops = api_spec.parse_document(OPENAPI3_MIN, 'https://api.shop.example/v1')['operations']
+api_map.save(MAP_ID, api_map.merge(None, parsed_ops, 'openapi'))
+mapped = dict(connection(), key=MAP_ID, namespace='shop')
+
+
+def endpoint_verified(method, path):
+    return api_map.match(api_map.load(MAP_ID), method, path)['verified']
+
+
+tools = asyncio.run(api.list_tools(mapped))
 check(
-    'two tools: api_request and api_search',
-    [t['name'] for t in tools] == ['api_request', 'api_search'],
+    'exactly two tools, api_request then api_search',
+    [tool['name'] for tool in tools] == ['api_request', 'api_search'],
 )
 check(
-    'api_request points to the search tool by its hub name',
+    'api_request refers to the search tool by its hub name',
     'shop__api_search' in tools[0]['description'],
     tools[0]['description'],
 )
 check(
-    'api_search names the request tool by its hub name',
+    'api_search refers to the request tool by its hub name',
     'shop__api_request' in tools[1]['description'],
 )
+plain_description = asyncio.run(api.list_tools(connection()))[0]['description']
 check(
-    'without a namespace the plain name is used',
-    'api_search' in asyncio.run(api.list_tools(spec()))[0]['description']
-    and '__api_search' not in asyncio.run(api.list_tools(spec()))[0]['description'],
+    'with no namespace the tool name is left bare',
+    'api_search' in plain_description and '__api_search' not in plain_description,
 )
-out = asyncio.run(api.call('api_search', {'query': 'orders'}, S))
+reply = call_tool('api_search', {'query': 'orders'}, mapped)
 check(
-    'api_search returns compact rows',
-    json.loads(out)['results'][0]['op'].startswith('GET /orders'),
-    out,
+    'a search gives short rows',
+    json.loads(reply)['results'][0]['op'].startswith('GET /orders'),
+    reply,
 )
-out = asyncio.run(api.call('api_search', {'detail': 'GET /orders'}, S))
-check('detail returns params', 'status' in json.loads(out)['endpoint']['params'][0]['name'], out)
-out = asyncio.run(api.call('api_search', {'detail': 'DELETE /nothing'}, S))
-check('detail of an unknown endpoint says so', out.startswith('ERROR') and 'api_search' in out, out)
-out = asyncio.run(api.call('api_search', {}, S))
-check('api_search needs a query or a detail', out.startswith('ERROR'), out)
-out = asyncio.run(
-    api.call(
-        'api_search',
-        {'query': 'x'},
-        dict(S, key='no-map', secrets=dict(S['secrets'], docs_url='https://docs.x/')),
-    )
-)
+reply = call_tool('api_search', {'detail': 'GET /orders'}, mapped)
 check(
-    'no map: says so and points at docs_url',
-    'no api map' in out.lower() and 'https://docs.x/' in out,
-    out,
+    'asking for detail lists the params',
+    'status' in json.loads(reply)['endpoint']['params'][0]['name'],
+    reply,
 )
-out = asyncio.run(api.call('api_search', {'query': 'x'}, dict(S, key='no-map')))
+reply = call_tool('api_search', {'detail': 'DELETE /nothing'}, mapped)
 check(
-    'no map and no docs link: no docs clause',
-    'no api map' in out.lower() and 'documentation at' not in out,
-    out,
+    'detail on an endpoint not in the map says so',
+    reply.startswith('ERROR') and 'api_search' in reply,
+    reply,
+)
+reply = call_tool('api_search', {}, mapped)
+check('a search without query or detail is an error', reply.startswith('ERROR'), reply)
+with_docs = dict(mapped, key='no-map', secrets=dict(mapped['secrets'], docs_url='https://docs.x/'))
+reply = call_tool('api_search', {'query': 'x'}, with_docs)
+check(
+    'no map yet: it says so and sends the model to docs_url',
+    'no api map' in reply.lower() and 'https://docs.x/' in reply,
+    reply,
+)
+reply = call_tool('api_search', {'query': 'x'}, dict(mapped, key='no-map'))
+check(
+    'no map and no docs link: the docs sentence is left out',
+    'no api map' in reply.lower() and 'documentation at' not in reply,
+    reply,
 )
 with tool_result_shaper.raw_results():
-    out = run({'path': 'big'}, S)
+    reply = request({'path': 'big'}, mapped)
 check(
-    'raw audience: a 200k body is not clipped',
-    len(out) > 200_000 and 'truncated' not in out.lower(),
-    len(out),
+    'for a raw audience a 200k body is passed whole',
+    len(reply) > 200_000 and 'truncated' not in reply.lower(),
+    len(reply),
 )
-out = run({'path': 'big'}, S)
-check('normal audience: still clipped at 24k', len(out) < 40_000)
-run({'path': '/orders/7?x=1'}, S)
+reply = request({'path': 'big'}, mapped)
+check('for the normal audience it is still cut at 24k', len(reply) < 40_000)
+request({'path': '/orders/7?x=1'}, mapped)
+check('a 2xx reply marks the matching template as verified', endpoint_verified('GET', '/orders/7'))
 check(
-    'a 2xx call marks the matching template verified',
-    api_map.match(api_map.load(CONN), 'GET', '/orders/7')['verified'],
+    'hitting only the template leaves the list endpoint unverified',
+    not endpoint_verified('GET', '/orders'),
 )
+request({'path': 'https://api.shop.example/v1/orders'}, mapped)
 check(
-    'a call that only hit the template leaves the list endpoint unverified',
-    not api_map.match(api_map.load(CONN), 'GET', '/orders')['verified'],
+    'an absolute URL on the base host verifies the matching relative operation',
+    endpoint_verified('GET', '/orders'),
 )
-run({'path': 'https://api.shop.example/v1/orders'}, S)
-check(
-    'absolute same-host URL verifies the relative operation',
-    api_map.match(api_map.load(CONN), 'GET', '/orders')['verified'],
-)
-m = api_map.load(CONN)
-m['operations'].append(
+saved_map = api_map.load(MAP_ID)
+saved_map['operations'].append(
     {
         'method': 'GET',
         'path': '/denied',
@@ -416,51 +467,51 @@ m['operations'].append(
         'verified': False,
     }
 )
-api_map.save(CONN, m)
-run({'path': 'denied'}, S)
+api_map.save(MAP_ID, saved_map)
+request({'path': 'denied'}, mapped)
+check('a 401 reply never marks an endpoint verified', not endpoint_verified('GET', '/denied'))
+saved_map = api_map.load(MAP_ID)
+saved_map['auth'] = {'style': 'X-API-Key: {key}', 'note': '', 'apply': True}
+api_map.save(MAP_ID, saved_map)
+request({'path': 'orders'}, mapped)
 check(
-    'a 401 never marks an endpoint verified',
-    not api_map.match(api_map.load(CONN), 'GET', '/denied')['verified'],
+    'with auth_style empty, an inferred style marked apply is used',
+    latest().headers.get('x-api-key') == SECRET and 'authorization' not in latest().headers,
+    dict(latest().headers),
 )
-m = api_map.load(CONN)
-m['auth'] = {'style': 'X-API-Key: {key}', 'note': '', 'apply': True}
-api_map.save(CONN, m)
-run({'path': 'orders'}, S)
+reply = request({'path': 'orders'}, mapped)
+check('a key placed by the inferred style is still wiped', SECRET not in reply, reply)
+owner_style = dict(mapped['secrets'], auth_style='Authorization: Bearer {key}')
+request({'path': 'orders'}, dict(mapped, secrets=owner_style))
 check(
-    'an applied inferred style is used when auth_style is empty',
-    last().headers.get('x-api-key') == KEY and 'authorization' not in last().headers,
-    dict(last().headers),
+    'an auth_style set by the owner always takes priority',
+    latest().headers.get('authorization') == BEARER,
 )
-out = run({'path': 'orders'}, S)
-check('the key sent by an inferred style is still scrubbed', KEY not in out, out)
-run(
-    {'path': 'orders'},
-    dict(S, secrets=dict(S['secrets'], auth_style='Authorization: Bearer {key}')),
-)
-check("the owner's auth_style always wins", last().headers.get('authorization') == 'Bearer ' + KEY)
-m['auth']['apply'] = False
-api_map.save(CONN, m)
-run({'path': 'orders'}, S)
+saved_map['auth']['apply'] = False
+api_map.save(MAP_ID, saved_map)
+request({'path': 'orders'}, mapped)
 check(
-    'a hint that is not applied changes nothing',
-    last().headers.get('authorization') == 'Bearer ' + KEY,
+    'an inferred style that is not applied has no effect',
+    latest().headers.get('authorization') == BEARER,
 )
-con = mcp_catalog.get('http-api')
+catalog_entry = mcp_catalog.get('http-api')
 check(
-    'api_search is a declared read',
-    mcp_catalog.classify(con, 'api_search', {'query': 'x'}) == 'read',
+    'api_search is declared a read in the catalog',
+    mcp_catalog.classify(catalog_entry, 'api_search', {'query': 'x'}) == 'read',
 )
 check(
-    'api_search is a plain read for code mode',
+    'code mode treats api_search as a plain read',
     tool_result_tools.is_plain_read(
         {'conn': {'connector_id': 'http-api'}, 'tool': 'api_search'}, {'query': 'x'}
     ),
 )
-ok, _ = mcp_catalog.allowed(con, 'readonly', 'full', 'api_search', {'query': 'x'})
-check('a read-only connection may search its map', ok)
+check(
+    'a read-only connection may search its own map',
+    permitted('readonly', 'full', 'api_search', {'query': 'x'}),
+)
 
 print()
-if fails:
-    print(f'FAILED {len(fails)}: ' + '; '.join(fails))
+if failed_names:
+    print(f'FAILED {len(failed_names)}: ' + '; '.join(failed_names))
     sys.exit(1)
 print('OK - test_http_api_connector: all pass')

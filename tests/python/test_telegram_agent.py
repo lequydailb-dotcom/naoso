@@ -1,19 +1,20 @@
-"""The owner's Telegram bot talks to an agent (partner): `@<agent> ...` for one message, /agent to pick one.
+"""The owner's Telegram bot can hand a message to an agent (partner): `@<agent> ...` for a single
+message, /agent to choose one for the chat.
 
     python tests/python/test_telegram_agent.py        (no network, scratch brains)
 
-Bug seen: "@TEST-Thẩm định viên ..." over Telegram got an answer from main
-Naota and the partner's run log had no turn; /agents only listed agents. Pinned here, through the
-real owner bot functions and the real shell (`_tg_answer`), with only the model engine faked:
-  1. Mention parsing: name or slug, case and diacritics insensitive, longest name wins, the bot's
-     own @username is skipped, several agents with one name is ambiguous, no match is unknown.
-  2. A whitelisted chat that writes `@<agent> ...` gets a turn of THAT agent (its prompt, model,
-     own session, run log, lesson lines stripped), and the reply names the agent.
-  3. Unknown or ambiguous mention: the list is the answer, before any turn runs.
-  4. /agent <name> makes the agent answer the whole chat, `@naota` asks Naota once, /agent off goes
-     back to Naota; /reset also resets the agent's session.
-  5. A chat that is not on the whitelist (or an empty whitelist) never reaches an agent, and the
-     customer-facing bot accounts never get the owner functions.
+The bug: "@TEST-Thẩm định viên ..." sent over Telegram was answered by main Naota, the partner's
+run log stayed empty, and /agents only printed the list. This test drives the real owner bot
+functions and the real shell (`_tg_answer`); only the model engine is a stand-in.
+  1. Mentions: name or slug, ignoring case and diacritics; the longest name wins; the bot's own
+     @username is skipped; one name shared by several agents is ambiguous; no match is unknown.
+  2. A whitelisted chat writing `@<agent> ...` runs a turn of THAT agent (its prompt, model, own
+     session and run log, lesson lines removed) and the reply carries the agent's name.
+  3. An unknown or ambiguous mention is answered with the list before any turn starts.
+  4. /agent <name> lets the agent answer the whole chat, `@naota` asks Naota once, /agent off
+     returns to Naota, and /reset resets the agent's session too.
+  5. Chats off the whitelist (or an empty whitelist) never reach an agent, and the bot accounts
+     that face customers never get the owner functions.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -35,38 +36,50 @@ except Exception:
 import main  # noqa: E402
 import telegram_bot  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{detail!r}]'))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, info=''):
+    print(('ok   ' if passed else 'FAIL ') + label + ('' if passed else f'  [{info!r}]'))
+    if not passed:
+        failed.append(label)
 
 
 def write_agent(brain, slug, name, body, model=''):
-    d = Path(brain) / 'agents'
-    d.mkdir(parents=True, exist_ok=True)
-    lines = ['---', 'type: agent', f'name: {name}', 'role: reviewer', 'skills: [appraise]']
-    if model:
-        lines.append(f'model: {model}')
-    lines.append('---')
-    (d / f'{slug}.md').write_text('\n'.join(lines) + '\n' + body + '\n', encoding='utf-8')
+    folder = Path(brain) / 'agents'
+    folder.mkdir(parents=True, exist_ok=True)
+    head = ['---', 'type: agent', f'name: {name}', 'role: reviewer', 'skills: [appraise]']
+    head += [f'model: {model}'] if model else []
+    head.append('---')
+    text = '\n'.join(head) + '\n' + body + '\n'
+    (folder / f'{slug}.md').write_text(text, encoding='utf-8')
 
 
+APPRAISER = 'test-tham-dinh-vien'
+APPRAISER_NAME = 'TEST-Thẩm định viên'
 BRAIN = str(main._default_brain_dir())
-write_agent(
-    BRAIN, 'test-tham-dinh-vien', 'TEST-Thẩm định viên', 'APPRAISER ROLE BODY', model='sonnet'
-)
-write_agent(BRAIN, 'writer', 'Writer', 'WRITER ROLE BODY')
-write_agent(BRAIN, 'writer-pro', 'Writer Pro', 'WRITER PRO ROLE BODY')
-write_agent(BRAIN, 'twin-a', 'Twin', 'TWIN A BODY')
-write_agent(BRAIN, 'twin-b', 'Twin', 'TWIN B BODY')
+for slug, name, body, model in [
+    (APPRAISER, APPRAISER_NAME, 'APPRAISER ROLE BODY', 'sonnet'),
+    ('writer', 'Writer', 'WRITER ROLE BODY', ''),
+    ('writer-pro', 'Writer Pro', 'WRITER PRO ROLE BODY', ''),
+    ('twin-a', 'Twin', 'TWIN A BODY', ''),
+    ('twin-b', 'Twin', 'TWIN B BODY', ''),
+]:
+    write_agent(BRAIN, slug, name, body, model=model)
 
 OWNER, STRANGER = '111', '222'
-_s = main.cfgmod.read_settings()
-_s['telegram'] = {'enabled': False, 'token': '', 'chat_id': OWNER}
-main.cfgmod.write_settings(_s)
+
+
+def set_whitelist(chat_id):
+    settings = main.cfgmod.read_settings()
+    if chat_id is None:
+        settings['telegram'] = {'enabled': False, 'token': '', 'chat_id': OWNER}
+    else:
+        settings['telegram']['chat_id'] = chat_id
+    main.cfgmod.write_settings(settings)
+
+
+set_whitelist(None)
 
 LESSON = 'quote the source of every figure'
 
@@ -77,329 +90,310 @@ class FakeClaude:
     def __init__(self, **kw):
         self.system_prompt = kw.get('system_prompt') or ''
         self.cwd = kw.get('cwd')
-        self.model = None
-        self.session_id = None
+        self.model = self.session_id = None
 
     def reset_session(self):
         self.session_id = None
 
     async def query(self, prompt):
-        FakeClaude.runs.append(
-            {
-                'system_prompt': self.system_prompt,
-                'model': self.model,
-                'prompt': prompt,
-                'engine': id(self),
-            }
-        )
+        record = {'system_prompt': self.system_prompt, 'model': self.model, 'prompt': prompt}
+        record['engine'] = id(self)
+        FakeClaude.runs.append(record)
         yield {'type': 'text', 'content': 'Done.'}
-        yield {
-            'type': 'final',
-            'content': 'Done.\nNAOTA_LESSON: ' + LESSON,
-            'session_id': 'fake-1',
-            'tokens_in': 1,
-            'tokens_out': 1,
-            'cost_usd': 0,
-        }
+        final = {'type': 'final', 'content': 'Done.\nNAOTA_LESSON: ' + LESSON}
+        final.update(session_id='fake-1', tokens_in=1, tokens_out=1, cost_usd=0)
+        yield final
 
 
-class Recorder:
+class SkipEverything:
     def prepare(self, *a, **k):
         return SimpleNamespace(action='skip', system_prompt='')
 
 
-async def _none(*a, **k):
+async def do_nothing(*a, **k):
     return None
 
 
-main._FAST_PATH = Recorder()
-main._get_adaptive_context = lambda: Recorder()
-main.claude_engine = lambda **kw: FakeClaude(**kw)
+main._FAST_PATH = SkipEverything()
+main._get_adaptive_context = SkipEverything
+main.claude_engine = FakeClaude
 main._apply_mcp = lambda *a, **k: None
 main._chat_provider = lambda mcfg: ('anthropic-cli', 'cli', '', 'opus')
 main.build_system_prompt = lambda *a, **k: 'NAOTA MAIN PROMPT'
 main.usage_store.record = lambda *a, **k: None
 main.channel_context.collect_turn_files = lambda *a, **k: []
-main._schedule_cancel_action = _none
-main.learn_feature.enqueue = _none
+main._schedule_cancel_action = do_nothing
+main.learn_feature.enqueue = do_nothing
 
 
 def answer(text, chat=OWNER):
-    return asyncio.run(
-        main._tg_owner_answer(text, {'chat_id': chat, 'bot_username': 'my_naota_bot'})
-    )
+    meta = {'chat_id': chat, 'bot_username': 'my_naota_bot'}
+    return asyncio.run(main._tg_owner_answer(text, meta))
 
 
 def command(cmd, arg='', chat=OWNER):
     return asyncio.run(main._tg_owner_command(cmd, arg, chat, {'chat_id': chat}))
 
 
+def last_prompt():
+    return FakeClaude.runs[-1]['system_prompt']
+
+
+def picked_slug(chat=OWNER):
+    return main._TG_AGENT_MAP.get(chat, {}).get('slug')
+
+
+def precheck(text, chat=OWNER):
+    return main._tg_owner_precheck(text, {'chat_id': chat})
+
+
 ROWS = main._tg_agent_rows(BRAIN)
 
-# ================================================================
-# 1. Mention parsing
-# ================================================================
-kind, hits, rest = main._tg_agent_mention('@TEST-Thẩm định viên đánh giá giúp bản này', ROWS)
+
+def mention(text, *bot):
+    kind, hits, rest = main._tg_agent_mention(text, ROWS, *bot)
+    return kind, hits, rest, (hits[0]['slug'] if hits else None)
+
+
+# --- 1. reading a mention
+kind, hits, rest, slug = mention('@TEST-Thẩm định viên đánh giá giúp bản này')
 check(
-    'mention: the full display name with spaces and diacritics',
-    kind == 'agent'
-    and hits[0]['slug'] == 'test-tham-dinh-vien'
-    and rest == 'đánh giá giúp bản này',
+    'mention: whole display name, spaces and diacritics included',
+    (kind, slug, rest) == ('agent', APPRAISER, 'đánh giá giúp bản này'),
     (kind, hits, rest),
 )
-kind, hits, rest = main._tg_agent_mention('@test tham dinh vien: check this', ROWS)
+kind, hits, rest, slug = mention('@test tham dinh vien: check this')
 check(
-    'mention: no diacritics, other case, trailing colon',
-    kind == 'agent' and hits[0]['slug'] == 'test-tham-dinh-vien' and rest == 'check this',
+    'mention: without diacritics, different case, colon after it',
+    (kind, slug, rest) == ('agent', APPRAISER, 'check this'),
     (kind, rest),
 )
-kind, hits, rest = main._tg_agent_mention('@test-tham-dinh-vien check', ROWS)
+kind, hits, rest, slug = mention('@test-tham-dinh-vien check')
+check('mention: by slug', (kind, slug) == ('agent', APPRAISER), (kind, hits))
+kind, hits, rest, slug = mention('@Writer Pro draft a post')
 check(
-    'mention: the slug', kind == 'agent' and hits[0]['slug'] == 'test-tham-dinh-vien', (kind, hits)
-)
-kind, hits, rest = main._tg_agent_mention('@Writer Pro draft a post', ROWS)
-check(
-    'mention: the longest name wins (Writer Pro over Writer)',
-    kind == 'agent' and hits[0]['slug'] == 'writer-pro' and rest == 'draft a post',
+    'mention: longest name wins (Writer Pro beats Writer)',
+    (kind, slug, rest) == ('agent', 'writer-pro', 'draft a post'),
     (kind, hits, rest),
 )
-kind, hits, rest = main._tg_agent_mention('@writer, draft a post', ROWS)
+kind, hits, rest, slug = mention('@writer, draft a post')
 check(
-    'mention: the shorter name still works',
-    kind == 'agent' and hits[0]['slug'] == 'writer' and rest == 'draft a post',
+    'mention: the shorter name still resolves',
+    (kind, slug, rest) == ('agent', 'writer', 'draft a post'),
     (kind, hits, rest),
 )
-kind, hits, rest = main._tg_agent_mention('@my_naota_bot @Writer hi', ROWS, 'my_naota_bot')
+kind, hits, rest, slug = mention('@my_naota_bot @Writer hi', 'my_naota_bot')
 check(
-    "mention: the bot's own @username in front is skipped",
-    kind == 'agent' and hits[0]['slug'] == 'writer' and rest == 'hi',
+    "mention: the bot's own leading @username is skipped",
+    (kind, slug, rest) == ('agent', 'writer', 'hi'),
     (kind, rest),
 )
-kind, hits, _ = main._tg_agent_mention('@Twin hello', ROWS)
+kind, hits, rest, slug = mention('@Twin hello')
 check(
-    'mention: two agents with one name is ambiguous',
+    'mention: one name on two agents is ambiguous',
     kind == 'ambiguous' and len(hits) == 2,
     (kind, hits),
 )
-kind, _, _ = main._tg_agent_mention('@Nobody hello', ROWS)
-check('mention: no such agent is unknown', kind == 'unknown', kind)
-kind, _, rest = main._tg_agent_mention('@naota what time is it', ROWS)
+kind = mention('@Nobody hello')[0]
+check('mention: an agent that does not exist is unknown', kind == 'unknown', kind)
+kind, _, rest, _ = mention('@naota what time is it')
+check('mention: @naota means Naota', (kind, rest) == ('naota', 'what time is it'), (kind, rest))
+kind, _, rest, _ = mention('hello @Writer')
 check(
-    'mention: @naota is Naota itself', kind == 'naota' and rest == 'what time is it', (kind, rest)
-)
-kind, _, rest = main._tg_agent_mention('hello @Writer', ROWS)
-check(
-    'mention: only a LEADING mention counts', kind == '' and rest == 'hello @Writer', (kind, rest)
-)
-check(
-    'pick by name: exact only, no partial guess',
-    [r['slug'] for r in main._tg_agent_find(ROWS, 'thẩm định')] == []
-    and [r['slug'] for r in main._tg_agent_find(ROWS, 'TEST-THAM-DINH-VIEN')]
-    == ['test-tham-dinh-vien'],
+    'mention: only a mention at the START counts',
+    (kind, rest) == ('', 'hello @Writer'),
+    (kind, rest),
 )
 
-# ================================================================
-# 2. A whitelisted chat mentions an agent: a turn of that agent
-# ================================================================
-out = answer('@TEST-Thẩm định viên đánh giá giúp bản đề xuất')
+
+def found_slugs(name):
+    return [row['slug'] for row in main._tg_agent_find(ROWS, name)]
+
+
+check(
+    'picking by name: exact match only, no partial guessing',
+    found_slugs('thẩm định') == [] and found_slugs('TEST-THAM-DINH-VIEN') == [APPRAISER],
+)
+
+# --- 2. a whitelisted chat mentions an agent and gets that agent's turn
+QUESTION = 'đánh giá giúp bản đề xuất'
+out = answer('@TEST-Thẩm định viên ' + QUESTION)
 run = FakeClaude.runs[-1] if FakeClaude.runs else {}
-sp = run.get('system_prompt') or ''
+prompt = run.get('system_prompt') or ''
 check(
-    "agent turn: the agent's role body is the prompt",
-    'APPRAISER ROLE BODY' in sp and 'NAOTA MAIN PROMPT' not in sp,
-    sp[:200],
+    "agent turn: the prompt is the agent's role body",
+    'APPRAISER ROLE BODY' in prompt and 'NAOTA MAIN PROMPT' not in prompt,
+    prompt[:200],
 )
 check(
-    'agent turn: the closing channel line names Telegram',
-    'with your owner on Telegram' in sp,
-    sp[-400:],
+    'agent turn: the final channel line says Telegram',
+    'with your owner on Telegram' in prompt,
+    prompt[-400:],
 )
-check("agent turn: runs on the agent's model", run.get('model') == 'sonnet', run.get('model'))
+check("agent turn: uses the agent's own model", run.get('model') == 'sonnet', run.get('model'))
+sent = str(run.get('prompt'))
 check(
-    'agent turn: the mention is stripped from what the agent receives',
-    '@TEST' not in str(run.get('prompt')) and 'đánh giá giúp bản đề xuất' in str(run.get('prompt')),
+    'agent turn: the agent receives the message without the mention',
+    '@TEST' not in sent and QUESTION in sent,
     run.get('prompt'),
 )
 check(
-    'agent turn: the reply names the agent and has no lesson line',
+    'agent turn: the reply carries the agent name and no lesson line',
     isinstance(out, dict)
     and out['text'].startswith('🤝 TEST-Thẩm định viên')
     and 'NAOTA_LESSON' not in out['text'],
     out,
 )
-_runs_dir = main._brain_memory_dir(BRAIN) / 'agents' / 'test-tham-dinh-vien' / 'runs'
-_runs = (
-    ''.join(f.read_text(encoding='utf-8') for f in _runs_dir.glob('*.md'))
-    if _runs_dir.is_dir()
-    else ''
+runs_dir = main._brain_memory_dir(BRAIN) / 'agents' / APPRAISER / 'runs'
+logged = ''
+if runs_dir.is_dir():
+    logged = ''.join(f.read_text(encoding='utf-8') for f in runs_dir.glob('*.md'))
+check("agent turn: logged in the partner's run log", QUESTION in logged, logged[:200])
+agent_sid = main._TG_SID_MAP.get(OWNER + '@' + APPRAISER)
+check(
+    'agent turn: has its own saved conversation under <chat>@<slug>',
+    bool(agent_sid) and agent_sid != main._TG_SID_MAP.get(OWNER),
 )
 check(
-    "agent turn: the run is in the partner's run log",
-    'đánh giá giúp bản đề xuất' in _runs,
-    _runs[:200],
-)
-check(
-    'agent turn: its own stored conversation, keyed <chat>@<slug>',
-    bool(main._TG_SID_MAP.get(OWNER + '@test-tham-dinh-vien'))
-    and main._TG_SID_MAP.get(OWNER + '@test-tham-dinh-vien') != main._TG_SID_MAP.get(OWNER),
-)
-check(
-    'agent turn: /retry resends the message as written',
-    main._tg_session(OWNER).get('last') == '@TEST-Thẩm định viên đánh giá giúp bản đề xuất',
+    'agent turn: /retry sends the message exactly as typed',
+    main._tg_session(OWNER).get('last') == '@TEST-Thẩm định viên ' + QUESTION,
 )
 
 out = answer('plain question')
 check(
-    'no mention, nothing picked: Naota answers',
-    'NAOTA MAIN PROMPT' in FakeClaude.runs[-1]['system_prompt']
-    and not out['text'].startswith('🤝'),
+    'no mention and no pick: Naota replies',
+    'NAOTA MAIN PROMPT' in last_prompt() and not out['text'].startswith('🤝'),
     out,
 )
 
-# ================================================================
-# 3. Unknown or ambiguous mention: the list, before a turn
-# ================================================================
-n = len(FakeClaude.runs)
-pre = main._tg_owner_precheck('@Nobody hi', {'chat_id': OWNER})
+# --- 3. unknown or ambiguous mention: the list comes back, no turn runs
+runs_before = len(FakeClaude.runs)
+pre = precheck('@Nobody hi')
 check(
-    'unknown mention: precheck answers with the list',
+    'unknown mention: precheck replies with the agent list',
     isinstance(pre, dict)
-    and 'TEST-Thẩm định viên' in pre.get('reply', '')
+    and APPRAISER_NAME in pre.get('reply', '')
     and '/agent' in pre.get('reply', ''),
     pre,
 )
-pre = main._tg_owner_precheck('@Twin hi', {'chat_id': OWNER})
+pre = precheck('@Twin hi')
 check(
-    'ambiguous mention: the list of the matching ones, by slug',
+    'ambiguous mention: only the matching agents, listed by slug',
     isinstance(pre, dict)
     and 'twin-a' in pre['reply']
     and 'twin-b' in pre['reply']
     and 'Writer' not in pre['reply'],
     pre,
 )
-pre = main._tg_owner_precheck('@Writer', {'chat_id': OWNER})
+pre = precheck('@Writer')
 check(
-    'mention with no question: a hint, no empty turn',
+    'mention without a question: a hint instead of an empty turn',
     isinstance(pre, dict) and '/agent writer' in pre['reply'],
     pre,
 )
+check('plain message: precheck passes it on', precheck('hello') is None)
 check(
-    'plain message: precheck lets it through',
-    main._tg_owner_precheck('hello', {'chat_id': OWNER}) is None,
+    'none of these started a turn',
+    len(FakeClaude.runs) == runs_before,
+    len(FakeClaude.runs) - runs_before,
 )
-check('no turn ran for any of these', len(FakeClaude.runs) == n, len(FakeClaude.runs) - n)
 
-# ================================================================
-# 4. /agent picks a partner for the chat
-# ================================================================
+# --- 4. /agent chooses a partner for the chat
 res = command('agent', 'test tham dinh vien')
 check(
-    '/agent <name>: picked',
-    'TEST-Thẩm định viên' in res.get('reply', '')
-    and main._TG_AGENT_MAP.get(OWNER, {}).get('slug') == 'test-tham-dinh-vien',
+    '/agent <name>: chosen',
+    APPRAISER_NAME in res.get('reply', '') and picked_slug() == APPRAISER,
     res,
 )
 answer('next message without a mention')
-check(
-    '/agent: a plain message now goes to the agent',
-    'APPRAISER ROLE BODY' in FakeClaude.runs[-1]['system_prompt'],
-)
+check('/agent: a plain message now reaches the agent', 'APPRAISER ROLE BODY' in last_prompt())
 answer('@naota quick question')
-check(
-    '/agent: @naota still asks Naota once',
-    'NAOTA MAIN PROMPT' in FakeClaude.runs[-1]['system_prompt'],
-)
+check('/agent: @naota still asks Naota for one message', 'NAOTA MAIN PROMPT' in last_prompt())
 answer('@Writer one for the writer')
+check('/agent: mentioning another agent wins for that message', 'WRITER ROLE BODY' in last_prompt())
+check('/status shows the chosen partner', APPRAISER in command('status').get('reply', ''))
 check(
-    '/agent: a mention of another agent wins for that message',
-    'WRITER ROLE BODY' in FakeClaude.runs[-1]['system_prompt'],
+    '/agent with no name says who is answering', APPRAISER_NAME in command('agent').get('reply', '')
 )
-check(
-    '/status shows the picked partner', 'test-tham-dinh-vien' in command('status').get('reply', '')
-)
-check('/agent alone shows who answers', 'TEST-Thẩm định viên' in command('agent').get('reply', ''))
 res = command('agent', 'Twin')
 check(
-    '/agent with an ambiguous name: list, the pick is unchanged',
-    'twin-a' in res.get('reply', '')
-    and main._TG_AGENT_MAP.get(OWNER, {}).get('slug') == 'test-tham-dinh-vien',
+    '/agent with an ambiguous name: list shown, choice kept',
+    'twin-a' in res.get('reply', '') and picked_slug() == APPRAISER,
     res,
 )
 res = command('agent', 'nobody')
 check(
-    '/agent with an unknown name: list, the pick is unchanged',
-    'nobody' in res.get('reply', '')
-    and main._TG_AGENT_MAP.get(OWNER, {}).get('slug') == 'test-tham-dinh-vien',
+    '/agent with an unknown name: list shown, choice kept',
+    'nobody' in res.get('reply', '') and picked_slug() == APPRAISER,
     res,
 )
 check(
-    'the pick survives a restart (stored on disk)',
-    main._tg_load_agent_map().get(OWNER, {}).get('slug') == 'test-tham-dinh-vien',
+    'the choice is saved on disk and survives a restart',
+    main._tg_load_agent_map().get(OWNER, {}).get('slug') == APPRAISER,
 )
 command('reset')
-_k = OWNER + '@test-tham-dinh-vien'
+agent_key = OWNER + '@' + APPRAISER
 check(
-    '/reset also starts the agent conversation over',
-    not main._TG_SID_MAP.get(_k) and main._tg_session(_k).get('sid') is None,
+    '/reset restarts the agent conversation as well',
+    not main._TG_SID_MAP.get(agent_key) and main._tg_session(agent_key).get('sid') is None,
 )
 res = command('agent', 'off')
 check(
-    '/agent off: back to Naota',
+    '/agent off: Naota again',
     OWNER not in main._TG_AGENT_MAP and 'Naota' in res.get('reply', ''),
     res,
 )
 answer('after off')
-check('/agent off: Naota answers', 'NAOTA MAIN PROMPT' in FakeClaude.runs[-1]['system_prompt'])
+check('/agent off: Naota replies', 'NAOTA MAIN PROMPT' in last_prompt())
 
-# A pick whose agent is gone is dropped with a notice instead of silently answering as Naota.
+# If the chosen agent has been deleted, the choice is dropped with a notice rather than Naota
+# quietly answering in its place.
 command('agent', 'writer-pro')
 (Path(BRAIN) / 'agents' / 'writer-pro.md').unlink()
 out = answer('still there?')
 check(
-    'deleted agent: Naota answers and says the pick was dropped',
-    'NAOTA MAIN PROMPT' in FakeClaude.runs[-1]['system_prompt']
+    'deleted agent: Naota replies and mentions the dropped choice',
+    'NAOTA MAIN PROMPT' in last_prompt()
     and 'writer-pro' in out['text']
     and OWNER not in main._TG_AGENT_MAP,
     out,
 )
-check('/help mentions /agent and @<name>', '/agent' in command('help').get('reply', ''))
+check('/help talks about /agent and @<name>', '/agent' in command('help').get('reply', ''))
 
-# ================================================================
-# 5. Only the owner's whitelisted chats
-# ================================================================
+# --- 5. only whitelisted owner chats
 out = answer('@TEST-Thẩm định viên hi', chat=STRANGER)
-check('not whitelisted: no agent turn', 'NAOTA MAIN PROMPT' in FakeClaude.runs[-1]['system_prompt'])
+check('off the whitelist: no agent turn', 'NAOTA MAIN PROMPT' in last_prompt())
 check(
-    'not whitelisted: precheck does not reveal the agent list',
-    main._tg_owner_precheck('@Nobody hi', {'chat_id': STRANGER}) is None,
+    'off the whitelist: precheck keeps the agent list hidden',
+    precheck('@Nobody hi', STRANGER) is None,
 )
 res = command('agent', 'writer', chat=STRANGER)
 check(
-    'not whitelisted: /agent refused, nothing picked',
+    'off the whitelist: /agent is refused and nothing is chosen',
     STRANGER not in main._TG_AGENT_MAP and 'Writer' not in res.get('reply', ''),
     res,
 )
-_s = main.cfgmod.read_settings()
-_s['telegram']['chat_id'] = ''
-main.cfgmod.write_settings(_s)
+set_whitelist('')
 check(
-    'empty whitelist (answers anyone): no agent routing',
+    'empty whitelist (anyone may talk): no routing to agents',
     not main._tg_owner_chat(OWNER) and main._tg_agent_route(OWNER, '@Writer hi')['agent'] is None,
 )
 
-check('menu has /agent', 'agent' in {c['command'] for c in telegram_bot.BOT_COMMANDS})
-_src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
-_rt = _src[_src.index('def restart_telegram():') :]
-_rt = _rt[: _rt.index('\n\n\n')]
+check('the bot menu includes /agent', 'agent' in {c['command'] for c in telegram_bot.BOT_COMMANDS})
+main_src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+restart = main_src[main_src.index('def restart_telegram():') :]
+restart = restart[: restart.index('\n\n\n')]
 check(
-    'the owner bot is wired to the owner functions',
-    '_tg_owner_answer' in _rt and '_tg_owner_command' in _rt and '_tg_owner_precheck' in _rt,
+    'the owner bot is connected to the owner functions',
+    all(fn in restart for fn in ('_tg_owner_answer', '_tg_owner_command', '_tg_owner_precheck')),
 )
-_cr = (Path(SERVER) / 'chatbot_runtime.py').read_text(encoding='utf-8')
-check('customer-facing bot accounts never get the owner functions', '_tg_owner_' not in _cr)
+customer_src = (Path(SERVER) / 'chatbot_runtime.py').read_text(encoding='utf-8')
+check(
+    'bot accounts facing customers never get the owner functions', '_tg_owner_' not in customer_src
+)
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failed:
+    print(f'{len(failed)} FAIL')
     sys.exit(1)
 print('ALL PASS')

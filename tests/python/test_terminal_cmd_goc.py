@@ -1,7 +1,7 @@
 """The Code tab terminal opens in HOME (like the machine's own command prompt) with a PATH good
 enough for `agy` to run.
 
-    python tests/run.py terminal_cmd_goc     (NO network)
+Run with `python tests/run.py terminal_cmd_goc` (no network needed).
 
 Report from 16/08: on many machines Antigravity was installed but "không đăng nhập được trên
 Naota, đăng nhập trong cmd của Naota cũng rất khó". Three problems stacked up:
@@ -16,95 +16,113 @@ Naota, đăng nhập trong cmd của Naota cũng rất khó". Three problems sta
 """
 
 from _paths import SERVER  # noqa: E402,F401
+import contextlib
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-try:
+# Console output may not be UTF-8 on Windows; the check names carry Vietnamese text.
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        failures.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
 def server_source(file_name):
     return (SERVER / file_name).read_text(encoding='utf-8')
 
 
+@contextlib.contextmanager
+def without_cwd_override():
+    """Run with NAOTA_TERMINAL_CWD unset, then put back whatever the caller had."""
+    kept = os.environ.pop('NAOTA_TERMINAL_CWD', None)
+    try:
+        yield
+    finally:
+        os.environ.pop('NAOTA_TERMINAL_CWD', None)
+        if kept is not None:
+            os.environ['NAOTA_TERMINAL_CWD'] = kept
+
+
 import main  # noqa: E402
 import terminal  # noqa: E402
 
-# Part 1: the default working folder is HOME, no longer the brain root.
-saved_cwd = os.environ.pop('NAOTA_TERMINAL_CWD', None)
-try:
-    check(
-        "CANARY: the terminal starts in the HOME of Naota's user (the machine's own prompt)",
-        main._terminal_cwd('brain') == str(Path.home()),
-    )
-    with tempfile.TemporaryDirectory() as override_dir:
-        os.environ['NAOTA_TERMINAL_CWD'] = override_dir
+
+def starting_folder_cases():
+    """Part 1: the shell starts in HOME now, not at the brain root."""
+    with without_cwd_override():
         check(
-            'NAOTA_TERMINAL_CWD still overrides it (whoever wants the brain sets it)',
-            main._terminal_cwd('brain') == override_dir,
+            "CANARY: the terminal starts in the HOME of Naota's user (the machine's own prompt)",
+            main._terminal_cwd('brain') == str(Path.home()),
         )
-finally:
-    os.environ.pop('NAOTA_TERMINAL_CWD', None)
-    if saved_cwd is not None:
-        os.environ['NAOTA_TERMINAL_CWD'] = saved_cwd
-
-# Part 2: the shell PATH gets ~/.local/bin added.
-local_bin = str(Path.home() / '.local' / 'bin')
-# The folder has to exist before it is added, so make sure it does.
-Path(local_bin).mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as chosen:
+            os.environ['NAOTA_TERMINAL_CWD'] = chosen
+            check(
+                'NAOTA_TERMINAL_CWD still overrides it (whoever wants the brain sets it)',
+                main._terminal_cwd('brain') == chosen,
+            )
 
 
-def path_entries():
-    return terminal._env().get('PATH', '').split(os.pathsep)
+def path_cases():
+    """Part 2: ~/.local/bin joins the shell PATH, once."""
+    local_bin = str(Path.home() / '.local' / 'bin')
+    # Only an existing folder is added, so create it first.
+    Path(local_bin).mkdir(parents=True, exist_ok=True)
+
+    def shell_path():
+        return terminal._env().get('PATH', '').split(os.pathsep)
+
+    entries = shell_path()
+    check(
+        'CANARY: ~/.local/bin is on the terminal PATH (typing `agy` finds it)',
+        local_bin in entries,
+    )
+    check('an entry already there is not added twice', entries.count(local_bin) == 1)
+    check('calling it again does not grow PATH', shell_path().count(local_bin) == 1)
 
 
-first_entries = path_entries()
-check(
-    'CANARY: ~/.local/bin is on the terminal PATH (typing `agy` finds it)',
-    local_bin in first_entries,
-)
-check('an entry already there is not added twice', first_entries.count(local_bin) == 1)
-check('calling it again does not grow PATH', path_entries().count(local_bin) == 1)
+def brain_variable_cases():
+    """Part 3: NAOTA_BRAIN is passed into the shell environment."""
+    extra = terminal._env({'NAOTA_BRAIN': '/duong/brain'})
+    check(
+        '_env accepts extra variables (NAOTA_BRAIN and the like)',
+        extra.get('NAOTA_BRAIN') == '/duong/brain',
+    )
+    check(
+        'the terminal socket hands NAOTA_BRAIN to the shell (cd "$NAOTA_BRAIN" goes to the brain)',
+        '"NAOTA_BRAIN": str(_brain_root(brain))' in server_source('main.py'),
+    )
+    session_code = server_source('terminal.py')
+    check(
+        'Phien takes extra_env and merges it when the shell starts',
+        'extra_env' in session_code and '_env(self.extra_env)' in session_code,
+    )
 
-# Part 3: NAOTA_BRAIN reaches the shell environment.
-check(
-    '_env accepts extra variables (NAOTA_BRAIN and the like)',
-    terminal._env({'NAOTA_BRAIN': '/duong/brain'}).get('NAOTA_BRAIN') == '/duong/brain',
-)
-check(
-    'the terminal socket hands NAOTA_BRAIN to the shell (cd "$NAOTA_BRAIN" goes to the brain)',
-    '"NAOTA_BRAIN": str(_brain_root(brain))' in server_source('main.py'),
-)
-terminal_source = server_source('terminal.py')
-check(
-    'Phien takes extra_env and merges it when the shell starts',
-    'extra_env' in terminal_source and '_env(self.extra_env)' in terminal_source,
-)
 
-# Part 4: the agy instructions say plainly that it must be the RIGHT user.
-import antigravity_cli  # noqa: E402
+def right_user_cases():
+    """Part 4: the agy sign-in text says plainly it has to be the RIGHT user."""
+    import antigravity_cli
 
-login_note = antigravity_cli.login_huong_dan()['ghi_chu']
-check('the instructions point to the Code page INSIDE Naota', 'NGAY TRONG Naota' in login_note)
-check(
-    'they warn that signing in as another user (root) is invisible to Naota', 'root' in login_note
-)
-check(
-    'auth_status before sign-in names the same right-user problem',
-    'ĐÚNG user đang chạy Naota' in server_source('antigravity_cli.py'),
-)
+    note = antigravity_cli.login_huong_dan()['ghi_chu']
+    check('the instructions point to the Code page INSIDE Naota', 'NGAY TRONG Naota' in note)
+    check('they warn that signing in as another user (root) is invisible to Naota', 'root' in note)
+    check(
+        'auth_status before sign-in names the same right-user problem',
+        'ĐÚNG user đang chạy Naota' in server_source('antigravity_cli.py'),
+    )
+
+
+starting_folder_cases()
+path_cases()
+brain_variable_cases()
+right_user_cases()
 
 if failures:
     print(f'\nFAIL {len(failures)} muc: ' + ', '.join(failures))

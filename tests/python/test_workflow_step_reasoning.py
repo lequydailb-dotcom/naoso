@@ -1,21 +1,24 @@
-"""A workflow step runs at the reasoning level its assistant set for itself (#1302).
+"""Each workflow step runs at the reasoning level its own assistant chose (#1302).
 
-Before this, `reasoning:` in an assistant's frontmatter applied to its chat and its team turns only. A workflow step
-(and so a Kanban job on route `wf:<slug>`, the one way a background job runs on the assistant's own model) built its
-engine with no effort at all, so heavy and light steps of one assistant ran at the engine's default.
+Previously `reasoning:` in an assistant's frontmatter reached only its chat and team turns. A
+workflow step, and with it a Kanban job on route `wf:<slug>` (the only way background work runs
+on the assistant's own model), created its engine without any effort setting, so the heavy and
+the light steps of one assistant all ran at the engine default.
 
-Contract:
-  1. an assistant with `reasoning: high` gets a Claude step engine with effort "high";
-  2. a Codex step gets `model_reasoning_effort` from that model's own ladder, replacing an earlier value;
-  3. an assistant that set no level keeps the engine's default (existing workflows do not change);
-  4. a step called with a plain `mk` (no `reasoning` keyword) is called exactly as before.
+What must hold:
+  1. an assistant set to `reasoning: high` gets a Claude step engine at effort "high";
+  2. a Codex step takes `model_reasoning_effort` from that model's ladder, replacing any older value;
+  3. an assistant without a level keeps the engine default, so existing workflows stay the same;
+  4. calling `mk` without the `reasoning` keyword behaves exactly as it used to.
 
-    python tests/run.py workflow_step_reasoning      (no network, spawns nothing)
+    python tests/run.py workflow_step_reasoning      (offline, starts no process)
 """
 
 import os
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 
@@ -23,172 +26,153 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-wf-reaso
 
 import main  # noqa: E402
 
-fails = []
+failed_labels = []
 
 
-def check(name, condition, extra=None):
-    print(
-        ('ok   ' if condition else 'FAIL ')
-        + name
-        + ('' if condition or extra is None else f'  [{extra}]')
-    )
-    if not condition:
-        fails.append(name)
+def expect(label, passed, shown=None):
+    suffix = '' if passed or shown is None else f'  [{shown}]'
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed_labels.append(label)
 
 
-brain = tempfile.mkdtemp(prefix='naota-wf-reasoning-brain-')
-agents = Path(brain) / 'agents'
-agents.mkdir()
-(agents / 'writer.md').write_text(
-    '---\nname: Writer\nrole: writes\nmodel: sonnet\nmodel_provider: anthropic-cli\nreasoning: high\n---\nWrite.\n',
-    encoding='utf-8',
-)
-(agents / 'plain.md').write_text('---\nname: Plain\nrole: plain\n---\nDo.\n', encoding='utf-8')
-(agents / 'off.md').write_text(
-    '---\nname: Off\nrole: off\nreasoning: off\n---\nDo.\n', encoding='utf-8'
-)
-(agents / 'odd.md').write_text(
-    '---\nname: Odd\nrole: odd\nreasoning: enormous\n---\nDo.\n', encoding='utf-8'
-)
+BRAIN = tempfile.mkdtemp(prefix='naota-wf-reasoning-brain-')
+AGENT_CARDS = {
+    'writer': (
+        'name: Writer\nrole: writes\nmodel: sonnet\nmodel_provider: anthropic-cli\nreasoning: high',
+        'Write.',
+    ),
+    'plain': ('name: Plain\nrole: plain', 'Do.'),
+    'off': ('name: Off\nrole: off\nreasoning: off', 'Do.'),
+    'odd': ('name: Odd\nrole: odd\nreasoning: enormous', 'Do.'),
+}
+agents_dir = Path(BRAIN) / 'agents'
+agents_dir.mkdir()
+for slug, (front_matter, body) in AGENT_CARDS.items():
+    (agents_dir / f'{slug}.md').write_text(f'---\n{front_matter}\n---\n{body}\n', encoding='utf-8')
 
 
-class FakeCodex:
+class StubCodex:
     def __init__(self, cwd=None, tag=None, model=None, instructions=None):
         self.model = model
         self.tag = tag
         self.extra_config = ['model_reasoning_effort=low']
 
 
-saved = {
-    name: getattr(main, name)
-    for name in ('CodexCLI', 'find_codex_cli', '_apply_codex_hub', '_step_engine')
-}
-saved_read = main.cfgmod.read_settings
-saved_auth = main.openai_oauth.write_codex_auth
-saved_co_co = main.claude_cli.co_co
-saved_muc = main.codex_models.muc_cho
-saved_efforts = main.codex_models.efforts_for
-try:
-    main.CodexCLI = FakeCodex
-    main.find_codex_cli = lambda: '/usr/bin/codex'
-    main._apply_codex_hub = lambda cc, root: None
-    main._step_engine = (
-        lambda eng, provider: eng
-    )  # no plan-account wrapper: the test reads the engine itself
-    main.openai_oauth.write_codex_auth = lambda: None
-    main.cfgmod.read_settings = lambda: {
-        'model': {'main': {'provider': 'anthropic-cli', 'model': 'sonnet'}}
-    }
-    main.claude_cli.co_co = lambda flag: flag == '--effort'
-    main.codex_models.muc_cho = lambda model, level: {'high': 'high', 'ultra': 'xhigh'}.get(
-        level, ''
-    )
+def effort_of(engine):
+    return getattr(engine, 'effort', None)
 
-    mk, agent_sysprompt, _log, _learn = main._workflow_agent_helpers(brain, None)
 
-    check(
-        "the helper exposes the assistant's own level",
-        agent_sysprompt.own_reasoning('writer') == 'high',
-    )
-    check('no level set reads as none', agent_sysprompt.own_reasoning('plain') == '')
-    check(
-        '`off` and an unknown level read as none',
-        agent_sysprompt.own_reasoning('off') == '' and agent_sysprompt.own_reasoning('odd') == '',
-    )
-    check('a missing assistant file reads as none', agent_sysprompt.own_reasoning('nobody') == '')
+def codex_effort_lines(engine):
+    return [line for line in engine.extra_config if line.startswith('model_reasoning_effort=')]
 
-    kw = main._step_reasoning_kw(agent_sysprompt, 'writer')
-    check('the step passes reasoning=high for that assistant', kw == {'reasoning': 'high'}, kw)
-    check(
-        'the step passes nothing for an assistant without a level',
+
+def supports_effort_flag(flag):
+    return flag == '--effort'
+
+
+CODEX_LEVELS = {'high': 'high', 'ultra': 'xhigh'}
+
+with ExitStack() as stack:
+
+    def replace(target, name, value):
+        stack.enter_context(patch.object(target, name, value))
+
+    replace(main, 'CodexCLI', StubCodex)
+    replace(main, 'find_codex_cli', lambda: '/usr/bin/codex')
+    replace(main, '_apply_codex_hub', lambda cli, root: None)
+    # Skip the plan-account wrapper so the checks see the engine object itself.
+    replace(main, '_step_engine', lambda engine, provider: engine)
+    replace(main.openai_oauth, 'write_codex_auth', lambda: None)
+    replace(
+        main.cfgmod,
+        'read_settings',
+        lambda: {'model': {'main': {'provider': 'anthropic-cli', 'model': 'sonnet'}}},
+    )
+    replace(main.claude_cli, 'co_co', supports_effort_flag)
+    replace(main.codex_models, 'muc_cho', lambda model, level: CODEX_LEVELS.get(level, ''))
+    replace(main.codex_models, 'efforts_for', main.codex_models.efforts_for)
+
+    mk, agent_sysprompt, _log, _learn = main._workflow_agent_helpers(BRAIN, None)
+    own_level = agent_sysprompt.own_reasoning
+
+    expect("the helper reports the assistant's own level", own_level('writer') == 'high')
+    expect('an assistant without a level reports none', own_level('plain') == '')
+    expect('`off` and unknown words report none', own_level('off') == '' and own_level('odd') == '')
+    expect('an assistant with no file reports none', own_level('nobody') == '')
+
+    writer_kw = main._step_reasoning_kw(agent_sysprompt, 'writer')
+    expect('the writer step is given reasoning=high', writer_kw == {'reasoning': 'high'}, writer_kw)
+    expect(
+        'a step for an assistant without a level is given no keyword',
         main._step_reasoning_kw(agent_sysprompt, 'plain') == {},
     )
-    check(
-        'a plain agent_sysprompt (tests, older runners) adds no keyword',
-        main._step_reasoning_kw(lambda slug, surface=None: ('n', 's', None, ''), 'writer') == {},
+    legacy_prompt = lambda slug, surface=None: ('n', 's', None, '')  # noqa: E731
+    expect(
+        'an older agent_sysprompt without own_reasoning adds no keyword',
+        main._step_reasoning_kw(legacy_prompt, 'writer') == {},
     )
 
-    cli = mk('prompt', 'sonnet', 'anthropic-cli', (), **kw)
-    check(
-        'Claude step engine runs at effort high',
-        getattr(cli, 'effort', None) == 'high',
-        getattr(cli, 'effort', None),
+    engine = mk('prompt', 'sonnet', 'anthropic-cli', (), **writer_kw)
+    expect(
+        'the Claude step engine runs at effort high', effort_of(engine) == 'high', effort_of(engine)
     )
-    cli = mk('prompt', 'sonnet', 'anthropic-cli', ())
-    check(
-        "without a level the Claude step keeps the engine's default",
-        not getattr(cli, 'effort', None),
-        getattr(cli, 'effort', None),
+    engine = mk('prompt', 'sonnet', 'anthropic-cli', ())
+    expect(
+        'with no level the Claude step keeps the default', not effort_of(engine), effort_of(engine)
     )
-    cli = mk('prompt', 'sonnet', 'anthropic-cli', (), reasoning='ultra')
-    check(
-        "`ultra` maps to Claude Code's `max`",
-        getattr(cli, 'effort', None) == 'max',
-        getattr(cli, 'effort', None),
-    )
+    engine = mk('prompt', 'sonnet', 'anthropic-cli', (), reasoning='ultra')
+    expect("`ultra` becomes Claude Code's `max`", effort_of(engine) == 'max', effort_of(engine))
 
-    main.claude_cli.co_co = lambda flag: False
-    cli = mk('prompt', 'sonnet', 'anthropic-cli', (), reasoning='high')
-    check('a Claude Code without --effort is left alone', not getattr(cli, 'effort', None))
-    main.claude_cli.co_co = lambda flag: flag == '--effort'
+    with patch.object(main.claude_cli, 'co_co', lambda flag: False):
+        engine = mk('prompt', 'sonnet', 'anthropic-cli', (), reasoning='high')
+    expect('a Claude Code build without --effort is not given one', not effort_of(engine))
 
-    cc = mk('prompt', 'gpt-5-codex', 'openai-oauth', (), reasoning='high')
-    check(
-        "Codex step gets the level from the model's ladder, replacing the earlier value",
-        isinstance(cc, FakeCodex)
-        and [x for x in cc.extra_config if x.startswith('model_reasoning_effort=')]
-        == ['model_reasoning_effort=high'],
-        getattr(cc, 'extra_config', None),
+    codex = mk('prompt', 'gpt-5-codex', 'openai-oauth', (), reasoning='high')
+    expect(
+        'a Codex step takes the level from the model ladder and drops the older value',
+        isinstance(codex, StubCodex)
+        and codex_effort_lines(codex) == ['model_reasoning_effort=high'],
+        getattr(codex, 'extra_config', None),
     )
     main.codex_models.efforts_for = lambda model: ['high', 'xhigh']
-    cc = mk('prompt', 'gpt-5-codex', 'openai-oauth', (), reasoning='medium')
-    check(
-        'a level a KNOWN Codex ladder does not answer leaves the config as it was',
-        [x for x in cc.extra_config if x.startswith('model_reasoning_effort=')]
-        == ['model_reasoning_effort=low'],
-        cc.extra_config,
+    codex = mk('prompt', 'gpt-5-codex', 'openai-oauth', (), reasoning='medium')
+    expect(
+        'a level missing from a KNOWN Codex ladder leaves the config unchanged',
+        codex_effort_lines(codex) == ['model_reasoning_effort=low'],
+        codex.extra_config,
     )
     main.codex_models.efforts_for = lambda model: []
-    cc = mk('prompt', 'gpt-5-codex', 'openai-oauth', (), reasoning='medium')
-    check(
-        'with no ladder read yet (after a restart) a common level is still passed',
-        [x for x in cc.extra_config if x.startswith('model_reasoning_effort=')]
-        == ['model_reasoning_effort=medium'],
-        cc.extra_config,
+    codex = mk('prompt', 'gpt-5-codex', 'openai-oauth', (), reasoning='medium')
+    expect(
+        'before any ladder is known (fresh restart) a common level still goes through',
+        codex_effort_lines(codex) == ['model_reasoning_effort=medium'],
+        codex.extra_config,
     )
-    cc = mk('prompt', 'gpt-5-codex', 'openai-oauth', ())
-    check(
-        'without a level the Codex step is untouched',
-        [x for x in cc.extra_config if x.startswith('model_reasoning_effort=')]
-        == ['model_reasoning_effort=low'],
+    codex = mk('prompt', 'gpt-5-codex', 'openai-oauth', ())
+    expect(
+        'with no level the Codex step is not touched',
+        codex_effort_lines(codex) == ['model_reasoning_effort=low'],
     )
 
-    gated = main._workflow_agent_helpers(brain, ['Read'])[0]
-    cli = gated('prompt', 'sonnet', 'anthropic-cli', (), reasoning='high')
-    check('the gated background run applies the level too', getattr(cli, 'effort', None) == 'high')
+    gated_mk = main._workflow_agent_helpers(BRAIN, ['Read'])[0]
+    engine = gated_mk('prompt', 'sonnet', 'anthropic-cli', (), reasoning='high')
+    expect('a gated background run applies the level as well', effort_of(engine) == 'high')
 
-    src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
-    check(
-        "both runners pass the step assistant's level (graph path and legacy path)",
-        '**_step_reasoning_kw(agent_sysprompt, node.agent)' in src
-        and '**_step_reasoning_kw(agent_prompt, agent_slug)' in src,
+    server_main = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+    expect(
+        "both runners (graph and legacy) pass the step assistant's level",
+        '**_step_reasoning_kw(agent_sysprompt, node.agent)' in server_main
+        and '**_step_reasoning_kw(agent_prompt, agent_slug)' in server_main,
     )
-    check(
-        "both runners pass the verify assistant's level",
-        '**_step_reasoning_kw(agent_sysprompt, node.verify_agent)' in src
-        and '**_step_reasoning_kw(agent_prompt, verify_slug)' in src,
+    expect(
+        "both runners pass the verifying assistant's level",
+        '**_step_reasoning_kw(agent_sysprompt, node.verify_agent)' in server_main
+        and '**_step_reasoning_kw(agent_prompt, verify_slug)' in server_main,
     )
-finally:
-    main.cfgmod.read_settings = saved_read
-    main.openai_oauth.write_codex_auth = saved_auth
-    main.claude_cli.co_co = saved_co_co
-    main.codex_models.muc_cho = saved_muc
-    main.codex_models.efforts_for = saved_efforts
-    for name, value in saved.items():
-        setattr(main, name, value)
 
 print()
-if fails:
-    print(f'FAIL - test_workflow_step_reasoning: {len(fails)}: ' + ', '.join(fails))
+if failed_labels:
+    print(f'FAIL - test_workflow_step_reasoning: {len(failed_labels)}: ' + ', '.join(failed_labels))
     raise SystemExit(1)
 print('OK - test_workflow_step_reasoning: all pass')

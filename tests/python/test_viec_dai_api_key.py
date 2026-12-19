@@ -1,14 +1,18 @@
-"""Việc dài chạy bằng API key không bị cắt ở vòng 30.
+"""Long jobs on an API key are not cut off at round 30.
 
     python tests/run.py viec_dai_api_key
 
-Người dùng báo: việc nền điền Google Sheet bằng API key "chạy 30 vòng xong lỗi", dựng video cũng
-vậy. Chủ repo chốt: cắm token vào là phải làm được việc, không bị giới hạn. Các phép thử:
+A user reported that a background job filling a Google Sheet on an API key "ran 30 rounds and
+then failed", and video building did the same. The repo owner's call: once a token is plugged
+in the job has to get done, with no such limit. What is checked here:
 
-  1. Việc nền có tool (aux_engine) chạy với trần của CHỦ (500), thật sự vượt quá vòng 30.
-  2. Bot nói chuyện với khách vẫn giữ trần 30.
-  3. Phanh chống kẹt: thăm dò có tiến triển không bị bắt oan, vòng xoay A-B-A-B bị cắt.
-  4. Kết quả tool cũ được rút gọn khi lượt dài vượt ngân sách ngữ cảnh, kết quả mới giữ nguyên.
+  1. Background work with tools (aux_engine) runs under the OWNER's ceiling (500) and really
+     goes past round 30.
+  2. A bot talking to customers keeps the ceiling of 30.
+  3. The stuck-loop brake: polling that makes progress is not caught by mistake, an A-B-A-B
+     cycle is cut.
+  4. Old tool results are shortened once a long turn passes the context budget; the newest
+     results stay whole.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -20,195 +24,207 @@ import tempfile
 
 _TMP = tempfile.mkdtemp(prefix='naota-viecdai-')
 os.environ['NAOTA_STATE_DIR'] = _TMP
-for _bien in (
-    'NAOTA_MAX_TOOL_ROUNDS',
-    'NAOTA_MAX_TOOL_ROUNDS_CODING',
-    'NAOTA_TOOL_LOOP_BUDGET_CHARS',
-):
-    os.environ.pop(_bien, None)
+BUDGET_VAR = 'NAOTA_TOOL_LOOP_BUDGET_CHARS'
+for var in ('NAOTA_MAX_TOOL_ROUNDS', 'NAOTA_MAX_TOOL_ROUNDS_CODING', BUDGET_VAR):
+    os.environ.pop(var, None)
 
 import engine  # noqa: E402
 import aux_engine  # noqa: E402
 
 _fails = []
+MARK = engine._GON_DAU_HIEU
+shrink = engine._gon_ket_qua_cu
 
 
 def check(name, cond, extra=''):
-    print(('  ok  ' if cond else '  FAIL ') + name + (f'  ({extra})' if extra and not cond else ''))
-    if not cond:
-        _fails.append(name)
+    if cond:
+        print('  ok  ' + name)
+        return
+    _fails.append(name)
+    print('  FAIL ' + name + (f'  ({extra})' if extra else ''))
 
 
-# ---- 1. Trần theo ai giao việc ----
-check('bot / lượt không rõ chủ: vẫn 30 vòng', engine._max_tool_rounds() == 30)
+def server_source(name):
+    return (ROOT / 'server' / name).read_text(encoding='utf-8')
 
 
-async def _trong_viec_chu():
-    async def _gen():
+# --- 1. the ceiling depends on who handed out the job ---
+check('bot or a turn with no known owner: still 30 rounds', engine._max_tool_rounds() == 30)
+
+
+async def inside_owner_job():
+    async def probe():
         yield engine._max_tool_rounds()
         yield engine._het_vong_msg()
 
-    return [v async for v in engine.chay_trong_phien_coding(_gen)]
+    return [value async for value in engine.chay_trong_phien_coding(probe)]
 
 
-tran, cau = asyncio.run(_trong_viec_chu())
-check('việc của chủ: 500 vòng', tran == 500, tran)
+ceiling, notice = asyncio.run(inside_owner_job())
+check("owner's job: 500 rounds", ceiling == 500, ceiling)
 check(
-    'câu chạm trần của chủ chỉ đúng biến và cách đi tiếp',
-    'NAOTA_MAX_TOOL_ROUNDS_CODING' in cau and 'làm tiếp' in cau and 'không giới hạn' in cau,
+    "the owner's ceiling message names the right variable and how to carry on",
+    all(part in notice for part in ('NAOTA_MAX_TOOL_ROUNDS_CODING', 'làm tiếp', 'không giới hạn')),
 )
-check('sau khi bọc xong, cờ không rò sang lượt sau', engine._max_tool_rounds() == 30)
+check(
+    'once the wrapper ends the flag does not leak into the next turn',
+    engine._max_tool_rounds() == 30,
+)
 
 
-# ---- 1b. Việc nền bằng API key chạy được quá vòng 30 (đúng ca người dùng báo) ----
-async def _gia_vong_tool(key, model, messages, reasoning, tools, route):
-    """Giả một vòng tool: gọi tool tới hết trần rồi báo số vòng đã chạy."""
-    n = engine._max_tool_rounds()
-    for i in range(min(n, 60)):
-        yield {'type': 'tool_call', 'name': 'sheet_append', 'input': {'row': i}}
-    yield {'type': 'text', 'content': f'xong {min(n, 60)} vòng, trần {n}'}
+# --- 1b. background work on an API key gets past round 30 (the reported case) ---
+async def fake_tool_loop(key, model, messages, reasoning, tools, route):
+    """Pretend tool loop: call a tool up to the ceiling, then report how many rounds ran."""
+    limit = engine._max_tool_rounds()
+    rounds = min(limit, 60)
+    for row in range(rounds):
+        yield {'type': 'tool_call', 'name': 'sheet_append', 'input': {'row': row}}
+    yield {'type': 'text', 'content': f'xong {rounds} vòng, trần {limit}'}
 
 
-async def _gia_discover(*a, **k):
+async def fake_discover(*a, **k):
     return [{'fn': 'sheet_append', 'schema': {}}], {'sheet_append': 'x'}
 
 
-async def _chay_viec_nen():
+async def run_background_job():
     import mcp_hub
 
-    goc_discover = mcp_hub.discover_all
-    goc_fn = engine.openai_chat_with_mcp
-    mcp_hub.discover_all = _gia_discover
-    engine.openai_chat_with_mcp = _gia_vong_tool
+    saved = (mcp_hub.discover_all, engine.openai_chat_with_mcp)
+    mcp_hub.discover_all = fake_discover
+    engine.openai_chat_with_mcp = fake_tool_loop
     try:
-        eng = aux_engine._ApiAuxEngine('openai', 'gpt-x', api_key='sk-test')
-        out = [ev async for ev in eng.query('điền 60 dòng vào sheet')]
+        aux = aux_engine._ApiAuxEngine('openai', 'gpt-x', api_key='sk-test')
+        return [event async for event in aux.query('điền 60 dòng vào sheet')]
     finally:
-        mcp_hub.discover_all = goc_discover
-        engine.openai_chat_with_mcp = goc_fn
-    return out
+        mcp_hub.discover_all, engine.openai_chat_with_mcp = saved
 
 
 if hasattr(aux_engine, '_ApiAuxEngine'):
-    ra = asyncio.run(_chay_viec_nen())
-    so_tool = sum(1 for e in ra if e.get('type') == 'tool_call')
-    final = next((e.get('content') for e in ra if e.get('type') == 'final'), '')
-    check('việc nền bằng API key chạy quá 30 vòng tool', so_tool == 60, so_tool)
-    check('việc nền thấy trần của chủ (500)', 'trần 500' in final, final)
+    events = asyncio.run(run_background_job())
+    tool_calls = len([e for e in events if e.get('type') == 'tool_call'])
+    last = next((e.get('content') for e in events if e.get('type') == 'final'), '')
+    check('background job on an API key runs past 30 tool rounds', tool_calls == 60, tool_calls)
+    check("background job sees the owner's ceiling (500)", 'trần 500' in last, last)
 else:
-    src = (ROOT / 'server' / 'aux_engine.py').read_text(encoding='utf-8')
-    check('aux_engine bọc vòng tool trong trần của chủ', 'chay_trong_phien_coding' in src)
-
-# ---- 2. Bot giữ trần thấp: chỗ dựng vòng tool cho bot KHÔNG bọc cờ của chủ ----
-msrc = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-_bot = msrc[msrc.find('def _bot_stream_co_tool(') :]
-_bot = _bot[: _bot.find('\ndef ', 10)]
-check('vòng tool của bot không chạy với trần của chủ', 'chay_trong_phien_coding' not in _bot)
-
-# ---- 3. Phanh chống kẹt ----
-g = engine._LapGuard()
-for i in range(25):
-    g.ghi([('naota_process', '{"action":"poll"}')], [f'đang dựng video {i * 4}%'])
-check('thăm dò có tiến triển (kết quả đổi) không bị cắt ở vòng 5', not g.ket() and g.lap == 1)
-for i in range(25, 31):
-    g.ghi([('naota_process', '{"action":"poll"}')], [f'đang dựng video {i * 3}%'])
-check('thăm dò không được chờ vô hạn', g.ket())
-
-g = engine._LapGuard()
-for _ in range(5):
-    g.ghi([('doc_file', '{"path":"a.md"}')], ['cùng nội dung'])
-check('gọi y nguyên, kết quả y nguyên: vẫn cắt ở vòng 5', g.ket())
-
-g = engine._LapGuard()
-for _ in range(4):
-    g.ghi([('doc', '{"p":"a"}')], ['A'])
-    g.ghi([('doc', '{"p":"b"}')], ['B'])
-check('vòng xoay A-B-A-B không tiến triển bị cắt', g.ket())
-
-g = engine._LapGuard()
-for i in range(4):
-    g.ghi([('sleep', '{"s":30}')], [''])
-    g.ghi([('poll', '{}')], [f'{i * 25}%'])
-check('chờ rồi xem tiến độ (kết quả đổi) không bị coi là vòng xoay', not g.ket())
-
-g = engine._LapGuard()
-for i in range(60):
-    g.ghi([('sheet_append', json.dumps({'row': i}))], ['ok'])
-check('60 vòng làm việc thật (tham số mỗi vòng khác) không bị phanh', not g.ket())
-
-# ---- 4. Gọn kết quả tool cũ ----
-cc = [{'role': 'system', 'content': 's'}, {'role': 'user', 'content': 'u'}]
-for i in range(20):
-    cc.append({'role': 'assistant', 'content': '', 'tool_calls': []})
-    cc.append({'role': 'tool', 'tool_call_id': str(i), 'content': f'kq{i}:' + 'x' * 20_000})
-n = engine._gon_ket_qua_cu(cc, 100_000)
-tong = sum(len(m['content']) for m in cc if m['role'] == 'tool')
-check('vượt ngân sách thì rút gọn kết quả cũ', n > 0 and tong <= 100_000, tong)
-check(
-    'các kết quả mới nhất (vừa nửa ngân sách) giữ nguyên văn',
-    all(len(m['content']) > 20_000 for m in cc[-4:] if m['role'] == 'tool'),
-)
-nho = [{'role': 'tool', 'content': 'k' * 12_000} for _ in range(20)]
-engine._gon_ket_qua_cu(nho, 200_000)
-check(
-    'kết quả nhỏ thì giữ nguyên văn đủ 8 cái mới nhất',
-    all(engine._GON_DAU_HIEU not in m['content'] for m in nho[-8:])
-    and engine._GON_DAU_HIEU in nho[0]['content'],
-)
-check(
-    'kết quả bị rút gọn vẫn giữ phần đầu và báo cho model biết',
-    cc[3]['content'].startswith('kq0:') and engine._GON_DAU_HIEU in cc[3]['content'],
-)
-check('chạy lại không rút gọn thêm lần nữa', engine._gon_ket_qua_cu(cc, 100_000) == 0)
-check(
-    'dưới ngân sách thì không đụng tới gì',
-    engine._gon_ket_qua_cu([{'role': 'tool', 'content': 'x' * 50}], 100_000) == 0,
-)
-
-an = [{'role': 'user', 'content': 'u'}]
-for i in range(12):
-    an.append(
-        {
-            'role': 'user',
-            'content': [{'type': 'tool_result', 'tool_use_id': str(i), 'content': 'y' * 30_000}],
-        }
+    check(
+        "aux_engine wraps the tool loop in the owner's ceiling",
+        'chay_trong_phien_coding' in server_source('aux_engine.py'),
     )
-engine._gon_ket_qua_cu(an, 100_000)
+
+# --- 2. bots keep the low ceiling: the bot tool loop does NOT take the owner's flag ---
+main_src = server_source('main.py')
+bot_part = main_src[main_src.find('def _bot_stream_co_tool(') :]
+bot_part = bot_part[: bot_part.find('\ndef ', 10)]
 check(
-    'định dạng Anthropic (tool_result) cũng được rút gọn',
-    engine._GON_DAU_HIEU in an[1]['content'][0]['content'],
+    "the bot tool loop does not run with the owner's ceiling",
+    'chay_trong_phien_coding' not in bot_part,
 )
 
-rs = [
-    {'type': 'function_call_output', 'call_id': str(i), 'output': 'z' * 30_000} for i in range(12)
+# --- 3. the stuck-loop brake ---
+POLL = [('naota_process', '{"action":"poll"}')]
+brake = engine._LapGuard()
+for step in range(25):
+    brake.ghi(POLL, [f'đang dựng video {step * 4}%'])
+check(
+    'polling that makes progress (result changes) is not cut at round 5',
+    not brake.ket() and brake.lap == 1,
+)
+for step in range(25, 31):
+    brake.ghi(POLL, [f'đang dựng video {step * 3}%'])
+check('polling may not wait forever', brake.ket())
+
+brake = engine._LapGuard()
+for _ in range(5):
+    brake.ghi([('doc_file', '{"path":"a.md"}')], ['cùng nội dung'])
+check('same call, same result: still cut at round 5', brake.ket())
+
+brake = engine._LapGuard()
+for _ in range(4):
+    for arg, seen in (('a', 'A'), ('b', 'B')):
+        brake.ghi([('doc', '{"p":"%s"}' % arg)], [seen])
+check('an A-B-A-B cycle with no progress is cut', brake.ket())
+
+brake = engine._LapGuard()
+for step in range(4):
+    brake.ghi([('sleep', '{"s":30}')], [''])
+    brake.ghi([('poll', '{}')], [f'{step * 25}%'])
+check('waiting then checking progress (result changes) is not taken for a cycle', not brake.ket())
+
+brake = engine._LapGuard()
+for step in range(60):
+    brake.ghi([('sheet_append', json.dumps({'row': step}))], ['ok'])
+check('60 rounds of real work (different arguments each round) are not braked', not brake.ket())
+
+# --- 4. shortening old tool results ---
+chat = [{'role': 'system', 'content': 's'}, {'role': 'user', 'content': 'u'}]
+for n in range(20):
+    chat += [
+        {'role': 'assistant', 'content': '', 'tool_calls': []},
+        {'role': 'tool', 'tool_call_id': str(n), 'content': f'kq{n}:' + 'x' * 20_000},
+    ]
+cut = shrink(chat, 100_000)
+tool_total = sum(len(m['content']) for m in chat if m['role'] == 'tool')
+check('over budget: old results are shortened', cut > 0 and tool_total <= 100_000, tool_total)
+check(
+    'the newest results (half the budget) stay word for word',
+    all(len(m['content']) > 20_000 for m in chat[-4:] if m['role'] == 'tool'),
+)
+small = [{'role': 'tool', 'content': 'k' * 12_000} for _ in range(20)]
+shrink(small, 200_000)
+check(
+    'small results: the newest 8 stay whole',
+    all(MARK not in m['content'] for m in small[-8:]) and MARK in small[0]['content'],
+)
+check(
+    'a shortened result keeps its head and tells the model',
+    chat[3]['content'].startswith('kq0:') and MARK in chat[3]['content'],
+)
+check('running again shortens nothing more', shrink(chat, 100_000) == 0)
+check(
+    'under budget nothing is touched',
+    shrink([{'role': 'tool', 'content': 'x' * 50}], 100_000) == 0,
+)
+
+anthropic_style = [{'role': 'user', 'content': 'u'}]
+for n in range(12):
+    block = {'type': 'tool_result', 'tool_use_id': str(n), 'content': 'y' * 30_000}
+    anthropic_style.append({'role': 'user', 'content': [block]})
+shrink(anthropic_style, 100_000)
+check(
+    'Anthropic format (tool_result) is shortened too',
+    MARK in anthropic_style[1]['content'][0]['content'],
+)
+
+responses_style = [
+    {'type': 'function_call_output', 'call_id': str(n), 'output': 'z' * 30_000} for n in range(12)
 ]
-engine._gon_ket_qua_cu(rs, 100_000)
+shrink(responses_style, 100_000)
 check(
-    'định dạng Responses (function_call_output) cũng được rút gọn',
-    engine._GON_DAU_HIEU in rs[0]['output'],
+    'Responses format (function_call_output) is shortened too',
+    MARK in responses_style[0]['output'],
 )
 
-os.environ['NAOTA_TOOL_LOOP_BUDGET_CHARS'] = '0'
+os.environ[BUDGET_VAR] = '0'
 check(
-    'NAOTA_TOOL_LOOP_BUDGET_CHARS=0 tắt việc rút gọn',
-    engine._gon_ket_qua_cu([{'role': 'tool', 'content': 'x' * 900_000}] * 10) == 0,
+    'NAOTA_TOOL_LOOP_BUDGET_CHARS=0 turns shortening off',
+    shrink([{'role': 'tool', 'content': 'x' * 900_000}] * 10) == 0,
 )
-os.environ.pop('NAOTA_TOOL_LOOP_BUDGET_CHARS', None)
+os.environ.pop(BUDGET_VAR, None)
 
-esrc = (ROOT / 'server' / 'engine.py').read_text(encoding='utf-8')
-check(
-    'cả ba vòng tool đều rút gọn trước mỗi vòng',
-    esrc.count('_gon_ket_qua_cu(') == 4,
-    esrc.count('_gon_ket_qua_cu('),
+engine_src = server_source('engine.py')
+calls = engine_src.count('_gon_ket_qua_cu(')
+check('all three tool loops shorten before each round', calls == 4, calls)
+# One shared end-of-round step feeds the brake with that round's results; every loop calls it.
+feeds = (
+    'guard.ghi(calls, outputs)',
+    "outputs = [item.get('output') for item in items[-len(calls) :]]",
+    "[r.get('content') for r in results]",
 )
 check(
-    'cả ba vòng tool đều đưa kết quả vào phanh',
-    # the shared end-of-round step feeds the guard with the round's results; all three loops call it
-    esrc.count('guard.ghi(') == 1
-    and 'guard.ghi(calls, outputs)' in esrc
-    and esrc.count('= _round_wrapup(') == 3
-    and "outputs = [item.get('output') for item in items[-len(calls) :]]" in esrc
-    and "[r.get('content') for r in results]" in esrc,
+    'all three tool loops feed their results to the brake',
+    engine_src.count('guard.ghi(') == 1
+    and engine_src.count('= _round_wrapup(') == 3
+    and all(piece in engine_src for piece in feeds),
 )
 
 print()

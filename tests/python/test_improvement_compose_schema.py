@@ -1,10 +1,10 @@
-"""Real schema-7 stores migrate to the composition schema atomically.
+"""Schema-7 stores move to the composition schema in one atomic step.
 
-The pinned historical ensure() builds the SQL and Fernet fixtures, so nothing here is a
-hand-written stand-in schema. The operation fixture holds a real PREPARED lease, workspace
-and call, with its declared synthetic verifier and ACL-only process controls (no engine
-query). The selection fixture's completed results are labelled synthetic_storage_fixture
-controls and are never treated as native, account or business evidence.
+Fixtures are built by the pinned historical ensure() over real SQL and Fernet, never by a schema
+written out by hand. The operation fixture carries a real PREPARED lease, workspace and call,
+with its declared synthetic verifier and ACL-only process controls, so no engine is queried. The
+completed results of the selection fixture are synthetic_storage_fixture controls and never count
+as native, account or business evidence.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -21,334 +21,319 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-import improvement_store as IM
+import improvement_store as store_code
 from resonance_store import GoalStore
 import test_improvement_operation_execution as operations
-import test_improvement_experiment_selection as selections
+import test_improvement_experiment_selection as selection_suite
 
-
-HISTORICAL = '79e5985c'
-SCHEMA_MODULES = (
+OLD_COMMIT = '79e5985c'
+SCHEMA_BLOCKS = [
     'improvement_case_schema',
     'improvement_trial_schema',
     'improvement_candidate_schema',
     'improvement_experiment_schema',
     'improvement_operation_schema',
     'improvement_view_schema',
+]
+NEW_TABLES = frozenset(
+    ['improvement_compose_authorizations', 'improvement_compose_grants', 'improvement_compositions']
 )
-COMPOSITION_TABLES = {
-    'improvement_compose_authorizations',
-    'improvement_compose_grants',
-    'improvement_compositions',
-}
-SELECTION_CHILD_TABLES = (
+SELECTION_CHILDREN = [
     'improvement_skill_candidates',
     'improvement_experiment_arms',
     'improvement_experiment_selections',
     'improvement_comparisons',
     'improvement_experiment_trial_links',
     'improvement_trial_results',
+]
+# The first three children refuse a DELETE outright.
+NO_DELETE = SELECTION_CHILDREN[:3]
+OPERATION_DELETE = 'DELETE FROM improvement_operations WHERE id=?'
+TABLE_LIST = (
+    "SELECT name FROM sqlite_master WHERE type='table' "
+    "AND (name LIKE 'improvement_%' OR name='agent_calls') ORDER BY name"
 )
-DELETE_GUARDED_TABLES = SELECTION_CHILD_TABLES[:3]
+SHAPE_LIST = (
+    'SELECT type,name,tbl_name,sql FROM sqlite_master '
+    "WHERE name LIKE 'improvement_%' ORDER BY type,name"
+)
 
 
-def _rows(connection, table):
-    return connection.execute('SELECT * FROM "' + table + '" ORDER BY rowid')
+def ordered(connection, table):
+    return connection.execute(f'SELECT * FROM "{table}" ORDER BY rowid')
+
+
+def historical(name):
+    from _improvement_history import load
+
+    return load(OLD_COMMIT, name, f'_compose_historical7_{name}')
+
+
+# Snapshot readers. Other test files borrow them through the class below.
+
+
+def table_rows(store):
+    """Rows of every improvement table and of agent_calls, as ordered tuples."""
+    with closing(store._conn()) as conn:
+        names = [r[0] for r in conn.execute(TABLE_LIST) if r[0] != 'improvement_schema']
+        return {t: [tuple(r) for r in ordered(conn, t)] for t in names}
+
+
+def table_shapes(store):
+    with closing(store._conn()) as conn:
+        return [tuple(r) for r in conn.execute(SHAPE_LIST)]
+
+
+def sealed_files(assets):
+    base = assets.blobs.root
+    return {str(p.relative_to(base)): p.read_bytes() for p in base.rglob('*.enc')}
+
+
+def backup_digests(store):
+    found = store.path.parent.glob(store.path.name + '*.bak')
+    return {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in found}
 
 
 class ComposeSchemaTests(unittest.TestCase):
+    history = staticmethod(table_rows)
+    definitions = staticmethod(table_shapes)
+    blobs = staticmethod(sealed_files)
+    backups = staticmethod(backup_digests)
+
     def setUp(self):
-        self.assertIsNotNone(
-            importlib.util.find_spec('improvement_compose_schema'),
-            'Actual backed-up schema8 composition migration is absent',
-        )
-        self.schema = importlib.import_module('improvement_compose_schema')
-        # The historical modules are loaded once and shared by every test in the class.
-        cls = type(self)
-        if not hasattr(cls, 'old'):
-            cls.old = self.load_historical('improvement_store')
-            cls.old_blocks = {name: self.load_historical(name) for name in SCHEMA_MODULES}
+        spec = importlib.util.find_spec('improvement_compose_schema')
+        self.assertIsNotNone(spec, 'Actual backed-up schema8 composition migration is absent')
+        self.migration = importlib.import_module('improvement_compose_schema')
+        # Loading the historical modules is slow, so the class keeps the first copy.
+        kind = type(self)
+        if not hasattr(kind, 'old'):
+            kind.old = historical('improvement_store')
+            kind.old_blocks = {name: historical(name) for name in SCHEMA_BLOCKS}
 
-    @staticmethod
-    def load_historical(name):
-        import _improvement_history
+    # Fixtures
 
-        return _improvement_history.load(HISTORICAL, name, '_compose_historical7_' + name)
-
-    def _build_with_old_ensure(self, fixture, label, build):
-        """Run a borrowed fixture's setUp and build step while the schema-7 ensure is active."""
-        with patch.object(IM, 'ensure', side_effect=self.old.ensure):
-            fixture.setUp()
-            self.addCleanup(lambda: self.assertTrue(fixture.doCleanups(), label))
-            return build()
+    def under_old_ensure(self, sample, cleanup_message, step):
+        """setUp a borrowed fixture and run `step` with the schema-7 ensure swapped in."""
+        with patch.object(store_code, 'ensure', side_effect=self.old.ensure):
+            sample.setUp()
+            self.addCleanup(lambda: self.assertTrue(sample.doCleanups(), cleanup_message))
+            return step()
 
     def operation_fixture(self):
-        fixture = operations.OperationExecutionTests()
+        sample = operations.OperationExecutionTests()
 
-        def build():
-            service = fixture.execution()
-            return (service, *fixture.prepared(service))
+        def step():
+            runner = sample.execution()
+            return runner, sample.prepared(runner)
 
-        service, record, token, receipt = self._build_with_old_ensure(
-            fixture, 'Operation fixture cleanup failed', build
-        )
-        self.assertEqual(self.old._schema_version(fixture.store), 7)
+        runner, prepared = self.under_old_ensure(sample, 'Operation fixture cleanup failed', step)
+        record, token, receipt = prepared
+        self.expect_old_version(sample.store)
         self.assertEqual(record['status'], 'prepared')
-        last_call = record['attempts'][-1]['call_id']
-        self.assertIsNone(service.ledger.get(last_call)['engine_at'])
-        return fixture, service, record, token, receipt
+        call_id = record['attempts'][-1]['call_id']
+        self.assertIsNone(runner.ledger.get(call_id)['engine_at'])
+        return sample, runner, record, token, receipt
 
     def selection_fixture(self):
-        fixture = selections.ExperimentSelectionTests()
-        self._build_with_old_ensure(fixture, 'Selection fixture cleanup failed', fixture.select)
-        self.assertEqual(self.old._schema_version(fixture.store), 7)
-        return fixture
+        sample = selection_suite.ExperimentSelectionTests()
+        self.under_old_ensure(sample, 'Selection fixture cleanup failed', sample.select)
+        self.expect_old_version(sample.store)
+        return sample
 
-    def empty_schema7_store(self):
-        directory = tempfile.TemporaryDirectory(prefix='compose-schema7-')
-        self.addCleanup(directory.cleanup)
-        store = GoalStore(Path(directory.name) / 'resonance.sqlite3')
-        self.old.ensure(store)
-        self.assertEqual(self.old._schema_version(store), 7)
-        return store
+    def blank_schema7(self):
+        folder = tempfile.TemporaryDirectory(prefix='compose-schema7-')
+        self.addCleanup(folder.cleanup)
+        db = GoalStore(Path(folder.name) / 'resonance.sqlite3')
+        self.old.ensure(db)
+        self.expect_old_version(db)
+        return db
 
-    @staticmethod
-    def history(store):
-        """Every improvement table (plus agent_calls) as ordered row tuples."""
-        with closing(store._conn()) as connection:
-            names = [
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' "
-                    "AND (name LIKE 'improvement_%' OR name='agent_calls') ORDER BY name"
-                )
-                if row[0] != 'improvement_schema'
-            ]
-            return {name: [tuple(row) for row in _rows(connection, name)] for name in names}
+    def capture(self, sample):
+        return table_rows(sample.store), sealed_files(sample.assets)
 
-    @staticmethod
-    def definitions(store):
-        with closing(store._conn()) as connection:
-            return [
-                tuple(row)
-                for row in connection.execute(
-                    'SELECT type,name,tbl_name,sql FROM sqlite_master '
-                    "WHERE name LIKE 'improvement_%' ORDER BY type,name"
-                )
-            ]
+    # Checks
 
-    @staticmethod
-    def blobs(assets):
-        root = assets.blobs.root
-        return {str(path.relative_to(root)): path.read_bytes() for path in root.rglob('*.enc')}
+    def expect_old_version(self, db):
+        self.assertEqual(self.old._schema_version(db), 7)
 
-    @staticmethod
-    def backups(store):
-        return {
-            path: hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in store.path.parent.glob(store.path.name + '*.bak')
-        }
+    def expect_new_version(self, db):
+        self.assertEqual(store_code._schema_version(db), store_code.SCHEMA_VERSION)
 
-    def snapshot(self, fixture):
-        return self.history(fixture.store), self.blobs(fixture.assets)
+    def expect_rows_kept(self, db, earlier):
+        now = table_rows(db)
+        self.assertEqual({t: now[t] for t in earlier}, earlier)
 
-    def assert_old_rows_kept(self, store, before):
-        after = self.history(store)
-        self.assertEqual({name: after[name] for name in before}, before)
+    def assert_foreign_keys(self, db):
+        with closing(db._conn()) as conn:
+            self.assertEqual(conn.execute('PRAGMA foreign_keys').fetchone()[0], 1)
+            self.assertEqual(conn.execute('PRAGMA foreign_key_check').fetchall(), [])
 
-    def assert_foreign_keys(self, store):
-        with closing(store._conn()) as connection:
-            self.assertEqual(connection.execute('PRAGMA foreign_keys').fetchone()[0], 1)
-            self.assertEqual(connection.execute('PRAGMA foreign_key_check').fetchall(), [])
+    def expect_refused(self, db, sql, params=()):
+        with self.assertRaises(sqlite3.IntegrityError), db._Tx(db) as conn:
+            conn.execute(sql, params)
 
-    def assert_write_refused(self, store, sql, args=()):
-        with self.assertRaises(sqlite3.IntegrityError), store._Tx(store) as connection:
-            connection.execute(sql, args)
-
-    def assert_one_new_backup(self, store, earlier_backups, before_rows):
-        """Exactly one new schema-7 backup appeared, holding the pre-migration rows."""
-        after = self.backups(store)
-        self.assertEqual({path: after[path] for path in earlier_backups}, earlier_backups)
-        added = set(after) - set(earlier_backups)
+    def expect_single_backup(self, db, prior, earlier_rows):
+        """One new schema-7 backup exists, it holds the rows from before the migration."""
+        now = backup_digests(db)
+        self.assertEqual({p: now[p] for p in prior}, prior)
+        fresh = set(now) - set(prior)
         self.assertEqual(
-            len(added), 1, 'one serialized schema7 backup, no existing backup overwritten'
+            len(fresh), 1, 'one serialized schema7 backup, no existing backup overwritten'
         )
-        with closing(sqlite3.connect(added.pop())) as connection:
-            self.assertEqual(
-                connection.execute('SELECT version FROM improvement_schema').fetchone()[0], 7
-            )
-            self.assertEqual(connection.execute('PRAGMA foreign_key_check').fetchall(), [])
-            for name, rows in before_rows.items():
-                self.assertEqual(_rows(connection, name).fetchall(), rows)
-        return after
+        with closing(sqlite3.connect(fresh.pop())) as conn:
+            version = conn.execute('SELECT version FROM improvement_schema').fetchone()[0]
+            self.assertEqual(version, 7)
+            self.assertEqual(conn.execute('PRAGMA foreign_key_check').fetchall(), [])
+            for table, kept in earlier_rows.items():
+                self.assertEqual(ordered(conn, table).fetchall(), kept)
+        return now
 
-    def test_real_prepared_operation_children_call_ledger_blobs_guards_and_schema7_backup_survive(
-        self,
-    ):
-        fixture, service, record, token, receipt = self.operation_fixture()
-        store = fixture.store
-        before, ciphertext = self.snapshot(fixture)
-        earlier_backups = self.backups(store)
-        for table in ('improvement_operations', 'improvement_operation_attempts', 'agent_calls'):
-            self.assertTrue(before[table])
+    # Tests
 
-        IM.ensure(store)
-        self.assertEqual(IM._schema_version(store), IM.SCHEMA_VERSION)
-        self.assert_old_rows_kept(store, before)
-        self.assertEqual(self.blobs(fixture.assets), ciphertext)
-        self.assertEqual(service.workspace.validate(receipt)['data'], fixture.data)
-        self.assert_foreign_keys(store)
-        backups_after = self.assert_one_new_backup(store, earlier_backups, before)
-        with closing(store._conn()) as connection:
-            tables = {
-                row[0]
-                for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            }
-        self.assertTrue(COMPOSITION_TABLES <= tables)
-        self.assert_write_refused(
-            store, 'DELETE FROM improvement_operations WHERE id=?', (record['operation_id'],)
+    def test_prepared_operation_rows_ledger_blobs_and_guards_survive_with_one_backup(self):
+        sample, runner, record, _token, receipt = self.operation_fixture()
+        db = sample.store
+        earlier, sealed = self.capture(sample)
+        prior = backup_digests(db)
+        for table in ['improvement_operations', 'improvement_operation_attempts', 'agent_calls']:
+            self.assertTrue(earlier[table])
+
+        store_code.ensure(db)
+        self.expect_new_version(db)
+        self.expect_rows_kept(db, earlier)
+        self.assertEqual(sealed_files(sample.assets), sealed)
+        self.assertEqual(runner.workspace.validate(receipt)['data'], sample.data)
+        self.assert_foreign_keys(db)
+        after = self.expect_single_backup(db, prior, earlier)
+        with closing(db._conn()) as conn:
+            cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            present = {r[0] for r in cursor}
+        self.assertTrue(NEW_TABLES <= present)
+        self.expect_refused(db, OPERATION_DELETE, (record['operation_id'],))
+
+        # An old reader refuses the newer schema and never tries to back it up.
+        no_backup = patch.object(
+            db, '_backup_before', side_effect=AssertionError('Old reader cannot back up')
         )
-
-        # The old reader refuses the newer schema without trying to back it up.
-        with patch.object(
-            store, '_backup_before', side_effect=AssertionError('Old reader cannot back up')
-        ):
-            with self.assertRaises(self.old.SchemaError):
-                self.old.ensure(store)
-        # Running the new ensure again changes nothing.
-        IM.ensure(store)
-        self.assert_old_rows_kept(store, before)
-        self.assertEqual(self.backups(store), backups_after)
-        self.assertEqual(IM._SCHEMA, self.old._SCHEMA)
-        for name, historical in self.old_blocks.items():
-            current = importlib.import_module(name)
+        with no_backup, self.assertRaises(self.old.SchemaError):
+            self.old.ensure(db)
+        # A second run of the new ensure is a no-op.
+        store_code.ensure(db)
+        self.expect_rows_kept(db, earlier)
+        self.assertEqual(backup_digests(db), after)
+        self.assertEqual(store_code._SCHEMA, self.old._SCHEMA)
+        for name, old_block in self.old_blocks.items():
+            live = importlib.import_module(name)
             self.assertEqual(
-                current.SCHEMA, historical.SCHEMA, name + ' old schema constants must be preserved'
+                live.SCHEMA, old_block.SCHEMA, f'{name} old schema constants must be preserved'
             )
             self.assertEqual(
-                current.IMMUTABLE,
-                historical.IMMUTABLE,
-                name + ' historical immutable inventory must be preserved',
+                live.IMMUTABLE,
+                old_block.IMMUTABLE,
+                f'{name} historical immutable inventory must be preserved',
             )
 
-    def test_real_nonempty_proposal_arm_selection_and_outcome_children_survive(self):
-        fixture = self.selection_fixture()
-        store = fixture.store
-        before, ciphertext = self.snapshot(fixture)
-        for table in SELECTION_CHILD_TABLES:
-            self.assertTrue(before[table], table)
-        IM.ensure(store)
-        self.assertEqual(IM._schema_version(store), IM.SCHEMA_VERSION)
-        self.assert_old_rows_kept(store, before)
-        self.assertEqual(self.blobs(fixture.assets), ciphertext)
-        self.assert_foreign_keys(store)
-        for table in DELETE_GUARDED_TABLES:
-            with (
-                self.subTest(table=table),
-                self.assertRaises(sqlite3.IntegrityError),
-                store._Tx(store) as connection,
-            ):
-                connection.execute('DELETE FROM ' + table)
-        self.assert_old_rows_kept(store, before)
+    def test_selection_children_with_rows_survive_and_keep_their_delete_guards(self):
+        sample = self.selection_fixture()
+        db = sample.store
+        earlier, sealed = self.capture(sample)
+        for table in SELECTION_CHILDREN:
+            self.assertTrue(earlier[table], table)
+        store_code.ensure(db)
+        self.expect_new_version(db)
+        self.expect_rows_kept(db, earlier)
+        self.assertEqual(sealed_files(sample.assets), sealed)
+        self.assert_foreign_keys(db)
+        for table in NO_DELETE:
+            with self.subTest(table=table):
+                with self.assertRaises(sqlite3.IntegrityError), db._Tx(db) as conn:
+                    conn.execute(f'DELETE FROM {table}')
+        self.expect_rows_kept(db, earlier)
 
-    def test_failure_after_actual_first_table_rebuild_rolls_back_schema7_records_and_guards(self):
-        fixture, service, record, token, receipt = self.operation_fixture()
-        store = fixture.store
-        before, ciphertext = self.snapshot(fixture)
-        definitions = self.definitions(store)
-        real_rebuild = self.schema._rebuild_table
-        rebuild_calls = []
+    def test_failure_after_the_first_real_table_rebuild_rolls_everything_back(self):
+        sample, _runner, record, _token, _receipt = self.operation_fixture()
+        db = sample.store
+        earlier, sealed = self.capture(sample)
+        shape = table_shapes(db)
+        real_rebuild = self.migration._rebuild_table
+        copies = []
 
-        def rebuild_then_fail(*args, **kwargs):
+        def rebuild_and_break(*args, **kwargs):
             real_rebuild(*args, **kwargs)
-            rebuild_calls.append(True)
-            raise OSError('injected after actual table-copy/drop/rename boundary')
+            copies.append(True)
+            raise OSError('failure injected once a real table copy, drop and rename is done')
 
-        with (
-            patch.object(self.schema, '_rebuild_table', side_effect=rebuild_then_fail),
-            self.assertRaises(OSError),
-        ):
-            IM.ensure(store)
-        # One table was really rebuilt before the failure; the whole migration rolled back.
-        self.assertEqual(rebuild_calls, [True])
-        self.assertEqual(self.old._schema_version(store), 7)
-        self.assertEqual(self.history(store), before)
-        self.assertEqual(self.definitions(store), definitions)
-        self.assertEqual(self.blobs(fixture.assets), ciphertext)
-        self.assert_foreign_keys(store)
-        self.assert_write_refused(
-            store, 'DELETE FROM improvement_operations WHERE id=?', (record['operation_id'],)
-        )
+        broken = patch.object(self.migration, '_rebuild_table', side_effect=rebuild_and_break)
+        with broken, self.assertRaises(OSError):
+            store_code.ensure(db)
+        # One table really was rebuilt before failing; the migration as a whole rolled back.
+        self.assertEqual(copies, [True])
+        self.expect_old_version(db)
+        self.assertEqual(table_rows(db), earlier)
+        self.assertEqual(table_shapes(db), shape)
+        self.assertEqual(sealed_files(sample.assets), sealed)
+        self.assert_foreign_keys(db)
+        self.expect_refused(db, OPERATION_DELETE, (record['operation_id'],))
 
-    def test_absent_or_modified_actual_schema7_operation_guard_is_not_silently_repaired(self):
-        for replace_with_unknown in (False, True):
-            with self.subTest(altered=replace_with_unknown):
-                store = self.empty_schema7_store()
-                with store._Tx(store) as connection:
-                    connection.execute('DROP TRIGGER improvement_operation_delete')
-                    if replace_with_unknown:
-                        connection.execute(
+    def test_missing_or_changed_schema7_operation_guard_is_refused_not_repaired(self):
+        for swapped in [False, True]:
+            with self.subTest(altered=swapped):
+                db = self.blank_schema7()
+                with db._Tx(db) as conn:
+                    conn.execute('DROP TRIGGER improvement_operation_delete')
+                    if swapped:
+                        conn.execute(
                             'CREATE TRIGGER improvement_operation_delete BEFORE DELETE ON improvement_operations '
                             "BEGIN SELECT RAISE(ABORT,'different unknown guard'); END"
                         )
-                before = self.history(store)
-                definitions = self.definitions(store)
-                earlier_backups = self.backups(store)
-                with self.assertRaises((IM.SchemaError, IM.ConflictError)):
-                    IM.ensure(store)
-                self.assertEqual(self.old._schema_version(store), 7)
-                self.assertEqual(self.history(store), before)
-                self.assertEqual(self.definitions(store), definitions)
+                earlier = table_rows(db)
+                shape = table_shapes(db)
+                prior = backup_digests(db)
+                with self.assertRaises((store_code.SchemaError, store_code.ConflictError)):
+                    store_code.ensure(db)
+                self.expect_old_version(db)
+                self.assertEqual(table_rows(db), earlier)
+                self.assertEqual(table_shapes(db), shape)
                 self.assertEqual(
-                    self.backups(store),
-                    earlier_backups,
+                    backup_digests(db),
+                    prior,
                     'refuse unknown schema before making a migration backup',
                 )
 
-    def test_two_actual_writers_serialize_one_schema7_backup_and_leave_ordinary_connections_fk_on(
-        self,
-    ):
-        fixture = self.selection_fixture()
-        store = fixture.store
-        before = self.history(store)
-        earlier_backups = self.backups(store)
-        start_together = threading.Barrier(2)
+    def test_two_concurrent_migrators_make_one_backup_and_keep_foreign_keys_on(self):
+        db = self.selection_fixture().store
+        earlier = table_rows(db)
+        prior = backup_digests(db)
+        together = threading.Barrier(2)
 
-        def migrate_and_read_fk_flag(_):
-            start_together.wait(timeout=10)
-            IM.ensure(store)
-            with closing(store._conn()) as connection:
-                return connection.execute('PRAGMA foreign_keys').fetchone()[0]
+        def migrate(_index):
+            together.wait(timeout=10)
+            store_code.ensure(db)
+            with closing(db._conn()) as conn:
+                return conn.execute('PRAGMA foreign_keys').fetchone()[0]
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            self.assertEqual(list(pool.map(migrate_and_read_fk_flag, (1, 2))), [1, 1])
-        self.assertEqual(IM._schema_version(store), IM.SCHEMA_VERSION)
-        self.assert_old_rows_kept(store, before)
-        self.assert_one_new_backup(store, earlier_backups, before)
-        self.assert_foreign_keys(store)
+        with ThreadPoolExecutor(2) as workers:
+            flags = list(workers.map(migrate, (1, 2)))
+        self.assertEqual(flags, [1, 1])
+        self.expect_new_version(db)
+        self.expect_rows_kept(db, earlier)
+        self.expect_single_backup(db, prior, earlier)
+        self.assert_foreign_keys(db)
 
-    def test_direct_ordinary_ordinal_three_cannot_bypass_typed_composition_publication(self):
-        fixture = self.selection_fixture()
-        store = fixture.store
-        IM.ensure(store)
-        before = self.history(store)
-        with closing(store._conn()) as connection:
-            forged = dict(
-                connection.execute('SELECT * FROM improvement_skill_candidates LIMIT 1').fetchone()
-            )
-        # Ordinal 3 is reserved for composition publications; a plain insert must fail.
-        forged.update(id='isc_unproven_direct_ordinal3', ordinal=3)
-        columns = list(forged)
-        insert_sql = (
-            'INSERT INTO improvement_skill_candidates ('
-            + ','.join(columns)
-            + ') VALUES('
-            + ','.join('?' for _ in columns)
-            + ')'
-        )
-        self.assert_write_refused(store, insert_sql, [forged[key] for key in columns])
-        self.assert_old_rows_kept(store, before)
-        self.assert_foreign_keys(store)
+    def test_plain_insert_at_ordinal_three_cannot_skip_typed_composition_publication(self):
+        db = self.selection_fixture().store
+        store_code.ensure(db)
+        earlier = table_rows(db)
+        with closing(db._conn()) as conn:
+            row = conn.execute('SELECT * FROM improvement_skill_candidates LIMIT 1').fetchone()
+        # Ordinal 3 belongs to composition publications, so a direct insert has to fail.
+        forged = {**dict(row), 'id': 'isc_unproven_direct_ordinal3', 'ordinal': 3}
+        names = list(forged)
+        marks = ','.join('?' * len(names))
+        insert = f'INSERT INTO improvement_skill_candidates ({",".join(names)}) VALUES({marks})'
+        self.expect_refused(db, insert, [forged[n] for n in names])
+        self.expect_rows_kept(db, earlier)
+        self.assert_foreign_keys(db)
 
 
 if __name__ == '__main__':

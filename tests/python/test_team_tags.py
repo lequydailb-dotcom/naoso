@@ -1,9 +1,10 @@
-"""team project tags, and the Teams page opens the team the owner worked in last.
+"""Team tags for grouping projects, and the Teams page reopening the team the owner used last.
 
-    python tests/python/test_team_tags.py
+Run with `python tests/python/test_team_tags.py`.
 
-Yêu cầu: khi vào team thì mở đoạn chat mà chủ team đang làm việc gần nhất; team phải gắn được
-tag phân loại, nhiều team cùng một dự án thì add vào chung một tag. Runs the real host, no model call.
+The owner asked for two things: entering Teams should open the chat they were working in most
+recently, and a team should carry category tags so several teams of one project share a tag. This
+drives the real host; no model is called.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -13,11 +14,11 @@ import time
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-team-tags-')
-BR = Path(tempfile.mkdtemp(prefix='naota-team-tags-brain-')).resolve()
-(BR / 'agents').mkdir()
-for slug, name in (('lan', 'Lan'), ('minh', 'Minh')):
-    (BR / 'agents' / f'{slug}.md').write_text(
-        f'---\nname: {name}\nrole: Thành viên\n---\nBạn là {name}.\n',
+BRAIN_DIR = Path(tempfile.mkdtemp(prefix='naota-team-tags-brain-')).resolve()
+(BRAIN_DIR / 'agents').mkdir()
+for slug, display in (('lan', 'Lan'), ('minh', 'Minh')):
+    (BRAIN_DIR / 'agents' / f'{slug}.md').write_text(
+        f'---\nname: {display}\nrole: Thành viên\n---\nBạn là {display}.\n',
         encoding='utf-8',
         newline='\n',
     )
@@ -27,150 +28,154 @@ import team_store  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 fails = []
+BRAIN = {'brain': str(BRAIN_DIR)}
+SAME_ORIGIN = {'origin': 'http://127.0.0.1:8080'}
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:500]}' if extra and not cond else '')
-    )
+    shown = f'  {str(extra)[:500]}' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
     if not cond:
         fails.append(name)
 
 
 api = main._TEAM_API
+# Close any coroutine handed to spawn so no background reply actually runs.
 api.deps.spawn = lambda coro: coro.close() if hasattr(coro, 'close') else None
 client = TestClient(main.app, base_url='http://127.0.0.1:8080')
-H = {'origin': 'http://127.0.0.1:8080'}
-B = str(BR)
+
+
+def create_team(name):
+    body = {'name': name, 'members': ['lan', 'minh'], 'leader_slug': 'lan'}
+    return client.post('/teams', params=BRAIN, headers=SAME_ORIGIN, json=body).json()['team']
+
+
+def set_tags(team, tags):
+    return client.patch(
+        f"/teams/{team['team_id']}", params=BRAIN, headers=SAME_ORIGIN, json={'tags': tags}
+    )
+
+
+def listed_teams():
+    return client.get('/teams', params=BRAIN).json()['teams']
+
+
+def stored(team):
+    return api.teams().get(team['team_id'])
+
 
 # ---- cleaning ----
-ct = team_store.clean_tags
+clean = team_store.clean_tags
+messy = ['  Web  bán hàng ', 'web bán HÀNG', '', 'Q4']
 check(
     'tags are trimmed, inner spaces collapsed, empties and case duplicates dropped (first spelling kept)',
-    ct(['  Web  bán hàng ', 'web bán HÀNG', '', 'Q4']) == ['Web bán hàng', 'Q4'],
-    ct(['  Web  bán hàng ', 'web bán HÀNG', '', 'Q4']),
+    clean(messy) == ['Web bán hàng', 'Q4'],
+    clean(messy),
 )
-check('a comma separated string is accepted', ct('A, B ,a') == ['A', 'B'])
+check('a comma separated string is accepted', clean('A, B ,a') == ['A', 'B'])
 check(
     'at most TAGS_MAX tags of at most TAG_CHARS characters',
-    len(ct([f't{i}' for i in range(20)])) == team_store.TAGS_MAX
-    and len(ct(['x' * 80])[0]) == team_store.TAG_CHARS,
+    len(clean([f't{i}' for i in range(20)])) == team_store.TAGS_MAX
+    and len(clean(['x' * 80])[0]) == team_store.TAG_CHARS,
 )
 try:
-    ct(42)
-    bad = False
+    clean(42)
+    refused = False
 except team_store.TeamError:
-    bad = True
-check('a non-list is refused', bad)
+    refused = True
+check('a non-list is refused', refused)
 
-
-def make(name):
-    r = client.post(
-        '/teams',
-        params={'brain': B},
-        headers=H,
-        json={'name': name, 'members': ['lan', 'minh'], 'leader_slug': 'lan'},
-    )
-    return r.json()['team']
-
-
-t1, t2, t3 = make('Nội dung Web'), make('Quảng cáo Web'), make('Game')
+web_content, web_ads, game = (
+    create_team('Nội dung Web'),
+    create_team('Quảng cáo Web'),
+    create_team('Game'),
+)
 check(
     'a new team has no tags and no owner time',
-    t1.get('tags') == [] and t1.get('owner_at') is None,
-    t1,
+    web_content.get('tags') == [] and web_content.get('owner_at') is None,
+    web_content,
 )
 
 # ---- PATCH tags ----
-for t in (t1, t2):
-    r = client.patch(
-        f"/teams/{t['team_id']}",
-        params={'brain': B},
-        headers=H,
-        json={'tags': ['Web bán hàng', ' web bán hàng ']},
-    )
+for team in (web_content, web_ads):
+    tagged = set_tags(team, ['Web bán hàng', ' web bán hàng '])
 check(
     'PATCH stores cleaned tags and returns them',
-    r.status_code == 200 and r.json()['team']['tags'] == ['Web bán hàng'],
-    r.text,
+    tagged.status_code == 200 and tagged.json()['team']['tags'] == ['Web bán hàng'],
+    tagged.text,
 )
-r = client.patch(f"/teams/{t1['team_id']}", params={'brain': B}, headers=H, json={'tags': 'nope'})
+from_string = set_tags(web_content, 'nope')
 check(
     'PATCH with a plain string still cleans it into a list',
-    r.status_code == 200 and r.json()['team']['tags'] == ['nope'],
-    r.text,
+    from_string.status_code == 200 and from_string.json()['team']['tags'] == ['nope'],
+    from_string.text,
 )
-client.patch(
-    f"/teams/{t1['team_id']}", params={'brain': B}, headers=H, json={'tags': ['Web bán hàng', 'Q4']}
-)
-lst = client.get('/teams', params={'brain': B}).json()['teams']
-by = {t['team_id']: t for t in lst}
+set_tags(web_content, ['Web bán hàng', 'Q4'])
+tags_by_team = {t['team_id']: t['tags'] for t in listed_teams()}
 check(
     "GET /teams carries every team's tags; two teams share one tag",
-    by[t1['team_id']]['tags'] == ['Web bán hàng', 'Q4']
-    and by[t2['team_id']]['tags'] == ['Web bán hàng']
-    and by[t3['team_id']]['tags'] == [],
-    {k: v['tags'] for k, v in by.items()},
+    tags_by_team[web_content['team_id']] == ['Web bán hàng', 'Q4']
+    and tags_by_team[web_ads['team_id']] == ['Web bán hàng']
+    and tags_by_team[game['team_id']] == [],
+    tags_by_team,
 )
-ev = [e for e in api.teams().events(t1['team_id'], 50) if e['kind'] == 'updated']
+edits = [e for e in api.teams().events(web_content['team_id'], 50) if e['kind'] == 'updated']
 check(
     'changing tags is logged like any team edit (before and after)',
     any(
         e['after'].get('tags') == ['Web bán hàng', 'Q4'] and e['before'].get('tags') == ['nope']
-        for e in ev
+        for e in edits
     ),
-    ev,
+    edits,
 )
-r = client.patch(f"/teams/{t1['team_id']}", params={'brain': B}, headers=H, json={'tags': []})
-check('an empty list removes every tag', r.json()['team']['tags'] == [])
+check('an empty list removes every tag', set_tags(web_content, []).json()['team']['tags'] == [])
 
-# ---- last worked team ----
-order_before = [t['team_id'] for t in client.get('/teams', params={'brain': B}).json()['teams']]
-upd_before = api.teams().get(t3['team_id'])['updated_at']
-r = client.post(f"/teams/{t3['team_id']}/opened", params={'brain': B}, headers=H)
-after = api.teams().get(t3['team_id'])
+# ---- the team worked in last ----
+order_before = [t['team_id'] for t in listed_teams()]
+updated_before = stored(game)['updated_at']
+opened = client.post(f"/teams/{game['team_id']}/opened", params=BRAIN, headers=SAME_ORIGIN)
+game_now = stored(game)
 check(
     "POST /opened marks the owner's time on that team",
-    r.status_code == 200 and after['owner_at'],
-    r.text,
+    opened.status_code == 200 and game_now['owner_at'],
+    opened.text,
 )
 check(
     'opening is not an edit: list order and updated_at stay',
-    after['updated_at'] == upd_before
-    and [t['team_id'] for t in client.get('/teams', params={'brain': B}).json()['teams']]
-    == order_before,
+    game_now['updated_at'] == updated_before
+    and [t['team_id'] for t in listed_teams()] == order_before,
 )
-check(
-    'opening an unknown team is a 404',
-    client.post('/teams/tm_nope/opened', params={'brain': B}, headers=H).status_code == 404,
-)
+unknown = client.post('/teams/tm_nope/opened', params=BRAIN, headers=SAME_ORIGIN)
+check('opening an unknown team is a 404', unknown.status_code == 404)
+# A short pause so the message's timestamp is strictly later than the open above.
 time.sleep(0.02)
 client.post(
-    f"/teams/{t2['team_id']}/messages",
-    params={'brain': B},
-    headers=H,
+    f"/teams/{web_ads['team_id']}/messages",
+    params=BRAIN,
+    headers=SAME_ORIGIN,
     json={'text': 'Chào cả nhóm', 'client_msg_id': 'm1'},
 )
-o2, o3 = api.teams().get(t2['team_id'])['owner_at'], api.teams().get(t3['team_id'])['owner_at']
+ads_time, game_time = stored(web_ads)['owner_at'], stored(game)['owner_at']
 check(
     "sending a message also marks the owner's time, newer than the earlier open",
-    o2 and o3 and o2 > o3,
-    (o2, o3),
+    ads_time and game_time and ads_time > game_time,
+    (ads_time, game_time),
 )
-lst = client.get('/teams', params={'brain': B}).json()['teams']
-best = max(lst, key=lambda t: t.get('owner_at') or 0)
+teams_now = listed_teams()
+latest = max(teams_now, key=lambda t: t.get('owner_at') or 0)
 check(
     'GET /teams tells the page which team was worked in last',
-    best['team_id'] == t2['team_id'],
-    [(t['name'], t['owner_at']) for t in lst],
+    latest['team_id'] == web_ads['team_id'],
+    [(t['name'], t['owner_at']) for t in teams_now],
 )
 
-src = (ROOT / 'dashboard' / 'teams.js').read_text(encoding='utf-8')
+page_script = (ROOT / 'dashboard' / 'teams.js').read_text(encoding='utf-8')
 check(
     'the page opens the last worked team once per visit and tells the server when a team is opened',
-    'lastWorkedTeam(state.teams)' in src and 'state.autoOpened = true' in src and "'/opened'" in src,
+    all(
+        needle in page_script
+        for needle in ('lastWorkedTeam(state.teams)', 'state.autoOpened = true', "'/opened'")
+    ),
 )
 
 print()

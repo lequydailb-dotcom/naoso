@@ -1,22 +1,23 @@
-"""A long bot answer sent as several Zalo messages never makes the bot step aside.
+"""A long bot answer that Zalo splits into several messages never makes the bot step aside.
 
-    python tests/run.py zalo_long_answer_echo      (no network, no MCP)
+    python tests/run.py zalo_long_answer_echo      (offline, no MCP)
 
-A personal-Zalo bot sent a long answer, Zalo got it as two messages. About 90 s later the history
-catch-up (`zalo_personal_channel.catch_up`) found the second part in naota-zalo's `history.jsonl` and wrote it as the
-OWNER's message ("recovered": true), so `_TAY` was set and the bot stayed out of that chat for `nhuong_tay_phut`:
-the next two customer messages got no answer. The answer's inbox row is ONE message holding only the first part's id
-(`attach_echo_id`), and `_own_already_stored` skipped rows that have an id and only matched equal or same-start text.
-Another report described the same pattern: after each long AI message one or two "human" duplicates a second or two
-later, then silence.
+What went wrong: a personal-Zalo bot sent a long answer and Zalo delivered it as two messages. About
+90 s later the history catch-up (`zalo_personal_channel.catch_up`) found part two in naota-zalo's
+`history.jsonl` and stored it as the OWNER's message ("recovered": true). That set `_TAY`, and the bot
+kept out of the chat for `nhuong_tay_phut`, leaving the next two customer messages unanswered. The
+answer's inbox row is a SINGLE message that only carries the first part's id (`attach_echo_id`), and
+`_own_already_stored` ignored rows with an id and only matched identical or same-prefix text.
+A second report showed the same thing: after each long AI message, one or two "human" copies a second
+or two later, then silence.
 
-This file guards:
-  1. a later part the live feed missed is recognised through what the bot remembered sending (`_DA_GUI`),
-  2. a later part the live feed already took for an echo is never written again (the reported pattern),
-  3. the same after a restart, when nothing is remembered: the part lies inside the stored answer,
-  4. short parts the bot chose to send (`bot_split`), and an image the bot sent,
-  5. and the owner typing on the phone still makes the bot step aside, recovered or live, even with words the
-     bot or the owner already sent once.
+What is pinned here:
+  1. a later part the live feed missed is recognised from what the bot remembers sending (`_DA_GUI`);
+  2. a later part the live feed already treated as an echo is not stored again (the reported case);
+  3. the same after a restart, with nothing remembered: the part sits inside the stored answer;
+  4. short parts the bot split on purpose (`bot_split`), and a picture the bot sent;
+  5. the owner typing on the phone still makes the bot step aside, live or recovered, even when the
+     words repeat something the bot or the owner already sent.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -37,70 +38,79 @@ import conversations  # noqa: E402
 import zalo_personal_channel as zc  # noqa: E402
 from channels import zalo_personal as zp  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+    detail = f'  [{extra}]' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
 NOW = time.time()
-CONN = {
-    'id': 'zalo-1',
+ACCOUNT = 'zalo-1'
+CONNECTION = {
+    'id': ACCOUNT,
     'label': 'Shop',
     'connector_id': 'zalo',
     'env': {'HOME': tempfile.mkdtemp(prefix='zhome-')},
 }
-SENT = []
+delivered_parts = []
+handed_to_bot = []
 
 
-async def fake_call(conn, tool, args):
+async def fake_mcp(conn, tool, args):
     if tool == 'zalo_send_message':
-        SENT.append(str(args.get('text') or ''))
+        delivered_parts.append(str(args.get('text') or ''))
         return {'success': True}
     return {}
 
 
-zc._ket_noi = lambda: [CONN]
-zc._goi = fake_call
+zc._ket_noi = lambda: [CONNECTION]
+zc._goi = fake_mcp
 zp.NGHI_GIUA_DOAN = 0
-HANDED = []
-zc._giao_cho_bot = lambda conn, ev: HANDED.append(ev)
-CHATS = ('c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7')
-tt = zc._TT.setdefault('zalo-1', {})
-tt['first_read'] = NOW - 3600
-tt['drained'] = True
-tt['ten'] = {c: {'name': 'Khach ' + c, 'type': 'dm'} for c in CHATS}
+zc._giao_cho_bot = lambda conn, ev: handed_to_bot.append(ev)
+reader_state = zc._TT.setdefault(ACCOUNT, {})
+reader_state['first_read'] = NOW - 3600
+reader_state['drained'] = True
+reader_state['ten'] = {
+    chat: {'name': 'Khach ' + chat, 'type': 'dm'}
+    for chat in ('c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7')
+}
 
 
-def hist(mid, chat, text, seconds_ago, self_=False, kind='text'):
-    """One message as naota-zalo files it (the live feed hands over the same shape)."""
+def zalo_message(msg_id, chat, text, seconds_ago, mine=False, kind='text'):
+    """A message in the shape naota-zalo files it (the live feed uses the same shape)."""
     return {
-        'msgId': str(mid),
+        'msgId': str(msg_id),
         'threadId': chat,
         'threadType': 'dm',
-        'senderId': 'me' if self_ else 'u-' + chat,
-        'senderName': 'Me' if self_ else 'Khach ' + chat,
-        'isSelf': self_,
+        'senderId': 'me' if mine else 'u-' + chat,
+        'senderName': 'Me' if mine else 'Khach ' + chat,
+        'isSelf': mine,
         'text': text,
         'timestamp': int((NOW - seconds_ago) * 1000),
         'type': kind,
     }
 
 
-def bot_answers(chat, answer, seconds_ago):
-    """What a bot turn does: the inbox row first (no id yet, the joined text), then `Transport._gui` remembers the
-    whole answer and `gui` sends it part by part. Returns the parts Zalo received."""
+def own_parts(chat, parts, first_age):
+    """The bot's own parts as echoes, `<chat>-1`, `<chat>-2`..., two seconds apart."""
+    return [
+        zalo_message(f'{chat}-{n}', chat, part, first_age - 2 * (n - 1), mine=True)
+        for n, part in enumerate(parts, start=1)
+    ]
+
+
+def bot_replies(chat, answer, seconds_ago):
+    """Mimic a bot turn: the inbox row comes first (no id yet, the joined text), then
+    `Transport._gui` remembers the whole answer and `gui` sends it piece by piece. Returns the
+    pieces Zalo received."""
     conversations.ghi_su_kien(
         {
             'channel': 'zalo_personal',
-            'account_id': 'zalo-1',
+            'account_id': ACCOUNT,
             'account_name': 'Shop',
             'external_chat_id': chat,
             'chat_type': 'private',
@@ -113,191 +123,219 @@ def bot_answers(chat, answer, seconds_ago):
             'created_at': NOW - seconds_ago,
         }
     )
-    zc.ghi_da_gui('zalo-1', chat, answer)
-    SENT.clear()
-    ok, err = asyncio.run(zp.gui({'id': 'zalo-1'}, chat, answer))
+    zc.ghi_da_gui(ACCOUNT, chat, answer)
+    delivered_parts.clear()
+    ok, err = asyncio.run(zp.gui({'id': ACCOUNT}, chat, answer))
     assert ok, err
-    return list(SENT)
+    return list(delivered_parts)
 
 
-def live(*msgs):
-    zc._ghi_lo(CONN, list(msgs), tt['ten'])
+def live_feed(*messages):
+    zc._ghi_lo(CONNECTION, list(messages), reader_state['ten'])
 
 
-def rows(chat):
-    conv = {c['external_chat_id']: c for c in conversations.danh_sach(limit=100)}.get(chat)
+def recover(messages):
+    return zc.catch_up(CONNECTION, list(messages), NOW)
+
+
+def stored_rows(chat):
+    chats = {c['external_chat_id']: c for c in conversations.danh_sach(limit=100)}
+    conv = chats.get(chat)
     return conversations.tin_nhan(int(conv['id']), limit=200) if conv else []
 
 
-def humans(chat):
-    return [m['text'] for m in rows(chat) if m['sender_type'] == 'human']
+def owner_texts(chat):
+    return [m['text'] for m in stored_rows(chat) if m['sender_type'] == 'human']
 
 
-def stepping_aside(chat):
-    return zc.chu_vua_nhan_tay('zalo-1', chat, NOW)
+def steps_aside(chat):
+    return zc.chu_vua_nhan_tay(ACCOUNT, chat, NOW)
 
 
-P1 = '\n\n'.join(
+PARAGRAPHS = '\n\n'.join(
     'Lop ' + str(i) + '. Lich hoc toi thu hai, thu tu va thu sau, moi buoi chin muoi phut, hoc phi '
     'tron goi da gom tai lieu va bai tap ve nha cho ca khoa.' * 3
     for i in range(5)
 )
-LONG = P1 + '\n\nChi can em giu cho lop nao thi nhan lai cho em nhe, em giu cho trong hai ngay a.'
-
-# ---- 1. The report: the live feed got part 1 only; the catch-up finds part 2 ~90 s later
-parts = bot_answers('c1', LONG, 120)
-check('the long answer went out as two messages', len(parts) == 2, [len(p) for p in parts])
-live(hist('c1-1', 'c1', parts[0], 118, self_=True))
-bot_row = next(m for m in rows('c1') if m['sender_type'] == 'ai')
-check(
-    "the live echo of part 1 gave the answer's row its id",
-    bot_row['external_message_id'] == 'c1-1',
-    bot_row,
-)
-check('part 1 did not make the bot step aside', not stepping_aside('c1'))
-written = zc.catch_up(
-    CONN,
-    [
-        hist('c1-1', 'c1', parts[0], 118, self_=True),
-        hist('c1-2', 'c1', parts[1], 116, self_=True),
-        hist('c1-k', 'c1', 'Vay lop toi thu hai con cho khong em?', 60),
-    ],
-    NOW,
-)
-check("part 2 is not written as the owner's message", humans('c1') == [], humans('c1'))
-check('part 2 does not make the bot step aside', not stepping_aside('c1'), zc._TAY)
-check(
-    "the customer's missed message is still recovered",
-    written == 1 and rows('c1')[-1]['sender_type'] == 'customer',
-    [(m['sender_type'], m['text'][:30]) for m in rows('c1')],
-)
-check(
-    'what the bot remembered sending was used up', not zc._la_tieng_vong('zalo-1', 'c1', parts[1])
+LONG_ANSWER = (
+    PARAGRAPHS
+    + '\n\nChi can em giu cho lop nao thi nhan lai cho em nhe, em giu cho trong hai ngay a.'
 )
 
-# ---- 2. The live feed saw both parts (after EVERY long answer)
-parts = bot_answers('c2', LONG, 120)
-live(hist('c2-1', 'c2', parts[0], 118, self_=True), hist('c2-2', 'c2', parts[1], 116, self_=True))
-check(
-    "live: both parts are the bot's echo",
-    humans('c2') == [] and not stepping_aside('c2'),
-    humans('c2'),
-)
-check(
-    'live: the echo of part 2 is remembered for the catch-up',
-    zc._echo_id_seen('zalo-1', 'c2', 'c2-2'),
-)
-zc.catch_up(
-    CONN,
-    [hist('c2-1', 'c2', parts[0], 118, self_=True), hist('c2-2', 'c2', parts[1], 116, self_=True)],
-    NOW,
-)
-check(
-    'catch-up: part 2 the live feed already saw is not written again',
-    humans('c2') == [],
-    humans('c2'),
-)
-check('catch-up: and the bot does not step aside', not stepping_aside('c2'), zc._TAY)
 
-# ---- 3. Same, after a restart: nothing remembered, only the inbox
-parts = bot_answers('c3', LONG, 300)
-live(hist('c3-1', 'c3', parts[0], 298, self_=True))
-zc._DA_GUI.clear()
-zc._ECHO_IDS.clear()
-zc.catch_up(
-    CONN,
-    [hist('c3-1', 'c3', parts[0], 298, self_=True), hist('c3-2', 'c3', parts[1], 296, self_=True)],
-    NOW,
-)
-check(
-    "restart: part 2 lies inside the stored answer, so it is not the owner's",
-    humans('c3') == [],
-    humans('c3'),
-)
-check('restart: no stepping aside', not stepping_aside('c3'), zc._TAY)
+def live_feed_missed_part_two():
+    # The reported case: the live feed only saw part one, the catch-up meets part two ~90 s later.
+    parts = bot_replies('c1', LONG_ANSWER, 120)
+    check('the long answer left as two messages', len(parts) == 2, [len(p) for p in parts])
+    first, second = own_parts('c1', parts, 118)
+    live_feed(first)
+    bot_row = next(m for m in stored_rows('c1') if m['sender_type'] == 'ai')
+    check(
+        "the live echo of part one put its id on the answer's row",
+        bot_row['external_message_id'] == 'c1-1',
+        bot_row,
+    )
+    check('part one did not make the bot step aside', not steps_aside('c1'))
+    customer = zalo_message('c1-k', 'c1', 'Vay lop toi thu hai con cho khong em?', 60)
+    written = recover([first, second, customer])
+    check(
+        "part two is not stored as the owner's message", owner_texts('c1') == [], owner_texts('c1')
+    )
+    check('part two does not make the bot step aside', not steps_aside('c1'), zc._TAY)
+    check(
+        "the customer's missed message is still recovered",
+        written == 1 and stored_rows('c1')[-1]['sender_type'] == 'customer',
+        [(m['sender_type'], m['text'][:30]) for m in stored_rows('c1')],
+    )
+    check(
+        'the memory of what the bot sent is used up',
+        not zc._la_tieng_vong(ACCOUNT, 'c1', parts[1]),
+    )
 
-# ---- 4. Short parts the bot chose to send, and an image the bot sent
-SPLIT = 'Da chi oi[TACH_TIN]Lop toi thu hai con hai cho a[TACH_TIN]Ok a'
-parts = bot_answers('c4', SPLIT, 120)
+
+def live_feed_saw_both_parts():
+    # This happened after EVERY long answer.
+    parts = bot_replies('c2', LONG_ANSWER, 120)
+    echoes = own_parts('c2', parts, 118)
+    live_feed(*echoes)
+    check(
+        "live: both parts count as the bot's echo",
+        owner_texts('c2') == [] and not steps_aside('c2'),
+        owner_texts('c2'),
+    )
+    check(
+        'live: the echo of part two is kept in mind for the catch-up',
+        zc._echo_id_seen(ACCOUNT, 'c2', 'c2-2'),
+    )
+    recover(echoes)
+    check(
+        'catch-up: part two already seen live is not stored again',
+        owner_texts('c2') == [],
+        owner_texts('c2'),
+    )
+    check('catch-up: and the bot does not step aside', not steps_aside('c2'), zc._TAY)
+
+
+def after_a_restart():
+    # Nothing in memory any more, only the inbox row.
+    parts = bot_replies('c3', LONG_ANSWER, 300)
+    echoes = own_parts('c3', parts, 298)
+    live_feed(echoes[0])
+    zc._DA_GUI.clear()
+    zc._ECHO_IDS.clear()
+    recover(echoes)
+    check(
+        "restart: part two is inside the stored answer, so it is not the owner's",
+        owner_texts('c3') == [],
+        owner_texts('c3'),
+    )
+    check('restart: the bot does not step aside', not steps_aside('c3'), zc._TAY)
+
+
+def split_parts_and_pictures():
+    split_answer = 'Da chi oi[TACH_TIN]Lop toi thu hai con hai cho a[TACH_TIN]Ok a'
+    parts = bot_replies('c4', split_answer, 120)
+    check(
+        'bot_split: three messages',
+        parts == ['Da chi oi', 'Lop toi thu hai con hai cho a', 'Ok a'],
+        parts,
+    )
+
+    def split_echoes():
+        return [
+            zalo_message(f'c4-{n}', 'c4', part, 118 - n, mine=True) for n, part in enumerate(parts)
+        ]
+
+    live_feed(*split_echoes())
+    recover(split_echoes())
+    check(
+        "bot_split: no part is stored as the owner's, however short",
+        owner_texts('c4') == [],
+        owner_texts('c4'),
+    )
+    check('bot_split: the bot does not step aside', not steps_aside('c4'), zc._TAY)
+    zc.ghi_da_gui_anh(ACCOUNT, 'c4', 1)
+    live_feed(zalo_message('c4-img', 'c4', '', 60, mine=True, kind='chat.photo'))
+    recover([zalo_message('c4-img', 'c4', '', 60, mine=True, kind='chat.photo')])
+    check(
+        "a picture the bot sent is not the owner's, live or recovered",
+        owner_texts('c4') == [] and not steps_aside('c4'),
+        owner_texts('c4'),
+    )
+
+
+def owner_on_the_phone():
+    parts = bot_replies('c5', LONG_ANSWER, 200)
+    live_feed(*own_parts('c5', parts, 198))
+    typed = 'De anh goi lai cho chi chieu nay nhe'
+    recover([zalo_message('c5-o', 'c5', typed, 30, mine=True)])
+    check(
+        "a recovered message the owner typed is stored as the owner's",
+        owner_texts('c5') == [typed],
+        owner_texts('c5'),
+    )
+    check(
+        'a recovered message the owner typed makes the bot step aside', steps_aside('c5'), zc._TAY
+    )
+    check(
+        "the owner's message is not remembered as an echo",
+        not zc._echo_id_seen(ACCOUNT, 'c5', 'c5-o'),
+    )
+
+    repeated = 'Chi oi lop toi thu hai bat dau tu ngay muoi lam nhe'
+    live_feed(zalo_message('c6-a', 'c6', repeated, 100, mine=True))
+    check(
+        'live: a message the owner typed makes the bot step aside',
+        owner_texts('c6') == [repeated] and steps_aside('c6'),
+        owner_texts('c6'),
+    )
+    zc._TAY.pop((ACCOUNT, 'c6'), None)
+    recover([zalo_message('c6-b', 'c6', repeated, 80, mine=True)])
+    check(
+        'the owner sending the same words again makes a separate message',
+        owner_texts('c6') == [repeated, repeated],
+        owner_texts('c6'),
+    )
+    check('and the bot steps aside for it', steps_aside('c6'), zc._TAY)
+
+    parts = bot_replies('c7', LONG_ANSWER, 150)
+    live_feed(*own_parts('c7', parts, 148))
+    # Both words occur inside the bot's answer too, but parts only match from RECONCILE_PART_MIN characters.
+    recover(
+        [
+            zalo_message('c7-o', 'c7', 'da', 20, mine=True),
+            zalo_message('c7-p', 'c7', 'Chi can', 10, mine=True),
+        ]
+    )
+    check(
+        'a short recovered message from the owner is never mistaken for part of the answer',
+        sorted(owner_texts('c7')) == ['Chi can', 'da'] and steps_aside('c7'),
+        owner_texts('c7'),
+    )
+
+
+live_feed_missed_part_two()
+live_feed_saw_both_parts()
+after_a_restart()
+split_parts_and_pictures()
+owner_on_the_phone()
+
 check(
-    'bot_split: three messages',
-    parts == ['Da chi oi', 'Lop toi thu hai con hai cho a', 'Ok a'],
-    parts,
-)
-live(*(hist(f'c4-{i}', 'c4', p, 118 - i, self_=True) for i, p in enumerate(parts)))
-zc.catch_up(CONN, [hist(f'c4-{i}', 'c4', p, 118 - i, self_=True) for i, p in enumerate(parts)], NOW)
-check(
-    "bot_split: no part is written as the owner's, even a short one",
-    humans('c4') == [],
-    humans('c4'),
-)
-check('bot_split: no stepping aside', not stepping_aside('c4'), zc._TAY)
-zc.ghi_da_gui_anh('zalo-1', 'c4', 1)
-live(hist('c4-img', 'c4', '', 60, self_=True, kind='chat.photo'))
-zc.catch_up(CONN, [hist('c4-img', 'c4', '', 60, self_=True, kind='chat.photo')], NOW)
-check(
-    "an image the bot sent is not the owner's, live or caught up",
-    humans('c4') == [] and not stepping_aside('c4'),
-    humans('c4'),
+    'the bot is handed nothing that was recovered',
+    not any((e.get('metadata') or {}).get('recovered') for e in handed_to_bot),
+    handed_to_bot,
 )
 
-# ---- 5. The owner on the phone still counts
-parts = bot_answers('c5', LONG, 200)
-live(hist('c5-1', 'c5', parts[0], 198, self_=True), hist('c5-2', 'c5', parts[1], 196, self_=True))
-own = 'De anh goi lai cho chi chieu nay nhe'
-zc.catch_up(CONN, [hist('c5-o', 'c5', own, 30, self_=True)], NOW)
-check("a recovered message the owner typed is the owner's", humans('c5') == [own], humans('c5'))
-check('a recovered message the owner typed makes the bot step aside', stepping_aside('c5'), zc._TAY)
+channel_source = open(os.path.join(SERVER, 'zalo_personal_channel.py'), encoding='utf-8').read()
 check(
-    "the owner's message is never remembered as an echo",
-    not zc._echo_id_seen('zalo-1', 'c5', 'c5-o'),
+    'the live read and the catch-up use the same echo check',
+    channel_source.count('_own_echo(') >= 3,
 )
-
-again = 'Chi oi lop toi thu hai bat dau tu ngay muoi lam nhe'
-live(hist('c6-a', 'c6', again, 100, self_=True))
-check(
-    'live: a message the owner typed makes the bot step aside',
-    humans('c6') == [again] and stepping_aside('c6'),
-    humans('c6'),
-)
-zc._TAY.pop(('zalo-1', 'c6'), None)
-zc.catch_up(CONN, [hist('c6-b', 'c6', again, 80, self_=True)], NOW)
-check(
-    'the same words sent again by the owner are a message of their own',
-    humans('c6') == [again, again],
-    humans('c6'),
-)
-check('and they make the bot step aside', stepping_aside('c6'), zc._TAY)
-
-parts = bot_answers('c7', LONG, 150)
-live(hist('c7-1', 'c7', parts[0], 148, self_=True), hist('c7-2', 'c7', parts[1], 146, self_=True))
-# Both words also appear inside the bot's answer, but a part is only matched from RECONCILE_PART_MIN characters.
-zc.catch_up(
-    CONN,
-    [hist('c7-o', 'c7', 'da', 20, self_=True), hist('c7-p', 'c7', 'Chi can', 10, self_=True)],
-    NOW,
-)
-check(
-    'a short recovered message of the owner is never taken for a part of the answer',
-    sorted(humans('c7')) == ['Chi can', 'da'] and stepping_aside('c7'),
-    humans('c7'),
-)
-
-check(
-    'nothing recovered is handed to the bot',
-    not any((e.get('metadata') or {}).get('recovered') for e in HANDED),
-    HANDED,
-)
-
-src = open(os.path.join(SERVER, 'zalo_personal_channel.py'), encoding='utf-8').read()
-check('the live read and the catch-up share one echo check', src.count('_own_echo(') >= 3)
-check(
-    'no em dash or en dash',
-    not any(c in open(__file__, encoding='utf-8').read() for c in (chr(0x2014), chr(0x2013))),
-)
+this_file = open(__file__, encoding='utf-8').read()
+check('no em dash or en dash', not any(c in this_file for c in (chr(0x2014), chr(0x2013))))
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} FAIL: ' + ', '.join(failures))
     sys.exit(1)
 print('ALL PASS')

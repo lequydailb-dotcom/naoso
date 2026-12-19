@@ -1,4 +1,4 @@
-"""Legacy noise-marker compatibility, conservative prompt and focus-setting wiring."""
+"""Old noise-skip markers still parse, the prompt stays cautious, and the focus wiring holds."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
@@ -9,121 +9,136 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-tapam-')
 import voice_brain as vb  # noqa: E402
 import sessions  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# ---- 1. parse_bo_qua ----
+def read_repo(*parts):
+    return ROOT.joinpath(*parts).read_text(encoding='utf-8')
+
+
+def speakable(text, final):
+    """The pieces split_speakable would send to the speaker from the start of `text`."""
+    return vb.split_speakable(text, 0, final)[0]
+
+
+# ---- the NAOTA_BO_QUA marker parser ----
 check(
-    'bỏ lượt: lấy được lý do',
+    'skip marker: the reason after the colon comes back',
     vb.parse_bo_qua('NAOTA_BO_QUA: tiếng TV trong phòng') == 'tiếng TV trong phòng',
 )
 check(
-    'không có marker -> None',
+    'a reply with no skip marker gives None',
     vb.parse_bo_qua('NAOTA_NGHE: xin chào\nChào anh, em nghe đây.') is None,
 )
-# Lý do rỗng vẫn là BỎ: dòng lệnh có mặt đã là quyết định. Trả "" chứ không None, nên chỗ gọi
-# phải hỏi `is not None` - hỏi truthy là lượt tạp âm lọt thẳng vào khung chat.
-check('lý do rỗng vẫn là bỏ (chuỗi rỗng, không phải None)', vb.parse_bo_qua('NAOTA_BO_QUA:') == '')
+# An empty reason is still a skip: the line itself is the decision. It comes back as "" rather
+# than None, so callers must test `is not None`; a truthiness test lets the noise into the chat.
 check(
-    'marker không ở dòng đầu vẫn bắt được',
+    'an empty reason still means skip ("" rather than None)', vb.parse_bo_qua('NAOTA_BO_QUA:') == ''
+)
+check(
+    'the marker is found on a later line too',
     vb.parse_bo_qua('NAOTA_NGHE: abc\nNAOTA_BO_QUA: hai người nói chuyện')
     == 'hai người nói chuyện',
 )
 check(
-    'marker giữa câu KHÔNG tính (phải đứng đầu dòng)',
+    'the marker in the middle of a sentence does not count',
     vb.parse_bo_qua('anh bảo NAOTA_BO_QUA: gì cơ') is None,
 )
-check('BO_QUA_MARKER nằm trong MARKERS', vb.BO_QUA_MARKER in vb.MARKERS)
+check('BO_QUA_MARKER is listed in MARKERS', vb.BO_QUA_MARKER in vb.MARKERS)
 
-# ---- 2. Không bao giờ ra loa ----
+# ---- the skip line never reaches the speaker ----
+check('final text: the skip line is not spoken', speakable('NAOTA_BO_QUA: tiếng TV', True) == [])
+check('streaming: a half marker is held back, not spoken', speakable('NAOTA_BO', False) == [])
 check(
-    'final: dòng bỏ lượt không ra loa',
-    vb.split_speakable('NAOTA_BO_QUA: tiếng TV', 0, True)[0] == [],
-)
-check(
-    'đang stream: chưa biết là marker thì giữ lại, không đọc',
-    vb.split_speakable('NAOTA_BO', 0, False)[0] == [],
-)
-check(
-    'bỏ lượt sau một dòng khác: chỉ dòng kia ra loa',
-    vb.split_speakable('Ừ.\nNAOTA_BO_QUA: tiếng TV\n', 0, True)[0] == ['Ừ.\n'],
+    'a normal line before the skip line is the only thing spoken',
+    speakable('Ừ.\nNAOTA_BO_QUA: tiếng TV\n', True) == ['Ừ.\n'],
 )
 
-# Text alone cannot identify the speaker. Legacy markers are still parsed/suppressed,
-# but the model no longer has permission to delete accepted user speech.
-check('prompt forbids guessing noise', 'Không đoán tiếng TV' in vb.SYSTEM_PROMPT)
+# Text by itself cannot tell who is talking. Old markers are still parsed and silenced, but the
+# model is no longer allowed to throw away speech the user really said.
+check('the prompt tells the model not to guess at noise', 'Không đoán tiếng TV' in vb.SYSTEM_PROMPT)
 check(
-    'per-turn guard protects running brains with old prompts',
+    'the per-turn note guards brains still on the old prompt',
     vb.BO_QUA_MARKER in vb.GHI_CHU_TAT_LOC and 'không cắt bỏ' in vb.GHI_CHU_TAT_LOC,
 )
-for value in (None, False, True):
+for old_value in (None, False, True):
+    loaded = vb.config_from_settings({'voice': {'loc_tap_am': old_value}})
     check(
-        f'legacy setting {value} cannot enable model noise deletion',
-        vb.config_from_settings({'voice': {'loc_tap_am': value}})['loc_tap_am'] is False,
+        f'old loc_tap_am={old_value} never turns model noise deletion on',
+        loaded['loc_tap_am'] is False,
     )
 
-# ---- 5. Xoá tin cuối khỏi kho phiên ----
-_db = os.path.join(tempfile.mkdtemp(prefix='naota-tapam-db-'), 'sessions.db')
-store = sessions.SessionStore(_db)
-sid = store.get_or_create(None, brain='brain', engine='cli', model='')
-store.append_message(sid, 'user', 'câu thật')
-store.append_message(sid, 'assistant', 'trả lời')
-store.append_message(sid, 'user', 'tiếng TV lải nhải')
-check('xoá đúng tin cuối đúng vai', store.pop_last_message(sid, 'user') is True)
-_msgs = [(m['role'], m['content']) for m in store.get_messages(sid)]
-check('chỉ mất đúng tin tạp âm', _msgs == [('user', 'câu thật'), ('assistant', 'trả lời')])
-# Phải trừ cả msg_count, không thì danh sách Lịch sử khoe số tin nhiều hơn số tin thật - một
-# cuộc chỉ có đúng một lượt tạp âm sẽ hiện "1 tin" dù bên trong rỗng không.
-check('msg_count trừ theo', store.get_session(sid)['msg_count'] == 2)
-# Trợ lý đã kịp trả lời thì tin cuối là của nó: xoá là mất câu trả lời thật.
-check('sai vai thì không xoá gì', store.pop_last_message(sid, 'user') is False)
-check('kho phiên nguyên vẹn sau lần gọi hụt', len(store.get_messages(sid)) == 2)
-check('phiên rỗng thì không nổ', store.pop_last_message('khong-co-phien-nay', 'user') is False)
-
-# ---- 6. Dây trong main.py ----
-MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
-# Bẫy đã cắn hai lần (locale, Voice V2): POST /settings dùng allowlist TỪNG KEY, thêm ô mới
-# mà quên nhánh này thì nút báo "Đã lưu" nhưng F5 là mất sạch.
-check('POST /settings nhận ô loc_tap_am', 'for switch in ("live_proactive", "loc_tap_am", "focus_mode"):' in MAIN)
-check('settings accepts focus_mode', 'for switch in ("live_proactive", "loc_tap_am", "focus_mode"):' in MAIN)
+# ---- removing the last message from the session store ----
+db_path = os.path.join(tempfile.mkdtemp(prefix='naota-tapam-db-'), 'sessions.db')
+store = sessions.SessionStore(db_path)
+session_id = store.get_or_create(None, brain='brain', engine='cli', model='')
+for role, text in (('user', 'câu thật'), ('assistant', 'trả lời'), ('user', 'tiếng TV lải nhải')):
+    store.append_message(session_id, role, text)
 check(
-    'focus defaults on independently of retired text filtering',
+    'the last message is removed when the role matches',
+    store.pop_last_message(session_id, 'user') is True,
+)
+remaining = [(item['role'], item['content']) for item in store.get_messages(session_id)]
+check(
+    'only the noise message is gone', remaining == [('user', 'câu thật'), ('assistant', 'trả lời')]
+)
+# msg_count has to drop as well; otherwise History shows more messages than exist, and a call
+# made of one noise turn would list "1 tin" while being empty.
+check('msg_count goes down with it', store.get_session(session_id)['msg_count'] == 2)
+# When the assistant already answered, the last message is its reply and must survive.
+check('a role mismatch removes nothing', store.pop_last_message(session_id, 'user') is False)
+check('the store is untouched after the miss', len(store.get_messages(session_id)) == 2)
+check(
+    'an unknown session does not raise',
+    store.pop_last_message('khong-co-phien-nay', 'user') is False,
+)
+
+# ---- wiring in main.py ----
+MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
+# This trap bit twice (locale, Voice V2): POST /settings allows keys one by one, so a new switch
+# missing from this list shows "saved" and is gone after a reload.
+SETTINGS_SWITCHES = 'for switch in ("live_proactive", "loc_tap_am", "focus_mode"):'
+check('POST /settings accepts loc_tap_am', SETTINGS_SWITCHES in MAIN)
+check('POST /settings accepts focus_mode', SETTINGS_SWITCHES in MAIN)
+check(
+    'focus is on by default, apart from the retired text filter',
     'focus_mode=voice_cfg.get("focus_mode") is not False' in MAIN,
 )
-# Deletion prohibition is exercised against production handler/SQLite in test_voice_turn_integrity.
-check('guard sent on every turn', 'voice_brain.GHI_CHU_TAT_LOC' in MAIN)
+# The ban on deleting speech is run against the real handler and SQLite in test_voice_turn_integrity.
+check('the guard note goes out on every turn', 'voice_brain.GHI_CHU_TAT_LOC' in MAIN)
 
-# ---- 7. Trần một lượt nói và dây phía trình duyệt ----
-VOICE_JS = (ROOT / 'dashboard' / 'voice.js').read_text(encoding='utf-8')
-check('voice.js có trần cho một lượt', 'TRAN_LUOT_MS' in VOICE_JS)
+# ---- per-turn length cap and the browser side ----
+VOICE_JS = read_repo('dashboard', 'voice.js')
+check('voice.js caps how long one turn may run', 'TRAN_LUOT_MS' in VOICE_JS)
 check(
-    'quá trần thì chốt ngay, không hẹn tiếp',
+    'over the cap the turn ends right away instead of re-arming',
     'if (Date.now() - this._batDauLuot >= NaotaVoice.TRAN_LUOT_MS) return this.stopListening();'
     in VOICE_JS,
 )
-APP_JS = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-# Bubble removal and stale raw-text guards are exercised by test_voice_app_session.js.
+APP_JS = read_repo('dashboard', 'app.js')
+# Removing the bubble and the stale raw-text guard are covered by test_voice_app_session.js.
 check(
-    'app.js để lại dòng ghi chú thoáng qua', "flashNote(window.t('app.tap_am_bo_qua'))" in APP_JS
+    'app.js shows a short passing note for a skipped turn',
+    "flashNote(window.t('app.tap_am_bo_qua'))" in APP_JS,
 )
-CONSOLE_JS = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-INDEX_HTML = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
-# công tắc Tập trung đã gỡ: im 30 giây thì ngắt Live, nói là nối
-# lại. Khoá focus_mode cũ server vẫn nhận (client cũ) nhưng trang Cài đặt không còn gửi.
+CONSOLE_JS = read_repo('dashboard', 'console.js')
+INDEX_HTML = read_repo('dashboard', 'index.html')
+# The Focus switch is gone: 30 seconds of silence drops Live and speaking reconnects. The server
+# still accepts the old focus_mode key from old clients, but Settings no longer sends it.
 check(
-    'trang Cài đặt không còn ô gạt Tập trung',
+    'Settings has no Focus toggle any more',
     'id="vcFocus"' not in INDEX_HTML and 'vcFocus' not in CONSOLE_JS,
 )
-check('trang Cài đặt không còn lưu focus_mode', 'focus_mode' not in CONSOLE_JS)
+check('Settings no longer saves focus_mode', 'focus_mode' not in CONSOLE_JS)
 
 print()
-if _fails:
-    print(f'{len(_fails)} phép thử đỏ: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} phép thử đỏ: ' + ', '.join(failures))
     raise SystemExit(1)
 print('Tất cả xanh.')

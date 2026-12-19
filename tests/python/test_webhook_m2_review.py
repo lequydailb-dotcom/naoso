@@ -1,21 +1,25 @@
-"""fixes from the independent review of webhook platform M2 (rules, business keys), each red before the fix.
-
-    python tests/run.py webhook_m2_review      (no network, no model)
+"""Regression checks for the independent review of webhook platform M2 (rules and business keys).
+Every check here was red before its fix. No network and no model are used; run the file directly
+or through tests/run.py.
 
 P1-1 a huge exponent (1e999999) stalled the event loop and answered 500 for good;
 P1-2 a payload that broke the evaluator (overflow, deep nesting) ran UNFILTERED;
-P2-1 a retried event that may have acted gave its business key back when it later died; a retried dead event ran
-     without its key;
-P2-2 mapped fields over 16 000 characters were cut mid-JSON and silently became {};
-P2-3 several processes upgrading one old store at once: one failed with "duplicate column";
-P2-4 inf/NaN broke the JSON routes; big numbers collided as business keys;
-P3   unchecked business_key.field, cut long keys, TTL ending before the holder ran, idempotency key kept for ignored
-     events, ignored events evicted last, card history flooded, simulate probing another brain, schema marker
-     lowered, ttl_s 0, required null, rule size in bytes, Test button text.
+P2-1 a retried event that may have acted handed its business key back when it later died, and a
+     retried dead event ran without its key;
+P2-2 mapped fields over 16 000 characters were cut mid-JSON and quietly turned into {};
+P2-3 several processes upgrading one old store together: one failed with "duplicate column";
+P2-4 inf/NaN broke the JSON routes, and big numbers collided as business keys;
+P3   business_key.field went unchecked, long keys were cut, the TTL could end before the holder
+     ran, the idempotency key was kept for ignored events, ignored events were evicted last, the
+     card history was flooded, simulate could probe another brain, the schema marker could be
+     lowered, ttl_s 0 and a required null were accepted, the rule size was not counted in bytes,
+     and the Test button text.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import contextlib
+import decimal
 import json
 import os
 import sqlite3
@@ -24,446 +28,481 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest import mock
 
 STATE = Path(tempfile.mkdtemp(prefix='naota-wh-m2r-'))
 os.environ['NAOTA_STATE_DIR'] = str(STATE)
 os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = '1'
 os.environ['NAOTA_WH_NO_NETWORK'] = '1'
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import webhook_rules as wr  # noqa: E402
 import webhook_store as ws  # noqa: E402
 import webhook_triggers as wt  # noqa: E402
 
-fails = []
+failures = []
+JSON = 'application/json'
+FAST_S = 0.2
+ID_KEY_RULES = {'business_key': {'entity': 'o', 'path': 'id'}}
+PAID_FILTER = {'filter': {'path': 'event', 'op': 'eq', 'value': 'order.paid'}}
+DEEP_BODY = '{"event":' + '[' * 1200 + ']' * 1200 + ',"id":"A1"}'
+RETRY_HOOK = {'id': 'wh_r', 'brain': '/b'}
 
-
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
-
-
-def refused(rules) -> str:
-    try:
-        wr.validate(rules)
-        return ''
-    except wr.RuleError as e:
-        return str(e) or 'refused'
-
-
-def ingest_pre(st, hook, body, ct, idem, pre=None, now=None):
-    """Spec §4.2: an event is stored first (202), its rules decided after the commit (triage). This replays the old
-    "decided at ingest" calls through the two real steps; 200 = it will not run (ignored or duplicate)."""
-    code, info = st.ingest(hook, body, ct, ('h:' + idem) if idem else '', now=now)
-    if code != 202:
-        return code, info
-    p = dict(pre or {'decision': 'run'})
-    b = p.get('business_key')
-    if b and 'scope' in b:
-        p['business_key'] = {
-            'shared': b['scope'],
-            'policy': 1,
-            'hash': b['key'],
-            'ttl_s': b['ttl_s'],
-        }
-    out = st.triage_commit(info['event_id'], p, [], now=now)
-    return (202 if out == 'queued' else 200), dict(info, status=out)
-
-
-def ev(rules, body, ct='application/json'):
-    return wr.evaluate(wr.validate(rules), body if isinstance(body, bytes) else body.encode(), ct)
-
-
-# ---- P1-1 ----
-t0 = time.perf_counter()
-r = ev(
-    {
-        'mapping': {
-            'total': {'path': 'total', 'type': 'integer'},
-            't2': {'path': 'total', 'transform': 'integer'},
-        },
-        'business_key': {'entity': 'o', 'path': 'total', 'type': 'integer'},
-    },
-    '{"total": 1e999999}',
-)
-dt = time.perf_counter() - t0
-check('P1-1: 1e999999 is evaluated at once (stays text, not a million-digit int)', dt < 0.2, dt)
-check(
-    'P1-1: and gives a clean decision (type error -> invalid), JSON-safe',
-    r['decision'] == 'invalid' and json.dumps(r, allow_nan=False),
-    r['reason'],
-)
-t0 = time.perf_counter()
-r = ev({'mapping': {'n': {'path': 'n', 'type': 'integer'}}}, '{"n": ' + '9' * 5000 + '}')
-check(
-    'P1-1: a 5000-digit integer literal is not parsed as a number',
-    time.perf_counter() - t0 < 0.2 and r['decision'] == 'invalid',
-)
-
-# ---- P1-2 ----
-filt = {'filter': {'path': 'event', 'op': 'eq', 'value': 'order.paid'}}
-_ov = ev(filt, '{"event": 1e1000000}')
-check(
-    'P1-2: an overflowing number in the filtered field is never run (quarantined as number_out_of_range, spec §5)',
-    _ov['decision'] == 'invalid' and _ov['reason'] == 'number_out_of_range',
-    _ov,
-)
-deep = '{"event":' + '[' * 1200 + ']' * 1200 + ',"id":"A1"}'
-r = ev(dict(filt, business_key={'entity': 'o', 'path': 'id'}), deep)
-check(
-    'P1-2: JSON nested 1200 deep is invalid, never run unfiltered',
-    r['decision'] == 'invalid' and 'deeper' in r['reason'],
-    r,
-)
-check(
-    'P1-2: without rules a deep body is only text (nothing to bypass)',
-    wr.evaluate({}, deep.encode(), 'application/json')['decision'] == 'run',
-)
-try:
-    wr._parse_float('1e1000000')
-    _raised = False
-except wr._NumberOutOfRange:
-    _raised = True
-check(
-    'P1-2: an overflowing literal is refused by the parser (never kept as text), and _plain never overflows',
-    _raised and wr._plain(__import__('decimal').Decimal('1E+400')) == '1E+400',
-)
-
-# ---- P2-4 ----
-r = ev(
-    {'filter': {'path': 'total', 'op': 'gte', 'value': 100}, 'mapping': {'t': 'total'}},
-    '{"total": 1e400}',
-)
-check(
-    'P2-4: 1e400 is never run as a number (quarantined: number_out_of_range), and the result is valid JSON',
-    r['decision'] == 'invalid'
-    and r['reason'] == 'number_out_of_range'
-    and json.dumps(r, allow_nan=False),
-)
-r = ev({'mapping': {'a': 'a', 'b': 'b'}}, '{"a": NaN, "b": Infinity}')
-check(
-    'P2-4: NaN/Infinity literals are not numbers nor text: quarantined, valid JSON',
-    r['decision'] == 'invalid'
-    and r['reason'] == 'number_out_of_range'
-    and json.dumps(r, allow_nan=False),
-)
-bk = {'business_key': {'entity': 'o', 'path': 'id'}}
-k = lambda v: ev(bk, '{"id": ' + v + '}')['business_key']['hash']  # noqa: E731
-check(
-    'P2-4: 12345678901234567.5 and .7 are two keys',
-    k('12345678901234567.5') != k('12345678901234567.7'),
-    (k('12345678901234567.5'), k('12345678901234567.7')),
-)
-check('P2-4: 1e50 and 1e60 are two keys', k('1e50') != k('1e60'))
-
-# ---- P2-2 ----
-items = [{'sku': f'SKU-{i}', 'name': 'Nước mắm cá cơm ' * 3, 'qty': i} for i in range(200)]
-body = json.dumps({'id': 'A1', 'items': items}, ensure_ascii=False)
-r = ev({'mapping': {'order_id': 'id', 'items': 'items'}}, body)
-check(
-    'P2-2: a mapped object over the field cap is invalid with the reason, not silently dropped',
-    r['decision'] == 'invalid' and 'items' in r['reason'] and 'larger' in r['reason'],
-    r['reason'],
-)
-r = ev({'mapping': {'order_id': 'id', 'first': 'items[0]'}}, body)
-check(
-    'P2-2: a small part of it maps fine',
-    r['decision'] == 'run' and r['fields']['first']['sku'] == 'SKU-0',
-)
-st = ws.Store(Path(tempfile.mkdtemp(prefix='m2r-')) / 'e.sqlite3')
-big_fields = {f'f{i}': 'x' * 1900 for i in range(30)}
-code, info = ingest_pre(
-    st, {'id': 'wh_a', 'brain': '/b'}, b'{}', '', '', pre={'decision': 'run', 'fields': big_fields}
-)
-check(
-    'P2-2: stored fields are never cut mid-JSON (57 KB of fields kept whole)',
-    st.get(info['event_id'])['fields'] == big_fields,
-)
-check(
-    'P2-2: an unstorable value becomes a marker, never broken JSON',
-    json.loads(ws._dumps({'x': float('inf')})) == {'_unstorable': True}
-    and json.loads(ws._dumps({'x': 'y' * 70000})).get('_truncated') is True,
-)
-
-# ---- P2-1 ----
-H = {'id': 'wh_r', 'brain': '/b'}
-
-
-def key(k):
-    return {'decision': 'run', 'business_key': {'scope': 'shop', 'key': k, 'ttl_s': 3600}}
-
-
-s1 = ws.Store(Path(tempfile.mkdtemp(prefix='m2r-k-')) / 'e.sqlite3')
-c, i = ingest_pre(s1, H, b'1', '', 'a', pre=key('order:7'))
-w = s1.claim('W')
-s1.mark_dispatched(w['id'], w['fence'])
-s1.finish(w['id'], w['fence'], 'failed', '', 'boom')
-s1.retry(i['event_id'])
-w = s1.claim('W')
-s1.finish(w['id'], w['fence'], 'dead', '', 'hook switched off')
-c2, _ = ingest_pre(s1, H, b'1', '', 'b', pre=key('order:7'))
-check(
-    'P2-1: failed, retried, then dead: the key stays (the first attempt may have acted)',
-    c2 == 200,
-    c2,
-)
-c, i = ingest_pre(s1, H, b'1', '', 'c', pre=key('order:8'))
-w = s1.claim('W')
-s1.mark_dispatched(w['id'], w['fence'])
-s1.finish(w['id'], w['fence'], 'failed', '', 'boom')
-s1.retry(i['event_id'])
-s1.forget_hook(H['id'])
-c2, _ = ingest_pre(s1, dict(H, id='wh_r2'), b'1', '', 'd', pre=key('order:8'))
-check('P2-1: failed, retried, then hook deleted: the key stays', c2 == 200)
-c, i9 = ingest_pre(s1, dict(H, id='wh_r3'), b'1', '', 'e', pre=key('order:9'))
-w = s1.claim('W')
-s1.finish(w['id'], w['fence'], 'dead', '', 'hook switched off')
-check(
-    'P2-1: dead without ever running: the key is given back',
-    s1._db.execute("SELECT COUNT(*) FROM biz_keys WHERE bkey='order:9'").fetchone()[0] == 0,
-)
-ok, why = s1.retry(i9['event_id'])
-c3, _ = ingest_pre(s1, dict(H, id='wh_r4'), b'1', '', 'f', pre=key('order:9'))
-check(
-    'P2-1: retrying that dead event takes the key back, so a new copy is a duplicate',
-    ok and c3 == 200,
-    (ok, why, c3),
-)
-s1b = ws.Store(Path(tempfile.mkdtemp(prefix='m2r-k2-')) / 'e.sqlite3')
-c, i10 = ingest_pre(s1b, dict(H, id='wh_r5'), b'1', '', 'g', pre=key('order:10'))
-w = s1b.claim('W')
-s1b.finish(w['id'], w['fence'], 'dead', '', 'off')
-c4, i11 = ingest_pre(s1b, dict(H, id='wh_r6'), b'1', '', 'h', pre=key('order:10'))
-check(
-    'P2-1: retry refused while another copy holds the key',
-    c4 == 202 and s1b.retry(i10['event_id']) == (False, 'key_taken'),
-)
-
-# ---- P2-3: concurrent upgrade of one old file ----
-MIG = (
+# Run in child processes so several of them touch one store file at the same moment.
+UPGRADE_SCRIPT = (
     'import webhook_store as ws, sys\n'
     'try:\n'
     "    ws.Store(sys.argv[1]).close(); print('OK')\n"
     'except Exception as e:\n'
     "    print('ERR', type(e).__name__, e)\n"
 )
-bad = 0
-for trial in range(6):
-    d = Path(tempfile.mkdtemp(prefix='m2r-mig-')) / 'e.sqlite3'
-    c = sqlite3.connect(str(d))
-    c.execute('PRAGMA journal_mode=WAL')
-    c.executescript(ws._SCHEMA.split('CREATE TABLE IF NOT EXISTS biz_keys')[0])
-    c.execute("INSERT INTO meta(k, v) VALUES('schema_version', '1')")
-    c.commit()
-    c.close()
-    ps = [
-        subprocess.Popen(
-            [sys.executable, '-c', MIG, str(d)],
-            env=dict(os.environ, PYTHONPATH=str(SERVER)),
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(6)
-    ]
-    outs = [p.communicate(timeout=60)[0].strip() for p in ps]
-    bad += sum(1 for o in outs if o != 'OK')
-check('P2-3: 6 processes x 6 trials upgrading one v1 file at once: none fails', bad == 0, bad)
-d = Path(tempfile.mkdtemp(prefix='m2r-ver-')) / 'e.sqlite3'
-ws.Store(d).close()
-c = sqlite3.connect(str(d))
-c.execute("UPDATE meta SET v='9' WHERE k='schema_version'")
-c.commit()
-c.close()
-check(
-    'P3: an older build opening a newer file does not lower the schema marker',
-    ws.Store(d).schema_version() == 9,
-)
-
-# cross-process business key: 5 processes, 5 hooks, one key
-BK = (
+SHARED_KEY_SCRIPT = (
     'import webhook_store as ws, sys\n'
     'st = ws.Store(sys.argv[1])\n'
     "pre = {'decision': 'run', 'business_key': {'shared': 'shop', 'policy': 1, 'hash': 'order:P', 'ttl_s': 3600}}\n"
     "code, info = st.ingest({'id': 'wh_' + sys.argv[2], 'brain': '/b'}, b'1', '', 'h:k' + sys.argv[2])\n"
     "print(202 if st.triage_commit(info['event_id'], pre, []) == 'queued' else 200)\n"
 )
-d = Path(tempfile.mkdtemp(prefix='m2r-bk-')) / 'e.sqlite3'
-ws.Store(d).close()
-ps = [
-    subprocess.Popen(
-        [sys.executable, '-c', BK, str(d), str(n)],
+TEST_TEXT_SCRIPT = """
+const W = require(process.argv[1]);
+console.log(JSON.stringify([W.testText({ok: true, ignored: 'filtered'}), W.testText({ok: true, accepted: true}),
+  W.testText({ok: false, error: 'invalid', reason: 'schema: id: missing'}), W.testText({ok: true, duplicate: true, reason: 'business_key'})]));
+"""
+
+
+def check(name, cond, them=''):
+    if cond:
+        print('ok   ' + name)
+        return
+    print('FAIL ' + name + (f'  [{them}]' if them else ''))
+    failures.append(name)
+
+
+def refusal(rules) -> str:
+    """The validation error for `rules`, or '' when they are accepted."""
+    try:
+        wr.validate(rules)
+    except wr.RuleError as exc:
+        return str(exc) or 'refused'
+    return ''
+
+
+def ingest_pre(st, hook, body, ct, idem, pre=None, now=None):
+    """Store an event and then triage it, the two real steps of spec §4.2 (stored first with 202,
+    rules decided after the commit). Old tests called a single "decided at ingest" step; this
+    replays them. A 200 means the event will not run (ignored or duplicate)."""
+    code, info = st.ingest(hook, body, ct, f'h:{idem}' if idem else '', now=now)
+    if code != 202:
+        return code, info
+    triage = dict(pre or {'decision': 'run'})
+    legacy_key = triage.get('business_key')
+    if legacy_key and 'scope' in legacy_key:
+        triage['business_key'] = {
+            'shared': legacy_key['scope'],
+            'policy': 1,
+            'hash': legacy_key['key'],
+            'ttl_s': legacy_key['ttl_s'],
+        }
+    outcome = st.triage_commit(info['event_id'], triage, [], now=now)
+    return (202 if outcome == 'queued' else 200), dict(info, status=outcome)
+
+
+def evaluate(rules, body, ct=JSON):
+    raw = body if isinstance(body, bytes) else body.encode()
+    return wr.evaluate(wr.validate(rules), raw, ct)
+
+
+def key_hash(literal):
+    return evaluate(ID_KEY_RULES, '{"id": ' + literal + '}')['business_key']['hash']
+
+
+def scratch_store(prefix):
+    return ws.Store(Path(tempfile.mkdtemp(prefix=prefix)) / 'e.sqlite3')
+
+
+def shop_key(order_key):
+    return {'decision': 'run', 'business_key': {'scope': 'shop', 'key': order_key, 'ttl_s': 3600}}
+
+
+def spawn_store_script(script, *args):
+    return subprocess.Popen(
+        [sys.executable, '-c', script, *args],
         env=dict(os.environ, PYTHONPATH=str(SERVER)),
         stdout=subprocess.PIPE,
         text=True,
     )
-    for n in range(5)
-]
-codes = sorted(p.communicate(timeout=60)[0].strip() for p in ps)
-check(
-    '5 processes, 5 hooks, one shared business key decided at once: exactly one runs',
-    codes == ['200'] * 4 + ['202'],
-    codes,
-)
 
-# ---- P3 ----
-check(
-    'P3: business_key.field must name a mapped field',
-    'not a mapped field'
-    in refused(
-        {'mapping': {'order_id': 'id'}, 'business_key': {'entity': 'order', 'field': 'order_idd'}}
-    ),
-)
-long_a, long_b = 'A' * 250 + '1', 'A' * 250 + '2'
-ka = ev(bk, json.dumps({'id': long_a}))['business_key']['hash']
-kb = ev(bk, json.dumps({'id': long_b}))['business_key']['hash']
-check(
-    'P3: two long ids sharing 200 characters stay two keys (hashed, not cut)',
-    ka != kb and len(ka) == 64,
-    (ka, kb),
-)
-check(
-    'P3: ttl_s 0 is an error, not the 30-day default',
-    'ttl_s' in refused({'business_key': {'entity': 'o', 'path': 'id', 'ttl_s': 0}}),
-)
-check(
-    'P3: a required mapped field that is null is missing',
-    ev({'mapping': {'x': {'path': 'x', 'required': True}}}, '{"x": null}')['decision'] == 'invalid',
-)
-check(
-    'P3: the rules size cap counts bytes (Vietnamese text)',
-    'larger' in refused({'mapping': {f'f{i}': {'value': 'ệ' * 140} for i in range(40)}}),
-)
 
-# make_room: ignored events go first
-s2 = ws.Store(Path(tempfile.mkdtemp(prefix='m2r-room-')) / 'e.sqlite3')
-old = ws.DB_MAX_BYTES
-ws.DB_MAX_BYTES = 3 * 1024 * 1024
-try:
-    big = b'x' * 30000
-    for n in range(12):
-        ingest_pre(s2, {'id': f'wh_real{n}', 'brain': '/b'}, big, '', f'r{n}')
-        w = s2.claim('W')
-        s2.mark_dispatched(w['id'], w['fence'])
-        s2.finish(w['id'], w['fence'], 'failed', '', 'x')
-        s2.mark_notified(w['id'])
-    for n in range(150):
-        ingest_pre(
-            s2, {'id': f'wh_ign{n % 20}', 'brain': '/b'}, big, '', '', pre={'decision': 'filtered'}
-        )
-    real = s2._db.execute(
-        "SELECT COUNT(*) FROM events WHERE status='failed' AND length(body)>0"
-    ).fetchone()[0]
-    check(
-        'P3: under disk pressure ignored events are evicted before real (failed) runs and their bodies',
-        real == 12,
-        real,
+def huge_number_cases():
+    started = time.perf_counter()
+    result = evaluate(
+        {
+            'mapping': {
+                'total': {'path': 'total', 'type': 'integer'},
+                't2': {'path': 'total', 'transform': 'integer'},
+            },
+            'business_key': {'entity': 'o', 'path': 'total', 'type': 'integer'},
+        },
+        '{"total": 1e999999}',
     )
-finally:
-    ws.DB_MAX_BYTES = old
+    elapsed = time.perf_counter() - started
+    check(
+        'P1-1: 1e999999 is evaluated at once (stays text, not a million-digit int)',
+        elapsed < FAST_S,
+        elapsed,
+    )
+    check(
+        'P1-1: and gives a clean decision (type error -> invalid), JSON-safe',
+        result['decision'] == 'invalid' and json.dumps(result, allow_nan=False),
+        result['reason'],
+    )
+    started = time.perf_counter()
+    result = evaluate(
+        {'mapping': {'n': {'path': 'n', 'type': 'integer'}}}, '{"n": ' + '9' * 5000 + '}'
+    )
+    check(
+        'P1-1: a 5000-digit integer literal is not parsed as a number',
+        time.perf_counter() - started < FAST_S and result['decision'] == 'invalid',
+    )
 
 
-# feature: card history, simulate scope, Test text, loop not stalled
-FEAT = Path(tempfile.mkdtemp(prefix='m2r-feat-'))
-calls = []
+def evaluator_breaking_cases():
+    overflow = evaluate(PAID_FILTER, '{"event": 1e1000000}')
+    check(
+        'P1-2: an overflowing number in the filtered field is never run (quarantined as number_out_of_range, spec §5)',
+        overflow['decision'] == 'invalid' and overflow['reason'] == 'number_out_of_range',
+        overflow,
+    )
+    nested = evaluate(dict(PAID_FILTER, **ID_KEY_RULES), DEEP_BODY)
+    check(
+        'P1-2: JSON nested 1200 deep is invalid, never run unfiltered',
+        nested['decision'] == 'invalid' and 'deeper' in nested['reason'],
+        nested,
+    )
+    check(
+        'P1-2: without rules a deep body is only text (nothing to bypass)',
+        wr.evaluate({}, DEEP_BODY.encode(), JSON)['decision'] == 'run',
+    )
+    try:
+        wr._parse_float('1e1000000')
+        parser_refused = False
+    except wr._NumberOutOfRange:
+        parser_refused = True
+    check(
+        'P1-2: an overflowing literal is refused by the parser (never kept as text), and _plain never overflows',
+        parser_refused and wr._plain(decimal.Decimal('1E+400')) == '1E+400',
+    )
 
 
-async def run_task(brain, text, level):
-    calls.append(text)
+def non_finite_and_key_collision_cases():
+    result = evaluate(
+        {'filter': {'path': 'total', 'op': 'gte', 'value': 100}, 'mapping': {'t': 'total'}},
+        '{"total": 1e400}',
+    )
+    check(
+        'P2-4: 1e400 is never run as a number (quarantined: number_out_of_range), and the result is valid JSON',
+        result['decision'] == 'invalid'
+        and result['reason'] == 'number_out_of_range'
+        and json.dumps(result, allow_nan=False),
+    )
+    result = evaluate({'mapping': {'a': 'a', 'b': 'b'}}, '{"a": NaN, "b": Infinity}')
+    check(
+        'P2-4: NaN/Infinity literals are not numbers nor text: quarantined, valid JSON',
+        result['decision'] == 'invalid'
+        and result['reason'] == 'number_out_of_range'
+        and json.dumps(result, allow_nan=False),
+    )
+    check(
+        'P2-4: 12345678901234567.5 and .7 are two keys',
+        key_hash('12345678901234567.5') != key_hash('12345678901234567.7'),
+        (key_hash('12345678901234567.5'), key_hash('12345678901234567.7')),
+    )
+    check('P2-4: 1e50 and 1e60 are two keys', key_hash('1e50') != key_hash('1e60'))
+
+
+def field_size_cases():
+    items = [{'sku': f'SKU-{i}', 'name': 'Nước mắm cá cơm ' * 3, 'qty': i} for i in range(200)]
+    order = json.dumps({'id': 'A1', 'items': items}, ensure_ascii=False)
+    result = evaluate({'mapping': {'order_id': 'id', 'items': 'items'}}, order)
+    check(
+        'P2-2: a mapped object over the field cap is invalid with the reason, not silently dropped',
+        result['decision'] == 'invalid'
+        and 'items' in result['reason']
+        and 'larger' in result['reason'],
+        result['reason'],
+    )
+    result = evaluate({'mapping': {'order_id': 'id', 'first': 'items[0]'}}, order)
+    check(
+        'P2-2: a small part of it maps fine',
+        result['decision'] == 'run' and result['fields']['first']['sku'] == 'SKU-0',
+    )
+    store = scratch_store('m2r-')
+    big_fields = {f'f{i}': 'x' * 1900 for i in range(30)}
+    _, info = ingest_pre(
+        store,
+        {'id': 'wh_a', 'brain': '/b'},
+        b'{}',
+        '',
+        '',
+        pre={'decision': 'run', 'fields': big_fields},
+    )
+    check(
+        'P2-2: stored fields are never cut mid-JSON (57 KB of fields kept whole)',
+        store.get(info['event_id'])['fields'] == big_fields,
+    )
+    check(
+        'P2-2: an unstorable value becomes a marker, never broken JSON',
+        json.loads(ws._dumps({'x': float('inf')})) == {'_unstorable': True}
+        and json.loads(ws._dumps({'x': 'y' * 70000})).get('_truncated') is True,
+    )
+
+
+def fail_after_dispatch(store):
+    claimed = store.claim('W')
+    store.mark_dispatched(claimed['id'], claimed['fence'])
+    store.finish(claimed['id'], claimed['fence'], 'failed', '', 'boom')
+
+
+def die_on_claim(store, reason):
+    claimed = store.claim('W')
+    store.finish(claimed['id'], claimed['fence'], 'dead', '', reason)
+
+
+def retried_key_cases():
+    store = scratch_store('m2r-k-')
+    _, first = ingest_pre(store, RETRY_HOOK, b'1', '', 'a', pre=shop_key('order:7'))
+    fail_after_dispatch(store)
+    store.retry(first['event_id'])
+    die_on_claim(store, 'hook switched off')
+    status, _ = ingest_pre(store, RETRY_HOOK, b'1', '', 'b', pre=shop_key('order:7'))
+    check(
+        'P2-1: failed, retried, then dead: the key stays (the first attempt may have acted)',
+        status == 200,
+        status,
+    )
+    _, second = ingest_pre(store, RETRY_HOOK, b'1', '', 'c', pre=shop_key('order:8'))
+    fail_after_dispatch(store)
+    store.retry(second['event_id'])
+    store.forget_hook(RETRY_HOOK['id'])
+    status, _ = ingest_pre(
+        store, dict(RETRY_HOOK, id='wh_r2'), b'1', '', 'd', pre=shop_key('order:8')
+    )
+    check('P2-1: failed, retried, then hook deleted: the key stays', status == 200)
+    _, never_ran = ingest_pre(
+        store, dict(RETRY_HOOK, id='wh_r3'), b'1', '', 'e', pre=shop_key('order:9')
+    )
+    die_on_claim(store, 'hook switched off')
+    held = store._db.execute("SELECT COUNT(*) FROM biz_keys WHERE bkey='order:9'").fetchone()[0]
+    check('P2-1: dead without ever running: the key is given back', held == 0)
+    retried, why = store.retry(never_ran['event_id'])
+    status, _ = ingest_pre(
+        store, dict(RETRY_HOOK, id='wh_r4'), b'1', '', 'f', pre=shop_key('order:9')
+    )
+    check(
+        'P2-1: retrying that dead event takes the key back, so a new copy is a duplicate',
+        retried and status == 200,
+        (retried, why, status),
+    )
+    other_store = scratch_store('m2r-k2-')
+    _, dead_copy = ingest_pre(
+        other_store, dict(RETRY_HOOK, id='wh_r5'), b'1', '', 'g', pre=shop_key('order:10')
+    )
+    die_on_claim(other_store, 'off')
+    status, _ = ingest_pre(
+        other_store, dict(RETRY_HOOK, id='wh_r6'), b'1', '', 'h', pre=shop_key('order:10')
+    )
+    check(
+        'P2-1: retry refused while another copy holds the key',
+        status == 202 and other_store.retry(dead_copy['event_id']) == (False, 'key_taken'),
+    )
+
+
+def write_v1_store(path):
+    """A store as the first schema left it: no biz_keys table yet, marker at version 1."""
+    db = sqlite3.connect(str(path))
+    db.execute('PRAGMA journal_mode=WAL')
+    db.executescript(ws._SCHEMA.split('CREATE TABLE IF NOT EXISTS biz_keys')[0])
+    db.execute("INSERT INTO meta(k, v) VALUES('schema_version', '1')")
+    db.commit()
+    db.close()
+
+
+def concurrency_cases():
+    failed_upgrades = 0
+    for _ in range(6):
+        store_path = Path(tempfile.mkdtemp(prefix='m2r-mig-')) / 'e.sqlite3'
+        write_v1_store(store_path)
+        children = [spawn_store_script(UPGRADE_SCRIPT, str(store_path)) for _ in range(6)]
+        outputs = [child.communicate(timeout=60)[0].strip() for child in children]
+        failed_upgrades += sum(1 for output in outputs if output != 'OK')
+    check(
+        'P2-3: 6 processes x 6 trials upgrading one v1 file at once: none fails',
+        failed_upgrades == 0,
+        failed_upgrades,
+    )
+    newer_path = Path(tempfile.mkdtemp(prefix='m2r-ver-')) / 'e.sqlite3'
+    ws.Store(newer_path).close()
+    db = sqlite3.connect(str(newer_path))
+    db.execute("UPDATE meta SET v='9' WHERE k='schema_version'")
+    db.commit()
+    db.close()
+    check(
+        'P3: an older build opening a newer file does not lower the schema marker',
+        ws.Store(newer_path).schema_version() == 9,
+    )
+    shared_path = Path(tempfile.mkdtemp(prefix='m2r-bk-')) / 'e.sqlite3'
+    ws.Store(shared_path).close()
+    children = [spawn_store_script(SHARED_KEY_SCRIPT, str(shared_path), str(n)) for n in range(5)]
+    statuses = sorted(child.communicate(timeout=60)[0].strip() for child in children)
+    check(
+        '5 processes, 5 hooks, one shared business key decided at once: exactly one runs',
+        statuses == ['200'] * 4 + ['202'],
+        statuses,
+    )
+
+
+def rule_validation_cases():
+    check(
+        'P3: business_key.field must name a mapped field',
+        'not a mapped field'
+        in refusal(
+            {
+                'mapping': {'order_id': 'id'},
+                'business_key': {'entity': 'order', 'field': 'order_idd'},
+            }
+        ),
+    )
+    first_hash = evaluate(ID_KEY_RULES, json.dumps({'id': 'A' * 250 + '1'}))['business_key']['hash']
+    second_hash = evaluate(ID_KEY_RULES, json.dumps({'id': 'A' * 250 + '2'}))['business_key'][
+        'hash'
+    ]
+    check(
+        'P3: two long ids sharing 200 characters stay two keys (hashed, not cut)',
+        first_hash != second_hash and len(first_hash) == 64,
+        (first_hash, second_hash),
+    )
+    check(
+        'P3: ttl_s 0 is an error, not the 30-day default',
+        'ttl_s' in refusal({'business_key': {'entity': 'o', 'path': 'id', 'ttl_s': 0}}),
+    )
+    required_null = evaluate({'mapping': {'x': {'path': 'x', 'required': True}}}, '{"x": null}')
+    check(
+        'P3: a required mapped field that is null is missing',
+        required_null['decision'] == 'invalid',
+    )
+    check(
+        'P3: the rules size cap counts bytes (Vietnamese text)',
+        'larger' in refusal({'mapping': {f'f{i}': {'value': 'ệ' * 140} for i in range(40)}}),
+    )
+
+
+def eviction_order_case():
+    store = scratch_store('m2r-room-')
+    padding = b'x' * 30000
+    with mock.patch.object(ws, 'DB_MAX_BYTES', 3 * 1024 * 1024):
+        for index in range(12):
+            ingest_pre(store, {'id': f'wh_real{index}', 'brain': '/b'}, padding, '', f'r{index}')
+            claimed = store.claim('W')
+            store.mark_dispatched(claimed['id'], claimed['fence'])
+            store.finish(claimed['id'], claimed['fence'], 'failed', '', 'x')
+            store.mark_notified(claimed['id'])
+        for index in range(150):
+            ignored_hook = {'id': f'wh_ign{index % 20}', 'brain': '/b'}
+            ingest_pre(store, ignored_hook, padding, '', '', pre={'decision': 'filtered'})
+        kept_failures = store._db.execute(
+            "SELECT COUNT(*) FROM events WHERE status='failed' AND length(body)>0"
+        ).fetchone()[0]
+        check(
+            'P3: under disk pressure ignored events are evicted before real (failed) runs and their bodies',
+            kept_failures == 12,
+            kept_failures,
+        )
+
+
+FEATURE_DIR = Path(tempfile.mkdtemp(prefix='m2r-feat-'))
+ai_prompts = []
+
+
+async def fake_task(brain, text, level):
+    ai_prompts.append(text)
     return 'ok', ''
 
 
-async def nop(*a, **k):
+async def no_workflow(*a, **k):
     return '', '', False
 
 
-async def send(*a, **k):
+async def fake_send(*a, **k):
     return True, ''
 
 
-async def main():
-    f = wt.WebhookFeature(
-        wt.WebhookDeps(
-            state_dir=lambda: FEAT,
-            run_task=run_task,
-            run_workflow=nop,
-            send=send,
-            base_url=lambda _r: '',
-        )
+async def feature_cases():
+    deps = wt.WebhookDeps(
+        state_dir=lambda: FEATURE_DIR,
+        run_task=fake_task,
+        run_workflow=no_workflow,
+        send=fake_send,
+        base_url=lambda _r: '',
     )
-    h, tok, _ = f.create(
+    feature = wt.WebhookFeature(deps)
+    hook, token, _ = feature.create(
         '/b1',
         name='Lọc',
         target='task',
         text='x',
         level='full',
         rules={
-            'filter': {'path': 'event', 'op': 'eq', 'value': 'order.paid'},
+            **PAID_FILTER,
             'mapping': {'total': {'path': 'total', 'type': 'integer'}, 'id': 'id'},
             'business_key': {'entity': 'order', 'field': 'id'},
         },
     )
-    ticks = []
+    tick_times = []
 
-    async def ticker():
+    async def tick():
         for _ in range(40):
-            ticks.append(time.perf_counter())
+            tick_times.append(time.perf_counter())
             await asyncio.sleep(0.01)
 
-    tk = asyncio.get_running_loop().create_task(ticker())
-    code, resp = await f.accept(
-        h['id'],
-        tok,
-        b'{"event":"order.paid","total": 1e999999, "id": "A1"}',
-        'application/json',
-        'x1',
+    ticker = asyncio.get_running_loop().create_task(tick())
+    status, reply = await feature.accept(
+        hook['id'], token, b'{"event":"order.paid","total": 1e999999, "id": "A1"}', JSON, 'x1'
     )
-    await tk
-    gaps = max(b - a for a, b in zip(ticks, ticks[1:]))
-    await f.wait_idle()
+    await ticker
+    longest_gap = max(later - earlier for earlier, later in zip(tick_times, tick_times[1:]))
+    await feature.wait_idle()
     check(
         'P1-1 end to end: answered 202 (stored), quarantined by the worker, and the event loop never stalled',
-        code == 202 and f.store().get(resp['event_id'])['status'] == 'invalid' and gaps < 0.25,
-        (code, gaps),
+        status == 202
+        and feature.store().get(reply['event_id'])['status'] == 'invalid'
+        and longest_gap < 0.25,
+        (status, longest_gap),
     )
-    code, resp = await f.accept(
-        h['id'],
-        tok,
-        deep.replace('"event":', '"event":"order.paid","x":').encode(),
-        'application/json',
-        'x2',
-    )
-    await f.wait_idle()
+    deep_paid = DEEP_BODY.replace('"event":', '"event":"order.paid","x":').encode()
+    status, reply = await feature.accept(hook['id'], token, deep_paid, JSON, 'x2')
+    await feature.wait_idle()
     check(
         'P1-2 end to end: a deep payload is stored and quarantined, never run',
-        code == 202 and f.store().get(resp['event_id'])['status'] == 'invalid' and not calls,
+        status == 202
+        and feature.store().get(reply['event_id'])['status'] == 'invalid'
+        and not ai_prompts,
     )
-    for n in range(30):
-        await f.accept(
-            h['id'],
-            tok,
-            json.dumps({'event': 'other', 'id': n}).encode(),
-            'application/json',
-            f'o{n}',
-        )
-    await f.accept(
-        h['id'], tok, b'{"event":"order.paid","total":5,"id":"A2"}', 'application/json', 'real'
+    for index in range(30):
+        other_event = json.dumps({'event': 'other', 'id': index}).encode()
+        await feature.accept(hook['id'], token, other_event, JSON, f'o{index}')
+    await feature.accept(
+        hook['id'], token, b'{"event":"order.paid","total":5,"id":"A2"}', JSON, 'real'
     )
-    await f.wait_idle()
-    hist = f.view(f._find(f._load(), h['id']))['history']
+    await feature.wait_idle()
+    history = feature.view(feature._find(feature._load(), hook['id']))['history']
     check(
         'P3: the card history shows real runs, not the flood of filtered events',
-        hist and all(x['status'] not in ('filtered', 'invalid', 'duplicate') for x in hist),
-        [x['status'] for x in hist][:5],
+        history
+        and all(entry['status'] not in ('filtered', 'invalid', 'duplicate') for entry in history),
+        [entry['status'] for entry in history][:5],
     )
-    code, sim = f.simulate(
+    status, simulated = feature.simulate(
         {
             'brain': '/b1',
             'rules': {'business_key': {'entity': 'order', 'path': 'id'}},
@@ -472,43 +511,58 @@ async def main():
     )
     check(
         "P3: simulate without a hook does not look up any brain's keys",
-        code == 200 and sim['decision'] == 'run' and 'duplicate_of' not in sim,
+        status == 200 and simulated['decision'] == 'run' and 'duplicate_of' not in simulated,
     )
-    code, sim = f.simulate(
-        {'id': h['id'], 'payload': {'event': 'order.paid', 'total': 1, 'id': 'A2'}}
+    status, simulated = feature.simulate(
+        {'id': hook['id'], 'payload': {'event': 'order.paid', 'total': 1, 'id': 'A2'}}
     )
-    check("simulate with the hook still sees its own brain's key", sim['decision'] == 'duplicate')
-    code, sim = f.simulate({'id': h['id'], 'payload': '{"event": 1e400, "total": 1}'})
+    check(
+        "simulate with the hook still sees its own brain's key",
+        simulated['decision'] == 'duplicate',
+    )
+    status, simulated = feature.simulate(
+        {'id': hook['id'], 'payload': '{"event": 1e400, "total": 1}'}
+    )
     from starlette.responses import JSONResponse
 
-    check('P2-4: simulate on 1e400 answers JSON (no inf)', code == 200 and JSONResponse(sim).body)
+    check(
+        'P2-4: simulate on 1e400 answers JSON (no inf)',
+        status == 200 and JSONResponse(simulated).body,
+    )
 
 
-asyncio.run(main())
+def button_text_case():
+    node = subprocess.run(
+        ['node', '-e', TEST_TEXT_SCRIPT, str(ROOT / 'dashboard' / 'webhooks.js')],
+        capture_output=True,
+        text=True,
+    )
+    labels = json.loads(node.stdout or '[]')
+    check(
+        'P3: the Test button says when the rules stopped the sample',
+        labels
+        == [
+            'wh.st_filtered',
+            'wh.test_sent',
+            'wh.st_invalid: schema: id: missing',
+            'wh.st_duplicate',
+        ],
+        labels,
+    )
 
-js = subprocess.run(
-    [
-        'node',
-        '-e',
-        """
-const W = require(process.argv[1]);
-console.log(JSON.stringify([W.testText({ok: true, ignored: 'filtered'}), W.testText({ok: true, accepted: true}),
-  W.testText({ok: false, error: 'invalid', reason: 'schema: id: missing'}), W.testText({ok: true, duplicate: true, reason: 'business_key'})]));
-""",
-        str(ROOT / 'dashboard' / 'webhooks.js'),
-    ],
-    capture_output=True,
-    text=True,
-)
-out = json.loads(js.stdout or '[]')
-check(
-    'P3: the Test button says when the rules stopped the sample',
-    out
-    == ['wh.st_filtered', 'wh.test_sent', 'wh.st_invalid: schema: id: missing', 'wh.st_duplicate'],
-    out,
-)
 
-if fails:
-    print(f'\nFAIL {len(fails)}: ' + ', '.join(fails))
+huge_number_cases()
+evaluator_breaking_cases()
+non_finite_and_key_collision_cases()
+field_size_cases()
+retried_key_cases()
+concurrency_cases()
+rule_validation_cases()
+eviction_order_case()
+asyncio.run(feature_cases())
+button_text_case()
+
+if failures:
+    print(f'\nFAIL {len(failures)}: ' + ', '.join(failures))
     sys.exit(1)
 print('\nOK - test_webhook_m2_review: all pass')

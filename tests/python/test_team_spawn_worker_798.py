@@ -1,6 +1,6 @@
 """Saving new acceptance criteria on a Team job left the recheck parked in acceptance_checking.
 
-    python tests/run.py team_spawn_worker_798
+Run it with `python tests/run.py team_spawn_worker_798`.
 
 Why it broke: route bodies execute on a worker thread (`TeamApi.io` goes through run_io). The
 `PUT /teams/{id}/tasks/{task}/acceptance` body queued its recheck with
@@ -13,6 +13,7 @@ worker thread to the main loop, and this test calls it through `io` exactly like
 
 from _paths import SERVER  # noqa: E402,F401
 import asyncio
+import contextlib
 import os
 import tempfile
 import threading
@@ -24,11 +25,11 @@ import team_api  # noqa: E402
 failures = []
 
 
-def check(name, cond, extra=None):
-    detail = '' if cond or extra is None else f'  {extra}'
-    print(('ok   ' if cond else 'FAIL ') + name + detail)
-    if not cond:
-        failures.append(name)
+def check(label, passed, shown_on_fail=None):
+    tail = '' if passed or shown_on_fail is None else f'  {shown_on_fail}'
+    print(('ok   ' if passed else 'FAIL ') + label + tail)
+    if not passed:
+        failures.append(label)
 
 
 def bare_team_api():
@@ -52,30 +53,31 @@ async def schedule_from_route_body():
     async def fake_recheck():
         recheck_ran.set()
 
-    def route_body():
-        # Mirrors what teams_acceptance_put does inside `io`.
+    def acceptance_body():
+        # Same shape as the body teams_acceptance_put hands to `io`.
         api._spawn(fake_recheck())
         return {'ok': True}
 
-    reply = await api.io(route_body)
-    try:
+    reply = await api.io(acceptance_body)
+    # A timeout is not an error here: the check below reports a recheck that never ran.
+    with contextlib.suppress(asyncio.TimeoutError):
         await asyncio.wait_for(recheck_ran.wait(), 2)
-    except asyncio.TimeoutError:
-        pass
+    # One extra loop tick lets the finished task drop out of api._bg.
     await asyncio.sleep(0)
     return reply, recheck_ran.is_set(), len(api._bg)
 
 
 async def schedule_on_loop_thread():
     api = bare_team_api()
-    api._loop = asyncio.get_running_loop()
+    # Pretend the API was started on this very loop and thread.
     api._loop_thread = threading.get_ident()
+    api._loop = asyncio.get_running_loop()
     job_ran = asyncio.Event()
 
-    async def job():
+    async def background_job():
         job_ran.set()
 
-    api._spawn(job())
+    api._spawn(background_job())
     await asyncio.wait_for(job_ran.wait(), 2)
     return job_ran.is_set()
 

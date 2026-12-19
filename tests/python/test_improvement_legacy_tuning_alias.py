@@ -1,109 +1,112 @@
-"""An old (legacy B) baseline cannot slip past a holdout alias declared afterwards.
+"""A legacy-B baseline may not get around a holdout alias that is declared later.
 
-Once a final-consumption holdout shares source snapshots with a tuning case, new legacy
-reservations and admissions are refused, and the refusal comes before any decryption.
-A reservation made before the declaration still replays from history.
+When a final-consumption holdout reuses the source snapshots of a tuning case, fresh
+legacy reservations and admissions are refused, and they are refused before anything is
+decrypted. A reservation that already existed before the declaration still replays.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
 
-import copy
 import json
 import unittest
 from contextlib import closing
+from copy import deepcopy
 from unittest.mock import patch
 
-import improvement_store as IM
-from improvement_cases import CaseStore
-from improvement_experiment_lineage import current_fences
-from improvement_experiment_admission import ExperimentAdmission
-from improvement_claude import ClaudeTrialAdapter
-from improvement_trials import TrialStore
 import test_improvement_experiment_lineage as lineage_fixture
+from improvement_cases import CaseStore
+from improvement_claude import ClaudeTrialAdapter
+from improvement_experiment_admission import ExperimentAdmission
+from improvement_experiment_lineage import current_fences
+from improvement_trials import TrialStore
 
 ALIAS_REFUSAL = 'improver_holdout_alias'
-HISTORY_EVENT_KEY = 'legacy-before-holdout-declaration'
-COUNTED_TABLES = ('improvement_trials', 'agent_calls', 'improvement_experiment_trial_links')
-CASE_JSON_SQL = (
-    'SELECT case_json FROM improvement_cases WHERE case_set_id=? AND id=? AND brain_id=?'
-)
+EARLIER_RESERVATION_KEY = 'legacy-before-holdout-declaration'
+WATCHED_TABLES = ('improvement_trials', 'agent_calls', 'improvement_experiment_trial_links')
+CASE_LOOKUP = 'SELECT case_json FROM improvement_cases WHERE case_set_id=? AND id=? AND brain_id=?'
+ALIAS_CASE_SET_VERSION = 187
 
 
-def _holdout_alias(snapshot_ids):
-    """A qualification case that reuses the tuning case's snapshots under another name."""
-    return {
-        'id': 'renamed-legacy-holdout',
-        'family_key': 'renamed-legacy-source-family',
-        'split': 'qualification',
-        'task': 'Technical holdout alias.',
-        'snapshot_ids': snapshot_ids,
-        'answer': {'value': 'technical independent check'},
-        'evaluator_refs': [],
-    }
+def renamed_holdout(snapshot_ids):
+    """A qualification case built on the tuning case's own snapshots, under a new name."""
+    return dict(
+        id='renamed-legacy-holdout',
+        family_key='renamed-legacy-source-family',
+        split='qualification',
+        task='Technical holdout alias.',
+        snapshot_ids=snapshot_ids,
+        answer={'value': 'technical independent check'},
+        evaluator_refs=[],
+    )
 
 
 class LegacyTuningAliasTests(unittest.TestCase):
     def setUp(self):
-        self.lineage = lineage_fixture.LineageTests()
-        self.lineage.setUp()
-        self.addCleanup(self.lineage.doCleanups)
-        self.assets = self.lineage.assets
-        self.owner = self.lineage.owner
+        lineage = lineage_fixture.LineageTests()
+        lineage.setUp()
+        self.addCleanup(lineage.doCleanups)
+        self.lineage = lineage
+        self.assets = lineage.assets
+        self.owner = lineage.owner
         self.trials = TrialStore(self.assets)
-        self.request = copy.deepcopy(self.lineage.request)
+        self.request = deepcopy(lineage.request)
 
-        # Reserved before the alias exists, so it stays valid history.
-        self.history_request = copy.deepcopy(self.request)
-        self.history = self.trials.reserve(
-            self.owner, self.history_request, event_key=HISTORY_EVENT_KEY
+        # This reservation predates the alias, so it remains legitimate history.
+        self.earlier_request = deepcopy(self.request)
+        self.earlier = self.trials.reserve(
+            self.owner, self.earlier_request, event_key=EARLIER_RESERVATION_KEY
         )
-        self.proof = self.lineage.load()
-        tuning_case = self.read_case(self.request['case_set_id'], self.request['case_id'])
+        self.proof = lineage.load()
+        tuning = self.stored_case(self.request['case_set_id'], self.request['case_id'])
+        alias_case = renamed_holdout(tuning['snapshot_ids'])
         CaseStore(self.assets).put_case_set(
             self.owner,
-            [_holdout_alias(tuning_case['snapshot_ids'])],
-            187,
+            [alias_case],
+            ALIAS_CASE_SET_VERSION,
             event_key='declare-legacy-tuning-holdout',
         )
 
-    def read_case(self, case_set_id, case_id):
-        with closing(self.assets.store._conn()) as connection:
-            raw = connection.execute(
-                CASE_JSON_SQL, (case_set_id, case_id, self.owner.brain_id)
-            ).fetchone()[0]
-        return json.loads(raw)
+    def stored_case(self, case_set_id, case_id):
+        lookup = (case_set_id, case_id, self.owner.brain_id)
+        with closing(self.assets.store._conn()) as conn:
+            case_json = conn.execute(CASE_LOOKUP, lookup).fetchone()[0]
+        return json.loads(case_json)
 
-    def counts(self):
-        with closing(self.assets.store._conn()) as connection:
-            return tuple(
-                connection.execute('SELECT count(*) FROM ' + table).fetchone()[0]
-                for table in COUNTED_TABLES
-            )
+    def table_sizes(self):
+        sizes = []
+        with closing(self.assets.store._conn()) as conn:
+            for table in WATCHED_TABLES:
+                sizes.append(conn.execute('SELECT count(*) FROM ' + table).fetchone()[0])
+        return tuple(sizes)
 
-    def forbid_decryption(self, message):
+    def no_decrypting(self, message):
         return patch.object(self.assets.blobs, 'read', side_effect=AssertionError(message))
 
-    def test_lower_v2_reservation_rejects_alias_before_plaintext_but_replay_stays_cold(self):
-        counts_before = self.counts()
-        with self.forbid_decryption('Legacy alias cannot decrypt'):
-            with self.assertRaisesRegex(PermissionError, ALIAS_REFUSAL):
+    def refused_as_alias(self):
+        return self.assertRaisesRegex(PermissionError, ALIAS_REFUSAL)
+
+    def test_new_reservation_is_refused_cold_while_the_old_one_replays(self):
+        sizes_before = self.table_sizes()
+        with self.no_decrypting('Legacy alias cannot decrypt'):
+            with self.refused_as_alias():
                 self.trials.reserve(
                     self.owner, self.request, event_key='deny-legacy-alias-new-reserve'
                 )
-            replayed = self.trials.reserve(
-                self.owner, self.history_request, event_key=HISTORY_EVENT_KEY
+            replay = self.trials.reserve(
+                self.owner, self.earlier_request, event_key=EARLIER_RESERVATION_KEY
             )
-            self.assertEqual(replayed, self.history)
-            self.assertEqual(self.trials.get(self.owner, self.history['trial_id']), self.history)
-        self.assertEqual(self.counts(), counts_before)
+            self.assertEqual(replay, self.earlier)
+            stored = self.trials.get(self.owner, self.earlier['trial_id'])
+            self.assertEqual(stored, self.earlier)
+        self.assertEqual(self.table_sizes(), sizes_before)
 
-    def test_owned_legacy_admission_rejects_before_native_preflight_or_plaintext(self):
-        counts_before = self.counts()
-        no_preflight = AssertionError('No native preflight for contaminated tuning')
+    def test_admission_is_refused_before_preflight_or_decryption(self):
+        sizes_before = self.table_sizes()
+        preflight_guard = AssertionError('No native preflight for contaminated tuning')
         with (
-            self.forbid_decryption('Legacy admission cannot decrypt'),
-            patch.object(ClaudeTrialAdapter, 'verify', side_effect=no_preflight),
-            self.assertRaisesRegex(PermissionError, ALIAS_REFUSAL),
+            self.no_decrypting('Legacy admission cannot decrypt'),
+            patch.object(ClaudeTrialAdapter, 'verify', side_effect=preflight_guard),
+            self.refused_as_alias(),
         ):
             ExperimentAdmission(self.lineage.h.plans()).admit(
                 self.owner,
@@ -113,15 +116,12 @@ class LegacyTuningAliasTests(unittest.TestCase):
                 expected_generation=self.lineage.frozen['generation'],
                 event_key='deny-legacy-alias-owned-admission',
             )
-        self.assertEqual(self.counts(), counts_before)
+        self.assertEqual(self.table_sizes(), sizes_before)
 
-    def test_last_sql_fence_rejects_a_later_declaration_without_reading_sources(self):
-        with closing(self.assets.store._conn()) as connection:
-            with (
-                self.forbid_decryption('SQL fence cannot decrypt'),
-                self.assertRaisesRegex(PermissionError, ALIAS_REFUSAL),
-            ):
-                current_fences(connection, self.owner.brain_id, self.proof)
+    def test_final_sql_fence_catches_the_later_alias_without_reading_sources(self):
+        with closing(self.assets.store._conn()) as conn:
+            with self.no_decrypting('SQL fence cannot decrypt'), self.refused_as_alias():
+                current_fences(conn, self.owner.brain_id, self.proof)
 
 
 if __name__ == '__main__':

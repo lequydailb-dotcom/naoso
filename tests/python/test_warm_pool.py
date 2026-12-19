@@ -1,11 +1,11 @@
-"""engine processes kept warm between the owner's chat turns (warm_pool.py, claude_warm.py, turn_lane.Lane).
+"""Engine processes kept warm between the owner's chat turns.
 
-Spec: toc-do-luot-chat-spec. Covers the pool (budget, LRU, idle, fingerprint, prewarm), the lane
-key that lets a warm process carry the running turn to the hub, what makes a Claude turn eligible and what its
-fingerprint ignores, and the wiring in main.py and the dashboard. The Codex side is in test_codex_steer_0213.py.
+Covers warm_pool.py (budget, least recently used eviction, idle reaping, fingerprints, prewarm),
+the turn_lane.Lane key that lets a warm process hand the running turn to the hub, what makes a
+Claude turn eligible and which option changes its fingerprint ignores, and the wiring in main.py
+and the dashboard. Spec: toc-do-luot-chat-spec. The Codex side lives in test_codex_steer_0213.py.
 
-Run:
-    python tests/run.py warm_pool
+Run the file directly or through tests/run.py.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -15,6 +15,7 @@ import tempfile
 import sys
 import time
 import types
+from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-warm-')
 
@@ -22,24 +23,32 @@ import turn_context  # noqa: E402
 import turn_lane  # noqa: E402
 import warm_pool  # noqa: E402
 
-fails = []
+failures = []
+BUDGET_ENV = 'NAOTA_WARM_BUDGET_MB'
+# The slow recipe below takes SLOW_OPEN_S; waiting OPEN_DONE_S lets it finish for sure.
+SLOW_OPEN_S = 0.2
+OPEN_DONE_S = 0.4
 
 
 def check(name, cond, detail=None):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + ('' if cond or detail is None else f'  -> {detail!r}')
-    )
-    if not cond:
-        fails.append(name)
+    if cond:
+        print('ok   ' + name)
+        return
+    print('FAIL ' + name + ('' if detail is None else f'  -> {detail!r}'))
+    failures.append(name)
 
 
-class FakeHandle(warm_pool.Handle):
+def set_budget(megabytes):
+    os.environ[BUDGET_ENV] = str(megabytes)
+
+
+class StubHandle(warm_pool.Handle):
+    """A process stand-in that only tracks whether it is alive and whether it was closed."""
+
     def __init__(self, kind='claude'):
         self.kind = kind
-        self.is_alive = True
         self.closed = False
+        self.is_alive = True
 
     def alive(self):
         return self.is_alive and not self.closed
@@ -48,239 +57,259 @@ class FakeHandle(warm_pool.Handle):
         self.closed = True
 
 
-async def settle():
+async def drain_loop():
+    """A few loop passes, so closes scheduled by the pool get to run."""
     for _ in range(5):
         await asyncio.sleep(0)
 
 
-# ---- the pool ----
-async def pool_cases():
-    os.environ['NAOTA_WARM_BUDGET_MB'] = '400'
+def admit_idle(pool, key, kind, fingerprint, handle, **admit_kw):
+    """Admit a handle and release it at once, leaving an idle slot behind."""
+    slot = pool.admit(key, kind, fingerprint, handle, **admit_kw)
+    pool.release(slot)
+    return slot
+
+
+async def pool_basics():
+    set_budget(400)
     pool = warm_pool.Pool()
-    a = FakeHandle('claude')
-    s = pool.admit('A', 'claude', 'fpA', a)
-    check("a cold turn's process is admitted when it fits", s is not None and s.busy)
-    pool.release(s)
-    check('released: idle, kept', not s.busy and not a.closed and pool.status()['used_mb'] == 300)
-    hit = pool.take('A', 'claude', 'fpA')
-    check('the next turn with the same fingerprint gets it', hit is s and hit.busy)
-    pool.release(hit)
-    c = FakeHandle('codex')
-    sc = pool.admit('C', 'codex', 'fpC', c)
-    pool.release(sc)
+    first = StubHandle('claude')
+    first_slot = pool.admit('A', 'claude', 'fpA', first)
+    check(
+        "a cold turn's process is admitted when it fits", first_slot is not None and first_slot.busy
+    )
+    pool.release(first_slot)
+    check(
+        'released: idle, kept',
+        not first_slot.busy and not first.closed and pool.status()['used_mb'] == 300,
+    )
+    reused = pool.take('A', 'claude', 'fpA')
+    check('the next turn with the same fingerprint gets it', reused is first_slot and reused.busy)
+    pool.release(reused)
+
+    codex = StubHandle('codex')
+    admit_idle(pool, 'C', 'codex', 'fpC', codex)
     check(
         'a codex slot fits next to it (300 + 80 <= 400)',
-        pool.status()['used_mb'] == 380 and not a.closed,
+        pool.status()['used_mb'] == 380 and not first.closed,
     )
-    b = FakeHandle('claude')
-    sb = pool.admit('B', 'claude', 'fpB', b)
-    await settle()
+    second = StubHandle('claude')
+    second_slot = pool.admit('B', 'claude', 'fpB', second)
+    await drain_loop()
     check(
         'full: the idle slot used longest ago is evicted',
-        sb is not None and a.closed and not c.closed,
+        second_slot is not None and first.closed and not codex.closed,
     )
-    # B is busy now; another Claude slot does not fit without evicting it
-    d = FakeHandle('claude')
-    sd = pool.admit('D', 'claude', 'fpD', d)
-    await settle()
-    check('a busy slot is never evicted: the new process is refused', sd is None and not b.closed)
-    pool.release(sb)
-    miss = pool.take('B', 'claude', 'other')
-    await settle()
+    # B is still busy, so a further Claude process could only fit by evicting it.
+    refused_slot = pool.admit('D', 'claude', 'fpD', StubHandle('claude'))
+    await drain_loop()
     check(
-        'another fingerprint: no slot, and the stale process is closed', miss is None and b.closed
+        'a busy slot is never evicted: the new process is refused',
+        refused_slot is None and not second.closed,
     )
-    e = FakeHandle('claude')
-    se = pool.admit('E', 'claude', 'fpE', e)
-    pool.release(se)
-    e.is_alive = False
+    pool.release(second_slot)
+    mismatch = pool.take('B', 'claude', 'other')
+    await drain_loop()
+    check(
+        'another fingerprint: no slot, and the stale process is closed',
+        mismatch is None and second.closed,
+    )
+    dead = StubHandle('claude')
+    admit_idle(pool, 'E', 'claude', 'fpE', dead)
+    dead.is_alive = False
     check('a dead process is never handed out', pool.take('E', 'claude', 'fpE') is None)
-    # idle expiry leaves a recipe, and prewarm reopens it
-    opened = []
 
-    async def recipe():
-        h = FakeHandle('claude')
-        opened.append(h)
-        return h
+    # An idle expiry keeps the recipe behind, and prewarm uses it to reopen the process.
+    reopened = []
 
-    f = FakeHandle('claude')
-    sf = pool.admit('F', 'claude', 'fpF', f, recipe=recipe)
-    pool.release(sf)
-    n = pool.reap(now=time.monotonic() + warm_pool.idle_s() + 1)
-    await settle()
+    async def reopen():
+        handle = StubHandle('claude')
+        reopened.append(handle)
+        return handle
+
+    expiring = StubHandle('claude')
+    admit_idle(pool, 'F', 'claude', 'fpF', expiring, recipe=reopen)
+    reaped = pool.reap(now=time.monotonic() + warm_pool.idle_s() + 1)
+    await drain_loop()
     check(
         'idle past its time: closed by the reaper',
-        n >= 1 and f.closed and 'F' not in [k for k in pool._slots],
+        reaped >= 1 and expiring.closed and 'F' not in pool._slots,
     )
     check('prewarm reopens a conversation whose process was closed', pool.prewarm('F'))
     for _ in range(20):
         await asyncio.sleep(0.01)
-    warm = pool.take('F', 'claude', 'fpF')
+    prewarmed = pool.take('F', 'claude', 'fpF')
     check(
         'the prewarmed process serves the next turn',
-        warm is not None and warm.handle is opened[0] and pool.stats['prewarmed'] == 1,
+        prewarmed is not None and prewarmed.handle is reopened[0] and pool.stats['prewarmed'] == 1,
     )
-    pool.release(warm)
+    pool.release(prewarmed)
     check('no second prewarm while it is open', not pool.prewarm('F'))
     check('prewarm without any recipe does nothing', not pool.prewarm('never-seen'))
     pool.forget('F')
-    await settle()
-    check('forget closes the slot and drops the recipe', opened[0].closed and not pool.prewarm('F'))
-    os.environ['NAOTA_WARM_BUDGET_MB'] = '0'
+    await drain_loop()
+    check(
+        'forget closes the slot and drops the recipe',
+        reopened[0].closed and not pool.prewarm('F'),
+    )
+
+    set_budget(0)
     check(
         'budget 0: nothing taken, nothing prewarmed',
         pool.take('C', 'codex', 'fpC') is None and not pool.prewarm('C'),
     )
-    g = FakeHandle('claude')
-    check('budget 0: nothing admitted', pool.admit('G', 'claude', 'fpG', g) is None)
-    os.environ['NAOTA_WARM_BUDGET_MB'] = '400'
+    check(
+        'budget 0: nothing admitted',
+        pool.admit('G', 'claude', 'fpG', StubHandle('claude')) is None,
+    )
+    set_budget(400)
     await pool.close_all()
-    check('close_all closes every slot', c.closed and pool.status()['slots'] == [])
-    del os.environ['NAOTA_WARM_BUDGET_MB']
+    check('close_all closes every slot', codex.closed and pool.status()['slots'] == [])
+    del os.environ[BUDGET_ENV]
     check(
         'default budget is a share of free RAM, at most 1200 MB',
         0 < warm_pool.budget_mb() <= warm_pool.MAX_BUDGET_MB and warm_pool.free_ram_mb() > 0,
     )
 
 
-asyncio.run(pool_cases())
+asyncio.run(pool_basics())
 
 
-async def prewarm_race():
-    """A prewarm that lands after the owner's turn already ran cold must not replace that turn's newer process,
-    and a prewarm never pushes another conversation out."""
-    os.environ['NAOTA_WARM_BUDGET_MB'] = '400'
+async def late_prewarm_cases():
+    """A prewarm that lands after the owner's turn already ran cold must not replace the newer
+    process of that turn, and a prewarm never pushes another conversation out."""
+    set_budget(400)
     pool = warm_pool.Pool()
-    late = []
+    opened_late = []
 
-    async def slow_recipe():
-        await asyncio.sleep(0.2)
-        h = FakeHandle('claude')
-        late.append(h)
-        return h
+    async def slow_open():
+        await asyncio.sleep(SLOW_OPEN_S)
+        handle = StubHandle('claude')
+        opened_late.append(handle)
+        return handle
 
-    pool.remember('R', 'claude', 'fpR', slow_recipe)
+    pool.remember('R', 'claude', 'fpR', slow_open)
     check('race: prewarm scheduled', pool.prewarm('R'))
     check('race: the turn arrives first and misses', pool.take('R', 'claude', 'fpR') is None)
-    fresh = FakeHandle('claude')
-    s = pool.admit('R', 'claude', 'fpR', fresh)
-    pool.release(s)
-    await asyncio.sleep(0.4)
+    turn_process = StubHandle('claude')
+    admit_idle(pool, 'R', 'claude', 'fpR', turn_process)
+    await asyncio.sleep(OPEN_DONE_S)
     check(
         "race: the turn's own process stays, the late prewarm is closed (or never opened)",
-        pool._slots['R'].handle is fresh and all(h.closed for h in late),
+        pool._slots['R'].handle is turn_process and all(h.closed for h in opened_late),
     )
-    # Same race with room for both: the prewarm does open, and must still give way.
-    os.environ['NAOTA_WARM_BUDGET_MB'] = '1000'
-    late.clear()
-    pool.remember('R2', 'claude', 'fpR2', slow_recipe)
+
+    # The same race with room for both: this time the prewarm opens, and still has to give way.
+    set_budget(1000)
+    opened_late.clear()
+    pool.remember('R2', 'claude', 'fpR2', slow_open)
     pool.prewarm('R2')
     pool.take('R2', 'claude', 'fpR2')
-    fresh2 = FakeHandle('claude')
-    pool.release(pool.admit('R2', 'claude', 'fpR2', fresh2))
-    await asyncio.sleep(0.4)
+    newer_process = StubHandle('claude')
+    admit_idle(pool, 'R2', 'claude', 'fpR2', newer_process)
+    await asyncio.sleep(OPEN_DONE_S)
     check(
         'race with room: the prewarmed process opened, then gave way to the newer one',
-        len(late) == 1 and late[0].closed and pool._slots['R2'].handle is fresh2,
+        len(opened_late) == 1
+        and opened_late[0].closed
+        and pool._slots['R2'].handle is newer_process,
     )
     pool.forget('R2')
-    os.environ['NAOTA_WARM_BUDGET_MB'] = '400'
-    other = FakeHandle('claude')
-    pool.remember('Q', 'claude', 'fpQ', slow_recipe)
+
+    set_budget(400)
+    bystander = StubHandle('claude')
+    pool.remember('Q', 'claude', 'fpQ', slow_open)
     pool.prewarm('Q')
-    await asyncio.sleep(0.4)
+    await asyncio.sleep(OPEN_DONE_S)
     check(
         'prewarm never evicts: R stays, Q is not opened beyond the budget',
-        'R' in pool._slots and not fresh.closed and 'Q' not in pool._slots and not other.closed,
+        'R' in pool._slots
+        and not turn_process.closed
+        and 'Q' not in pool._slots
+        and not bystander.closed,
     )
     await pool.close_all()
-    del os.environ['NAOTA_WARM_BUDGET_MB']
+    del os.environ[BUDGET_ENV]
 
 
-asyncio.run(prewarm_race())
+asyncio.run(late_prewarm_cases())
 
 
-# ---- a warm Claude client must be quiet before reuse ----
+# A warm Claude client has to be quiet before it is handed to the next turn.
 import anyio  # noqa: E402
+import claude_warm  # noqa: E402
 
 
-class _Stream:
-    def __init__(self, items):
-        self.items = list(items)
+class PendingMessages:
+    """The SDK's receive stream, reduced to the non-blocking read that quiet() relies on."""
+
+    def __init__(self, messages):
+        self.messages = list(messages)
 
     def receive_nowait(self):
-        if not self.items:
-            raise anyio.WouldBlock
-        return self.items.pop(0)
+        if self.messages:
+            return self.messages.pop(0)
+        raise anyio.WouldBlock
 
 
-def _handle_with(items):
-    h = warm_pool.Handle.__new__(warm_pool.Handle)
-    import claude_warm as cw
-
-    ch = cw.ClaudeHandle(
-        types.SimpleNamespace(_query=types.SimpleNamespace(_message_receive=_Stream(items))), None
-    )
-    return ch
+def claude_handle_with(messages):
+    query = types.SimpleNamespace(_message_receive=PendingMessages(messages))
+    return claude_warm.ClaudeHandle(types.SimpleNamespace(_query=query), None)
 
 
-import claude_warm  # noqa: E402,F811
-
-check('quiet: nothing pending', _handle_with([]).quiet())
+check('quiet: nothing pending', claude_handle_with([]).quiet())
 check(
     'quiet: an end-of-turn system note is drained',
-    _handle_with([{'type': 'system', 'subtype': 'session_state_changed'}]).quiet(),
+    claude_handle_with([{'type': 'system', 'subtype': 'session_state_changed'}]).quiet(),
 )
 check(
     "not quiet: a background task's news is pending",
-    not _handle_with([{'type': 'system', 'subtype': 'task_started'}]).quiet(),
+    not claude_handle_with([{'type': 'system', 'subtype': 'task_started'}]).quiet(),
 )
 check(
     'not quiet: an answer the CLI produced on its own is pending',
-    not _handle_with([{'type': 'assistant'}]).quiet(),
+    not claude_handle_with([{'type': 'assistant'}]).quiet(),
 )
-check('not quiet: a result is pending', not _handle_with([{'type': 'result'}]).quiet())
+check('not quiet: a result is pending', not claude_handle_with([{'type': 'result'}]).quiet())
 
 
-# ---- the lane key ----
+def chat_of(key):
+    return (turn_context.resolve_key(key) or {}).get('chat_id')
+
+
+def bind_owner_turn(chat_id):
+    return turn_context.bind(turn_context.make('dashboard', chat_id=chat_id, la_chu=True))
+
+
 lane = turn_lane.Lane()
 check(
     'outside a turn the lane attaches to nobody',
     not lane.attach() and turn_context.resolve_key(lane.key) is None,
 )
-tok = turn_context.bind(turn_context.make('dashboard', chat_id='s1', la_chu=True))
-check(
-    'inside a turn it points at that turn',
-    lane.attach() and (turn_context.resolve_key(lane.key) or {}).get('chat_id') == 's1',
-)
+first_turn = bind_owner_turn('s1')
+check('inside a turn it points at that turn', lane.attach() and chat_of(lane.key) == 's1')
 check(
     'its context sees the running turn (hooks and in-process tools)',
     (lane.context().run(turn_context.current) or {}).get('chat_id') == 's1',
 )
-minted = lane.context().run(turn_context.issue_key)
-check(
-    'a key minted inside the lane resolves while the turn runs',
-    (turn_context.resolve_key(minted) or {}).get('chat_id') == 's1',
-)
-turn_context.reset(tok)
+lane_minted_key = lane.context().run(turn_context.issue_key)
+check('a key minted inside the lane resolves while the turn runs', chat_of(lane_minted_key) == 's1')
+turn_context.reset(first_turn)
 check(
     'the turn ends: the lane key and its minted keys resolve to nobody',
     turn_context.resolve_key(lane.key) is None
-    and turn_context.resolve_key(minted) is None
+    and turn_context.resolve_key(lane_minted_key) is None
     and lane.context().run(turn_context.current) is None,
 )
-tok = turn_context.bind(turn_context.make('dashboard', chat_id='s2', la_chu=True))
+second_turn = bind_owner_turn('s2')
 lane.attach()
-check(
-    'the next turn on the same process is the one it carries',
-    (turn_context.resolve_key(lane.key) or {}).get('chat_id') == 's2',
-)
+check('the next turn on the same process is the one it carries', chat_of(lane.key) == 's2')
 lane.detach()
 check(
     'detach at the end of the query: nobody at once, before the turn resets',
     turn_context.resolve_key(lane.key) is None and lane.context().run(turn_context.current) is None,
 )
-turn_context.reset(tok)
+turn_context.reset(second_turn)
 lane.close()
 check('a closed lane never resolves again', turn_context.resolve_key(lane.key) is None)
 check(
@@ -289,171 +318,169 @@ check(
 )
 
 
-# ---- Claude: eligibility and fingerprint ----
-import claude_warm  # noqa: E402
+# Which Claude engines may use the pool, and what goes into their fingerprint.
 from claude_cli import claude_engine  # noqa: E402
 
-eng = claude_engine(system_prompt='x', cwd=tempfile.mkdtemp(), tag='chat:abc:1')
-os.environ['NAOTA_WARM_BUDGET_MB'] = '400'
-if type(eng).__name__ == 'ClaudeSDK':
-    check("the owner's chat engine is eligible", claude_warm.eligible(eng))
-    eng.tag = 'loop:x'
-    check('background work is not', not claude_warm.eligible(eng))
-    eng.tag = 'chat:abc:1'
-    eng.allowed_tools = ['Read']
-    check('a gated engine is not', not claude_warm.eligible(eng))
-    eng.allowed_tools = None
-    os.environ['NAOTA_WARM_BUDGET_MB'] = '0'
-    check('budget 0: no engine is', not claude_warm.eligible(eng))
-    os.environ['NAOTA_WARM_BUDGET_MB'] = '400'
+engine = claude_engine(system_prompt='x', cwd=tempfile.mkdtemp(), tag='chat:abc:1')
+set_budget(400)
+if type(engine).__name__ == 'ClaudeSDK':
+    check("the owner's chat engine is eligible", claude_warm.eligible(engine))
+    engine.tag = 'loop:x'
+    check('background work is not', not claude_warm.eligible(engine))
+    engine.tag = 'chat:abc:1'
+    engine.allowed_tools = ['Read']
+    check('a gated engine is not', not claude_warm.eligible(engine))
+    engine.allowed_tools = None
+    set_budget(0)
+    check('budget 0: no engine is', not claude_warm.eligible(engine))
+    set_budget(400)
 else:
     print('skip eligibility: claude-agent-sdk not installed')
 
 
-def opts(**kw):
-    base = dict(
-        cli_path='',
-        cwd=eng.cwd,
-        model='sonnet',
-        effort=None,
-        settings='{"fastMode": false}',
-        permission_mode='bypassPermissions',
-        setting_sources=['user'],
-        disallowed_tools=[],
-        include_partial_messages=True,
-        include_hook_events=True,
-        system_prompt={'type': 'preset'},
-        env={},
-        hooks=None,
-        resume='S1',
-        mcp_servers={
-            'naota': {
-                'type': 'http',
-                'url': 'http://h/mcp',
-                'headers': {'Authorization': 'x', turn_context.HEADER: 'k1'},
-            }
-        },
-    )
-    base.update(kw)
-    return types.SimpleNamespace(**base)
+def hub_server(turn_key):
+    headers = {'Authorization': 'x', turn_context.HEADER: turn_key}
+    return {'naota': {'type': 'http', 'url': 'http://h/mcp', 'headers': headers}}
 
 
-fp = claude_warm.fingerprint(eng, opts())
-other_key = opts(
-    mcp_servers={
-        'naota': {
-            'type': 'http',
-            'url': 'http://h/mcp',
-            'headers': {'Authorization': 'x', turn_context.HEADER: 'k2'},
-        }
+def sdk_options(**overrides):
+    """SDK options as claude_warm reads them: resumed session S1 unless overridden."""
+    fields = {
+        'cli_path': '',
+        'cwd': engine.cwd,
+        'model': 'sonnet',
+        'effort': None,
+        'settings': '{"fastMode": false}',
+        'permission_mode': 'bypassPermissions',
+        'setting_sources': ['user'],
+        'disallowed_tools': [],
+        'include_partial_messages': True,
+        'include_hook_events': True,
+        'system_prompt': {'type': 'preset'},
+        'env': {},
+        'hooks': None,
+        'resume': 'S1',
+        'mcp_servers': hub_server('k1'),
     }
-)
+    fields.update(overrides)
+    return types.SimpleNamespace(**fields)
+
+
+def fingerprint_with(**overrides):
+    return claude_warm.fingerprint(engine, sdk_options(**overrides))
+
+
+baseline = claude_warm.fingerprint(engine, sdk_options())
 check(
     'the per-turn hub key is not part of the fingerprint',
-    claude_warm.fingerprint(eng, other_key) == fp,
+    fingerprint_with(mcp_servers=hub_server('k2')) == baseline,
 )
 check(
     'another system prompt text is not either (Claude keeps the first one on resume)',
-    claude_warm.fingerprint(eng, opts(system_prompt={'type': 'preset', 'append': 'new'})) == fp,
+    fingerprint_with(system_prompt={'type': 'preset', 'append': 'new'}) == baseline,
 )
-check('another model is', claude_warm.fingerprint(eng, opts(model='opus')) != fp)
-check('another session is', claude_warm.fingerprint(eng, opts(resume='S2')) != fp)
-check('another effort is', claude_warm.fingerprint(eng, opts(effort='high')) != fp)
+check('another model is', fingerprint_with(model='opus') != baseline)
+check('another session is', fingerprint_with(resume='S2') != baseline)
+check('another effort is', fingerprint_with(effort='high') != baseline)
 check(
     'another hub URL is',
-    claude_warm.fingerprint(eng, opts(mcp_servers={'naota': {'url': 'http://other'}})) != fp,
+    fingerprint_with(mcp_servers={'naota': {'url': 'http://other'}}) != baseline,
 )
-# A warm process started without `--chrome` kept serving the chat after the owner turned Claude in Chrome on.
+# A process warmed without `--chrome` once kept serving the chat after Claude in Chrome was
+# switched on, so CLI flags must count while the per-turn prompt file path must not.
+prompt_file_a = {'append-system-prompt-file': '/tmp/a'}
 check(
     'the per-turn prompt file path is not',
-    claude_warm.fingerprint(eng, opts(extra_args={'append-system-prompt-file': '/tmp/a'}))
-    == claude_warm.fingerprint(eng, opts(extra_args={'append-system-prompt-file': '/tmp/b'})),
+    fingerprint_with(extra_args=prompt_file_a)
+    == fingerprint_with(extra_args={'append-system-prompt-file': '/tmp/b'}),
 )
 check(
     'turning Claude in Chrome on is (CLI flags are read at start-up only)',
-    claude_warm.fingerprint(
-        eng, opts(extra_args={'append-system-prompt-file': '/tmp/a', 'chrome': None})
-    )
-    != claude_warm.fingerprint(eng, opts(extra_args={'append-system-prompt-file': '/tmp/a'})),
+    fingerprint_with(extra_args={**prompt_file_a, 'chrome': None})
+    != fingerprint_with(extra_args=prompt_file_a),
 )
-with open(os.path.join(eng.cwd, 'CLAUDE.md'), 'w') as f:
-    f.write('edited')
+Path(engine.cwd, 'CLAUDE.md').write_text('edited')
 check(
     'an edited CLAUDE.md is (Claude Code reads it at start-up only)',
-    claude_warm.fingerprint(eng, opts()) != fp,
+    claude_warm.fingerprint(engine, sdk_options()) != baseline,
 )
 
-# the bug that kept a release from ever reusing a process on a real brain. Claude Code rewrites its credentials
-# file on every run, and the fingerprint had that file's stat in it, so every turn looked like a new config.
-conf = tempfile.mkdtemp(prefix='naota-claude-conf-')
-cred = os.path.join(conf, '.credentials.json')
-with open(cred, 'w') as f:
-    f.write('{"claudeAiOauth": {"accessToken": "a1"}}')
-fp_c = claude_warm.fingerprint(eng, opts(env={'CLAUDE_CONFIG_DIR': conf}))
+# This once stopped a release from ever reusing a process on a real brain: Claude Code rewrites
+# its credentials file on every run, and the fingerprint used to include that file's stat, so
+# each turn looked like a fresh config.
+config_dir = tempfile.mkdtemp(prefix='naota-claude-conf-')
+credentials = Path(config_dir, '.credentials.json')
+credentials.write_text('{"claudeAiOauth": {"accessToken": "a1"}}')
+with_config = fingerprint_with(env={'CLAUDE_CONFIG_DIR': config_dir})
 time.sleep(0.05)
-with open(cred, 'w') as f:
-    f.write('{"claudeAiOauth": {"accessToken": "a2-refreshed-longer"}}')
+credentials.write_text('{"claudeAiOauth": {"accessToken": "a2-refreshed-longer"}}')
 check(
     'Claude Code rewriting its credentials file does not change the fingerprint',
-    claude_warm.fingerprint(eng, opts(env={'CLAUDE_CONFIG_DIR': conf})) == fp_c,
+    fingerprint_with(env={'CLAUDE_CONFIG_DIR': config_dir}) == with_config,
 )
 check(
     'another config folder (another plan account) does',
-    claude_warm.fingerprint(eng, opts(env={'CLAUDE_CONFIG_DIR': conf + '-2'})) != fp_c,
+    fingerprint_with(env={'CLAUDE_CONFIG_DIR': config_dir + '-2'}) != with_config,
 )
-parts_a = claude_warm.fingerprint_parts(eng, opts())
-parts_b = claude_warm.fingerprint_parts(eng, opts(model='opus'))
-check('a miss names what changed', claude_warm.changed_parts(parts_a, parts_b) == ['model'])
+sonnet_parts = claude_warm.fingerprint_parts(engine, sdk_options())
+opus_parts = claude_warm.fingerprint_parts(engine, sdk_options(model='opus'))
+check('a miss names what changed', claude_warm.changed_parts(sonnet_parts, opus_parts) == ['model'])
 
 import codex_steer  # noqa: E402
 
-chome = tempfile.mkdtemp(prefix='naota-codex-home-')
-ccli = types.SimpleNamespace(
+codex_home = tempfile.mkdtemp(prefix='naota-codex-home-')
+codex_cli = types.SimpleNamespace(
     cli_path=sys.executable,
-    codex_home=chome,
-    cwd=eng.cwd,
+    codex_home=codex_home,
+    cwd=engine.cwd,
     sandbox=None,
     model='gpt-5.5',
     session_id='th1',
 )
+APP_SERVER_ARGS = ['codex', 'app-server']
 
 
-def write_auth(account, stamp):
-    with open(os.path.join(chome, 'auth.json'), 'w') as f:
-        f.write(
-            '{"tokens": {"account_id": "%s", "access_token": "t%s"}, "last_refresh": "%s"}'
-            % (account, stamp, stamp)
-        )
+def write_codex_auth(account, stamp):
+    Path(codex_home, 'auth.json').write_text(
+        f'{{"tokens": {{"account_id": "{account}", "access_token": "t{stamp}"}}, '
+        f'"last_refresh": "{stamp}"}}'
+    )
 
 
-write_auth('acct-1', '1')
-fp_x = codex_steer._fingerprint(ccli, ['codex', 'app-server'])
+write_codex_auth('acct-1', '1')
+codex_baseline = codex_steer._fingerprint(codex_cli, APP_SERVER_ARGS)
 time.sleep(0.05)
-write_auth('acct-1', '2')
+write_codex_auth('acct-1', '2')
 check(
     'Naota rewriting auth.json each Codex turn (same account) does not change the fingerprint',
-    codex_steer._fingerprint(ccli, ['codex', 'app-server']) == fp_x,
+    codex_steer._fingerprint(codex_cli, APP_SERVER_ARGS) == codex_baseline,
 )
-write_auth('acct-2', '3')
+write_codex_auth('acct-2', '3')
 check(
-    'another ChatGPT account does', codex_steer._fingerprint(ccli, ['codex', 'app-server']) != fp_x
+    'another ChatGPT account does',
+    codex_steer._fingerprint(codex_cli, APP_SERVER_ARGS) != codex_baseline,
 )
 
 
-async def drop_cases():
-    os.environ['NAOTA_WARM_BUDGET_MB'] = '1000'
+async def drop_and_cap_cases():
+    set_budget(1000)
     pool = warm_pool.Pool()
-    a, b = FakeHandle('claude'), FakeHandle('codex')
-    pool.release(pool.admit('A', 'claude', 'x', a, recipe=lambda: None))
-    pool.release(pool.admit('B', 'codex', 'y', b))
-    n = pool.drop_kind('claude')
-    await settle()
+    claude_process = StubHandle('claude')
+    codex_process = StubHandle('codex')
+    admit_idle(pool, 'A', 'claude', 'x', claude_process, recipe=lambda: None)
+    admit_idle(pool, 'B', 'codex', 'y', codex_process)
+    dropped = pool.drop_kind('claude')
+    await drain_loop()
     check(
         'a sign-in drops every Claude slot and recipe, and only those',
-        n == 1 and a.closed and not b.closed and not pool.prewarm('A') and 'B' in pool._slots,
+        dropped == 1
+        and claude_process.closed
+        and not codex_process.closed
+        and not pool.prewarm('A')
+        and 'B' in pool._slots,
     )
-    for i in range(warm_pool.MAX_RECIPES + 5):
-        pool.remember(f'k{i}', 'claude', 'f', lambda: None)
+    for index in range(warm_pool.MAX_RECIPES + 5):
+        pool.remember(f'k{index}', 'claude', 'f', lambda: None)
     check(
         'recipes are capped, oldest dropped first',
         len(pool._recipes) == warm_pool.MAX_RECIPES
@@ -461,64 +488,67 @@ async def drop_cases():
         and f'k{warm_pool.MAX_RECIPES + 4}' in pool._recipes,
     )
     await pool.close_all()
-    del os.environ['NAOTA_WARM_BUDGET_MB']
+    del os.environ[BUDGET_ENV]
 
 
-asyncio.run(drop_cases())
+asyncio.run(drop_and_cap_cases())
 check('a recipe lives long enough for a chat left over lunch', warm_pool.RECIPE_TTL_S >= 6 * 3600)
 
-h = claude_warm.ClaudeHandle(None, turn_lane.Lane())
-o = claude_warm._warm_options(eng, opts(), h)
+lane_handle = claude_warm.ClaudeHandle(None, turn_lane.Lane())
+warm_headers = claude_warm._warm_options(engine, sdk_options(), lane_handle).mcp_servers['naota'][
+    'headers'
+]
 check(
     'warm options carry the lane key in the hub header',
-    o.mcp_servers['naota']['headers'][turn_context.HEADER] == h.lane.key
-    and o.mcp_servers['naota']['headers']['Authorization'] == 'x',
+    warm_headers[turn_context.HEADER] == lane_handle.lane.key
+    and warm_headers['Authorization'] == 'x',
 )
-h.lane.close()
+lane_handle.lane.close()
 
 
-# ---- wiring ----
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
+main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'main: the dashboard Claude turn runs through claude_warm',
-    src.count('claude_warm.query(cli, prompt, t.sid)') == 1,
+    main_src.count('claude_warm.query(cli, prompt, t.sid)') == 1,
 )
 check(
     'main: only the web chat Codex engine gets a warm key',
-    src.count('codex.warm_key = t.sid') == 1,
+    main_src.count('codex.warm_key = t.sid') == 1,
 )
 check(
     'main: the first output of a turn is timed',
-    '"engine.first_output"' in src and '[turn timing]' in src,
+    '"engine.first_output"' in main_src and '[turn timing]' in main_src,
 )
 check(
     'main: typing asks the pool to prewarm',
-    'action == "typing"' in src and 'warm_pool.POOL.prewarm(' in src,
+    'action == "typing"' in main_src and 'warm_pool.POOL.prewarm(' in main_src,
 )
-check('main: warm processes close at shutdown', 'await warm_pool.POOL.close_all()' in src)
-# Saving and removing the long-lived Claude token (claude_auth.TOKEN), and an extra account getting its own
-# token, drop them too: a warm `claude` keeps the credentials it started with.
-# So does a `claude update` run before a sign-in (main._claude_signin_ready): a warm `claude` is the old binary.
+check('main: warm processes close at shutdown', 'await warm_pool.POOL.close_all()' in main_src)
+# A warm `claude` keeps the credentials and the binary it started with, so every place that
+# changes them drops the warm Claude processes: both sign-in paths, saving or removing the
+# long-lived token (claude_auth.TOKEN), an extra account getting its own token, sign-out, and the
+# `claude update` that runs before a sign-in (main._claude_signin_ready).
 check(
-    "main: Claude sign-in (both ways), the long-lived tokens (saved, removed, an extra account's), sign-out and the "
-    'update before a sign-in drop the warm Claude processes',
-    src.count('warm_pool.POOL.drop_kind("claude")') == 7,
+    "main: Claude sign-in (both ways), the long-lived tokens (saved, removed, an extra account's),"
+    ' sign-out and the update before a sign-in drop the warm Claude processes',
+    main_src.count('warm_pool.POOL.drop_kind("claude")') == 7,
 )
 check(
     'main: ChatGPT disconnect drops the warm Codex processes',
-    src.count('warm_pool.POOL.drop_kind("codex")') == 1,
+    main_src.count('warm_pool.POOL.drop_kind("codex")') == 1,
 )
-app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8', errors='replace')
+app_src = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8', errors='replace')
 check(
     'dashboard: the composer sends a throttled typing hint',
-    "action: 'typing'" in app and '20000' in app,
+    "action: 'typing'" in app_src and '20000' in app_src,
 )
-for f in ('warm_pool.py', 'claude_warm.py', 'codex_steer.py', 'turn_context.py'):
+for module_file in ('warm_pool.py', 'claude_warm.py', 'codex_steer.py', 'turn_context.py'):
+    module_text = (SERVER / module_file).read_text(encoding='utf-8')
     check(
-        f'no long dashes in {f}',
-        not any(c in (SERVER / f).read_text(encoding='utf-8') for c in '–—'),
+        f'no long dashes in {module_file}',
+        not any(dash in module_text for dash in '\u2013\u2014'),
     )
 
 print()
-print('FAIL' if fails else 'PASS', f'({len(fails)} failed)')
-raise SystemExit(1 if fails else 0)
+print('FAIL' if failures else 'PASS', f'({len(failures)} failed)')
+raise SystemExit(1 if failures else 0)

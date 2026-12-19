@@ -1,28 +1,27 @@
-"""Watchdog chống treo phải phân biệt "đang nạp ngữ cảnh" với "đã treo thật".
+"""The hang watchdog must tell "still loading context" apart from "really stuck".
 
     python tests/run.py watchdog_treo
 
-Không cần pytest, không chạm mạng, không spawn engine.
+No pytest, no network, no engine process.
 
-Bối cảnh (người dùng gặp thật): chat dài bị lỗi này, kèm thông báo
-"Claude không phản hồi 180s - đã dừng để tránh treo server".
+Where this came from: a user with a long chat kept getting "Claude không phản hồi 180s - đã dừng
+để tránh treo server".
 
-Watchdog vốn có hai trần: 180s cho lúc model im lặng, và 3600s cho lúc đang chờ tool chạy
-(vì tool render/build im cả tiếng là bình thường). Nhưng nó bỏ sót trường hợp thứ ba: khoảng
-im lặng TRƯỚC KHI có chữ đầu tiên. Hội thoại càng dài thì lượt đầu càng lâu (nạp lại toàn bộ
-ngữ cảnh, model suy nghĩ trước khi phát chữ, có lúc SDK còn tự nén lịch sử), nên chat dài là
-dính 180s và bị chém oan - đúng như người dùng gặp.
+The watchdog had two caps: 180s while the model is silent and 3600s while a tool runs (a render
+or build can be quiet for an hour and still be fine). It missed a third case: the silence BEFORE
+the first word. The longer the chat, the longer that first wait (the whole context is reloaded,
+the model thinks before writing, the SDK may compact history), so long chats hit 180s and were
+killed for nothing.
 
-Test này khoá ba trần đó tách bạch ở CẢ HAI engine, và khoá luôn nội dung thông báo: người
-dùng phải đọc ra được là nên mở hội thoại mới, chứ không phải chỉ được bảo đi sửa biến môi
-trường mà đa số không biết đặt ở đâu.
+This file keeps the three caps separate in BOTH engines, and also pins the message text: the user
+has to be told to open a new chat, not just to edit an environment variable they cannot find.
 
-Bổ sung: trần 180s bị BỎ HẲN làm mặc định. Ca thật: bảo Naota
-"thiết kế cho anh file .md", Naota nói "viết file luôn" rồi bị chém ở giây 180. Lý do là phép
-đo sai chứ không phải con số nhỏ - SDK chỉ phát message khi model kết thúc một khối, nên suốt
-lúc model suy nghĩ ở mức nỗ lực cao hoặc soạn nội dung file dài để đưa vào tool Write, kênh im
-hoàn toàn dù mọi thứ đang chạy đúng. Nay hai trần đo-sự-im-lặng mặc định KHÔNG GIỚI HẠN; trần
-chờ TOOL giữ nguyên vì nó đo một tiến trình con có thật đang sống.
+Later the 180s default was DROPPED entirely. Real case: asked to "design a .md file", Naota said
+it would write it and was cut off at second 180. The measurement was wrong, not the number: the
+SDK only emits a message when the model closes a block, so while it thinks at high effort or
+composes a long Write payload the channel is fully silent though everything works. Both silence
+caps now default to NO LIMIT; the tool cap stays because it watches a child process that is
+really alive.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -30,141 +29,152 @@ import os
 import re
 import sys
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-sdk = (SERVER / 'claude_sdk_engine.py').read_text(encoding='utf-8')
-cli = (SERVER / 'claude_cli.py').read_text(encoding='utf-8')
+def server_source(name):
+    return (SERVER / name).read_text(encoding='utf-8')
 
-# ---- 1. Cả ba trần đều tồn tại, đều đọc được từ biến môi trường ----
-# claude_sdk_engine.py is pinned byte for byte, so its source still names "3600" for the tool cap; main.py sets the
-# real default (0 = no cap) before any engine runs. See section 2b.
-for ten, nguon, tool_mac_dinh in (
-    ('engine Claude SDK', sdk, '3600'),
-    ('engine Codex CLI', cli, '0'),
-):
-    for bien, mac_dinh in (
+
+def default_pattern(var, value):
+    return rf'{var}[\'"]\s*,\s*[\'"]{value}[\'"]'
+
+
+def default_of(source, var):
+    """The numeric default given next to `var` in source, or -1 when it cannot be found."""
+    found = re.search(default_pattern(var, r'([\d.]+)'), source)
+    return float(found.group(1)) if found else -1
+
+
+SDK = server_source('claude_sdk_engine.py')
+CLI = server_source('claude_cli.py')
+ENGINES = (('engine Claude SDK', SDK), ('engine Codex CLI', CLI))
+
+# ---- each of the three caps exists and is read from the environment ----
+# claude_sdk_engine.py is kept byte for byte, so its source still says "3600" for the tool cap;
+# main.py sets the real default (0, no cap) before any engine starts. See the section after next.
+TOOL_DEFAULTS = {'engine Claude SDK': '3600', 'engine Codex CLI': '0'}
+for label, source in ENGINES:
+    caps = (
         ('NAOTA_CLAUDE_IDLE_TIMEOUT', '0'),
-        ('NAOTA_CLAUDE_TOOL_TIMEOUT', tool_mac_dinh),
+        ('NAOTA_CLAUDE_TOOL_TIMEOUT', TOOL_DEFAULTS[label]),
         ('NAOTA_CLAUDE_FIRST_TIMEOUT', '0'),
-    ):
+    )
+    for var, value in caps:
         check(
-            f'{ten}: có trần {bien} (mặc định {mac_dinh})',
-            re.search(rf'{bien}[\'"]\s*,\s*[\'"]{mac_dinh}[\'"]', nguon) is not None,
+            f'{label}: reads {var} with default {value}',
+            re.search(default_pattern(var, value), source) is not None,
         )
 
-# ---- 2. "0 = không giới hạn" phải là hành vi THẬT, không chỉ là con số trong mã ----
+# ---- "0 means no limit" has to be real behaviour, not just a number in the code ----
 from claude_sdk_engine import tran_watchdog  # noqa: E402
 
+PROBE = 'NAOTA_TEST_TRAN'
 for raw in ('0', '-1', '0.0'):
-    os.environ['NAOTA_TEST_TRAN'] = raw
-    check(f"đặt '{raw}' → không giới hạn (None)", tran_watchdog('NAOTA_TEST_TRAN', '180') is None)
-os.environ['NAOTA_TEST_TRAN'] = '45'
-check('đặt số dương → giữ nguyên trần đó', tran_watchdog('NAOTA_TEST_TRAN', '180') == 45.0)
-os.environ['NAOTA_TEST_TRAN'] = 'linh tinh'
+    os.environ[PROBE] = raw
+    check(f"'{raw}' means no limit (None)", tran_watchdog(PROBE, '180') is None)
+os.environ[PROBE] = '45'
+check('a positive number is kept as the cap', tran_watchdog(PROBE, '180') == 45.0)
+os.environ[PROBE] = 'linh tinh'
 check(
-    'giá trị rác → về mặc định chứ không làm nổ lượt chat',
-    tran_watchdog('NAOTA_TEST_TRAN', '180') == 180.0,
+    'garbage falls back to the default instead of crashing the turn',
+    tran_watchdog(PROBE, '180') == 180.0,
 )
-os.environ.pop('NAOTA_TEST_TRAN', None)
+os.environ.pop(PROBE, None)
 check(
-    'chưa đặt biến → dùng mặc định truyền vào',
-    tran_watchdog('NAOTA_TEST_TRAN', '0') is None
-    and tran_watchdog('NAOTA_TEST_TRAN', '3600') == 3600.0,
+    'unset variable uses the default passed in',
+    tran_watchdog(PROBE, '0') is None and tran_watchdog(PROBE, '3600') == 3600.0,
 )
 
-
-# ---- 2b. Hai trần đo SỰ IM LẶNG mặc định tắt, trần chờ TOOL thì không ----
-def _mac_dinh(nguon, bien):
-    m = re.search(rf'{bien}[\'"]\s*,\s*[\'"]([\d.]+)[\'"]', nguon)
-    return float(m.group(1)) if m else -1
-
-
-for ten, nguon in (('engine Claude SDK', sdk), ('engine Codex CLI', cli)):
+# ---- both SILENCE caps default to off, the TOOL cap does not ----
+for label, source in ENGINES:
     check(
-        f'{ten}: trần im-giữa-chừng mặc định KHÔNG giới hạn',
-        _mac_dinh(nguon, 'NAOTA_CLAUDE_IDLE_TIMEOUT') == 0,
+        f'{label}: the mid-turn silence cap has no limit by default',
+        default_of(source, 'NAOTA_CLAUDE_IDLE_TIMEOUT') == 0,
     )
     check(
-        f'{ten}: trần chờ-chữ-đầu mặc định KHÔNG giới hạn',
-        _mac_dinh(nguon, 'NAOTA_CLAUDE_FIRST_TIMEOUT') == 0,
+        f'{label}: the first-word cap has no limit by default',
+        default_of(source, 'NAOTA_CLAUDE_FIRST_TIMEOUT') == 0,
     )
 
-# the tool cap is off by default too, on every engine path.
-main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+# The tool cap is off by default as well, on every engine path.
+MAIN = server_source('main.py')
+TOOL_DEFAULT_LINE = 'os.environ.setdefault("NAOTA_CLAUDE_TOOL_TIMEOUT", "0")'
 check(
     'main.py: the tool cap defaults to no limit before any engine runs',
-    'os.environ.setdefault("NAOTA_CLAUDE_TOOL_TIMEOUT", "0")' in main_src
-    and main_src.index('os.environ.setdefault("NAOTA_CLAUDE_TOOL_TIMEOUT", "0")')
-    < main_src.index('import claude_warm'),
+    TOOL_DEFAULT_LINE in MAIN and MAIN.index(TOOL_DEFAULT_LINE) < MAIN.index('import claude_warm'),
 )
-for ten in ('claude_warm.py', 'codex_steer.py'):
+for name in ('claude_warm.py', 'codex_steer.py'):
     check(
-        f'{ten}: tool cap default is 0 (no limit)',
-        _mac_dinh((SERVER / ten).read_text(encoding='utf-8'), 'NAOTA_CLAUDE_TOOL_TIMEOUT') == 0,
+        f'{name}: tool cap default is 0 (no limit)',
+        default_of(server_source(name), 'NAOTA_CLAUDE_TOOL_TIMEOUT') == 0,
     )
 
-# ---- 2c. Chốt trần và LÝ DO cùng lúc: suy ngược lý do lúc hết giờ là int(None) nổ ----
-than_query = sdk.split('async def query')[1]
-check('SDK: chốt trần kèm lý do trong cùng một nhánh', 'limit, reason' in than_query)
+# ---- cap and REASON are fixed together; deriving the reason at timeout did int(None) ----
+query_body = SDK.split('async def query')[1]
+check('SDK: the cap and its reason are set in the same branch', 'limit, reason' in query_body)
 check(
-    'SDK: thông báo chọn theo lý do đã chốt, không suy ngược',
-    "reason == 'wall'" in than_query and "reason == 'tool'" in than_query,
+    'SDK: the message is picked from the stored reason, not worked out afterwards',
+    "reason == 'wall'" in query_body and "reason == 'tool'" in query_body,
 )
-than_watchdog_cli = cli.split('def _watchdog(p):')[1].split('threading.Thread')[0]
+cli_watchdog = CLI.split('def _watchdog(p):')[1].split('threading.Thread')[0]
 check(
-    'CLI: trần tắt (None) thì bỏ qua chứ không so sánh với None',
-    'if limit and time.time()' in than_watchdog_cli,
-)
-
-# ---- 3. Cờ "đã có chữ chưa" phải thật sự được LẬT khi nhận dữ liệu ----
-# Quên lật cờ thì mọi khoảng lặng đều xài trần dài, tức là mất luôn tác dụng chống treo.
-than_query = sdk.split('async def query')[1]
-check('SDK: có cờ đánh dấu đã nhận sự kiện đầu', 'got_first' in than_query)
-check('SDK: cờ khởi tạo là False', 'got_first = False' in than_query)
-check('SDK: cờ được lật True sau khi nhận được message', 'got_first = True' in than_query)
-check(
-    'SDK: chọn trần theo cờ, không dùng cứng IDLE',
-    'limit, reason = limits.idle' in than_query and 'limit, reason = limits.first' in than_query,
+    'CLI: a disabled cap (None) is skipped rather than compared',
+    'if limit and time.time()' in cli_watchdog,
 )
 
-check('CLI: có cờ đánh dấu đã nhận dòng đầu', "'dong_dau'" in cli)
-check('CLI: cờ khởi tạo là False', "seen = {'dong_dau': False}" in cli)
-check('CLI: cờ được lật True trong vòng đọc stdout', "seen['dong_dau'] = True" in cli)
-check('CLI: watchdog chọn trần theo cờ', "seen['dong_dau']" in than_watchdog_cli)
+# ---- the "first output seen" flag really flips when data arrives ----
+# Without the flip every silence would use the long cap and the watchdog would do nothing.
+query_body = SDK.split('async def query')[1]
+check('SDK: keeps a flag for the first event', 'got_first' in query_body)
+check('SDK: the flag starts False', 'got_first = False' in query_body)
+check('SDK: the flag turns True once a message comes in', 'got_first = True' in query_body)
 check(
-    'CLI: watchdog vẫn ưu tiên trần tool khi đang chạy tool',
-    "busy['n'] > 0" in than_watchdog_cli and 'TOOL_IDLE' in than_watchdog_cli,
+    'SDK: the cap depends on the flag, not a fixed IDLE',
+    'limit, reason = limits.idle' in query_body and 'limit, reason = limits.first' in query_body,
 )
 
-# ---- 4. Thông báo phải chỉ được lối thoát mà người thường làm được ----
-for ten, nguon in (('engine Claude SDK', sdk), ('engine Codex CLI', cli)):
-    check(f'{ten}: thông báo chờ-chữ-đầu mách mở hội thoại mới', 'Mở hội thoại mới' in nguon)
+check('CLI: keeps a flag for the first line', "'dong_dau'" in CLI)
+check('CLI: the flag starts False', "seen = {'dong_dau': False}" in CLI)
+check('CLI: the flag turns True in the stdout loop', "seen['dong_dau'] = True" in CLI)
+check('CLI: the watchdog picks the cap from the flag', "seen['dong_dau']" in cli_watchdog)
+check(
+    'CLI: the tool cap still wins while a tool is running',
+    "busy['n'] > 0" in cli_watchdog and 'TOOL_IDLE' in cli_watchdog,
+)
+
+# ---- the message offers a way out an ordinary user can take ----
+for label, source in ENGINES:
+    check(f'{label}: the first-word message says to open a new chat', 'Mở hội thoại mới' in source)
     check(
-        f'{ten}: thông báo nói rõ vì sao (hội thoại dài, nạp lại ngữ cảnh)',
-        'hội thoại đã rất dài' in nguon,
+        f'{label}: the message explains why (long chat, context reload)',
+        'hội thoại đã rất dài' in source,
     )
     check(
-        f'{ten}: vẫn nêu biến môi trường cho người biết chỉnh',
-        'NAOTA_CLAUDE_FIRST_TIMEOUT' in nguon,
+        f'{label}: the environment variable is still named for those who tune it',
+        'NAOTA_CLAUDE_FIRST_TIMEOUT' in source,
     )
 
-# ---- 5. Ba thông báo phải KHÁC nhau, nếu không thì lại không phân biệt được bệnh ----
-for ten, nguon in (('engine Claude SDK', sdk), ('engine Codex CLI', cli)):
-    check(f'{ten}: thông báo im-giữa-chừng khác thông báo chờ-chữ-đầu', 'rồi im' in nguon)
+# ---- the messages differ, so each failure can still be told apart ----
+for label, source in ENGINES:
+    check(f'{label}: the mid-turn message is not the first-word one', 'rồi im' in source)
 
-# ---- 6. Quy tắc cứng của dự án ----
-for ten, nguon in (('engine Claude SDK', sdk), ('engine Codex CLI', cli)):
-    doan = ''.join(re.findall(r'"[^"]*đã dừng để tránh treo[^"]*"|\'[^\']*đã dừng để tránh treo[^\']*\'', nguon))
-    check(f'{ten}: thông báo không có em/en dash', '—' not in doan and '–' not in doan)
+# ---- house rule: no long dashes ----
+STOP_MESSAGE = r'"[^"]*đã dừng để tránh treo[^"]*"' r"|'[^']*đã dừng để tránh treo[^']*'"
+for label, source in ENGINES:
+    messages = ''.join(re.findall(STOP_MESSAGE, source))
+    check(
+        f'{label}: the stop message has no em or en dash',
+        '\u2014' not in messages and '\u2013' not in messages,
+    )
 
-if _fails:
-    print(f'\nFAIL - test_watchdog_treo: {len(_fails)} lỗi: {_fails}')
+if failures:
+    print(f'\nFAIL - test_watchdog_treo: {len(failures)} lỗi: {failures}')
     sys.exit(1)
 print('\nOK - test_watchdog_treo: tất cả pass')

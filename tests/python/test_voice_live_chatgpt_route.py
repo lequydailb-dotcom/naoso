@@ -1,8 +1,6 @@
 """The /ws/voice-live route with ChatGPT Live. No network, no real Codex.
 
-    python tests/run.py voice_live_chatgpt_route
-
-Only the route function is compiled out of main.py (as test_voice_live_focus.py does) and run
+Run it alone or through tests/run.py. Only the route function is compiled out of main.py (as test_voice_live_focus.py does) and run
 against a fake provider. Pinned:
   - ChatGPT Live: the token is bridged to Codex and the memory index is loaded before the
     provider is built;
@@ -27,6 +25,8 @@ import localefmt
 import sessions
 import voice_live
 
+# A short pause after the tool finishes so the route can flush its last frames.
+HANGUP_DELAY_S = 0.05
 BRAIN_ANSWER = '## Doanh thu hôm nay\n\n| Kênh | Tiền |\n|---|---|\n| POS | 12.500.000 |'
 
 
@@ -78,12 +78,12 @@ class RecordingProvider:
     async def send_context(self, text):
         pass
 
-    async def start_webrtc(self, sdp):
-        self.seen['offer'] = sdp
+    async def start_webrtc(self, offer_sdp):
+        self.seen['offer'] = offer_sdp
         return 'v=0 answer'
 
-    async def send_tool_result(self, cid, name, result):
-        self.seen['results'].append(result)
+    async def send_tool_result(self, call_id, tool_name, payload):
+        self.seen['results'].append(payload)
 
     async def events(self):
         yield {
@@ -98,26 +98,26 @@ class RecordingProvider:
 class BrowserSocket:
     """Sends a WebRTC offer, waits until the tool is done, then hangs up."""
 
-    def __init__(self, frames, tool_done):
+    def __init__(self, frames, finished):
         self.frames = frames
-        self.tool_done = tool_done
-        self.receives = 0
+        self.finished = finished
+        self.offer_sent = False
 
     async def accept(self):
         pass
 
-    async def send_text(self, text):
-        frame = json.loads(text)
+    async def send_text(self, raw_frame):
+        frame = json.loads(raw_frame)
         self.frames.append(frame)
         if frame.get('type') == 'tool' and frame.get('status') == 'done':
-            self.tool_done.set()
+            self.finished.set()
 
     async def receive(self):
-        self.receives += 1
-        if self.receives == 1:
+        if not self.offer_sent:
+            self.offer_sent = True
             return {'text': json.dumps({'type': 'webrtc_offer', 'sdp': 'v=0 offer'})}
-        await self.tool_done.wait()
-        await asyncio.sleep(0.05)
+        await self.finished.wait()
+        await asyncio.sleep(HANGUP_DELAY_S)
         return {'text': '{"type":"stop"}'}
 
     async def close(self):
@@ -126,22 +126,22 @@ class BrowserSocket:
 
 class ChatGPTLiveRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_webrtc_handshake_and_full_tool_result(self):
-        with tempfile.TemporaryDirectory() as directory:
-            store = sessions.SessionStore(str(Path(directory) / 'sessions.db'))
+        with tempfile.TemporaryDirectory() as workdir:
+            store = sessions.SessionStore(str(Path(workdir) / 'sessions.db'))
             sid = store.get_or_create(None, brain='brain', engine='test', model='test')
-            memory_dir = Path(directory) / 'memory'
+            memory_dir = Path(workdir) / 'memory'
             memory_dir.mkdir()
             (memory_dir / 'MEMORY.md').write_text(
                 '- [Xưng hô](x.md) - chủ xưng anh', encoding='utf-8'
             )
             frames = []
             seen = {'auth': 0, 'memory': None, 'offer': None, 'results': []}
-            tool_done = asyncio.Event()
-            provider = RecordingProvider(seen)
+            finished = asyncio.Event()
+            live_provider = RecordingProvider(seen)
 
             def make_provider(cfg, recognition_lang='vi-VN', memory_index=''):
                 seen['memory'] = memory_index
-                return provider
+                return live_provider
 
             async def fake_ask(req, conv_sid, brain, key='', progress=None, call_lang=''):
                 seen['lang'] = call_lang
@@ -151,7 +151,7 @@ class ChatGPTLiveRouteTests(unittest.IsolatedAsyncioTestCase):
                 seen['auth'] += 1
 
             def socket_class():
-                return BrowserSocket(frames, tool_done)
+                return BrowserSocket(frames, finished)
 
             route = compile_route(
                 dict(
@@ -176,8 +176,8 @@ class ChatGPTLiveRouteTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     openai_oauth=types.SimpleNamespace(write_codex_auth=count_auth_bridge),
                     _brain_memory_dir=lambda root: memory_dir,
-                    _brain_root=lambda b: directory,
-                    _fit_memory_index=lambda mem, cap=None: mem[:cap],
+                    _brain_root=lambda b: workdir,
+                    _fit_memory_index=lambda index, cap=None: index[:cap],
                     _voice_ask_naota=fake_ask,
                     get_store=lambda: store,
                     _brain_key=lambda b: b,

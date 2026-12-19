@@ -1,18 +1,19 @@
-"""Windows Setup has to build Naota on 64-bit x86 Python, never on 32-bit or ARM64.
+"""Windows Setup must build Naota on a 64-bit x86 Python, never a 32-bit or ARM64 one.
 
-    python tests/run.py windows_python_x64      (no network, no Windows needed)
+    python tests/run.py windows_python_x64      (offline, runs on any OS)
 
-Naota-Setup.exe halted at "Step 4 of 5: installing Python libraries" with "Failed building wheel
-for cryptography". cryptography now publishes Windows wheels for x64 only (32-bit stopped at
-48.0.1, ARM64 at 46.0.3). install.ps1 took ANY Python 3.10+, so on a PC with a 32-bit Python (or
-an ARM64 build on Windows on ARM) pip fetched the newest cryptography as source, which needs Rust
-and OpenSSL, and Setup failed at that step every time, since it kept reusing the broken .venv.
+The bug: Naota-Setup.exe stopped at "Step 4 of 5: installing Python libraries" with "Failed
+building wheel for cryptography". cryptography ships Windows wheels for x64 only now (the last
+32-bit wheel was 48.0.1, the last ARM64 one 46.0.3). install.ps1 used to take any Python 3.10+, so
+a 32-bit Python, or an ARM64 build on Windows on ARM, made pip pull the newest cryptography as
+source. That needs Rust and OpenSSL, and since Setup reused the broken .venv, every retry failed
+at the same step.
 
-What is locked here:
-  1. install.ps1's probe accepts only win-amd64 with the GIL, on Python 3.10+
-  2. a Python of the wrong build is named in a warning, and winget installs Python 3.12 x64
-  3. a .venv made by an unusable Python is rebuilt instead of reused
-  4. every Windows install of requirements.txt (install.ps1, setup.bat, the updater) prefers wheels
+This file pins down four things:
+  1. the install.ps1 probe only passes win-amd64 with the GIL on, Python 3.10 or newer
+  2. a wrongly built Python is named in a warning, and winget fetches Python 3.12 x64
+  3. a .venv built by an unusable Python is thrown away and rebuilt
+  4. each Windows install of requirements.txt (install.ps1, setup.bat, updater) prefers wheels
 """
 
 import io
@@ -23,101 +24,99 @@ from unittest import mock
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 
-_fails = []
-
-EM_DASH = '\u2014'
-EN_DASH = '\u2013'
+failed_labels = []
+BANNED_DASHES = ('\u2014', '\u2013')  # em dash, en dash
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-INSTALL_PS1 = (ROOT / 'install.ps1').read_text(encoding='utf-8')
-SETUP_BAT = (ROOT / 'setup.bat').read_text(encoding='utf-8')
-UPDATER = (SERVER / 'updater.py').read_text(encoding='utf-8')
+installer = (ROOT / 'install.ps1').read_text(encoding='utf-8')
+setup_batch = (ROOT / 'setup.bat').read_text(encoding='utf-8')
+updater_source = (SERVER / 'updater.py').read_text(encoding='utf-8')
 
-# ---- 1. Run the probe itself against simulated interpreters ----
-probe_match = re.search(r'^\$PyProbe = "(.+)"\s*$', INSTALL_PS1, re.M)
-check('install.ps1 defines one $PyProbe', bool(probe_match))
-PROBE = probe_match.group(1) if probe_match else 'raise SystemExit(1)'
-check('Test-Py runs that probe', '& $exe @pre -c $PyProbe' in INSTALL_PS1)
+# Part 1: execute the real probe line against pretend interpreters.
+probe_line = re.search(r'^\$PyProbe = "(.+)"\s*$', installer, re.M)
+expect('install.ps1 has a single $PyProbe line', bool(probe_line))
+probe_code = probe_line.group(1) if probe_line else 'raise SystemExit(1)'
+expect('Test-Py executes that probe', '& $exe @pre -c $PyProbe' in installer)
 
 
-def probe_accepts(platform, version=(3, 12), gil_disabled=0):
-    """Execute the probe as if on `platform`/`version`; True when it exits with code 0."""
-    real_config_var = sysconfig.get_config_var
+def probe_passes(platform, version=(3, 12), gil_disabled=0):
+    """Run the probe pretending to be `platform` at `version`; True when it exits with 0."""
+    original_lookup = sysconfig.get_config_var
 
-    def patched_config_var(name):
-        if name == 'Py_GIL_DISABLED':
-            return gil_disabled
-        return real_config_var(name)
+    def lookup(name):
+        return gil_disabled if name == 'Py_GIL_DISABLED' else original_lookup(name)
 
-    fake_version = (*version, 0, 'final', 0)
+    pretend_version = (*version, 0, 'final', 0)
     with (
         mock.patch('sysconfig.get_platform', return_value=platform),
-        mock.patch('sysconfig.get_config_var', side_effect=patched_config_var),
-        mock.patch('sys.version_info', fake_version),
+        mock.patch('sysconfig.get_config_var', side_effect=lookup),
+        mock.patch('sys.version_info', pretend_version),
     ):
         try:
             with redirect_stdout(io.StringIO()):
-                exec(PROBE, {})
-        except SystemExit as exit_signal:
-            return exit_signal.code == 0
+                exec(probe_code, {})
+        except SystemExit as stop:
+            return stop.code == 0
     return False
 
 
-PROBE_CASES = [
-    # (label, accepted?, platform, keyword overrides)
-    ('64-bit x86 Python 3.12 is accepted', True, 'win-amd64', {}),
-    ('64-bit x86 Python 3.15 is accepted', True, 'win-amd64', {'version': (3, 15)}),
-    ('32-bit Python is refused (no cryptography wheel)', False, 'win32', {}),
-    ('ARM64 Python is refused (no cryptography wheel)', False, 'win-arm64', {}),
-    ('free-threaded Python is refused', False, 'win-amd64', {'gil_disabled': 1}),
-    ('Python 3.9 is refused', False, 'win-amd64', {'version': (3, 9)}),
-]
-for label, should_accept, platform, overrides in PROBE_CASES:
-    accepted = probe_accepts(platform, **overrides)
-    check(label, accepted if should_accept else not accepted)
+# label, whether the probe should pass, platform tag, extra probe_passes arguments
+interpreters = (
+    ('Python 3.12 on 64-bit x86 passes', True, 'win-amd64', {}),
+    ('Python 3.15 on 64-bit x86 passes', True, 'win-amd64', {'version': (3, 15)}),
+    ('a 32-bit Python is turned away (cryptography has no wheel)', False, 'win32', {}),
+    ('an ARM64 Python is turned away (cryptography has no wheel)', False, 'win-arm64', {}),
+    ('a free-threaded build is turned away', False, 'win-amd64', {'gil_disabled': 1}),
+    ('Python 3.9 is turned away', False, 'win-amd64', {'version': (3, 9)}),
+)
+for label, should_pass, platform, extra in interpreters:
+    expect(label, probe_passes(platform, **extra) == should_pass)
 
-# ---- 2. Wrong build: warn about it, then install the right one ----
-check(
-    'a Python of the wrong build is remembered for the warning',
-    '$script:PyWrongArch' in INSTALL_PS1
-    and 'Warn "Python dang co tren may la ban $($script:PyWrongArch)' in INSTALL_PS1,
+# Part 2: a wrongly built Python gets a warning and the right build is installed.
+expect(
+    'the wrongly built Python is kept for the warning text',
+    '$script:PyWrongArch' in installer
+    and 'Warn "Python dang co tren may la ban $($script:PyWrongArch)' in installer,
 )
-check(
-    'winget installs Python 3.12 for x64',
-    'Winget-Install "Python.Python.3.12" "--scope user --architecture x64"' in INSTALL_PS1,
+expect(
+    'winget is asked for Python 3.12, x64',
+    'Winget-Install "Python.Python.3.12" "--scope user --architecture x64"' in installer,
 )
-check('the python.org fallback is the amd64 installer', 'python-3.12.10-amd64.exe' in INSTALL_PS1)
-
-# ---- 3. Rebuild a .venv that came from an unusable Python ----
-venv_step = INSTALL_PS1[INSTALL_PS1.index('Step 2 "Cai thu vien Python (venv)"') :]
-remove_at = venv_step.index('Remove-Item -Recurse -Force ".venv"')
-create_at = venv_step.index('-m venv .venv')
-check('an old .venv is probed with the same Test-Py', '(Test-Py $oldVpy @())' in venv_step)
-check('the broken .venv is removed BEFORE a new one is created', remove_at < create_at)
-
-# ---- 4. Prefer wheels everywhere requirements.txt is installed on Windows ----
-check(
-    'install.ps1 installs requirements with --prefer-binary',
-    '-m pip install -r requirements.txt --prefer-binary' in INSTALL_PS1,
-)
-check(
-    'setup.bat installs requirements with --prefer-binary',
-    'pip install -r requirements.txt -q --prefer-binary' in SETUP_BAT,
-)
-check(
-    'the updater installs requirements with --prefer-binary',
-    "'requirements.txt', '-q', '--prefer-binary')" in UPDATER,
+expect(
+    'the python.org fallback downloads the amd64 installer', 'python-3.12.10-amd64.exe' in installer
 )
 
-for file_name, text in (('install.ps1', INSTALL_PS1), ('setup.bat', SETUP_BAT)):
-    check(f'{file_name} has no em or en dash', EM_DASH not in text and EN_DASH not in text)
+# Part 3: an existing .venv from an unusable Python is rebuilt.
+venv_section = installer[installer.index('Step 2 "Cai thu vien Python (venv)"') :]
+expect('the old .venv goes through the same Test-Py probe', '(Test-Py $oldVpy @())' in venv_section)
+expect(
+    'the broken .venv is deleted BEFORE the new one is made',
+    venv_section.index('Remove-Item -Recurse -Force ".venv"') < venv_section.index('-m venv .venv'),
+)
 
-if _fails:
-    raise SystemExit(f'\nFAIL - test_windows_python_x64: {len(_fails)}: {_fails}')
+# Part 4: every Windows install of requirements.txt asks for wheels first.
+expect(
+    'install.ps1 passes --prefer-binary for requirements',
+    '-m pip install -r requirements.txt --prefer-binary' in installer,
+)
+expect(
+    'setup.bat passes --prefer-binary for requirements',
+    'pip install -r requirements.txt -q --prefer-binary' in setup_batch,
+)
+expect(
+    'the updater passes --prefer-binary for requirements',
+    "'requirements.txt', '-q', '--prefer-binary')" in updater_source,
+)
+
+for name, text in (('install.ps1', installer), ('setup.bat', setup_batch)):
+    expect(f'{name} is free of em and en dashes', not any(dash in text for dash in BANNED_DASHES))
+
+if failed_labels:
+    raise SystemExit(f'\nFAIL - test_windows_python_x64: {len(failed_labels)}: {failed_labels}')
 print('\nOK - test_windows_python_x64: all pass')

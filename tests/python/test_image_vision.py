@@ -1,16 +1,18 @@
-"""Eyes for every engine, and the Zalo companion pack.
+"""Image reading for every engine, plus the Zalo companion pack.
 
-    python tests/run.py image_vision      (NO network: httpx MockTransport for the ChatGPT stream)
+    python tests/run.py image_vision      (offline: the ChatGPT stream comes from httpx.MockTransport)
 
-Why: the Zalo MCP could not read images in group chats. The Zalo tools that read, send and tag now live in
-the store pack `naota.zalo` (its own tests are in the naota-store repo, tests/naota.zalo/). What stays in the app, and is
-pinned here:
-  1. `image_vision`: ChatGPT on the signed-in plan looks at brain images and describes them, the only eyes the six API
-     engines have. Images outside the brain are never sent; more than 4 per look is refused.
-  2. `naota_describe_image` in the bundled `image-chatgpt` plugin, read only.
-  3. `naota_read_file` on a photo explains how to see it instead of returning mojibake.
-  4. The Zalo plugins are no longer bundled, and the Zalo connector names `naota.zalo` as its companion pack so the QR flow
-     and the Connect page can offer it. Naota never installs it silently: the state is reported, nothing more.
+Background: the Zalo MCP had no way to read pictures posted in group chats. The Zalo tools for
+reading, sending and tagging moved to the store pack `naota.zalo`, which is tested in the naota-store
+repo under tests/naota.zalo/. The parts that remain in the app are pinned here:
+  1. `image_vision` asks ChatGPT, on the plan the owner signed in with, to look at brain images and
+     describe them. That is the only way the six API engines can see. Images outside the brain are
+     never uploaded, and a single look takes at most 4 images.
+  2. The bundled `image-chatgpt` plugin exposes `naota_describe_image` as a read-only tool.
+  3. `naota_read_file` on a photo explains how to look at it rather than returning garbled bytes.
+  4. The Zalo plugins are not bundled any more. The Zalo connector names `naota.zalo` as its
+     companion pack so the QR flow and the Connect page can suggest it. Naota never installs it on
+     its own; it only reports the pack's state.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -34,302 +36,341 @@ import yaml  # noqa: E402
 
 import image_vision as iv  # noqa: E402
 
-fails = []
+failed_labels = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    shown = ''
+    if detail and not passed:
+        shown = '  [' + str(detail) + ']'
+    print(('ok   ' if passed else 'FAIL ') + label + shown)
+    if not passed:
+        failed_labels.append(label)
 
 
-JPEG = b'\xff\xd8\xff\xe0' + b'x' * 200
+def run(coro):
+    return asyncio.run(coro)
+
+
+FAKE_JPEG = b'\xff\xd8\xff\xe0' + b'x' * 200
 vault = Path(tempfile.mkdtemp(prefix='naota-iv-vault-'))
 (vault / 'attachments').mkdir()
-(vault / 'attachments' / 'x.jpg').write_bytes(JPEG)
+(vault / 'attachments' / 'x.jpg').write_bytes(FAKE_JPEG)
+VAULT = str(vault)
 
-# ============================================================
-# 1. image_vision: payload and the real stream parser
-# ============================================================
-pl = iv.build_payload('hỏi', ['data:image/jpeg;base64,AAA'], model='m')
+# Part 1: image_vision, from payload building to the real stream parser.
+payload = iv.build_payload('hỏi', ['data:image/jpeg;base64,AAA'], model='m')
 check(
-    'vision payload: text then input_image, no tools, streamed',
-    pl['input'][0]['content'][1]['type'] == 'input_image'
-    and 'tools' not in pl
-    and pl['stream'] is True
-    and pl['model'] == 'm',
+    'vision payload: text followed by input_image, streamed, with no tools',
+    payload['input'][0]['content'][1]['type'] == 'input_image'
+    and 'tools' not in payload
+    and payload['stream'] is True
+    and payload['model'] == 'm',
 )
-pr = iv.build_prompt('tổng tiền', ['tin 1, Lan', 'tin 2, Vương'])
+prompt = iv.build_prompt('tổng tiền', ['tin 1, Lan', 'tin 2, Vương'])
 check(
-    'prompt lists one label per image and asks for an answer per image',
-    'Ảnh 1: tin 1, Lan' in pr and 'Ảnh 2' in pr and 'tổng tiền' in pr,
+    'the prompt labels each image and asks for one answer per image',
+    'Ảnh 1: tin 1, Lan' in prompt and 'Ảnh 2' in prompt and 'tổng tiền' in prompt,
 )
-check('single unlabeled image: no list', 'Ảnh 1' not in iv.build_prompt('', ['']))
+check('one image without a label gets no numbered list', 'Ảnh 1' not in iv.build_prompt('', ['']))
+completed = {'response': {'output': [{'content': [{'type': 'output_text', 'text': 'xin chào'}]}]}}
 check(
-    'completed event text is a fallback',
-    iv.text_from_completed(
-        {'response': {'output': [{'content': [{'type': 'output_text', 'text': 'xin chào'}]}]}}
-    )
-    == 'xin chào',
+    'text from the completed event is used as a fallback',
+    iv.text_from_completed(completed) == 'xin chào',
 )
 
-SEEN = {}
+last_request = {}
 
 
-def chatgpt(request):
-    SEEN['body'] = json.loads(request.content)
-    SEEN['auth'] = request.headers.get('authorization')
+def chatgpt_stream(request):
+    """Fake ChatGPT endpoint: remembers the request and streams two deltas then completion."""
+    last_request['body'] = json.loads(request.content)
+    last_request['auth'] = request.headers.get('authorization')
     events = [
         {'type': 'response.output_text.delta', 'delta': 'Ảnh 1: '},
         {'type': 'response.output_text.delta', 'delta': 'một hoá đơn'},
         {'type': 'response.completed', 'response': {'output': []}},
     ]
-    body = ''.join('data: ' + json.dumps(e, ensure_ascii=False) + '\n\n' for e in events)
+    stream = ''.join('data: ' + json.dumps(event, ensure_ascii=False) + '\n\n' for event in events)
     return httpx.Response(
-        200, headers={'content-type': 'text/event-stream'}, content=body.encode('utf-8')
+        200, headers={'content-type': 'text/event-stream'}, content=stream.encode('utf-8')
     )
 
 
-real_oauth, real_httpx = iv.openai_oauth, iv.httpx
-iv.openai_oauth = types.SimpleNamespace(
-    valid_creds=lambda: {'access_token': 'tok', 'account_id': 'acc'},
-    status=lambda: {'connected': True},
-)
-gt = httpx.MockTransport(chatgpt)
-iv.httpx = types.SimpleNamespace(
-    AsyncClient=lambda **kw: httpx.AsyncClient(transport=gt, **kw), Timeout=httpx.Timeout
-)
-r = asyncio.run(iv.describe_images(['attachments/x.jpg'], 'có gì', vault_root=str(vault)))
+real_oauth = iv.openai_oauth
+real_httpx = iv.httpx
+
+
+def sign_in():
+    iv.openai_oauth = types.SimpleNamespace(
+        valid_creds=lambda: {'access_token': 'tok', 'account_id': 'acc'},
+        status=lambda: {'connected': True},
+    )
+
+
+def route_http_to(handler):
+    transport = httpx.MockTransport(handler)
+    iv.httpx = types.SimpleNamespace(
+        AsyncClient=lambda **kw: httpx.AsyncClient(transport=transport, **kw),
+        Timeout=httpx.Timeout,
+    )
+
+
+def restore_network():
+    iv.openai_oauth = real_oauth
+    iv.httpx = real_httpx
+
+
+def describe(paths, question=None):
+    if question is None:
+        return run(iv.describe_images(paths, vault_root=VAULT))
+    return run(iv.describe_images(paths, question, vault_root=VAULT))
+
+
+sign_in()
+route_http_to(chatgpt_stream)
+answer = describe(['attachments/x.jpg'], 'có gì')
 check(
-    'ChatGPT stream deltas are joined into the answer',
-    r.get('ok') and r['text'] == 'Ảnh 1: một hoá đơn',
-    r,
+    'the streamed deltas are joined into one answer',
+    answer.get('ok') and answer['text'] == 'Ảnh 1: một hoá đơn',
+    answer,
 )
 check(
-    "the image goes as a data URL, with the plan's token",
-    SEEN['body']['input'][0]['content'][1]['image_url'].startswith('data:image/jpeg;base64,')
-    and SEEN['auth'] == 'Bearer tok',
+    "the image is uploaded as a data URL with the plan's token",
+    last_request['body']['input'][0]['content'][1]['image_url'].startswith(
+        'data:image/jpeg;base64,'
+    )
+    and last_request['auth'] == 'Bearer tok',
 )
-outside = Path(tempfile.mkdtemp(prefix='naota-iv-out-')) / 'secret.jpg'
-outside.write_bytes(JPEG)
-SEEN.clear()
-r = asyncio.run(iv.describe_images([str(outside)], vault_root=str(vault)))
+outside_image = Path(tempfile.mkdtemp(prefix='naota-iv-out-')) / 'secret.jpg'
+outside_image.write_bytes(FAKE_JPEG)
+last_request.clear()
+answer = describe([str(outside_image)])
 check(
-    'an image outside the brain is never sent',
-    not r.get('ok') and 'body' not in SEEN and r.get('error'),
-    r,
+    'an image outside the brain is never uploaded',
+    not answer.get('ok') and 'body' not in last_request and answer.get('error'),
+    answer,
 )
-r = asyncio.run(iv.describe_images(['a.jpg'] * 5, vault_root=str(vault)))
-check('more than 4 images in one look is refused', not r.get('ok') and 'body' not in SEEN)
+answer = describe(['a.jpg'] * 5)
+check(
+    'more than 4 images in one look is refused',
+    not answer.get('ok') and 'body' not in last_request,
+)
 iv.openai_oauth = types.SimpleNamespace(
     valid_creds=lambda: None, status=lambda: {'connected': False}
 )
-r = asyncio.run(iv.describe_images(['attachments/x.jpg'], vault_root=str(vault)))
-check('not signed in to ChatGPT: says so', not r.get('ok') and 'ChatGPT' in r['error'])
-check('connected() is False then, and never raises', iv.connected() is False)
-iv.openai_oauth = types.SimpleNamespace(status=lambda: (_ for _ in ()).throw(RuntimeError('x')))
-check('connected() swallows a broken status', iv.connected() is False)
-iv.openai_oauth, iv.httpx = real_oauth, real_httpx
-
-# A plan without the default host model ("The 'gpt-5.5' model is not supported when using Codex with a ChatGPT
-# account") moves on to another model from the account's own catalog instead of failing the look.
-TRIED = []
-
-
-def picky(request):
-    model = json.loads(request.content).get('model')
-    TRIED.append(model)
-    if model != 'gpt-6-luna':
-        return httpx.Response(
-            400,
-            content=f"The '{model}' model is not supported when using Codex with a ChatGPT account.".encode(),
-        )
-    return chatgpt(request)
-
-
-real_cat = iv.image_gen._catalog_models
-iv.image_gen._catalog_models = lambda: ['gpt-5.5', 'gpt-6-luna']
-iv.openai_oauth = types.SimpleNamespace(
-    valid_creds=lambda: {'access_token': 'tok', 'account_id': 'acc'},
-    status=lambda: {'connected': True},
-)
-pt = httpx.MockTransport(picky)
-iv.httpx = types.SimpleNamespace(
-    AsyncClient=lambda **kw: httpx.AsyncClient(transport=pt, **kw), Timeout=httpx.Timeout
-)
-r = asyncio.run(iv.describe_images(['attachments/x.jpg'], 'có gì', vault_root=str(vault)))
+answer = describe(['attachments/x.jpg'])
 check(
-    'a refused model falls through to the next one in the account catalog',
-    r.get('ok') and TRIED == ['gpt-5.5', 'gpt-6-luna'] and r.get('model') == 'gpt-6-luna',
-    (r, TRIED),
+    'signed out of ChatGPT: the error says so',
+    not answer.get('ok') and 'ChatGPT' in answer['error'],
 )
-iv.image_gen._catalog_models = real_cat
-iv.openai_oauth, iv.httpx = real_oauth, real_httpx
+check('connected() then returns False without raising', iv.connected() is False)
 
 
-# ============================================================
-# 2. naota_describe_image in the bundled image-chatgpt plugin
-# ============================================================
-class Ctx:
+def broken_status():
+    raise RuntimeError('x')
+
+
+iv.openai_oauth = types.SimpleNamespace(status=broken_status)
+check('connected() absorbs an exception from status', iv.connected() is False)
+restore_network()
+
+# A plan that lacks the default host model ("The 'gpt-5.5' model is not supported when using Codex
+# with a ChatGPT account") should try another model from the account catalog, not fail the look.
+models_tried = []
+
+
+def only_luna_works(request):
+    model = json.loads(request.content).get('model')
+    models_tried.append(model)
+    if model == 'gpt-6-luna':
+        return chatgpt_stream(request)
+    refusal = f"The '{model}' model is not supported when using Codex with a ChatGPT account."
+    return httpx.Response(400, content=refusal.encode())
+
+
+real_catalog = iv.image_gen._catalog_models
+iv.image_gen._catalog_models = lambda: ['gpt-5.5', 'gpt-6-luna']
+sign_in()
+route_http_to(only_luna_works)
+answer = describe(['attachments/x.jpg'], 'có gì')
+check(
+    'a refused model gives way to the next one in the account catalog',
+    answer.get('ok')
+    and models_tried == ['gpt-5.5', 'gpt-6-luna']
+    and answer.get('model') == 'gpt-6-luna',
+    (answer, models_tried),
+)
+iv.image_gen._catalog_models = real_catalog
+restore_network()
+
+
+# Part 2: naota_describe_image inside the bundled image-chatgpt plugin.
+class RecordingContext:
+    """Just enough of the plugin context for register(): it collects the declared tools."""
+
     def __init__(self):
         self.tools = []
-        self.vault_root = str(vault)
+        self.vault_root = VAULT
 
-    def register_tool(self, **kw):
-        self.tools.append(kw)
+    def register_tool(self, **declaration):
+        self.tools.append(declaration)
 
 
-spec = importlib.util.spec_from_file_location(
-    'image_chatgpt_plugin', ROOT / 'system' / 'plugins' / 'image-chatgpt' / 'plugin.py'
+plugin_dir = ROOT / 'system' / 'plugins' / 'image-chatgpt'
+plugin_spec = importlib.util.spec_from_file_location(
+    'image_chatgpt_plugin', plugin_dir / 'plugin.py'
 )
-IC = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(IC)
-c = Ctx()
-IC.register(c)
-y = yaml.safe_load(
-    (ROOT / 'system' / 'plugins' / 'image-chatgpt' / 'plugin.yaml').read_text(encoding='utf-8')
-)
-by = {t['name']: t for t in c.tools}
+plugin = importlib.util.module_from_spec(plugin_spec)
+plugin_spec.loader.exec_module(plugin)
+context = RecordingContext()
+plugin.register(context)
+manifest = yaml.safe_load((plugin_dir / 'plugin.yaml').read_text(encoding='utf-8'))
+tools = {tool['name']: tool for tool in context.tools}
 check(
-    'image-chatgpt: tools match plugin.yaml',
-    sorted(by) == sorted(y['tools']) == ['naota_describe_image', 'naota_generate_image'],
-    sorted(by),
+    'image-chatgpt registers exactly the tools listed in plugin.yaml',
+    sorted(tools) == sorted(manifest['tools']) == ['naota_describe_image', 'naota_generate_image'],
+    sorted(tools),
 )
 check(
-    'describing is read only, generating stays a write',
-    by['naota_describe_image']['min_mode'] == 'readonly'
-    and by['naota_generate_image']['min_mode'] == 'safe',
+    'describing needs only read access while generating still counts as a write',
+    tools['naota_describe_image']['min_mode'] == 'readonly'
+    and tools['naota_generate_image']['min_mode'] == 'safe',
 )
-calls = []
+describe_calls = []
 
 
 async def fake_describe(paths, question='', vault_root=None, labels=None, timeout_s=180.0):
-    calls.append((paths, question, vault_root))
+    describe_calls.append((paths, question, vault_root))
     return {'ok': True, 'text': 'một con mèo', 'count': len(paths)}
+
+
+def call_describe_tool(args):
+    handler = tools['naota_describe_image']['handler']
+    return run(handler(args, types.SimpleNamespace(vault_root='V')))
 
 
 real_describe = iv.describe_images
 iv.describe_images = fake_describe
-kq = asyncio.run(
-    by['naota_describe_image']['handler'](
-        {'images': 'attachments/x.jpg', 'question': 'con gì'}, types.SimpleNamespace(vault_root='V')
-    )
+reply = call_describe_tool({'images': 'attachments/x.jpg', 'question': 'con gì'})
+check(
+    'naota_describe_image takes a single path as a string and passes the brain along',
+    describe_calls == [(['attachments/x.jpg'], 'con gì', 'V')] and 'một con mèo' in reply,
+    reply,
 )
 check(
-    'naota_describe_image accepts one path as a string and passes the brain',
-    calls == [(['attachments/x.jpg'], 'con gì', 'V')] and 'một con mèo' in kq,
-    kq,
-)
-check(
-    'naota_describe_image without images is an ERROR',
-    asyncio.run(
-        by['naota_describe_image']['handler']({}, types.SimpleNamespace(vault_root='V'))
-    ).startswith('ERROR'),
+    'naota_describe_image with no images returns an ERROR',
+    call_describe_tool({}).startswith('ERROR'),
 )
 iv.describe_images = real_describe
 
-# ============================================================
-# 3. The brain's text reader on a photo
-# ============================================================
+# Part 3: the brain's text reader pointed at a photo.
 import mcp_hub  # noqa: E402
 
-_tools, route = mcp_hub._builtin_tools('full', str(vault))
-kq = asyncio.run(route['naota_read_file']['call']({'path': 'attachments/x.jpg'}))
+_tools, hub_routes = mcp_hub._builtin_tools('full', VAULT)
+
+
+def read_in_brain(path):
+    return run(hub_routes['naota_read_file']['call']({'path': path}))
+
+
+reply = read_in_brain('attachments/x.jpg')
 check(
-    'reading a photo as text explains how to see it instead of mojibake',
-    'naota_describe_image' in kq and '�' not in kq and '![](attachments/x.jpg)' in kq,
-    kq[:200],
+    'a photo read as text comes back as directions to view it, not garbled bytes',
+    'naota_describe_image' in reply and '�' not in reply and '![](attachments/x.jpg)' in reply,
+    reply[:200],
 )
 (vault / 'note.md').write_text('xin chào', encoding='utf-8')
-check(
-    'text files still read as before',
-    asyncio.run(route['naota_read_file']['call']({'path': 'note.md'})) == 'xin chào',
-)
+check('plain text files read the same as before', read_in_brain('note.md') == 'xin chào')
 
-# ============================================================
-# 4. Zalo tools moved to the store pack naota.zalo
-# ============================================================
-bundled = {d.name for d in (ROOT / 'system' / 'plugins').iterdir() if d.is_dir()}
+# Part 4: the Zalo tools now come from the store pack naota.zalo.
+bundled_plugins = {
+    entry.name for entry in (ROOT / 'system' / 'plugins').iterdir() if entry.is_dir()
+}
 check(
-    'the Zalo plugins are no longer bundled (a pack plugin may not reuse a bundled slug)',
-    not ({'zalo-image', 'zalo-group', 'zalo-read-images'} & bundled),
-    sorted(bundled),
+    'no Zalo plugin is bundled any more (a pack plugin may not reuse a bundled slug)',
+    not ({'zalo-image', 'zalo-group', 'zalo-read-images'} & bundled_plugins),
+    sorted(bundled_plugins),
 )
-cat = json.loads((ROOT / 'system' / 'mcp-catalog.json').read_text(encoding='utf-8'))
-zalo = next(c for c in cat['connectors'] if c['id'] == 'zalo')
+catalog_file = json.loads((ROOT / 'system' / 'mcp-catalog.json').read_text(encoding='utf-8'))
+zalo_entry = next(entry for entry in catalog_file['connectors'] if entry['id'] == 'zalo')
 check(
-    'the Zalo connector stays in the app and names its companion pack',
-    zalo.get('companion_pack') == 'naota.zalo' and zalo.get('auth', {}).get('type') == 'qr',
+    'the Zalo connector is still in the app and names its companion pack',
+    zalo_entry.get('companion_pack') == 'naota.zalo'
+    and zalo_entry.get('auth', {}).get('type') == 'qr',
 )
 import mcp_catalog  # noqa: E402
 
-pub = {c['id']: c for c in mcp_catalog.public_catalog()}
+public_by_id = {entry['id']: entry for entry in mcp_catalog.public_catalog()}
 check(
-    'the dashboard sees the companion pack (the QR flow offers it after sign-in)',
-    pub.get('zalo', {}).get('companion_pack') == 'naota.zalo',
+    'the dashboard catalog exposes the companion pack, so the QR flow can offer it',
+    public_by_id.get('zalo', {}).get('companion_pack') == 'naota.zalo',
 )
 
 import pack_install  # noqa: E402
 import packs  # noqa: E402
 
-CAT = {
+CONNECTORS = {
     'zalo': {'name': 'Zalo Agent MCP', 'companion_pack': 'naota.zalo'},
     'gmail': {'name': 'Gmail'},
 }
+
+
+def zalo_pack_state():
+    return pack_install.companion_packs(CONNECTORS, {'zalo'})[0]['state']
+
+
 pack_install.doc_so = lambda: {}
-check('no Zalo connection: nothing to offer', pack_install.companion_packs(CAT, {'gmail'}) == [])
-st = pack_install.companion_packs(CAT, {'zalo', 'gmail'})
 check(
-    'Zalo connected, pack missing: reported as missing',
-    st
+    'without a Zalo connection there is nothing to suggest',
+    pack_install.companion_packs(CONNECTORS, {'gmail'}) == [],
+)
+states = pack_install.companion_packs(CONNECTORS, {'zalo', 'gmail'})
+check(
+    'Zalo connected but the pack absent: reported as missing',
+    states
     == [
         {'connector_id': 'zalo', 'name': 'Zalo Agent MCP', 'pack': 'naota.zalo', 'state': 'missing'}
     ],
-    st,
+    states,
 )
 pack_install.doc_so = lambda: {'naota.zalo': {'enabled': False}}
-check(
-    'installed but off: reported as disabled',
-    pack_install.companion_packs(CAT, {'zalo'})[0]['state'] == 'disabled',
-)
+check('installed but switched off: reported as disabled', zalo_pack_state() == 'disabled')
 pack_install.doc_so = lambda: {'naota.zalo': {'enabled': True}}
-check(
-    'installed and on: reported as installed',
-    pack_install.companion_packs(CAT, {'zalo'})[0]['state'] == 'installed',
-)
+check('installed and switched on: reported as installed', zalo_pack_state() == 'installed')
 pack_install.doc_so = lambda: {}
-real_dir = packs.PACKS_DIR
+real_packs_dir = packs.PACKS_DIR
 packs.PACKS_DIR = Path(tempfile.mkdtemp(prefix='naota-iv-packs-'))
 (packs.PACKS_DIR / 'naota.zalo').mkdir()
 check(
-    'dropped in by hand (no ledger row) counts as installed',
-    pack_install.companion_packs(CAT, {'zalo'})[0]['state'] == 'installed',
+    'a pack copied in by hand, with no ledger entry, counts as installed',
+    zalo_pack_state() == 'installed',
 )
-packs.PACKS_DIR = real_dir
+packs.PACKS_DIR = real_packs_dir
 
-main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+main_source = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
-    'the Connect catalog route carries the companion states',
-    '"companions": _companion_packs()' in main_src,
+    'the Connect catalog route includes the companion states',
+    '"companions": _companion_packs()' in main_source,
 )
 
-claude_md = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
+system_prompt = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
 check(
-    'system prompt points the brain at zalo_read_images and says where it comes from',
-    'zalo_read_images' in claude_md and 'naota.zalo' in claude_md,
+    'the system prompt sends the brain to zalo_read_images and names its source pack',
+    'zalo_read_images' in system_prompt and 'naota.zalo' in system_prompt,
 )
-for f in (
-    Path(__file__),
-    ROOT / 'server' / 'image_vision.py',
-    ROOT / 'system' / 'plugins' / 'image-chatgpt' / 'plugin.py',
-):
-    check(f'no em dash in {f.name}', chr(0x2014) not in f.read_text(encoding='utf-8'))
+for source_file in (Path(__file__), ROOT / 'server' / 'image_vision.py', plugin_dir / 'plugin.py'):
+    check(
+        f'no em dash in {source_file.name}',
+        chr(0x2014) not in source_file.read_text(encoding='utf-8'),
+    )
 
-if fails:
-    print('\nFAIL - test_image_vision: ' + str(len(fails)) + ' lỗi: ' + ', '.join(fails))
+if failed_labels:
+    print(
+        '\nFAIL - test_image_vision: '
+        + str(len(failed_labels))
+        + ' lỗi: '
+        + ', '.join(failed_labels)
+    )
     sys.exit(1)
 print('\nOK - test_image_vision: tất cả pass')

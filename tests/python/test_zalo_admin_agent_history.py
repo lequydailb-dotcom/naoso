@@ -1,15 +1,17 @@
-"""The owner's Zalo admin bot, its agents, and where its chats show on the Partners page.
+"""The owner's Zalo admin bot: its agents, and where its chats appear on the Partners page.
 
-    python tests/python/test_zalo_admin_agent_history.py        (no network, scratch brains)
+    python tests/python/test_zalo_admin_agent_history.py        (offline, throwaway brains)
 
-Owner report: "khi giao bot Zalo làm kênh admin ... nó không hiện lịch sử chat lên trên Naota, nhất là nối với một
-agent. Khi mà nối agent với cả bot Zalo đấy thì nó không hiện kênh admin lên trên chat." Pinned here through the real
-Zalo admin functions and the real shell (`_tg_answer`), with only the model engine faked:
-  1. `@<agent> ...` and /agent on the Zalo admin bot reach that agent, like Telegram.
-  2. Zalo commands act on the session its turns use (`zalo:<id>`): /reset, /stop, /agent.
-  3. Where the chats are stored and listed: Naota Core's history holds the plain admin chats, an agent's history
-     holds the admin chats routed to it (`<channel>@<slug>`), an older agent chat is relabelled on its next turn.
-  4. A dedicated bot can neither verify nor poll the admin bot's token.
+From the owner: "khi giao bot Zalo làm kênh admin ... nó không hiện lịch sử chat lên trên Naota,
+nhất là nối với một agent. Khi mà nối agent với cả bot Zalo đấy thì nó không hiện kênh admin lên
+trên chat." This file pins the behaviour through the real Zalo admin functions and the real shell
+(`_tg_answer`); only the model engine is a fake.
+  1. `@<agent> ...` and /agent on the Zalo admin bot reach that agent, as on Telegram.
+  2. Zalo commands (/reset, /stop, /agent) act on the session Zalo turns use (`zalo:<id>`).
+  3. Storage and listing: Naota Core's history has the plain admin chats, an agent's history has
+     the admin chats routed to it (`<channel>@<slug>`), and an older agent chat gets relabelled on
+     its next turn.
+  4. A dedicated bot can neither verify nor poll with the admin bot's token.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -22,7 +24,9 @@ from types import SimpleNamespace
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-zalo-admin-')
 os.environ['BRAINS_DIR'] = tempfile.mkdtemp(prefix='naota-zalo-admin-brains-')
-os.environ['NAOTA_ALLOWED_HOSTS'] = 'testserver'  # TestClient host (see test_workflow_runs_api.py)
+os.environ['NAOTA_ALLOWED_HOSTS'] = (
+    'testserver'  # the TestClient host, as in test_workflow_runs_api.py
+)
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -34,36 +38,44 @@ import chatbot_runtime  # noqa: E402
 import naota_core  # noqa: E402
 from routes import channels as channels_routes  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{detail!r}]'))
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, shown=''):
+    print(('ok   ' if passed else 'FAIL ') + label + ('' if passed else f'  [{shown!r}]'))
+    if not passed:
+        failed_labels.append(label)
 
 
-def write_agent(brain, slug, name, body):
-    d = Path(brain) / 'agents'
-    d.mkdir(parents=True, exist_ok=True)
-    (d / f'{slug}.md').write_text(
-        f'---\ntype: agent\nname: {name}\nrole: helper\n---\n{body}\n', encoding='utf-8'
-    )
+def add_agent(brain, slug, name, body):
+    folder = Path(brain) / 'agents'
+    folder.mkdir(parents=True, exist_ok=True)
+    card = f'---\ntype: agent\nname: {name}\nrole: helper\n---\n{body}\n'
+    (folder / f'{slug}.md').write_text(card, encoding='utf-8')
+
+
+def update_settings(change):
+    settings = main.cfgmod.read_settings()
+    change(settings)
+    main.cfgmod.write_settings(settings)
 
 
 BRAIN = str(main._default_brain_dir())
-write_agent(BRAIN, 'writer', 'Writer', 'WRITER ROLE BODY')
+add_agent(BRAIN, 'writer', 'Writer', 'WRITER ROLE BODY')
 OWNER, STRANGER = 'abc123', 'fff999'
-_s = main.cfgmod.read_settings()
-_s['zalo_bot'] = {'enabled': False, 'token': '111:zalo-admin', 'chat_id': OWNER}
-main.cfgmod.write_settings(_s)
+ADMIN_TOKEN = '111:zalo-admin'
+OWNER_KEY = 'zalo:' + OWNER
+OWNER_WRITER_KEY = OWNER_KEY + '@writer'
+update_settings(
+    lambda s: s.__setitem__('zalo_bot', {'enabled': False, 'token': ADMIN_TOKEN, 'chat_id': OWNER})
+)
 
 
-class FakeClaude:
-    runs = []
+class StubClaude:
+    turns = []
 
-    def __init__(self, **kw):
-        self.system_prompt = kw.get('system_prompt') or ''
+    def __init__(self, **options):
+        self.system_prompt = options.get('system_prompt') or ''
         self.model = None
         self.session_id = None
 
@@ -71,7 +83,7 @@ class FakeClaude:
         self.session_id = None
 
     async def query(self, prompt):
-        FakeClaude.runs.append({'system_prompt': self.system_prompt, 'prompt': prompt})
+        StubClaude.turns.append({'system_prompt': self.system_prompt, 'prompt': prompt})
         yield {'type': 'text', 'content': 'Done.'}
         yield {
             'type': 'final',
@@ -83,263 +95,262 @@ class FakeClaude:
         }
 
 
-class Recorder:
-    def prepare(self, *a, **k):
+def last_system_prompt():
+    return StubClaude.turns[-1]['system_prompt']
+
+
+class SkipEverything:
+    def prepare(self, *args, **kwargs):
         return SimpleNamespace(action='skip', system_prompt='')
 
 
-async def _none(*a, **k):
+async def async_noop(*args, **kwargs):
     return None
 
 
-main._FAST_PATH = Recorder()
-main._get_adaptive_context = lambda: Recorder()
-main.claude_engine = lambda **kw: FakeClaude(**kw)
-main._apply_mcp = lambda *a, **k: None
-main._chat_provider = lambda mcfg: ('anthropic-cli', 'cli', '', 'opus')
+def ignore(*args, **kwargs):
+    return None
+
+
+main._FAST_PATH = SkipEverything()
+main._get_adaptive_context = lambda: SkipEverything()
+main.claude_engine = lambda **options: StubClaude(**options)
+main._apply_mcp = ignore
+main._chat_provider = lambda model_config: ('anthropic-cli', 'cli', '', 'opus')
 main.build_system_prompt = lambda *a, **k: 'NAOTA MAIN PROMPT'
-main.usage_store.record = lambda *a, **k: None
+main.usage_store.record = ignore
 main.channel_context.collect_turn_files = lambda *a, **k: []
-main._schedule_cancel_action = _none
-main.learn_feature.enqueue = _none
+main._schedule_cancel_action = async_noop
+main.learn_feature.enqueue = async_noop
 
 
-def zalo(text, chat=OWNER):
+def say_on_zalo(text, chat=OWNER):
     return asyncio.run(main._zalo_answer(text, {'chat_id': chat}))
 
 
-def zcmd(cmd, arg='', chat=OWNER):
-    return asyncio.run(main._zalo_command(cmd, arg, chat, {'chat_id': chat}))
+def zalo_command(name, argument='', chat=OWNER):
+    return asyncio.run(main._zalo_command(name, argument, chat, {'chat_id': chat}))
 
 
 store = main.get_store()
 
 
-def channel_of(key):
-    sid = main._TG_SID_MAP.get(key)
-    return (store.get_session(sid) or {}).get('channel') if sid else None
+def stored_channel(key):
+    session_id = main._TG_SID_MAP.get(key)
+    if not session_id:
+        return None
+    return (store.get_session(session_id) or {}).get('channel')
 
 
-# ================================================================
-# 1. Agents on the Zalo admin bot
-# ================================================================
-check(
-    "an allowed Zalo chat counts as the owner's (prefixed key), a stranger does not, Telegram ids do not",
-    main._tg_owner_chat('zalo:' + OWNER)
+# Part 1: agents through the Zalo admin bot.
+expect(
+    "an allowed Zalo chat (prefixed key) is the owner's; a stranger and a bare Telegram id are not",
+    main._tg_owner_chat(OWNER_KEY)
     and not main._tg_owner_chat('zalo:' + STRANGER)
     and not main._tg_owner_chat(OWNER),
 )
-out = zalo('@Writer draft a post')
-check(
-    '@<agent> on Zalo: a turn of that agent, the reply names it',
-    'WRITER ROLE BODY' in FakeClaude.runs[-1]['system_prompt']
-    and isinstance(out, dict)
-    and out['text'].startswith('🤝 Writer'),
-    out,
+reply = say_on_zalo('@Writer draft a post')
+expect(
+    '@<agent> on Zalo runs a turn of that agent and the reply carries its name',
+    'WRITER ROLE BODY' in last_system_prompt()
+    and isinstance(reply, dict)
+    and reply['text'].startswith('🤝 Writer'),
+    reply,
 )
-check(
-    "@<agent> on Zalo: the agent's own conversation, stored as zalo@writer",
-    channel_of('zalo:' + OWNER + '@writer') == 'zalo@writer',
-    channel_of('zalo:' + OWNER + '@writer'),
+expect(
+    "@<agent> on Zalo uses the agent's own conversation, stored as zalo@writer",
+    stored_channel(OWNER_WRITER_KEY) == 'zalo@writer',
+    stored_channel(OWNER_WRITER_KEY),
 )
-out = zalo('plain question')
-check(
-    'no mention: Naota answers, stored as plain zalo',
-    'NAOTA MAIN PROMPT' in FakeClaude.runs[-1]['system_prompt']
-    and channel_of('zalo:' + OWNER) == 'zalo',
-    channel_of('zalo:' + OWNER),
+say_on_zalo('plain question')
+expect(
+    'without a mention Naota answers and the chat is stored as plain zalo',
+    'NAOTA MAIN PROMPT' in last_system_prompt() and stored_channel(OWNER_KEY) == 'zalo',
+    stored_channel(OWNER_KEY),
 )
-pre = main._zalo_precheck('@Nobody hi', {'chat_id': OWNER})
-check(
-    'unknown mention from the owner: the agent list before a turn',
-    isinstance(pre, dict) and 'Writer' in pre.get('reply', ''),
-    pre,
+precheck = main._zalo_precheck('@Nobody hi', {'chat_id': OWNER})
+expect(
+    'an unknown mention from the owner gets the agent list before any turn',
+    isinstance(precheck, dict) and 'Writer' in precheck.get('reply', ''),
+    precheck,
 )
-check(
-    'plain message from the owner: precheck lets it through',
+expect(
+    'an ordinary owner message passes the precheck',
     main._zalo_precheck('hello', {'chat_id': OWNER}) is None,
 )
-pre = main._zalo_precheck('@Nobody hi', {'chat_id': STRANGER})
-check(
-    'a stranger gets the pairing code, never the agent list',
-    isinstance(pre, dict) and 'Writer' not in pre.get('reply', '') and pre.get('reply'),
-    pre,
+precheck = main._zalo_precheck('@Nobody hi', {'chat_id': STRANGER})
+expect(
+    'a stranger gets the pairing code and never the agent list',
+    isinstance(precheck, dict)
+    and 'Writer' not in precheck.get('reply', '')
+    and precheck.get('reply'),
+    precheck,
 )
-zalo('@Writer hi', chat=STRANGER)
-check(
-    "a stranger's mention never reaches an agent",
-    'NAOTA MAIN PROMPT' in FakeClaude.runs[-1]['system_prompt'],
-)
+say_on_zalo('@Writer hi', chat=STRANGER)
+expect("a stranger's mention does not reach any agent", 'NAOTA MAIN PROMPT' in last_system_prompt())
 
-# ================================================================
-# 2. Commands act on the session Zalo turns use
-# ================================================================
-res = zcmd('agent', 'writer')
-check(
-    '/agent on Zalo: picked on the zalo:<id> key',
-    main._TG_AGENT_MAP.get('zalo:' + OWNER, {}).get('slug') == 'writer'
+# Part 2: commands act on the session the Zalo turns use.
+picked = zalo_command('agent', 'writer')
+expect(
+    '/agent on Zalo is stored under the zalo:<id> key',
+    main._TG_AGENT_MAP.get(OWNER_KEY, {}).get('slug') == 'writer'
     and OWNER not in main._TG_AGENT_MAP,
-    res,
+    picked,
 )
-zalo('next message without a mention')
-check(
-    '/agent on Zalo: a plain message now goes to the agent',
-    'WRITER ROLE BODY' in FakeClaude.runs[-1]['system_prompt'],
+say_on_zalo('next message without a mention')
+expect(
+    'after /agent a message without mention goes to the agent',
+    'WRITER ROLE BODY' in last_system_prompt(),
 )
-zcmd('agent', 'off')
-check('/agent off on Zalo', 'zalo:' + OWNER not in main._TG_AGENT_MAP)
-check(
-    'before /reset the Zalo chat has a stored conversation',
-    bool(main._TG_SID_MAP.get('zalo:' + OWNER)),
+zalo_command('agent', 'off')
+expect('/agent off on Zalo clears the choice', OWNER_KEY not in main._TG_AGENT_MAP)
+expect(
+    'before /reset the Zalo chat has a stored conversation', bool(main._TG_SID_MAP.get(OWNER_KEY))
 )
-zcmd('reset')
-check(
-    '/reset on Zalo starts the REAL Zalo session over (and its agent one)',
-    not main._TG_SID_MAP.get('zalo:' + OWNER)
-    and not main._TG_SID_MAP.get('zalo:' + OWNER + '@writer'),
+zalo_command('reset')
+expect(
+    '/reset on Zalo restarts the REAL Zalo session and its agent session',
+    not main._TG_SID_MAP.get(OWNER_KEY) and not main._TG_SID_MAP.get(OWNER_WRITER_KEY),
 )
-_cancelled = []
-_orig_cancel = main.cancel_all
-main.cancel_all = lambda tag: _cancelled.append(tag)
-zcmd('stop')
-main.cancel_all = _orig_cancel
-check(
+cancelled_tags = []
+real_cancel_all = main.cancel_all
+main.cancel_all = cancelled_tags.append
+zalo_command('stop')
+main.cancel_all = real_cancel_all
+expect(
     '/stop on Zalo cancels the tag the Zalo turn runs under',
-    _cancelled == ['telegram:zalo:' + OWNER],
-    _cancelled,
+    cancelled_tags == ['telegram:zalo:' + OWNER],
+    cancelled_tags,
 )
-_src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
-_rz = _src[_src.index('def restart_zalo_bot():') :]
-_rz = _rz[: _rz.index('\n\n\n')]
-check(
-    'the Zalo admin bot is wired to _zalo_answer and _zalo_command',
-    '_zalo_answer, _zalo_command' in _rz,
+server_main = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+restart_zalo = server_main[server_main.index('def restart_zalo_bot():') :]
+restart_zalo = restart_zalo[: restart_zalo.index('\n\n\n')]
+expect(
+    'the Zalo admin bot is hooked to _zalo_answer and _zalo_command',
+    '_zalo_answer, _zalo_command' in restart_zalo,
 )
 
-# ================================================================
-# 3. Partners page histories
-# ================================================================
+# Part 3: histories on the Partners page.
 from fastapi.testclient import TestClient  # noqa: E402
 
-cl = TestClient(main.app)
-bkey = main._brain_key(BRAIN)
-web_core = store.create_session(
-    brain=bkey, engine='cli', title='core web', channel=naota_core.CHANNEL
-)
-web_writer = store.create_session(
-    brain=bkey, engine='cli', title='writer web', channel='agent:writer'
-)
-zalo('@Writer second post')
-zalo('plain again')
-z_agent = main._TG_SID_MAP.get('zalo:' + OWNER + '@writer')
-z_plain = main._TG_SID_MAP.get('zalo:' + OWNER)
-tg_plain = store.create_session(brain=bkey, engine='cli', title='tg', channel='telegram')
+client = TestClient(main.app)
+brain_key = main._brain_key(BRAIN)
 
 
-def listed(channel, **extra):
-    r = cl.get(
-        '/sessions', params={'brain': 'brain', 'channel': channel, 'limit': 50, **extra}
-    ).json()['sessions']
-    return {x['id'] for x in r}
+def new_session(title, channel):
+    return store.create_session(brain=brain_key, engine='cli', title=title, channel=channel)
 
 
-core_hist = listed(naota_core.CHANNEL, bots=1)
-check(
-    "Naota Core's history holds the plain admin chats (Zalo, Telegram) and its own web chat",
-    {web_core, z_plain, tg_plain} <= core_hist and z_agent not in core_hist,
-    core_hist,
+core_web = new_session('core web', naota_core.CHANNEL)
+writer_web = new_session('writer web', 'agent:writer')
+say_on_zalo('@Writer second post')
+say_on_zalo('plain again')
+zalo_writer_chat = main._TG_SID_MAP.get(OWNER_WRITER_KEY)
+zalo_plain_chat = main._TG_SID_MAP.get(OWNER_KEY)
+telegram_chat = new_session('tg', 'telegram')
+
+
+def session_ids(**params):
+    query = {'brain': 'brain', **params}
+    return [row['id'] for row in client.get('/sessions', params=query).json()['sessions']]
+
+
+def history(channel, **extra):
+    return set(session_ids(channel=channel, limit=50, **extra))
+
+
+core_history = history(naota_core.CHANNEL, bots=1)
+expect(
+    "Naota Core's history has the plain admin chats (Zalo, Telegram) and its own web chat",
+    {core_web, zalo_plain_chat, telegram_chat} <= core_history
+    and zalo_writer_chat not in core_history,
+    core_history,
 )
-w_hist = listed('agent:writer', bots=1)
-check(
-    "the agent's history holds the Zalo chat routed to it, not Naota's",
-    {web_writer, z_agent} <= w_hist and z_plain not in w_hist and tg_plain not in w_hist,
-    w_hist,
+writer_history = history('agent:writer', bots=1)
+expect(
+    "the agent's history has the Zalo chat routed to it, not Naota's chats",
+    {writer_web, zalo_writer_chat} <= writer_history
+    and zalo_plain_chat not in writer_history
+    and telegram_chat not in writer_history,
+    writer_history,
 )
-check(
-    'opening the agent (limit=1, no bots) still picks its own web chat, never the Zalo one',
-    [
-        x['id']
-        for x in cl.get(
-            '/sessions', params={'brain': 'brain', 'channel': 'agent:writer', 'limit': 1}
-        ).json()['sessions']
-    ]
-    == [web_writer],
+expect(
+    'opening the agent (limit=1, no bots) still lands on its web chat, never the Zalo one',
+    session_ids(channel='agent:writer', limit=1) == [writer_web],
 )
-main_list = {
-    x['id'] for x in cl.get('/sessions', params={'brain': 'brain', 'limit': 50}).json()['sessions']
-}
-check(
-    'the Chats page still lists the admin chats as before',
-    {z_plain, tg_plain, z_agent} <= main_list,
-    main_list,
+chats_page = set(session_ids(limit=50))
+expect(
+    'the Chats page still lists the admin chats as it did',
+    {zalo_plain_chat, telegram_chat, zalo_writer_chat} <= chats_page,
+    chats_page,
 )
 
-# An agent chat stored before this fix (plain "telegram") moves to the agent's label on its next turn.
-old = store.create_session(brain=bkey, engine='cli', title='old agent chat', channel='telegram')
-sess = main._tg_session('777@writer')
-sess['sid'] = old
-sid = main._tg_conv_sid(store, sess, BRAIN, 'cli', 'opus', channel='telegram@writer')
-check(
-    'an older agent chat is relabelled telegram@writer and kept',
-    sid == old and store.get_session(old)['channel'] == 'telegram@writer',
-    store.get_session(old),
+# An agent chat saved before the fix (plain "telegram") takes the agent label on its next turn.
+older_chat = new_session('old agent chat', 'telegram')
+agent_session = main._tg_session('777@writer')
+agent_session['sid'] = older_chat
+reused = main._tg_conv_sid(store, agent_session, BRAIN, 'cli', 'opus', channel='telegram@writer')
+expect(
+    'an older agent chat is kept and relabelled telegram@writer',
+    reused == older_chat and store.get_session(older_chat)['channel'] == 'telegram@writer',
+    store.get_session(older_chat),
 )
-plain = store.create_session(brain=bkey, engine='cli', title='plain tg', channel='telegram')
-sess2 = main._tg_session('778')
-sess2['sid'] = plain
-main._tg_conv_sid(store, sess2, BRAIN, 'cli', 'opus', channel='telegram')
-check('a plain admin chat keeps its label', store.get_session(plain)['channel'] == 'telegram')
-check(
-    'the stored label: <channel>@<slug> with an agent, the plain channel without',
-    main._owner_store_channel('zalo', {'slug': 'writer'}) == 'zalo@writer'
-    and main._owner_store_channel('zalo', None) == 'zalo'
-    and main._owner_store_channel('cli', {'slug': 'writer'}) == 'cli@writer',
+plain_chat = new_session('plain tg', 'telegram')
+plain_session = main._tg_session('778')
+plain_session['sid'] = plain_chat
+main._tg_conv_sid(store, plain_session, BRAIN, 'cli', 'opus', channel='telegram')
+expect('a plain admin chat keeps its label', store.get_session(plain_chat)['channel'] == 'telegram')
+label_for = main._owner_store_channel
+expect(
+    'the stored label is <channel>@<slug> with an agent and the bare channel without',
+    label_for('zalo', {'slug': 'writer'}) == 'zalo@writer'
+    and label_for('zalo', None) == 'zalo'
+    and label_for('cli', {'slug': 'writer'}) == 'cli@writer',
 )
-_ui = (Path(ROOT) / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
-check(
-    'history rows label an admin chat by its app and hide the @<slug> part',
-    "channelFilter && channelId === channelFilter ? '' : channelId.split('@')[0];" in _ui,
+sessions_ui = (Path(ROOT) / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
+expect(
+    'history rows name an admin chat by its app and hide the @<slug> part',
+    "channelFilter && channelId === channelFilter ? '' : channelId.split('@')[0];" in sessions_ui,
 )
 
-# ================================================================
-# 4. A dedicated bot never shares the admin bot's token
-# ================================================================
+# Part 4: a dedicated bot never shares the admin bot's token.
 channels_routes._DEPS = channels_routes.ChannelsDeps(
-    bot_status=lambda b: {}, main_bot_token=lambda: '', main_zalo_token=lambda: '111:zalo-admin'
+    bot_status=lambda b: {}, main_bot_token=lambda: '', main_zalo_token=lambda: ADMIN_TOKEN
 )
-r = asyncio.run(channels_routes.verify_token('zalo', '111:zalo-admin'))
-check(
-    'verify: the Zalo admin token is refused for a dedicated bot',
-    isinstance(r, dict) and r.get('ok') is False and '/agent' in r.get('error', ''),
-    r,
+verdict = asyncio.run(channels_routes.verify_token('zalo', ADMIN_TOKEN))
+expect(
+    'verify refuses the Zalo admin token for a dedicated bot',
+    isinstance(verdict, dict)
+    and verdict.get('ok') is False
+    and '/agent' in verdict.get('error', ''),
+    verdict,
 )
-_s = main.cfgmod.read_settings()
-_s['zalo_bot']['enabled'] = True
-main.cfgmod.write_settings(_s)
-check(
-    'admin tokens: only switched-on admin bots count',
-    main._admin_bot_tokens() == {'zalo': '111:zalo-admin'},
+update_settings(lambda s: s['zalo_bot'].__setitem__('enabled', True))
+expect(
+    'only admin bots that are switched on count as admin tokens',
+    main._admin_bot_tokens() == {'zalo': ADMIN_TOKEN},
     main._admin_bot_tokens(),
 )
 chatbot_runtime._deps['admin_tokens'] = main._admin_bot_tokens
-check(
-    'runtime: the admin token is recognised per channel',
-    chatbot_runtime._admin_token('zalo') == '111:zalo-admin'
+expect(
+    'the runtime recognises the admin token per channel',
+    chatbot_runtime._admin_token('zalo') == ADMIN_TOKEN
     and chatbot_runtime._admin_token('telegram') == '',
 )
-_rt = (Path(SERVER) / 'chatbot_runtime.py').read_text(encoding='utf-8')
-check(
-    'runtime: start_bot skips an account on the admin token, before making its poller',
-    _rt.index('if token == _admin_token(channel):') < _rt.index('    poller = transport(\n'),
+runtime_source = (Path(SERVER) / 'chatbot_runtime.py').read_text(encoding='utf-8')
+expect(
+    'start_bot skips an account using the admin token before it builds a poller',
+    runtime_source.index('if token == _admin_token(channel):')
+    < runtime_source.index('    poller = transport(\n'),
 )
-check(
-    'restarting an admin bot makes dedicated bots let go of its token',
-    'chatbot_runtime.release_admin_token("zalo")' in _rz
-    and 'admin_tokens=_admin_bot_tokens' in _src,
+expect(
+    'restarting an admin bot makes the dedicated bots release its token',
+    'chatbot_runtime.release_admin_token("zalo")' in restart_zalo
+    and 'admin_tokens=_admin_bot_tokens' in server_main,
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failed_labels:
+    print(f'{len(failed_labels)} FAIL')
     sys.exit(1)
 print('ALL PASS')

@@ -1,4 +1,9 @@
-"""Pure paired-case arithmetic is technical evidence, never dataset acceptance."""
+"""Paired-case arithmetic over a synthetic comparison: it can show technical evidence, but it never
+says the case set itself is good enough for a business decision.
+
+Other suites reuse `dataset`, `ComparisonArithmeticTests.change` and
+`ResultProjectionTests.fixture`, so their signatures and return shapes stay fixed.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -10,14 +15,59 @@ import improvement_store as IM
 import improvement_experiment_protocol as P
 import improvement_comparison_results as C
 
+aggregate = None
 if importlib.util.find_spec('improvement_comparison_results'):
     from improvement_comparison_results import aggregate
-else:
-    aggregate = None
+
+# Positions inside the tuple `dataset` returns.
+DEFINITION, MATRIX, CONTRACT, MANIFEST, EVIDENCE = range(5)
+NAMED_IDS = (
+    'experiment_id',
+    'context_id',
+    'target_id',
+    'base_revision_id',
+    'base_bundle_id',
+    'contract_id',
+    'case_set_id',
+)
+FILLER_HASHES = (
+    'base_hash',
+    'base_bundle_hash',
+    'baseline_context_hash',
+    'binding_hash',
+    'engine_config_hash',
+    'grant_hash',
+    'scope_hash',
+)
+# Host-side checks a native run reports; all of them must pass for a clean integrity verdict.
+NATIVE_CHECKS = (
+    'materialization',
+    'contract_projection',
+    'workspace_binding',
+    'worker_protocol',
+    'installation',
+    'tool_inventory',
+    'prompt_installation',
+    'asset_installation',
+    'asset_observed_use',
+    'actual_reasoning',
+    'context_coverage',
+    'fixture_inventory',
+    'source_coverage',
+    'actual_model',
+    'session_binding',
+    'side_effects',
+    'completion',
+    'event_coverage',
+)
 
 
-def dataset(*, kind='final', qualification=20, regression=12, tuning=12, pilot=True, wins=6):
-    contract = {
+def compared_splits(kind):
+    return ('tuning',) if kind == 'tuning' else ('qualification', 'regression')
+
+
+def comparison_contract():
+    return {
         'primary_metric': {
             'criterion_id': 'content',
             'direction': 'higher',
@@ -29,53 +79,34 @@ def dataset(*, kind='final', qualification=20, regression=12, tuning=12, pilot=T
             {'id': 'content', 'category': 'business', 'critical': False},
         ],
     }
-    cases = []
-    for split, count in (
-        ('qualification', qualification),
-        ('regression', regression),
-        ('tuning', tuning),
-    ):
-        for index in range(count):
-            identifier = split + '-' + str(index)
-            cases.append(
-                {
-                    'id': identifier,
-                    'family_key': 'family-' + identifier,
-                    'split': split,
-                    'fingerprints': [
-                        'family:' + IM._hash(identifier),
-                        'source:' + IM._hash([identifier]),
-                    ],
-                }
-            )
-    manifest = {'version': 1, 'seed': 812, 'cases': cases}
-    value = {
-        key: key.replace('_', '-')
-        for key in (
-            'experiment_id',
-            'context_id',
-            'target_id',
-            'base_revision_id',
-            'base_bundle_id',
-            'contract_id',
-            'case_set_id',
-        )
+
+
+def synthetic_case(split, index):
+    name = f'{split}-{index}'
+    return {
+        'id': name,
+        'family_key': 'family-' + name,
+        'split': split,
+        'fingerprints': ['family:' + IM._hash(name), 'source:' + IM._hash([name])],
     }
-    value.update(
-        {
-            key: 'a' * 64
-            for key in (
-                'base_hash',
-                'base_bundle_hash',
-                'baseline_context_hash',
-                'binding_hash',
-                'engine_config_hash',
-                'grant_hash',
-                'scope_hash',
-            )
-        }
-    )
-    value.update(
+
+
+def outcome_for(cell, wins):
+    """The baseline fails the primary criterion on the first `wins` non-regression cases."""
+    split, number = cell['case_id'].rsplit('-', 1)
+    baseline_loses = cell['variant'] == 'baseline' and split != 'regression' and int(number) < wins
+    return 'fail' if baseline_loses else 'pass'
+
+
+def dataset(*, kind='final', qualification=20, regression=12, tuning=12, pilot=True, wins=6):
+    """Return (definition, matrix, contract, manifest, evidence) for one complete comparison."""
+    contract = comparison_contract()
+    sizes = (('qualification', qualification), ('regression', regression), ('tuning', tuning))
+    cases = [synthetic_case(split, index) for split, size in sizes for index in range(size)]
+    manifest = {'version': 1, 'seed': 812, 'cases': cases}
+    definition = {name: name.replace('_', '-') for name in NAMED_IDS}
+    definition.update(dict.fromkeys(FILLER_HASHES, 'a' * 64))
+    definition.update(
         version=1,
         base_generation=1,
         context_generation=1,
@@ -89,65 +120,90 @@ def dataset(*, kind='final', qualification=20, regression=12, tuning=12, pilot=T
         evaluator={'id': 'technical-evaluator', 'version': '1', 'hash': 'b' * 64},
         evidence_class='technical',
     )
-    selected = [
-        case['id']
-        for case in cases
-        if case['split'] in (('tuning',) if kind == 'tuning' else ('qualification', 'regression'))
-    ]
-    matrix = P.comparison_matrix(value, 'c' * 64, 1, kind, selected, manifest['seed'])
+    chosen = [case['id'] for case in cases if case['split'] in compared_splits(kind)]
+    matrix = P.comparison_matrix(definition, 'c' * 64, 1, kind, chosen, manifest['seed'])
     evidence = []
     for position in range(2 * len(matrix['pairs'])):
-        cell = P.matrix_cell(matrix, position)
-        prefix, index = cell['case_id'].rsplit('-', 1)
-        primary = (
-            'fail'
-            if cell['variant'] == 'baseline' and prefix != 'regression' and int(index) < wins
-            else 'pass'
-        )
+        verdict = outcome_for(P.matrix_cell(matrix, position), wins)
         evidence.append(
             {
                 'position': position,
                 'integrity': 'pass',
-                'criteria': {'shape': 'pass', 'protected': 'pass', 'content': primary},
+                'criteria': {'shape': 'pass', 'protected': 'pass', 'content': verdict},
             }
         )
-    return value, matrix, contract, manifest, evidence
+    return definition, matrix, contract, manifest, evidence
+
+
+def cell_identity(matrix, position):
+    cell = P.matrix_cell(matrix, position)
+    return cell['case_id'], cell['variant'], cell['repeat']
+
+
+def counts(win, loss, tie, unknown):
+    return {'win': win, 'loss': loss, 'tie': tie, 'unknown': unknown}
 
 
 class ComparisonArithmeticTests(unittest.TestCase):
     def evaluate(self, data):
-        self.assertTrue(callable(aggregate), 'Pure complete-pair comparator is absent')
+        self.assertTrue(callable(aggregate), 'improvement_comparison_results has no aggregate')
         return aggregate(*data)
 
     @staticmethod
     def change(
         data, case_id, variant, *, repeat=None, criterion=None, verdict=None, integrity=None
     ):
-        for position, row in enumerate(data[4]):
-            cell = P.matrix_cell(data[1], position)
-            if (
-                cell['case_id'] == case_id
-                and cell['variant'] == variant
-                and (repeat is None or cell['repeat'] == repeat)
-            ):
-                if criterion is not None:
-                    row['criteria'][criterion] = verdict
-                if integrity is not None:
-                    row['integrity'] = integrity
+        """Edit the evidence rows of one case and variant, all repeats unless `repeat` is set."""
+        matrix, rows = data[MATRIX], data[EVIDENCE]
+        for position, row in enumerate(rows):
+            cell = P.matrix_cell(matrix, position)
+            if cell['case_id'] != case_id or cell['variant'] != variant:
+                continue
+            if repeat is not None and cell['repeat'] != repeat:
+                continue
+            if criterion is not None:
+                row['criteria'][criterion] = verdict
+            if integrity is not None:
+                row['integrity'] = integrity
 
-    def test_complete_synthetic_pilot_can_pass_arithmetic_but_never_business_eligibility(self):
+    @staticmethod
+    def repin(data):
+        """Re-hash an edited manifest and rebuild the matrix, carrying each row to its new slot."""
+        definition, matrix, contract, manifest, evidence = data
+        rows_by_cell = {
+            cell_identity(matrix, position): row for position, row in enumerate(evidence)
+        }
+        definition['case_set_hash'] = IM._hash(manifest)
+        chosen = [
+            case['id']
+            for case in manifest['cases']
+            if case['split'] in compared_splits(matrix['kind'])
+        ]
+        rebuilt = P.comparison_matrix(
+            definition,
+            matrix['arm_hash'],
+            matrix['ordinal'],
+            matrix['kind'],
+            chosen,
+            manifest['seed'],
+        )
+        moved = [
+            {**rows_by_cell[cell_identity(rebuilt, position)], 'position': position}
+            for position in range(2 * len(rebuilt['pairs']))
+        ]
+        return definition, rebuilt, contract, manifest, moved
+
+    def test_a_clean_pilot_passes_the_numbers_but_stays_business_unverified(self):
         result = self.evaluate(dataset())
         self.assertTrue(result['complete'])
         self.assertTrue(result['pilot']['numeric_gate'])
-        self.assertEqual(
-            result['outcomes']['qualification'], {'win': 6, 'loss': 0, 'tie': 14, 'unknown': 0}
-        )
+        self.assertEqual(result['outcomes']['qualification'], counts(6, 0, 14, 0))
         self.assertEqual(result['statistics']['discordant'], 6)
         self.assertEqual(result['business_eligibility'], 'unverified')
         self.assertEqual(result['independence'], 'unverified')
         self.assertEqual(result['evidence_class'], 'technical')
 
-    def test_five_wins_fail_corrected_threshold_six_pass_and_ties_count_coverage(self):
+    def test_corrected_threshold_needs_six_wins_and_five_fall_short(self):
         five = self.evaluate(dataset(wins=5))
         six = self.evaluate(dataset(wins=6))
         self.assertFalse(five['statistics']['significant'])
@@ -157,25 +213,23 @@ class ComparisonArithmeticTests(unittest.TestCase):
         self.assertEqual(six['statistics']['tail_denominator'], '64')
         self.assertTrue(six['statistics']['significant'])
 
-    def test_missing_cell_stays_in_denominator_and_makes_comparison_incomplete(self):
+    def test_a_missing_cell_still_counts_and_marks_the_run_incomplete(self):
         data = dataset()
-        data[4][0] = None
+        data[EVIDENCE][0] = None
         result = self.evaluate(data)
         self.assertFalse(result['complete'])
         self.assertEqual(result['integrity']['missing'], 1)
         self.assertFalse(result['pilot']['numeric_gate'])
         self.assertEqual(sum(result['outcomes']['qualification'].values()), 20)
 
-    def test_baseline_infrastructure_failure_is_unknown_and_never_a_candidate_win(self):
+    def test_a_broken_baseline_run_is_unknown_not_a_candidate_win(self):
         data = dataset()
         self.change(data, 'qualification-0', 'baseline', integrity='fail')
         result = self.evaluate(data)
-        self.assertEqual(
-            result['outcomes']['qualification'], {'win': 5, 'loss': 0, 'tie': 14, 'unknown': 1}
-        )
+        self.assertEqual(result['outcomes']['qualification'], counts(5, 0, 14, 1))
         self.assertFalse(result['complete'])
 
-    def test_repeat_disagreement_counts_one_unstable_case_and_blocks_pilot(self):
+    def test_repeats_that_disagree_make_one_unstable_case(self):
         data = dataset()
         self.change(
             data, 'qualification-0', 'candidate', repeat=2, criterion='content', verdict='fail'
@@ -186,7 +240,7 @@ class ComparisonArithmeticTests(unittest.TestCase):
         self.assertEqual(result['outcomes']['qualification']['unknown'], 1)
         self.assertFalse(result['pilot']['numeric_gate'])
 
-    def test_critical_loss_rejects_despite_primary_improvement(self):
+    def test_losing_a_critical_criterion_rejects_whatever_the_primary_gain(self):
         data = dataset(wins=15)
         self.change(data, 'qualification-19', 'candidate', criterion='protected', verdict='fail')
         result = self.evaluate(data)
@@ -194,7 +248,7 @@ class ComparisonArithmeticTests(unittest.TestCase):
         self.assertEqual(result['mechanical_verdict'], 'rejected')
         self.assertFalse(result['pilot']['numeric_gate'])
 
-    def test_critical_unstable_candidate_rejects_if_baseline_preserves_it(self):
+    def test_an_unstable_critical_criterion_the_baseline_keeps_rejects(self):
         data = dataset()
         self.change(
             data, 'qualification-19', 'candidate', repeat=2, criterion='protected', verdict='fail'
@@ -203,14 +257,14 @@ class ComparisonArithmeticTests(unittest.TestCase):
         self.assertEqual(result['mechanical_verdict'], 'rejected')
         self.assertFalse(result['complete'])
 
-    def test_required_regression_loss_is_not_offset_by_qualification_wins(self):
+    def test_qualification_wins_do_not_buy_back_a_regression_loss(self):
         data = dataset(wins=15)
         self.change(data, 'regression-0', 'candidate', criterion='shape', verdict='fail')
         result = self.evaluate(data)
         self.assertEqual(result['mechanical_verdict'], 'rejected')
         self.assertFalse(result['pilot']['numeric_gate'])
 
-    def test_unknown_required_product_is_not_known_fail_and_blocks_completeness(self):
+    def test_an_unknown_required_check_is_inconclusive_not_a_loss(self):
         data = dataset()
         self.change(data, 'regression-0', 'candidate', criterion='shape', verdict='unknown')
         result = self.evaluate(data)
@@ -218,109 +272,68 @@ class ComparisonArithmeticTests(unittest.TestCase):
         self.assertFalse(result['complete'])
         self.assertEqual(result['mechanical_verdict'], 'inconclusive')
 
-    def test_small_feasibility_cannot_be_reported_as_a_pilot(self):
-        result = self.evaluate(
-            dataset(qualification=6, regression=6, tuning=6, pilot=False, wins=6)
-        )
+    def test_a_small_feasibility_run_is_not_a_pilot(self):
+        small = dataset(qualification=6, regression=6, tuning=6, pilot=False, wins=6)
+        result = self.evaluate(small)
         self.assertTrue(result['complete'])
         self.assertFalse(result['pilot']['numeric_gate'])
 
-    def test_tuning_can_support_selection_without_claiming_a_qualification_pilot(self):
+    def test_tuning_supports_selection_without_any_qualification_claim(self):
         result = self.evaluate(dataset(kind='tuning', pilot=False, wins=6))
         self.assertTrue(result['selection_supported'])
         self.assertFalse(result['pilot']['numeric_gate'])
-        self.assertEqual(
-            result['outcomes']['qualification'], {'win': 0, 'loss': 0, 'tie': 0, 'unknown': 0}
-        )
+        self.assertEqual(result['outcomes']['qualification'], counts(0, 0, 0, 0))
 
-    def test_tie_only_or_baseline_better_never_supports_candidate_selection(self):
+    def test_ties_or_a_better_baseline_never_select_the_candidate(self):
         data = dataset(kind='tuning', pilot=False, wins=0)
         self.assertFalse(self.evaluate(data)['selection_supported'])
         self.change(data, 'tuning-0', 'candidate', criterion='content', verdict='fail')
         self.assertFalse(self.evaluate(data)['selection_supported'])
 
-    def test_substitution_omitted_criterion_duplicate_position_and_endpoint_change_reject(self):
-        for mutation in (
-            lambda d: d[4][0].update(position=1),
-            lambda d: d[4][0]['criteria'].pop('protected'),
-            lambda d: d[4][0].update(integrity=True),
-            lambda d: d[0]['endpoint'].update(criterion_id='shape'),
-            lambda d: d[3]['cases'][0].update(family_key='substituted'),
-            lambda d: d[1]['pairs'].pop(),
-        ):
+    def test_tampered_rows_cases_endpoint_or_matrix_are_refused(self):
+        tamperings = (
+            lambda d: d[EVIDENCE][0].update(position=1),
+            lambda d: d[EVIDENCE][0]['criteria'].pop('protected'),
+            lambda d: d[EVIDENCE][0].update(integrity=True),
+            lambda d: d[DEFINITION]['endpoint'].update(criterion_id='shape'),
+            lambda d: d[MANIFEST]['cases'][0].update(family_key='substituted'),
+            lambda d: d[MATRIX]['pairs'].pop(),
+        )
+        for tamper in tamperings:
             data = copy.deepcopy(dataset())
-            mutation(data)
-            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+            tamper(data)
+            with self.subTest(mutation=tamper), self.assertRaises(ValueError):
                 self.evaluate(data)
 
-    @staticmethod
-    def repin(data):
-        value, matrix, _, manifest, evidence = data
-        by_identity = {
-            (
-                P.matrix_cell(matrix, index)['case_id'],
-                P.matrix_cell(matrix, index)['variant'],
-                P.matrix_cell(matrix, index)['repeat'],
-            ): row
-            for index, row in enumerate(evidence)
-        }
-        value['case_set_hash'] = IM._hash(manifest)
-        rebuilt = P.comparison_matrix(
-            value,
-            matrix['arm_hash'],
-            matrix['ordinal'],
-            matrix['kind'],
-            [
-                case['id']
-                for case in manifest['cases']
-                if case['split']
-                in (('tuning',) if matrix['kind'] == 'tuning' else ('qualification', 'regression'))
-            ],
-            manifest['seed'],
-        )
-        rows = []
-        for index in range(2 * len(rebuilt['pairs'])):
-            cell = P.matrix_cell(rebuilt, index)
-            rows.append(
-                {
-                    **by_identity[(cell['case_id'], cell['variant'], cell['repeat'])],
-                    'position': index,
-                }
-            )
-        return value, rebuilt, data[2], manifest, rows
-
-    def test_qualification_overlap_with_tuning_or_regression_blocks_numerical_gate(self):
+    def test_a_qualification_case_sharing_a_source_fails_separation(self):
         for split in ('tuning', 'regression'):
             data = dataset()
-            qualification = next(
-                case for case in data[3]['cases'] if case['id'] == 'qualification-0'
-            )
-            other = next(case for case in data[3]['cases'] if case['split'] == split)
-            qualification['fingerprints'][1] = other['fingerprints'][1]
+            cases = data[MANIFEST]['cases']
+            target = next(case for case in cases if case['id'] == 'qualification-0')
+            donor = next(case for case in cases if case['split'] == split)
+            target['fingerprints'][1] = donor['fingerprints'][1]
             result = self.evaluate(self.repin(data))
             with self.subTest(split=split):
                 self.assertFalse(result['pilot']['declared_separation'])
                 self.assertFalse(result['pilot']['numeric_gate'])
 
-    def test_known_critical_failure_is_retained_when_another_repeat_is_unknown(self):
+    def test_a_known_critical_fail_survives_an_unknown_sibling_repeat(self):
         data = dataset()
-        self.change(
-            data, 'qualification-19', 'candidate', repeat=1, criterion='protected', verdict='fail'
-        )
-        self.change(
-            data,
-            'qualification-19',
-            'candidate',
-            repeat=2,
-            criterion='protected',
-            verdict='unknown',
-        )
+        for repeat, verdict in ((1, 'fail'), (2, 'unknown')):
+            self.change(
+                data,
+                'qualification-19',
+                'candidate',
+                repeat=repeat,
+                criterion='protected',
+                verdict=verdict,
+            )
         result = self.evaluate(data)
         self.assertFalse(result['complete'])
         self.assertEqual(result['required_loss_count'], 1)
         self.assertEqual(result['mechanical_verdict'], 'rejected')
 
-    def test_regression_primary_loss_blocks_pilot_even_if_not_marked_critical(self):
+    def test_a_regression_primary_loss_rejects_even_off_the_critical_list(self):
         data = dataset()
         self.change(data, 'regression-0', 'candidate', criterion='content', verdict='fail')
         result = self.evaluate(data)
@@ -331,39 +344,31 @@ class ComparisonArithmeticTests(unittest.TestCase):
 
 class ResultProjectionTests(unittest.TestCase):
     def fixture(self):
+        """Return (definition, contract, request, report) for one passing native trial."""
         from test_improvement_experiment_protocol import request_v2
 
-        value, _, contract, _, _ = dataset()
+        definition, _matrix, contract, _manifest, _evidence = dataset()
         contract['output'] = {'path': 'answer.json'}
         for criterion in contract['criteria']:
             criterion['kind'] = 'json_keys' if criterion['id'] == 'shape' else 'owner_confirm'
-        value['contract_hash'] = IM._hash(contract)
+        contract_hash = IM._hash(contract)
+        definition['contract_hash'] = contract_hash
         request = request_v2()
-        request['pins']['contract_hash'] = value['contract_hash']
-        rows = [{**criterion, 'verdict': 'pass'} for criterion in contract['criteria']]
-        mandatory = [
-            {'id': identifier, 'verdict': 'pass'}
-            for identifier in (
-                'materialization',
-                'contract_projection',
-                'workspace_binding',
-                'worker_protocol',
-                'installation',
-                'tool_inventory',
-                'prompt_installation',
-                'asset_installation',
-                'asset_observed_use',
-                'actual_reasoning',
-                'context_coverage',
-                'fixture_inventory',
-                'source_coverage',
-                'actual_model',
-                'session_binding',
-                'side_effects',
-                'completion',
-                'event_coverage',
-            )
-        ]
+        request['pins']['contract_hash'] = contract_hash
+        artifact_hash = 'e' * 64
+        evaluation = {
+            'version': 1,
+            'case_id': request['case_id'],
+            'contract_hash': contract_hash,
+            'evaluator': definition['evaluator'],
+            'output_hash': artifact_hash,
+            'output_manifest': [{'path': 'answer.json', 'sha256': artifact_hash, 'size': 2}],
+            'criteria': [{**criterion, 'verdict': 'pass'} for criterion in contract['criteria']],
+            'primary_metric': {**contract['primary_metric'], 'verdict': 'pass'},
+            'mandatory_verdict': 'pass',
+            'business_verdict': 'pass',
+            'verdict': 'pass',
+        }
         report = {
             'version': 2,
             'trial_id': 'trial-1',
@@ -371,53 +376,41 @@ class ResultProjectionTests(unittest.TestCase):
             'execution_status': 'completed',
             'request_hash': IM._hash(request),
             'experiment_lineage': request['lineage'],
-            'contract_hash': value['contract_hash'],
-            'artifact_hash': 'e' * 64,
-            'mandatory': mandatory,
+            'contract_hash': contract_hash,
+            'artifact_hash': artifact_hash,
+            'mandatory': [{'id': check, 'verdict': 'pass'} for check in NATIVE_CHECKS],
             'verdict': 'pass',
-            'evaluation': {
-                'version': 1,
-                'case_id': request['case_id'],
-                'contract_hash': value['contract_hash'],
-                'evaluator': value['evaluator'],
-                'output_hash': 'e' * 64,
-                'output_manifest': [{'path': 'answer.json', 'sha256': 'e' * 64, 'size': 2}],
-                'criteria': rows,
-                'primary_metric': {**contract['primary_metric'], 'verdict': 'pass'},
-                'mandatory_verdict': 'pass',
-                'business_verdict': 'pass',
-                'verdict': 'pass',
-            },
+            'evaluation': evaluation,
         }
-        return value, contract, request, report
+        return definition, contract, request, report
 
     def project(self, fixture):
-        function = getattr(C, 'project_result', None)
-        self.assertTrue(callable(function), 'Verified immutable result projection is absent')
-        return function(*fixture[:3], 'trial-1', 1, fixture[3])
+        project_result = getattr(C, 'project_result', None)
+        self.assertTrue(
+            callable(project_result), 'improvement_comparison_results has no project_result'
+        )
+        definition, contract, request, report = fixture
+        return project_result(definition, contract, request, 'trial-1', 1, report)
 
-    def test_product_failure_is_separate_from_native_execution_integrity(self):
+    def test_a_wrong_answer_is_not_an_execution_integrity_failure(self):
         fixture = self.fixture()
-        report = fixture[3]
-        next(row for row in report['evaluation']['criteria'] if row['id'] == 'content')[
-            'verdict'
-        ] = 'fail'
-        report['evaluation']['primary_metric']['verdict'] = 'fail'
-        report['evaluation'].update(business_verdict='fail', verdict='fail')
-        report['verdict'] = 'fail'
+        evaluation = fixture[3]['evaluation']
+        content = next(row for row in evaluation['criteria'] if row['id'] == 'content')
+        content['verdict'] = 'fail'
+        evaluation['primary_metric']['verdict'] = 'fail'
+        evaluation.update(business_verdict='fail', verdict='fail')
+        fixture[3]['verdict'] = 'fail'
         projected = self.project(fixture)
         self.assertEqual(projected['integrity'], 'pass')
         self.assertEqual(projected['criteria']['content'], 'fail')
 
-    def test_missing_native_checks_are_unknown_and_cannot_become_pass(self):
+    def test_absent_native_checks_leave_integrity_unknown(self):
         fixture = self.fixture()
         fixture[3]['mandatory'] = []
         self.assertEqual(self.project(fixture)['integrity'], 'unknown')
 
-    def test_result_identity_contract_evaluator_output_criteria_or_endpoint_substitution_rejects(
-        self,
-    ):
-        changes = [
+    def test_any_swapped_identity_evaluator_output_or_criterion_is_refused(self):
+        swaps = [
             lambda f: f[3].update(attempt=2),
             lambda f: f[3].update(trial_id='other'),
             lambda f: f[3].update(request_hash='0' * 64),
@@ -428,10 +421,10 @@ class ResultProjectionTests(unittest.TestCase):
             lambda f: f[3]['evaluation']['criteria'][0].update(critical=False),
             lambda f: f[3]['evaluation']['primary_metric'].update(criterion_id='shape'),
         ]
-        for mutate in changes:
+        for swap in swaps:
             fixture = self.fixture()
-            mutate(fixture)
-            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+            swap(fixture)
+            with self.subTest(mutate=swap), self.assertRaises(ValueError):
                 self.project(fixture)
 
 

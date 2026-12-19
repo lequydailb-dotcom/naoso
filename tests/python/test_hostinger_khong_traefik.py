@@ -1,16 +1,21 @@
-"""One Hostinger compose link that gets HTTPS with or without Hostinger's Traefik.
+"""The Hostinger compose file must give HTTPS whether or not the VPS already runs Traefik.
 
-    python tests/run.py hostinger_khong_traefik      (no Docker needed: the gateway script runs under sh with stubs)
+    python tests/run.py hostinger_khong_traefik      (Docker is not needed: the gateway script runs in sh)
 
-Background: the "Ubuntu 24 + Docker" template on Hostinger ships Traefik on ports 80/443, a plain
-Ubuntu 26 does not, so the same link gave Naota but never HTTPS. The `gateway` service in docker-compose.hostinger.yml
-runs Caddy only when 80/443 are free. Checks:
-  1. the service shape: host networking (never publishes 80/443, so a Traefik VPS never gets "port is already
-     allocated"), no new Environment field, Traefik ignores it, certificates kept in a volume;
-  2. the script itself, run with stubs: no DOMAIN_NAME -> idle; a bad DOMAIN_NAME -> idle; ports busy -> idle and says
-     Traefik has it; ports free -> writes a Caddyfile for exactly DOMAIN_NAME to NAOTA_HOST_PORT and starts Caddy.
-Verified once by hand on Docker 29: idle without a domain, Caddy answering 308 then 200 through to the
-app when the ports were free, idle next to a container holding 80/443.
+Why this exists: Hostinger's "Ubuntu 24 + Docker" image comes with Traefik bound to 80/443, while a
+bare Ubuntu 26 has nothing there. One compose link therefore produced a working Naota but no HTTPS
+on the bare image. docker-compose.hostinger.yml solves it with a `gateway` service that starts Caddy
+only when 80/443 are free.
+
+Part one reads the service definition: host networking (so it never publishes 80/443 and never hits
+"port is already allocated" next to Traefik), no extra Environment field, a label telling Traefik to
+skip it, and certificates stored in a volume.
+
+Part two runs the entrypoint script against fake binaries: without DOMAIN_NAME, or with a malformed
+one, it stays idle; with the ports taken it stays idle and blames Traefik; with the ports free it
+writes a Caddyfile for exactly DOMAIN_NAME pointing at NAOTA_HOST_PORT and launches Caddy.
+A manual run on Docker 29 confirmed the same: idle with no domain, 308 then 200 from Caddy when the
+ports were free, idle beside a container that owned 80/443.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -28,206 +33,254 @@ try:
 except Exception:
     pass
 
-_fails = []
+failed_names = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
+def check(label, passed, detail=''):
+    shown = ''
+    if detail and not passed:
+        shown = '  [' + str(detail) + ']'
+    print(('ok   ' if passed else 'FAIL ') + label + shown)
+    if not passed:
+        failed_names.append(label)
+
+
+compose_text = (ROOT / 'docker-compose.hostinger.yml').read_text(encoding='utf-8')
+compose = yaml.safe_load(compose_text)
+services = compose['services']
+gateway = services.get('gateway') or {}
+naota_service = services['naota']
+top_volumes = compose.get('volumes') or {}
+gateway_volumes = gateway.get('volumes') or []
+
+# Part one: how the gateway service is declared.
+check('the gateway service exists in the Hostinger compose', bool(gateway))
+check(
+    'it uses host networking and publishes no ports, so Traefik is never blocked',
+    gateway.get('network_mode') == 'host' and 'ports' not in gateway,
+)
+check('the image is Caddy 2', str(gateway.get('image', '')).startswith('caddy:2'))
+check(
+    'the environment holds only DOMAIN_NAME, NAOTA_HOST_PORT and NAOTA_NAME',
+    set((gateway.get('environment') or {}).keys())
+    == {'DOMAIN_NAME', 'NAOTA_HOST_PORT', 'NAOTA_NAME'},
+)
+check(
+    'the container name follows the instance name',
+    gateway.get('container_name') == '${NAOTA_NAME:-naota}-gateway',
+)
+check('a label tells Traefik to skip it', 'traefik.enable=false' in (gateway.get('labels') or []))
+check(
+    'certificates live in a named volume that survives Redeploy',
+    any(str(mount).startswith('gateway-data:/data') for mount in gateway_volumes)
+    and 'gateway-data' in top_volumes,
+)
+check('it restarts together with the stack', gateway.get('restart') == 'unless-stopped')
+check(
+    'the naota service keeps its Traefik router labels for Ubuntu 24',
+    any('traefik.http.routers' in str(label) for label in naota_service.get('labels') or []),
+)
+
+# Part two: run the entrypoint script with fake binaries on PATH.
+entry_script = gateway['entrypoint'][2].replace('$$', '$')
+SHELL = shutil.which('sh')
+
+# One /proc/net/tcp row per case: 01BB is port 443 listening, 1E61 is an unrelated local port.
+PORT_443_TAKEN = (
+    '  0: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 1 1'
+)
+PORT_443_FREE = '  0: 0100007F:1E61 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 1 1'
+
+
+def write_stub(bin_dir, name, body):
+    stub = bin_dir / name
+    stub.write_text('#!/bin/sh\n' + body)
+    stub.chmod(0o755)
+
+
+def read_if_present(path):
+    return path.read_text() if path.exists() else ''
+
+
+class GatewayRun:
+    """What one script run left behind: its stdout, the Caddyfile, Caddy's argv, the status file."""
+
+    def __init__(self, stdout, caddyfile, caddy_args, status):
+        self.stdout = stdout
+        self.caddyfile = caddyfile
+        self.caddy_args = caddy_args
+        self.status = status
+
+
+def run_gateway(domain, busy=False, port='7777', host='vm', dns=None, name=None):
+    work = Path(tempfile.mkdtemp(prefix='gw-'))
+    bin_dir = work / 'bin'
+    bin_dir.mkdir()
+    (work / 'config').mkdir()
+    tcp_table = work / 'tcp'
+    row = PORT_443_TAKEN if busy else PORT_443_FREE
+    tcp_table.write_text('  sl  local_address rem_address   st\n' + row + '\n')
+
+    dns_cases = ''.join(f'  {key}) echo "{addr} {key}";;\n' for key, addr in (dns or {}).items())
+    write_stub(bin_dir, 'nc', 'exit 1\n')
+    write_stub(bin_dir, 'caddy', f'echo CADDY "$@" > {work}/caddy.log\n')
+    # A sleep that exits at once lets the idle loops finish instead of hanging.
+    write_stub(bin_dir, 'sleep', 'exit 9\n')
+    # The hostname and DNS answers the gateway would see on the VPS (uts: host plus getent).
+    write_stub(bin_dir, 'hostname', f'echo {host}\n')
+    write_stub(bin_dir, 'getent', f'case "$2" in\n{dns_cases}  *) exit 2;;\nesac\n')
+
+    caddyfile_path = work / 'config' / 'Caddyfile'
+    patched = (
+        entry_script.replace('/proc/net/tcp6', str(work / 'none'))
+        .replace('/proc/net/tcp', str(tcp_table))
+        .replace('/config/Caddyfile', str(caddyfile_path))
+        .replace('/status', str(work / 'status'))
     )
-    if not cond:
-        _fails.append(name)
+    patched = patched.replace('while :; do sleep 3600; done', 'sleep 3600; exit 0')
+    patched = patched.replace('sleep 600', 'sleep 600; exit 0')
 
-
-src = (ROOT / 'docker-compose.hostinger.yml').read_text(encoding='utf-8')
-doc = yaml.safe_load(src)
-gw = doc['services'].get('gateway') or {}
-
-# ---- 1. shape ----
-check('the Hostinger compose has a gateway service', bool(gw))
-check(
-    'host networking, never publishes ports (no clash with Traefik)',
-    gw.get('network_mode') == 'host' and 'ports' not in gw,
-)
-check('Caddy image', str(gw.get('image', '')).startswith('caddy:2'))
-check(
-    'only DOMAIN_NAME, NAOTA_HOST_PORT, NAOTA_NAME, all already in the form',
-    set((gw.get('environment') or {}).keys()) == {'DOMAIN_NAME', 'NAOTA_HOST_PORT', 'NAOTA_NAME'},
-)
-check(
-    'named after the instance like the other containers',
-    gw.get('container_name') == '${NAOTA_NAME:-naota}-gateway',
-)
-check('Traefik ignores it', 'traefik.enable=false' in (gw.get('labels') or []))
-check(
-    'certificates kept in a volume across Redeploy',
-    any(str(v).startswith('gateway-data:/data') for v in gw.get('volumes') or [])
-    and 'gateway-data' in (doc.get('volumes') or {}),
-)
-check('restarts with the stack', gw.get('restart') == 'unless-stopped')
-check(
-    'the naota service still carries the Traefik labels for Ubuntu 24',
-    any('traefik.http.routers' in str(x) for x in doc['services']['naota'].get('labels') or []),
-)
-
-# ---- 2. the script, with stubs ----
-script = gw['entrypoint'][2].replace('$$', '$')
-SH = shutil.which('sh')
-
-
-def run(env_domain, busy=False, port='7777', host='vm', dns=None, name=None):
-    d = Path(tempfile.mkdtemp(prefix='gw-'))
-    (d / 'bin').mkdir()
-    (d / 'config').mkdir()
-    tcp = d / 'tcp'
-    line = (
-        '  0: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 1 1'
-        if busy
-        else '  0: 0100007F:1E61 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 1 1'
-    )
-    tcp.write_text('  sl  local_address rem_address   st\n' + line + '\n')
-    (d / 'bin' / 'nc').write_text('#!/bin/sh\nexit 1\n')
-    (d / 'bin' / 'caddy').write_text(f'#!/bin/sh\necho CADDY "$@" > {d}/caddy.log\n')
-    (d / 'bin' / 'sleep').write_text(
-        '#!/bin/sh\nexit 9\n'
-    )  # the idle loops end at once instead of waiting
-    # the VPS hostname and DNS answers the gateway sees (uts: host + getent).
-    (d / 'bin' / 'hostname').write_text(f'#!/bin/sh\necho {host}\n')
-    lines = ''.join(f'  {k}) echo "{v} {k}";;\n' for k, v in (dns or {}).items())
-    (d / 'bin' / 'getent').write_text(f'#!/bin/sh\ncase "$2" in\n{lines}  *) exit 2;;\nesac\n')
-    for f in ('nc', 'caddy', 'sleep', 'hostname', 'getent'):
-        (d / 'bin' / f).chmod(0o755)
-    s = (
-        script.replace('/proc/net/tcp6', str(d / 'none'))
-        .replace('/proc/net/tcp', str(tcp))
-        .replace('/config/Caddyfile', str(d / 'config' / 'Caddyfile'))
-        .replace('/status', str(d / 'status'))
-    )
-    s = s.replace('while :; do sleep 3600; done', 'sleep 3600; exit 0').replace(
-        'sleep 600', 'sleep 600; exit 0'
-    )
-    env = dict(os.environ, PATH=f'{d}/bin:' + os.environ.get('PATH', ''), NAOTA_HOST_PORT=port)
-    if env_domain is not None:
-        env['DOMAIN_NAME'] = env_domain
+    env = dict(os.environ)
+    env['PATH'] = f'{bin_dir}:' + os.environ.get('PATH', '')
+    env['NAOTA_HOST_PORT'] = port
+    if domain is not None:
+        env['DOMAIN_NAME'] = domain
     if name is not None:
         env['NAOTA_NAME'] = name
-    p = subprocess.run([SH, '-c', s], env=env, capture_output=True, text=True, timeout=20)
-    caddyfile = (
-        (d / 'config' / 'Caddyfile').read_text() if (d / 'config' / 'Caddyfile').exists() else ''
+    proc = subprocess.run(
+        [SHELL, '-c', patched], env=env, capture_output=True, text=True, timeout=20
     )
-    caddy = (d / 'caddy.log').read_text() if (d / 'caddy.log').exists() else ''
-    st = d / 'status' / 'gateway.txt'
-    STATUS['v'] = st.read_text() if st.exists() else ''
-    return p.stdout, caddyfile, caddy
+    return GatewayRun(
+        proc.stdout,
+        read_if_present(caddyfile_path),
+        read_if_present(work / 'caddy.log'),
+        read_if_present(work / 'status' / 'gateway.txt'),
+    )
 
 
-STATUS = {'v': ''}
+VPS = 'srv1234567.hstgr.cloud'
+VPS_PAIR = f'naota.{VPS}, {VPS} {{'
 
 
-if SH:
-    out, cf, cd = run(None)
+def check_with_domain():
+    res = run_gateway(None)
     check(
-        'no DOMAIN_NAME: idle, says how to reach Naota',
-        'DOMAIN_NAME chua dat' in out and not cd,
-        out,
+        'unset DOMAIN_NAME: stays idle and explains how to reach Naota',
+        'DOMAIN_NAME chua dat' in res.stdout and not res.caddy_args,
+        res.stdout,
     )
-    out, cf, cd = run('localhost')
-    check('DOMAIN_NAME=localhost (the default): idle', 'DOMAIN_NAME chua dat' in out and not cd)
-    out, cf, cd = run('bad domain;rm')
+    res = run_gateway('localhost')
     check(
-        'a DOMAIN_NAME with odd characters never reaches the Caddyfile',
-        'khong hop le' in out and not cf and not cd,
-        out,
+        'DOMAIN_NAME=localhost, the default value: stays idle',
+        'DOMAIN_NAME chua dat' in res.stdout and not res.caddy_args,
     )
-    out, cf, cd = run('naota.srv1.hstgr.cloud', busy=True)
+    res = run_gateway('bad domain;rm')
     check(
-        '80/443 held by another proxy: idle and says Traefik has it',
-        'Traefik' in out and not cd,
-        out,
+        'a DOMAIN_NAME with unsafe characters is kept out of the Caddyfile',
+        'khong hop le' in res.stdout and not res.caddyfile and not res.caddy_args,
+        res.stdout,
     )
+    res = run_gateway('naota.srv1.hstgr.cloud', busy=True)
     check(
-        'busy: the status file says so, with the name',
-        STATUS['v'] == 'state=busy\nnames=naota.srv1.hstgr.cloud\n',
-        STATUS['v'],
-    )
-    out, cf, cd = run('naota.srv1.hstgr.cloud', port='7778')
-    check(
-        "ports free: Caddyfile for exactly DOMAIN_NAME to the instance's host port",
-        cf.strip() == 'naota.srv1.hstgr.cloud {\n\treverse_proxy 127.0.0.1:7778\n}',
-        repr(cf),
+        'another proxy owns 80/443: stays idle and names Traefik',
+        'Traefik' in res.stdout and not res.caddy_args,
+        res.stdout,
     )
     check(
-        'ports free: Caddy starts with that file',
-        'run --config' in cd and '--adapter caddyfile' in cd,
-        cd,
+        'that busy state and the name are written to the status file',
+        res.status == 'state=busy\nnames=naota.srv1.hstgr.cloud\n',
+        res.status,
+    )
+    res = run_gateway('naota.srv1.hstgr.cloud', port='7778')
+    check(
+        'free ports: the Caddyfile maps DOMAIN_NAME to the host port of this instance',
+        res.caddyfile.strip() == 'naota.srv1.hstgr.cloud {\n\treverse_proxy 127.0.0.1:7778\n}',
+        repr(res.caddyfile),
     )
     check(
-        'serving: the status file lists the name',
-        STATUS['v'] == 'state=serving\nnames=naota.srv1.hstgr.cloud\n',
-        STATUS['v'],
-    )
-    check('serving: the log names the firewall as the thing to check', 'Tuong lua' in out, out)
-    # No DOMAIN_NAME on a Hostinger VPS -> the VPS link. It serves BOTH naota.<vps> and <vps> and
-    # never asks DNS, because getent read the VPS's /etc/hosts (hostname -> 127.0.1.1) and picked a different name
-    # from the one Naota checked (seen on Ubuntu 26: still IP, no https).
-    out, cf, cd = run(
-        None, host='srv1234567.hstgr.cloud', dns={'srv1234567.hstgr.cloud': '127.0.1.1'}
+        'free ports: Caddy is launched with that file',
+        'run --config' in res.caddy_args and '--adapter caddyfile' in res.caddy_args,
+        res.caddy_args,
     )
     check(
-        'no DOMAIN_NAME: Caddy serves naota.<vps> and <vps>, /etc/hosts makes no difference',
-        cf.startswith('naota.srv1234567.hstgr.cloud, srv1234567.hstgr.cloud {')
-        and 'run --config' in cd,
-        (out, cf),
+        'while serving, the status file lists the name',
+        res.status == 'state=serving\nnames=naota.srv1.hstgr.cloud\n',
+        res.status,
+    )
+    check('while serving, the log points at the firewall', 'Tuong lua' in res.stdout, res.stdout)
+
+
+def check_vps_link():
+    # With no DOMAIN_NAME the gateway falls back to the VPS link and serves both naota.<vps> and
+    # <vps> without asking DNS. On Ubuntu 26 getent answered from /etc/hosts (hostname mapped to
+    # 127.0.1.1), picked a name other than the one Naota checked, and the site stayed on plain IP.
+    res = run_gateway(None, host=VPS, dns={VPS: '127.0.1.1'})
+    check(
+        'unset DOMAIN_NAME: Caddy serves naota.<vps> and <vps>, whatever /etc/hosts says',
+        res.caddyfile.startswith(VPS_PAIR) and 'run --config' in res.caddy_args,
+        (res.stdout, res.caddyfile),
     )
     check(
-        'the status file lists both, naota.<vps> first',
-        STATUS['v'] == 'state=serving\nnames=naota.srv1234567.hstgr.cloud srv1234567.hstgr.cloud\n',
-        STATUS['v'],
+        'the status file names both, naota.<vps> first',
+        res.status == f'state=serving\nnames=naota.{VPS} {VPS}\n',
+        res.status,
     )
-    out, cf, cd = run('localhost', host='srv1234567.hstgr.cloud')
+    res = run_gateway('localhost', host=VPS)
     check(
-        'DOMAIN_NAME=localhost acts as unset',
-        cf.startswith('naota.srv1234567.hstgr.cloud, srv1234567.hstgr.cloud {'),
-        (out, cf),
+        'DOMAIN_NAME=localhost behaves like an unset one',
+        res.caddyfile.startswith(VPS_PAIR),
+        (res.stdout, res.caddyfile),
     )
-    out, cf, cd = run(None, host='SRV1234567')
+    res = run_gateway(None, host='SRV1234567')
     check(
-        'a short srv<id> hostname gets .hstgr.cloud (and lower case)',
-        cf.startswith('naota.srv1234567.hstgr.cloud, srv1234567.hstgr.cloud {'),
-        (out, cf),
+        'a bare srv<id> hostname is lower-cased and gets .hstgr.cloud',
+        res.caddyfile.startswith(VPS_PAIR),
+        (res.stdout, res.caddyfile),
     )
-    out, cf, cd = run(None, host='srv1234567.hstgr.cloud', name='naota-shop')
+    res = run_gateway(None, host=VPS, name='naota-shop')
     check(
-        'second instance: only its own sub-name, never the bare VPS name',
-        cf.startswith('naota-shop.srv1234567.hstgr.cloud {'),
-        (out, cf),
+        'a second instance claims only its own sub-name, not the bare VPS name',
+        res.caddyfile.startswith(f'naota-shop.{VPS} {{'),
+        (res.stdout, res.caddyfile),
     )
-    out, cf, cd = run(None, host='srv1234567.hstgr.cloud', busy=True)
-    check('Traefik holding 80/443: idle even with a VPS name', not cd and 'Traefik' in out, out)
+    res = run_gateway(None, host=VPS, busy=True)
     check(
-        'Traefik holding 80/443: status busy', STATUS['v'].startswith('state=busy\n'), STATUS['v']
+        'Traefik on 80/443: idle even when a VPS name is known',
+        not res.caddy_args and 'Traefik' in res.stdout,
+        res.stdout,
     )
-    out, cf, cd = run(None, host='my-laptop')
-    check('not a Hostinger hostname: idle', not cd and 'DOMAIN_NAME chua dat' in out, out)
-    check('idle: status file says idle', STATUS['v'] == 'state=idle\nnames=\n', STATUS['v'])
-    check('gateway shares the VPS hostname (uts: host)', gw.get('uts') == 'host')
-    naota_svc = doc['services']['naota']
     check(
-        'the status volume: gateway writes, naota reads only',
-        'gateway-status:/status' in (gw.get('volumes') or [])
-        and 'gateway-status:/gateway:ro' in (naota_svc.get('volumes') or [])
-        and 'gateway-status' in (doc.get('volumes') or {}),
+        'Traefik on 80/443: the status reads busy',
+        res.status.startswith('state=busy\n'),
+        res.status,
+    )
+    res = run_gateway(None, host='my-laptop')
+    check(
+        'a hostname that is not Hostinger: idle',
+        not res.caddy_args and 'DOMAIN_NAME chua dat' in res.stdout,
+        res.stdout,
+    )
+    check('when idle the status file says so', res.status == 'state=idle\nnames=\n', res.status)
+
+
+if SHELL:
+    check_with_domain()
+    check_vps_link()
+    check('the gateway sees the VPS hostname (uts: host)', gateway.get('uts') == 'host')
+    check(
+        'status volume: written by the gateway, mounted read-only in naota',
+        'gateway-status:/status' in gateway_volumes
+        and 'gateway-status:/gateway:ro' in (naota_service.get('volumes') or [])
+        and 'gateway-status' in top_volumes,
     )
 else:
     print('skip script run (no sh)')
 
-for f in ('docker-compose.hostinger.yml', 'tests/python/test_hostinger_khong_traefik.py'):
-    t = (ROOT / f).read_text(encoding='utf-8')
-    check('no em or en dash in ' + f, chr(0x2014) not in t and chr(0x2013) not in t)
+for rel_path in ('docker-compose.hostinger.yml', 'tests/python/test_hostinger_khong_traefik.py'):
+    body = (ROOT / rel_path).read_text(encoding='utf-8')
+    check('no em or en dash in ' + rel_path, chr(0x2014) not in body and chr(0x2013) not in body)
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL')
+if failed_names:
+    print(f'\n{len(failed_names)} FAIL')
     sys.exit(1)
 print('\nPASS')

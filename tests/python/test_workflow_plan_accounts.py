@@ -1,12 +1,14 @@
-"""Workflow steps rotate over the accounts of a subscription plan card, like chat, background work and team turns.
+"""Workflow steps move across a plan card's accounts, the same way chat, background jobs and teams do.
 
-    python tests/run.py workflow_plan_accounts      (no network, no CLI needed)
+    python tests/run.py workflow_plan_accounts      (offline, no CLI installed)
 
-Before 10/11/2026 the step engine builder (`main._workflow_agent_helpers`) built Claude Code or Codex without picking a
-plan account, so a step always ran on account 1 and the whole run stopped with "the plan is out of quota" while the
-card's other account still had quota.
+Until 10/11/2026 the step engine factory (`main._workflow_agent_helpers`) created Claude Code or
+Codex without choosing a plan account. Every step therefore used account 1, and once that account
+ran dry the whole run ended with "the plan is out of quota", although the second account on the
+card still had quota left.
 
-Goes through the REAL runner (`main._execute_workflow_raw`) with `main.claude_engine` swapped for a fake engine.
+The real runner (`main._execute_workflow_raw`) is used throughout; only `main.claude_engine` is
+replaced by a scripted engine.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -14,17 +16,19 @@ import asyncio
 import os
 import sys
 import tempfile
+from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
 
-_TMP = Path(tempfile.mkdtemp(prefix='naota-wf-acc-'))
-os.environ['NAOTA_STATE_DIR'] = str(_TMP / 'state')
-_FAKE_HOME = _TMP / 'home'
-(_FAKE_HOME / '.claude').mkdir(parents=True, exist_ok=True)
-os.environ['HOME'] = str(_FAKE_HOME)
-os.environ['USERPROFILE'] = str(_FAKE_HOME)
-for v in ('CODEX_HOME', 'GROK_HOME', 'CLAUDE_CONFIG_DIR'):
-    os.environ.pop(v, None)
+SANDBOX = Path(tempfile.mkdtemp(prefix='naota-wf-acc-'))
+os.environ['NAOTA_STATE_DIR'] = str(SANDBOX / 'state')
+HOME_DIR = SANDBOX / 'home'
+(HOME_DIR / '.claude').mkdir(parents=True, exist_ok=True)
+os.environ['HOME'] = str(HOME_DIR)
+os.environ['USERPROFILE'] = str(HOME_DIR)
+for variable in ('CODEX_HOME', 'GROK_HOME', 'CLAUDE_CONFIG_DIR'):
+    os.environ.pop(variable, None)
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
@@ -35,305 +39,347 @@ import config as cfgmod  # noqa: E402
 import model_routing as R  # noqa: E402
 import plan_accounts as P  # noqa: E402
 
-fails = []
-CLAUDE = 'anthropic-cli'
-WEEKLY = "You've hit your weekly limit · resets 7am (Asia/Ho_Chi_Minh)"
+failed_labels = []
+PROVIDER = 'anthropic-cli'
+ACCOUNTS = ('main', 'acc_b')
+WEEKLY_LIMIT = "You've hit your weekly limit · resets 7am (Asia/Ho_Chi_Minh)"
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:500]}' if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def expect(label, passed, shown=''):
+    suffix = f'  {str(shown)[:500]}' if shown and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed_labels.append(label)
 
 
-BRAIN = _TMP / 'brain'
+BRAIN = SANDBOX / 'brain'
 (BRAIN / 'workflows').mkdir(parents=True)
 (BRAIN / 'agents').mkdir(parents=True)
-(BRAIN / 'workflows' / 'demo.md').write_text(
-    '---\ntype: workflow\nname: Demo\nslug: demo\nstatus: active\nsteps:\n'
-    "  - agent: writer\n    task: 'Viết {{input}}'\n  - agent: poster\n    task: 'Đăng {{prev}}'\n---\n",
-    encoding='utf-8',
-)
-for slug in ('writer', 'poster'):
-    (BRAIN / 'agents' / f'{slug}.md').write_text(
-        f'---\ntype: agent\nname: {slug}\nslug: {slug}\nrole: r\nskills: []\nmodel: opus\nmodel_provider: {CLAUDE}\n---\nthân\n',
-        encoding='utf-8',
+workflow_front_matter = '\n'.join(
+    (
+        '---',
+        'type: workflow',
+        'name: Demo',
+        'slug: demo',
+        'status: active',
+        'steps:',
+        '  - agent: writer',
+        "    task: 'Viết {{input}}'",
+        '  - agent: poster',
+        "    task: 'Đăng {{prev}}'",
+        '---',
+        '',
     )
+)
+(BRAIN / 'workflows' / 'demo.md').write_text(workflow_front_matter, encoding='utf-8')
+for slug in ('writer', 'poster'):
+    agent_card = (
+        f'---\ntype: agent\nname: {slug}\nslug: {slug}\nrole: r\nskills: []\n'
+        f'model: opus\nmodel_provider: {PROVIDER}\n---\nthân\n'
+    )
+    (BRAIN / 'agents' / f'{slug}.md').write_text(agent_card, encoding='utf-8')
 
 
-def settings(extra_account: bool, api_key: bool = False):
-    cfg = cfgmod.read_settings()
-    m = cfg.setdefault('model', {})
-    m['provider'] = CLAUDE
-    m.pop('accounts', None)
-    m['claude_auth'] = 'api_key' if api_key else 'subscription'
-    if extra_account:
-        P.add(m, CLAUDE, 'acc_b', 'Tài khoản phụ')
-        (P.home(CLAUDE, 'acc_b') / '.credentials.json').write_text('{}', encoding='utf-8')
-    cfgmod.write_settings(cfg)
+def configure(second_account: bool, api_key: bool = False):
+    settings = cfgmod.read_settings()
+    model = settings.setdefault('model', {})
+    model['provider'] = PROVIDER
+    model.pop('accounts', None)
+    model['claude_auth'] = 'api_key' if api_key else 'subscription'
+    if second_account:
+        P.add(model, PROVIDER, 'acc_b', 'Tài khoản phụ')
+        (P.home(PROVIDER, 'acc_b') / '.credentials.json').write_text('{}', encoding='utf-8')
+    cfgmod.write_settings(settings)
 
 
-def rested():
-    return {a: bool(R.resting_until(CLAUDE, a)) for a in ('main', 'acc_b')}
+def resting():
+    return {account: bool(R.resting_until(PROVIDER, account)) for account in ACCOUNTS}
 
 
-def wake():
-    for a in ('main', 'acc_b'):
-        R.clear_rest(CLAUDE, a)
+def wake_everyone():
+    for account in ACCOUNTS:
+        R.clear_rest(PROVIDER, account)
     main._PIN_LIMITED.clear()
 
 
-class Engine:
-    """A fake Claude engine: `SCRIPT[account id]` is what that account answers with. `ran` logs (account, prompt)."""
+NOBODY_RESTS = {'main': False, 'acc_b': False}
 
-    SCRIPT = {}
-    ran = []
 
-    def __init__(self, **k):
+class ScriptedEngine:
+    """Fake Claude engine. `replies[account]` is what that account streams back; every call is
+    logged in `calls` as (account, first word of the prompt)."""
+
+    replies = {}
+    calls = []
+
+    def __init__(self, **options):
         self.model = None
         self.session_id = None
-        self.cwd = k.get('cwd')
+        self.cwd = options.get('cwd')
 
     async def query(self, prompt):
-        acc = getattr(self, 'account_id', 'untouched')
-        Engine.ran.append((acc, prompt.split()[0]))
-        for ev in Engine.SCRIPT.get(
-            acc,
+        account = getattr(self, 'account_id', 'untouched')
+        ScriptedEngine.calls.append((account, prompt.split()[0]))
+        default_answer = f'bài viết ({account})'
+        events = ScriptedEngine.replies.get(
+            account,
             [
-                {'type': 'text', 'content': f'bài viết ({acc})'},
-                {'type': 'final', 'content': f'bài viết ({acc})'},
+                {'type': 'text', 'content': default_answer},
+                {'type': 'final', 'content': default_answer},
             ],
-        ):
-            yield ev
+        )
+        for event in events:
+            yield event
 
 
-# What Claude Code really sends when the plan is out: the sentence as text, then as the answer flagged as an error.
-LIMIT = [
-    {'type': 'text', 'content': WEEKLY},
-    {'type': 'final', 'content': WEEKLY, 'is_error': True},
+# Claude Code's real behaviour on an empty plan: the sentence streams as text, then comes back as
+# the final answer marked as an error.
+OUT_OF_QUOTA = [
+    {'type': 'text', 'content': WEEKLY_LIMIT},
+    {'type': 'final', 'content': WEEKLY_LIMIT, 'is_error': True},
 ]
-LIMIT_PLAIN = [{'type': 'text', 'content': WEEKLY}, {'type': 'final', 'content': WEEKLY}]
+OUT_OF_QUOTA_UNFLAGGED = [
+    {'type': 'text', 'content': WEEKLY_LIMIT},
+    {'type': 'final', 'content': WEEKLY_LIMIT},
+]
 
 
-def run(script, tools=None):
-    """One run of the two-step workflow. Returns (events, accounts each engine call ran on)."""
-    Engine.SCRIPT, Engine.ran = script, []
-
-    async def go():
-        return [
-            e async for e in main._execute_workflow_raw('brain', 'demo', input='S07', tools=tools)
-        ]
-
-    with (
-        patch.object(main, 'claude_engine', lambda **k: Engine(**k)),
-        patch.object(main, '_brain_root', lambda b: str(BRAIN)),
-        patch.object(main, '_workflows_dir', lambda b: BRAIN / 'workflows'),
-        patch.object(main, '_agents_dir', lambda b: BRAIN / 'agents'),
-        patch.object(main, '_agent_memory', lambda b, s: ''),
+def runner_patches():
+    return (
+        patch.object(main, 'claude_engine', lambda **options: ScriptedEngine(**options)),
+        patch.object(main, '_brain_root', lambda brain: str(BRAIN)),
+        patch.object(main, '_workflows_dir', lambda brain: BRAIN / 'workflows'),
+        patch.object(main, '_agents_dir', lambda brain: BRAIN / 'agents'),
+        patch.object(main, '_agent_memory', lambda brain, slug: ''),
         patch.object(main, '_log_agent_run', lambda *a, **k: None),
         patch.object(main, '_apply_mcp', lambda *a, **k: None),
         patch.object(main.system_sync, 'ensure_synced', lambda *a, **k: None),
         patch.object(main.system_sync, 'mirror_skills', lambda *a, **k: None),
-    ):
-        events = asyncio.run(go())
-    return events, [a for a, _p in Engine.ran]
+    )
 
 
-def kinds(events):
-    return [e['type'] for e in events]
+@dataclass
+class Run:
+    events: list
+    accounts: list
+
+    @property
+    def kinds(self):
+        return [event['type'] for event in self.events]
+
+    @property
+    def texts(self):
+        return [event.get('content') for event in self.events if event['type'] == 'step_text']
+
+    @property
+    def finished(self):
+        return self.kinds[-1] == 'done'
+
+    @property
+    def failed(self):
+        return self.kinds[-1] == 'error'
 
 
-def texts(events):
-    return [e.get('content') for e in events if e['type'] == 'step_text']
+def run_demo(replies, tools=None):
+    """Run the two-step demo workflow once with the given scripted replies."""
+    ScriptedEngine.replies, ScriptedEngine.calls = replies, []
+
+    async def collect():
+        stream = main._execute_workflow_raw('brain', 'demo', input='S07', tools=tools)
+        return [event async for event in stream]
+
+    with ExitStack() as stack:
+        for replacement in runner_patches():
+            stack.enter_context(replacement)
+        events = asyncio.run(collect())
+    return Run(events, [account for account, _word in ScriptedEngine.calls])
 
 
-# ---- 1. one account: exactly as before ----------------------------------------------------------------------------
-settings(extra_account=False)
-wake()
-ev, ran = run({})
-check(
-    'one account: both steps run and the run finishes',
-    kinds(ev)[-1] == 'done' and len(ran) == 2,
-    (kinds(ev), ran),
+def mentions_limit(events):
+    return [event for event in events if 'weekly limit' in str(event)]
+
+
+ROTATED = ['main', 'acc_b', 'acc_b']
+
+# Part 1: a single account behaves exactly as it always did.
+configure(second_account=False)
+wake_everyone()
+run = run_demo({})
+expect(
+    'single account: both steps run and the run completes',
+    run.finished and len(run.accounts) == 2,
+    (run.kinds, run.accounts),
 )
-check(
-    'one account: the step text streams through as before',
-    texts(ev) == ['bài viết (main)'] * 2,
-    texts(ev),
+expect(
+    'single account: step text streams as before', run.texts == ['bài viết (main)'] * 2, run.texts
 )
-ev, ran = run({'main': LIMIT})
-check(
-    'one account out of quota: the run stops at step 1 with the out-of-quota message, as before',
-    kinds(ev)[-1] == 'error' and 'done' not in kinds(ev) and ran == ['main'],
-    (kinds(ev), ran),
+run = run_demo({'main': OUT_OF_QUOTA})
+expect(
+    'single account out of quota: the run ends at step 1 with the quota message, as before',
+    run.failed and 'done' not in run.kinds and run.accounts == ['main'],
+    (run.kinds, run.accounts),
 )
 with (
-    patch.object(main, 'claude_engine', lambda **k: Engine(**k)),
-    patch.object(main, '_brain_root', lambda b: str(BRAIN)),
+    patch.object(main, 'claude_engine', lambda **options: ScriptedEngine(**options)),
+    patch.object(main, '_brain_root', lambda brain: str(BRAIN)),
     patch.object(main, '_apply_mcp', lambda *a, **k: None),
 ):
-    eng = main._workflow_agent_helpers('brain', None)[0]('s', 'opus', CLAUDE)
-check(
-    'one account: the builder hands back the engine itself, not a wrapper',
-    isinstance(eng, Engine),
-    type(eng).__name__,
+    built = main._workflow_agent_helpers('brain', None)[0]('s', 'opus', PROVIDER)
+expect(
+    'single account: the factory returns the engine itself, no wrapper around it',
+    isinstance(built, ScriptedEngine),
+    type(built).__name__,
 )
 
-# ---- 2. account 1 already resting: every step starts on the account with quota ------------------------------------
-settings(extra_account=True)
-wake()
-R.mark_rest(CLAUDE, 'main', seconds=3600)
-ev, ran = run({'main': LIMIT})
-check(
-    'account 1 resting: both steps run on the other account and the run finishes',
-    ran == ['acc_b', 'acc_b'] and kinds(ev)[-1] == 'done',
-    (ran, kinds(ev)),
+# Part 2: account 1 is already resting, so each step begins on the account that has quota.
+configure(second_account=True)
+wake_everyone()
+R.mark_rest(PROVIDER, 'main', seconds=3600)
+run = run_demo({'main': OUT_OF_QUOTA})
+expect(
+    'account 1 resting: both steps use the second account and the run completes',
+    run.accounts == ['acc_b', 'acc_b'] and run.finished,
+    (run.accounts, run.kinds),
 )
-check(
-    "the run's result is the second account's answer",
-    ev[-1].get('result') == 'bài viết (acc_b)',
-    ev[-1],
-)
-
-# ---- 3. account 1 runs out DURING the run: it rests, the step runs again at once on the next account --------------
-wake()
-ev, ran = run({'main': LIMIT})
-check(
-    'out of quota mid-run: step 1 runs again on the next account, step 2 starts there',
-    ran == ['main', 'acc_b', 'acc_b'] and kinds(ev)[-1] == 'done',
-    (ran, kinds(ev)),
-)
-check(
-    'the account that ran out rests, the other does not',
-    rested() == {'main': True, 'acc_b': False},
-    rested(),
-)
-check(
-    "the provider's sentence never reaches the step text or the result",
-    not any('weekly limit' in str(e) for e in ev),
-    [e for e in ev if 'weekly limit' in str(e)],
-)
-check(
-    'no step error was reported for the refused attempt', 'step_error' not in kinds(ev), kinds(ev)
-)
-wake()
-ev, ran = run({'main': LIMIT_PLAIN})
-check(
-    'the sentence as a plain answer (no error flag) moves on the same way',
-    ran == ['main', 'acc_b', 'acc_b']
-    and kinds(ev)[-1] == 'done'
-    and not any('weekly limit' in str(e) for e in ev),
-    (ran, kinds(ev)),
-)
-wake()
-ev, ran = run({'main': [{'type': 'error', 'content': 'Claude AI usage limit reached|9999999999'}]})
-check(
-    'an engine error event that says out of quota moves on too',
-    ran == ['main', 'acc_b', 'acc_b'] and kinds(ev)[-1] == 'done',
-    (ran, kinds(ev)),
+expect(
+    'the run result comes from the second account',
+    run.events[-1].get('result') == 'bài viết (acc_b)',
+    run.events[-1],
 )
 
-# ---- 4. a gated background run stays on Claude Code and rotates accounts too --------------------------------------
-wake()
-ev, ran = run({'main': LIMIT}, tools=['Read'])
-check(
-    'a gated run (limited tools) rotates accounts, the provider does not change',
-    ran == ['main', 'acc_b', 'acc_b'] and kinds(ev)[-1] == 'done',
-    (ran, kinds(ev)),
+# Part 3: account 1 runs dry during the run; it rests and the step is retried at once elsewhere.
+wake_everyone()
+run = run_demo({'main': OUT_OF_QUOTA})
+expect(
+    'quota gone mid-run: step 1 is retried on the next account and step 2 starts there',
+    run.accounts == ROTATED and run.finished,
+    (run.accounts, run.kinds),
+)
+expect(
+    'only the exhausted account is put to rest',
+    resting() == {'main': True, 'acc_b': False},
+    resting(),
+)
+expect(
+    "the provider's limit sentence shows up in neither step text nor result",
+    not mentions_limit(run.events),
+    mentions_limit(run.events),
+)
+expect(
+    'the refused attempt is not reported as a step error', 'step_error' not in run.kinds, run.kinds
+)
+wake_everyone()
+run = run_demo({'main': OUT_OF_QUOTA_UNFLAGGED})
+expect(
+    'the limit sentence as an ordinary answer (no error flag) also moves to the next account',
+    run.accounts == ROTATED and run.finished and not mentions_limit(run.events),
+    (run.accounts, run.kinds),
+)
+wake_everyone()
+run = run_demo({'main': [{'type': 'error', 'content': 'Claude AI usage limit reached|9999999999'}]})
+expect(
+    'an engine error event about the usage limit also moves on',
+    run.accounts == ROTATED and run.finished,
+    (run.accounts, run.kinds),
 )
 
-# ---- 5. every account out: the run stops with the out-of-quota message, nothing loops -----------------------------
-wake()
-ev, ran = run({'main': LIMIT, 'acc_b': LIMIT})
-check(
-    'every account out: each is tried once, then the run stops at step 1',
-    ran == ['main', 'acc_b'] and kinds(ev)[-1] == 'error' and 'done' not in kinds(ev),
-    (ran, kinds(ev)),
-)
-check(
-    'both accounts rest and the plan counts as out of quota',
-    rested() == {'main': True, 'acc_b': True} and bool(main._pin_limited_until(CLAUDE)),
-    rested(),
+# Part 4: a gated background run keeps Claude Code as provider and still rotates accounts.
+wake_everyone()
+run = run_demo({'main': OUT_OF_QUOTA}, tools=['Read'])
+expect(
+    'a gated run (restricted tools) switches account but keeps its provider',
+    run.accounts == ROTATED and run.finished,
+    (run.accounts, run.kinds),
 )
 
-# ---- 6. a step that already acted is never run twice ---------------------------------------------------------------
-wake()
-acted = [{'type': 'tool_call', 'name': 'Write', 'input': {}}] + LIMIT
-ev, ran = run({'main': acted})
-check(
-    'a step that called a tool before running out is not run again on another account',
-    ran == ['main'] and kinds(ev)[-1] == 'error' and 'step_tool' in kinds(ev),
-    (ran, kinds(ev)),
+# Part 5: with every account dry the run ends with the quota message, and nothing loops.
+wake_everyone()
+run = run_demo({'main': OUT_OF_QUOTA, 'acc_b': OUT_OF_QUOTA})
+expect(
+    'all accounts dry: each one is tried once and the run ends at step 1',
+    run.accounts == ['main', 'acc_b'] and run.failed and 'done' not in run.kinds,
+    (run.accounts, run.kinds),
 )
-check(
-    'but its account rests, so running the workflow again lands on the next account',
-    rested() == {'main': True, 'acc_b': False},
-    rested(),
+expect(
+    'both accounts rest and the whole plan counts as out of quota',
+    resting() == {'main': True, 'acc_b': True} and bool(main._pin_limited_until(PROVIDER)),
+    resting(),
 )
-ev, ran = run({'main': acted})
-check(
-    'the next run starts on the account with quota',
-    ran == ['acc_b', 'acc_b'] and kinds(ev)[-1] == 'done',
-    (ran, kinds(ev)),
+
+# Part 6: a step that has already done something is never repeated.
+wake_everyone()
+used_a_tool = [{'type': 'tool_call', 'name': 'Write', 'input': {}}] + OUT_OF_QUOTA
+run = run_demo({'main': used_a_tool})
+expect(
+    'a step that called a tool before running dry is not retried on another account',
+    run.accounts == ['main'] and run.failed and 'step_tool' in run.kinds,
+    (run.accounts, run.kinds),
 )
-wake()
-long_text = (
+expect(
+    'its account still rests, so the next run of the workflow goes to the other account',
+    resting() == {'main': True, 'acc_b': False},
+    resting(),
+)
+run = run_demo({'main': used_a_tool})
+expect(
+    'that next run starts on the account with quota',
+    run.accounts == ['acc_b', 'acc_b'] and run.finished,
+    (run.accounts, run.kinds),
+)
+wake_everyone()
+draft = (
     'Đây là bản nháp bài viết về sản phẩm, đã viết được vài đoạn trước khi gói hết lượt giữa chừng. '
     * 2
 )
-ev, ran = run({'main': [{'type': 'text', 'content': long_text}] + LIMIT[1:]})
-check(
-    'a step that already wrote real text is not run again either',
-    ran == ['main'] and kinds(ev)[-1] == 'error' and texts(ev) == [long_text],
-    (ran, kinds(ev), texts(ev)),
+run = run_demo({'main': [{'type': 'text', 'content': draft}] + OUT_OF_QUOTA[1:]})
+expect(
+    'a step that already streamed real text is not retried either',
+    run.accounts == ['main'] and run.failed and run.texts == [draft],
+    (run.accounts, run.kinds, run.texts),
 )
 
-# ---- 7. ordinary answers and errors are untouched ------------------------------------------------------------------
-wake()
-quote = (
+# Part 7: normal answers and unrelated errors are left alone.
+wake_everyone()
+quoted = (
     'Khi Claude báo "You\'ve hit your weekly limit" thì anh chờ tới giờ mở lại rồi thử lại ạ. ' * 8
 )
-ev, ran = run({'main': [{'type': 'text', 'content': quote}, {'type': 'final', 'content': quote}]})
-check(
-    'an answer that only QUOTES the sentence is a normal answer',
-    ran == ['main', 'main']
-    and kinds(ev)[-1] == 'done'
-    and rested() == {'main': False, 'acc_b': False},
-    (ran, kinds(ev), rested()),
+run = run_demo(
+    {'main': [{'type': 'text', 'content': quoted}, {'type': 'final', 'content': quoted}]}
 )
-ev, ran = run({'main': [{'type': 'text', 'content': 'ok'}, {'type': 'final', 'content': 'ok'}]})
-check(
-    'a short answer still reaches the step text, in order',
-    texts(ev) == ['ok', 'ok'] and kinds(ev)[-1] == 'done',
-    texts(ev),
+expect(
+    'an answer that merely QUOTES the sentence is treated as a normal answer',
+    run.accounts == ['main', 'main'] and run.finished and resting() == NOBODY_RESTS,
+    (run.accounts, run.kinds, resting()),
 )
-ev, ran = run({'main': [{'type': 'text', 'content': 'đang viết'}]})
-check(
-    'text of an engine that stopped with no answer is still shown',
-    'đang viết' in texts(ev),
-    texts(ev),
+run = run_demo({'main': [{'type': 'text', 'content': 'ok'}, {'type': 'final', 'content': 'ok'}]})
+expect(
+    'a short answer still reaches the step text in order',
+    run.texts == ['ok', 'ok'] and run.finished,
+    run.texts,
 )
-ev, ran = run({'main': [{'type': 'error', 'content': 'model not found'}]})
-check(
-    'an error that is not about quota stops the run as before and rests nothing',
-    ran == ['main'] and kinds(ev)[-1] == 'error' and rested() == {'main': False, 'acc_b': False},
-    (ran, rested()),
+run = run_demo({'main': [{'type': 'text', 'content': 'đang viết'}]})
+expect(
+    'text from an engine that stopped without a final answer is still shown',
+    'đang viết' in run.texts,
+    run.texts,
 )
-
-# ---- 8. Claude Code on an API key has no plan account to rotate ---------------------------------------------------
-settings(extra_account=True, api_key=True)
-wake()
-R.mark_rest(CLAUDE, 'main', seconds=3600)
-ev, ran = run({})
-check(
-    'Claude Code on an API key: the engine is left as it is',
-    ran == ['untouched', 'untouched'] and kinds(ev)[-1] == 'done',
-    ran,
+run = run_demo({'main': [{'type': 'error', 'content': 'model not found'}]})
+expect(
+    'an error unrelated to quota ends the run as before and rests no account',
+    run.accounts == ['main'] and run.failed and resting() == NOBODY_RESTS,
+    (run.accounts, resting()),
 )
 
-print(f"\n{'ĐỎ' if fails else 'XANH'}: {len(fails)} lỗi")
-raise SystemExit(1 if fails else 0)
+# Part 8: Claude Code on an API key has no plan accounts to rotate between.
+configure(second_account=True, api_key=True)
+wake_everyone()
+R.mark_rest(PROVIDER, 'main', seconds=3600)
+run = run_demo({})
+expect(
+    'Claude Code with an API key: the engine is not touched',
+    run.accounts == ['untouched', 'untouched'] and run.finished,
+    run.accounts,
+)
+
+print(f"\n{'ĐỎ' if failed_labels else 'XANH'}: {len(failed_labels)} lỗi")
+raise SystemExit(1 if failed_labels else 0)

@@ -1,6 +1,7 @@
-"""The CLI binary may be hashed at most twice per bounded observation, and never trusted blindly.
+"""Inside one bounded observation the CLI binary is hashed no more than twice, and any reuse of
+that hash is double-checked rather than trusted.
 
-Everything here runs on throwaway files: no native program and no model is ever started.
+All of it runs on scratch files: no real program is launched and no model is called.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -13,246 +14,240 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-import improvement_trial_selection as selection
 import improvement_claude as native
+import improvement_trial_selection as selection
 import test_improvement_trial_selection as scaffolds
 
 
-def spy_on_stable_reads():
-    """Wrap _read_stable so the real read still happens but every call is recorded."""
+def recording_stable_reads():
+    """Keep the real _read_stable behaviour while logging each call on the returned mock."""
     return patch.object(selection, '_read_stable', wraps=selection._read_stable)
 
 
-class BinaryObservationTests(unittest.TestCase):
-    # Borrow the fake brain (settings file, binary, profile stub) from the selection suite.
+class BoundedBinaryHashTests(unittest.TestCase):
+    # The selection suite already builds a fake brain (settings, binary, profile stub); reuse it.
     setUp = scaffolds.SelectionTests.setUp
     write = scaffolds.SelectionTests.write
     pin = scaffolds.SelectionTests.pin
 
-    def bounded(self, function):
-        """Wrap a function in the observation scope, failing loudly if the scope is missing."""
-        scope = getattr(selection, '_bounded_binary_reads', None)
-        self.assertTrue(callable(scope), 'Bounded fresh CLI observation is absent')
-        return scope(function)
+    def in_scope(self, function):
+        """Decorate `function` with the observation scope; fail clearly if the scope is missing."""
+        wrapper = getattr(selection, '_bounded_binary_reads', None)
+        self.assertTrue(callable(wrapper), 'Bounded fresh CLI observation is absent')
+        return wrapper(function)
 
-    def binary_hashes(self, spy):
-        """Only full digest reads of the CLI binary count; other files are read freely."""
+    def pin_repeatedly(self, times):
+        return [self.pin() for _ in range(times)]
+
+    def full_binary_reads(self, recorder):
+        """Count only whole-file digest reads of the binary; reads of other files are free."""
         return [
-            recorded
-            for recorded in spy.call_args_list
-            if recorded.kwargs.get('digest') and recorded.args[0] == self.binary
+            call
+            for call in recorder.call_args_list
+            if call.kwargs.get('digest') and call.args[0] == self.binary
         ]
 
-    # Hash budget
+    # How many times the binary gets hashed.
 
-    def test_twelve_pins_use_two_full_reads_but_all_settings_sdk_and_profile_checks(self):
-        @self.bounded
-        def pin_twelve_times():
-            return [self.pin() for _ in range(12)]
+    def test_twelve_pins_hash_the_binary_twice_yet_check_everything_else_each_time(self):
+        twelve_pins = self.in_scope(lambda: self.pin_repeatedly(12))
 
-        with spy_on_stable_reads() as spy:
-            results = pin_twelve_times()
-            self.assertEqual(len(self.binary_hashes(spy)), 2)
-            self.assertEqual(results, [results[0]] * 12)
-            # The cheap checks are not cached: two per pin, every pin.
+        with recording_stable_reads() as recorder:
+            pins = twelve_pins()
+            self.assertEqual(len(self.full_binary_reads(recorder)), 2)
+            self.assertEqual(pins, [pins[0]] * 12)
+            # The inexpensive checks are never cached: two of them on every single pin.
             self.assertEqual(native.profile_hash.call_count, 24)
             self.assertEqual(selection.importlib.metadata.version.call_count, 24)
-            pin_twelve_times()
-            self.assertEqual(len(self.binary_hashes(spy)), 4, 'No cache across view resolutions')
+            twelve_pins()
+            self.assertEqual(
+                len(self.full_binary_reads(recorder)), 4, 'No cache across view resolutions'
+            )
 
-    def test_memo_hit_reopens_and_checks_actual_descriptor_without_reading_body(self):
-        @self.bounded
-        def pin_twice():
+    def test_reusing_the_hash_still_reopens_the_file_and_checks_its_descriptor(self):
+        def first_pin_then_watched_pin():
             self.pin()
-            with patch.object(selection.os, 'fstat', wraps=selection.os.fstat) as fstat:
+            with patch.object(selection.os, 'fstat', wraps=selection.os.fstat) as fstat_spy:
                 self.pin()
-                # Reusing the hash still means opening the file: settings twice plus the binary.
-                self.assertGreaterEqual(fstat.call_count, 6)
+                # Even with the hash reused, both settings reads and the binary are opened again.
+                self.assertGreaterEqual(fstat_spy.call_count, 6)
 
-        with spy_on_stable_reads() as spy:
-            pin_twice()
-        self.assertEqual(len(self.binary_hashes(spy)), 2)
+        with recording_stable_reads() as recorder:
+            self.in_scope(first_pin_then_watched_pin)()
+        self.assertEqual(len(self.full_binary_reads(recorder)), 2)
 
-    # What must never be cached
+    # Things that must stay uncached.
 
-    def test_settings_and_profile_are_not_memoized_with_the_binary_digest(self):
-        fresh_profile = 'c' * 64
+    def test_settings_profile_and_sdk_are_read_fresh_next_to_a_cached_binary_hash(self):
+        new_profile = 'c' * 64
 
-        @self.bounded
-        def change_everything_but_the_binary():
-            before = self.pin()
+        def change_all_but_the_binary():
+            first = self.pin()
             self.config['model']['main']['model'] = 'new-owner-selected-model'
             self.write()
-            native.profile_hash.return_value = fresh_profile
-            after = self.pin()
-            self.assertNotEqual(before['model'], after['model'])
-            self.assertEqual(after['profile_hash'], fresh_profile)
-            unknown_sdk = patch.object(
+            native.profile_hash.return_value = new_profile
+            second = self.pin()
+            self.assertNotEqual(first['model'], second['model'])
+            self.assertEqual(second['profile_hash'], new_profile)
+            sdk_unknown = patch.object(
                 selection.importlib.metadata, 'version', return_value='unverified-sdk'
             )
-            with unknown_sdk, self.assertRaisesRegex(ValueError, 'runtime_unverified'):
+            with sdk_unknown, self.assertRaisesRegex(ValueError, 'runtime_unverified'):
                 self.pin()
 
-        change_everything_but_the_binary()
+        self.in_scope(change_all_but_the_binary)()
 
-    def test_other_digest_sources_are_always_fresh_inside_the_scope(self):
-        other_file = self.root / 'source.py'
-        other_file.write_bytes(b'first source')
+    def test_digests_of_other_files_are_never_cached_inside_the_scope(self):
+        side_file = self.root / 'source.py'
+        side_file.write_bytes(b'first source')
 
-        def digest_of_other_file():
-            return selection._read_stable(other_file, 1024, digest=True)[0]
+        def side_digest():
+            return selection._read_stable(side_file, 1024, digest=True)[0]
 
-        @self.bounded
-        def rewrite_other_file():
+        def edit_side_file():
             self.pin()
-            before = digest_of_other_file()
-            other_file.write_bytes(b'other source')
-            after = digest_of_other_file()
-            self.assertNotEqual(before, after)
-            self.assertEqual(after, hashlib.sha256(b'other source').hexdigest())
+            old_digest = side_digest()
+            side_file.write_bytes(b'other source')
+            new_digest = side_digest()
+            self.assertNotEqual(old_digest, new_digest)
+            self.assertEqual(new_digest, hashlib.sha256(b'other source').hexdigest())
 
-        rewrite_other_file()
+        self.in_scope(edit_side_file)()
 
-    # Tampering with the binary between the two hashes
+    # Changing the binary while a cached hash exists.
 
-    def test_metadata_restored_same_size_edit_is_refused_by_final_full_byte_read(self):
-        real_identity = selection._identity
-        original_stat = self.binary.stat()
-        original_identity = real_identity(original_stat)
+    def test_same_size_edit_with_metadata_restored_is_caught_by_the_final_full_read(self):
+        genuine_identity = selection._identity
+        stat_before = self.binary.stat()
+        identity_before = genuine_identity(stat_before)
 
-        def identity_that_hides_the_edit(info):
-            # Pretend nothing changed: same inode reports the pre-edit identity.
-            if info.st_ino == original_stat.st_ino:
-                return original_identity
-            return real_identity(info)
+        def identity_blind_to_edit(info):
+            # Report the pre-edit identity for the same inode, as if nothing had happened.
+            if info.st_ino == stat_before.st_ino:
+                return identity_before
+            return genuine_identity(info)
 
-        @self.bounded
-        def flip_one_byte():
-            self.pin()
-            self.pin()
-            content = self.binary.read_bytes()
-            self.binary.write_bytes(b'X' + content[1:])
-            os.utime(self.binary, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        def pin_twice_then_flip_a_byte():
+            self.pin_repeatedly(2)
+            original = self.binary.read_bytes()
+            self.binary.write_bytes(b'X' + original[1:])
+            os.utime(self.binary, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
             return 'must not escape'
 
+        flip = self.in_scope(pin_twice_then_flip_a_byte)
         with (
-            patch.object(selection, '_identity', side_effect=identity_that_hides_the_edit),
-            spy_on_stable_reads() as spy,
+            patch.object(selection, '_identity', side_effect=identity_blind_to_edit),
+            recording_stable_reads() as recorder,
             self.assertRaisesRegex(ValueError, 'source_changed'),
         ):
-            flip_one_byte()
-        self.assertEqual(len(self.binary_hashes(spy)), 2)
+            flip()
+        self.assertEqual(len(self.full_binary_reads(recorder)), 2)
 
-    def test_permission_denial_on_a_memo_hit_is_not_hidden_until_scope_exit(self):
-        real_open = selection.os.open
+    def test_losing_read_access_on_a_cached_hash_surfaces_immediately(self):
+        genuine_open = selection.os.open
 
-        def open_refusing_the_binary(path, *args, **kwargs):
+        def open_except_binary(path, *args, **kwargs):
             if path == self.binary:
                 raise PermissionError('Synthetic read revocation')
-            return real_open(path, *args, **kwargs)
+            return genuine_open(path, *args, **kwargs)
 
-        @self.bounded
-        def lose_access_mid_scope():
+        def access_revoked_between_pins():
             self.pin()
-            with patch.object(selection.os, 'open', side_effect=open_refusing_the_binary):
+            with patch.object(selection.os, 'open', side_effect=open_except_binary):
                 self.pin()
             self.fail('A pin must not escape the permission denial')
 
+        revoked = self.in_scope(access_revoked_between_pins)
         with self.assertRaisesRegex(ValueError, 'source_unavailable'):
-            lose_access_mid_scope()
+            revoked()
 
-    def test_replaced_and_missing_paths_cannot_reuse_a_memo(self):
-        @self.bounded
-        def swap_binary_for_a_copy():
+    def test_a_replaced_or_deleted_binary_cannot_use_the_cached_hash(self):
+        def replace_with_identical_copy():
             self.pin()
-            copy = self.binary.with_name('replacement.exe')
-            copy.write_bytes(self.binary.read_bytes())
-            copy.replace(self.binary)
+            twin = self.binary.with_name('replacement.exe')
+            twin.write_bytes(self.binary.read_bytes())
+            twin.replace(self.binary)
             self.pin()
 
-        @self.bounded
-        def delete_binary():
+        def remove_binary():
             self.pin()
             self.binary.unlink()
             self.pin()
 
         with self.assertRaisesRegex(ValueError, 'source_changed'):
-            swap_binary_for_a_copy()
+            self.in_scope(replace_with_identical_copy)()
         with self.assertRaisesRegex(ValueError, 'source_unavailable'):
-            delete_binary()
+            self.in_scope(remove_binary)()
 
-    # Scope lifetime
+    # When a scope ends, and which scopes are allowed.
 
-    def test_exception_and_cancellation_discard_memo_without_masking_the_error(self):
-        for raised in (RuntimeError('original failure'), asyncio.CancelledError()):
+    def test_errors_and_cancellation_drop_the_cache_and_propagate_unchanged(self):
+        for error in (RuntimeError('original failure'), asyncio.CancelledError()):
 
-            @self.bounded
-            def pin_then_raise():
+            def pin_and_fail(error=error):
                 self.pin()
-                raise raised
+                raise error
 
-            with spy_on_stable_reads() as spy:
-                with self.assertRaises(type(raised)) as caught:
-                    pin_then_raise()
-                self.assertIs(caught.exception, raised)
-                # A pin after the failed scope must hash again, not inherit its memo.
+            failing = self.in_scope(pin_and_fail)
+            with recording_stable_reads() as recorder:
+                with self.assertRaises(type(error)) as caught:
+                    failing()
+                self.assertIs(caught.exception, error)
+                # Pinning after the failed scope hashes from scratch; it inherits no cache.
                 self.pin()
-                self.assertEqual(len(self.binary_hashes(spy)), 2)
+                self.assertEqual(len(self.full_binary_reads(recorder)), 2)
 
-    def test_nested_scope_refuses_and_does_not_leak_the_outer_memo(self):
-        @self.bounded
-        def inner_scope():
-            self.pin()
+    def test_a_scope_inside_another_is_refused_and_leaks_nothing(self):
+        inner = self.in_scope(lambda: self.pin())
 
-        @self.bounded
-        def outer_scope():
+        def outer_body():
             self.pin()
-            inner_scope()
+            inner()
 
         with self.assertRaisesRegex(ValueError, 'observation_nested'):
-            outer_scope()
+            self.in_scope(outer_body)()
         self.pin()
 
-    def test_thread_scopes_cannot_reuse_another_threads_digest(self):
-        both_threads_pinned = threading.Barrier(2)
-        real_read = selection._read_stable
-        hashes_per_thread = {}
-        counter_lock = threading.Lock()
+    def test_one_thread_never_reuses_a_hash_taken_by_another(self):
+        rendezvous = threading.Barrier(2)
+        genuine_read = selection._read_stable
+        digests_by_thread = {}
+        tally_lock = threading.Lock()
 
-        def counting_read(path, *args, **kwargs):
+        def tallying_read(path, *args, **kwargs):
             if path == self.binary and kwargs.get('digest'):
-                with counter_lock:
-                    thread_id = threading.get_ident()
-                    hashes_per_thread[thread_id] = hashes_per_thread.get(thread_id, 0) + 1
-            return real_read(path, *args, **kwargs)
+                with tally_lock:
+                    me = threading.get_ident()
+                    digests_by_thread[me] = digests_by_thread.get(me, 0) + 1
+            return genuine_read(path, *args, **kwargs)
 
-        @self.bounded
-        def pin_in_worker(_):
+        def worker_body(_):
             self.pin()
-            both_threads_pinned.wait(timeout=10)
-            return [self.pin() for _ in range(11)]
+            rendezvous.wait(timeout=10)
+            return self.pin_repeatedly(11)
 
+        worker = self.in_scope(worker_body)
         with (
-            patch.object(selection, '_read_stable', side_effect=counting_read),
+            patch.object(selection, '_read_stable', side_effect=tallying_read),
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
-            per_worker = list(pool.map(pin_in_worker, (1, 2)))
-        self.assertEqual(sorted(hashes_per_thread.values()), [2, 2])
-        self.assertEqual(per_worker[0], per_worker[1])
+            outputs = list(pool.map(worker, (1, 2)))
+        self.assertEqual(sorted(digests_by_thread.values()), [2, 2])
+        self.assertEqual(outputs[0], outputs[1])
 
-    def test_async_and_generator_functions_cannot_escape_the_sync_boundary(self):
-        async def coroutine_body():
+    def test_only_plain_sync_functions_may_be_wrapped(self):
+        async def as_coroutine():
             self.pin()
 
-        def generator_body():
+        def as_generator():
             yield self.pin()
 
-        async def async_generator_body():
+        async def as_async_generator():
             yield self.pin()
 
-        for body in (coroutine_body, generator_body, async_generator_body):
+        for body in (as_coroutine, as_generator, as_async_generator):
             with self.assertRaisesRegex(TypeError, 'requires_sync'):
-                self.bounded(body)
+                self.in_scope(body)
 
 
 if __name__ == '__main__':

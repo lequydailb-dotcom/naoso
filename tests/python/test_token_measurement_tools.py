@@ -1,20 +1,19 @@
-"""The two measuring tools behind the token savings stay honest (2026-11-17).
+"""The two meters behind the token savings stay honest (2026-11-17).
 
-    python tests/run.py token_measurement_tools     (no network: fake Naota on localhost)
+Run with `python tests/run.py token_measurement_tools` (no network: a fake Naota on localhost).
 
-tools/token_bench.py and tools/quality_eval.py are how the owner sees "before and after" for a saving. A meter that
-quietly breaks reports a saving that is not there, so:
-  1. quality_eval scores key facts without accents or case, catches banned strings, sums the tokens a task added to
-     usage-events.jsonl, and `compare` flags a task whose coverage dropped (exit 1) and passes an equal one (exit 0).
-  2. token_bench's loop scenarios really run the engine: re-reading saves characters, and the scenario whose data
-     changes between two identical calls hands out no reference at all.
+tools/token_bench.py and tools/quality_eval.py are how the owner sees "before and after" for a
+saving. A meter that breaks quietly reports a saving that does not exist, so:
+  1. quality_eval scores key facts ignoring accents and case, catches banned strings, adds up the
+     tokens a task wrote to usage-events.jsonl, and `compare` flags a task whose coverage dropped
+     (exit 1) while passing an unchanged one (exit 0).
+  2. token_bench's loop scenarios really run the engine: re-reading saves characters, and the
+     scenario whose data changes between two identical calls hands out no reference at all.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import importlib.util
 import json
-import os
-import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,73 +21,74 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 fails = []
+DASH = '\u2014'
 
 
 def check(name, ok, extra=None):
-    print(('ok   ' if ok else 'FAIL ') + name + ('' if ok or extra is None else f'  [{extra}]'))
+    shown = '' if ok or extra is None else f'  [{extra}]'
+    print(('ok   ' if ok else 'FAIL ') + name + shown)
     if not ok:
         fails.append(name)
 
 
-def load(name):
+def load_tool(name):
     spec = importlib.util.spec_from_file_location(name, ROOT / 'tools' / f'{name}.py')
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-qe = load('quality_eval')
+qe = load_tool('quality_eval')
 
 # ───────────────────────── 1. scoring ─────────────────────────
-s = qe.score(
+scored = qe.score(
     'Đơn hàng tuần này: 12 đơn, doanh thu 3 triệu',
     [['don hang'], ['doanh thu', 'revenue'], ['lợi nhuận']],
-    ['\u2014'],
+    [DASH],
 )
 check(
     'key facts match without accents or case',
-    s['coverage'] == round(2 / 3, 3) and s['missing'] == ['lợi nhuận'],
-    s,
+    scored['coverage'] == round(2 / 3, 3) and scored['missing'] == ['lợi nhuận'],
+    scored,
 )
-check(
-    'a banned string is reported',
-    qe.score('a \u2014 b', [], ['\u2014'])['violations'] == ['\u2014'],
-)
+check('a banned string is reported', qe.score(f'a {DASH} b', [], [DASH])['violations'] == [DASH])
 check('no key facts means full coverage', qe.score('anything', [], [])['coverage'] == 1.0)
+sample_text = (ROOT / 'tools/eval/sample_set.json').read_text(encoding='utf-8')
 check(
     'the sample set loads and has no literal banned dash',
-    json.loads((ROOT / 'tools/eval/sample_set.json').read_text(encoding='utf-8'))['tasks']
-    and '\u2014' not in (ROOT / 'tools/eval/sample_set.json').read_text(encoding='utf-8'),
+    json.loads(sample_text)['tasks'] and DASH not in sample_text,
 )
 
 # ───────────────────────── 2. a run against a fake Naota ─────────────────────────
 STATE = Path(tempfile.mkdtemp(prefix='naota-qe-'))
 EVENTS = STATE / 'usage-events.jsonl'
-EVENTS.write_text(
-    json.dumps({'in': 999, 'out': 9}) + '\n', encoding='utf-8'
-)  # older activity: not counted
-ANSWERS = {'good': 'Doanh thu tuần này 3 triệu, 12 đơn hàng.', 'bad': 'Mình chưa rõ.'}
-MODE = {'answer': 'good'}
-SEEN = []
+# Activity from before the run: it must not be counted.
+EVENTS.write_text(json.dumps({'in': 999, 'out': 9}) + '\n', encoding='utf-8')
+REPLIES = {'good': 'Doanh thu tuần này 3 triệu, 12 đơn hàng.', 'bad': 'Mình chưa rõ.'}
+reply_kind = {'answer': 'good'}
+requests = []  # (path, Authorization header, form fields)
 
 
-class _Naota(BaseHTTPRequestHandler):
-    def log_message(self, *a):
+class FakeNaota(BaseHTTPRequestHandler):
+    def log_message(self, *args):
         pass
 
+    def _form(self):
+        body = self.rfile.read(int(self.headers['Content-Length'])).decode()
+        return {key: values[0] for key, values in parse_qs(body).items()}
+
     def do_POST(self):
-        form = {
-            k: v[0]
-            for k, v in parse_qs(
-                self.rfile.read(int(self.headers['Content-Length'])).decode()
-            ).items()
+        form = self._form()
+        requests.append((self.path, self.headers.get('Authorization'), form))
+        # The turn records its own usage, the way Naota writes it.
+        with EVENTS.open('a', encoding='utf-8') as log:
+            log.write(json.dumps({'in': 1200, 'out': 80}) + '\n')
+        payload = {
+            'ok': True,
+            'text': REPLIES[reply_kind['answer']],
+            'session': form.get('session'),
         }
-        SEEN.append((self.path, self.headers.get('Authorization'), form))
-        with EVENTS.open('a', encoding='utf-8') as f:  # the turn's own usage, as Naota writes it
-            f.write(json.dumps({'in': 1200, 'out': 80}) + '\n')
-        raw = json.dumps(
-            {'ok': True, 'text': ANSWERS[MODE['answer']], 'session': form.get('session')}
-        ).encode()
+        raw = json.dumps(payload).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(raw)))
@@ -96,140 +96,110 @@ class _Naota(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
-srv = ThreadingHTTPServer(('127.0.0.1', 0), _Naota)
-threading.Thread(target=srv.serve_forever, daemon=True).start()
-url = f'http://127.0.0.1:{srv.server_address[1]}'
-SET = STATE / 'set.json'
-SET.write_text(
-    json.dumps(
-        {
-            'tasks': [
-                {
-                    'id': 'sales',
-                    'ask': 'Tuần này bán sao?',
-                    'must': [['doanh thu'], ['don']],
-                    'must_not': ['\u2014'],
-                }
-            ]
-        }
-    ),
-    encoding='utf-8',
-)
+server = ThreadingHTTPServer(('127.0.0.1', 0), FakeNaota)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+BASE_URL = f'http://127.0.0.1:{server.server_address[1]}'
+TASK_SET = STATE / 'set.json'
+sales_task = {
+    'id': 'sales',
+    'ask': 'Tuần này bán sao?',
+    'must': [['doanh thu'], ['don']],
+    'must_not': [DASH],
+}
+TASK_SET.write_text(json.dumps({'tasks': [sales_task]}), encoding='utf-8')
 before, after = STATE / 'before.json', STATE / 'after.json'
-code = qe.main(
-    [
-        'run',
-        '--set',
-        str(SET),
-        '--url',
-        url,
-        '--token',
-        'jvs_test',
-        '--state-dir',
-        str(STATE),
-        '--repeat',
-        '2',
-        '--out',
-        str(before),
-    ]
-)
-b = json.loads(before.read_text(encoding='utf-8'))['tasks'][0]
+
+
+def evaluate(out_file, *extra):
+    argv = ['run', '--set', str(TASK_SET), '--url', BASE_URL, '--token', 'jvs_test']
+    argv += ['--state-dir', str(STATE), *extra, '--out', str(out_file)]
+    return qe.main(argv)
+
+
+exit_code = evaluate(before, '--repeat', '2')
+baseline = json.loads(before.read_text(encoding='utf-8'))['tasks'][0]
 check(
     'run: asks /chat with the token, one fresh session per try',
-    code == 0
-    and [x[0] for x in SEEN] == ['/chat', '/chat']
-    and SEEN[0][1] == 'Bearer jvs_test'
-    and SEEN[0][2]['session'] != SEEN[1][2]['session'],
-    SEEN,
+    exit_code == 0
+    and [r[0] for r in requests] == ['/chat', '/chat']
+    and requests[0][1] == 'Bearer jvs_test'
+    and requests[0][2]['session'] != requests[1][2]['session'],
+    requests,
 )
-check('run: coverage of a good answer is full', b['coverage'] == 1.0, b)
+check('run: coverage of a good answer is full', baseline['coverage'] == 1.0, baseline)
 check(
-    'run: tokens are only those the task added', b['tokens_in'] == 1200 and b['tokens_out'] == 80, b
+    'run: tokens are only those the task added',
+    baseline['tokens_in'] == 1200 and baseline['tokens_out'] == 80,
+    baseline,
 )
 
-MODE['answer'] = 'bad'
-qe.main(
-    [
-        'run',
-        '--set',
-        str(SET),
-        '--url',
-        url,
-        '--token',
-        'jvs_test',
-        '--state-dir',
-        str(STATE),
-        '--out',
-        str(after),
-    ]
-)
+reply_kind['answer'] = 'bad'
+evaluate(after)
 check(
     'compare: a task whose coverage dropped is WORSE (exit 1)',
     qe.main(['compare', str(before), str(after)]) == 1,
 )
 check(
-    'compare: an unchanged run passes (exit 0)', qe.main(['compare', str(before), str(before)]) == 0
+    'compare: an unchanged run passes (exit 0)',
+    qe.main(['compare', str(before), str(before)]) == 0,
 )
-side = after.with_suffix('.compare.txt')
+side_by_side = after.with_suffix('.compare.txt')
 check(
     'compare: answers side by side for reading',
-    side.is_file() and 'Mình chưa rõ.' in side.read_text(encoding='utf-8'),
+    side_by_side.is_file() and 'Mình chưa rõ.' in side_by_side.read_text(encoding='utf-8'),
 )
-srv.shutdown()
+server.shutdown()
 
 # ───────────────────────── 3. token_bench loop scenarios ─────────────────────────
-tb = load('token_bench')
-rows = {r['scenario']: r for r in tb._run_loop_scenarios()}
+bench = load_tool('token_bench')
+scenarios = {row['scenario']: row for row in bench._run_loop_scenarios()}
+reread, changed, plugin_json = (
+    scenarios['reread'],
+    scenarios['changed_data'],
+    scenarios['plugin_json'],
+)
 check(
     'bench: re-reading a document saves characters',
-    rows['reread']['saved_pct'] > 10 and rows['reread']['references'] == 1,
-    rows['reread'],
+    reread['saved_pct'] > 10 and reread['references'] == 1,
+    reread,
 )
-check(
-    'bench: changed data hands out no reference',
-    rows['changed_data']['references'] == 0,
-    rows['changed_data'],
-)
-check(
-    'bench: indented plugin JSON gets compact',
-    rows['plugin_json']['saved_pct'] > 10,
-    rows['plugin_json'],
-)
+check('bench: changed data hands out no reference', changed['references'] == 0, changed)
+check('bench: indented plugin JSON gets compact', plugin_json['saved_pct'] > 10, plugin_json)
 
 # ───────────────────────── 4. section_ab_eval grading ─────────────────────────
-ab = load('section_ab_eval')
-loop_case = next(c for c in ab.CASES if c['id'] == 'loop')
-for note, ans in [
+ab = load_tool('section_ab_eval')
+
+
+def case(case_id):
+    return next(c for c in ab.CASES if c['id'] == case_id)
+
+
+loop_case = case('loop')
+for style, answer in (
     ('yaml', 'naota_schedule op: create\nmode: full\nenabled: false'),
     ('json', 'naota_schedule({"op": "create", "mode": "full", "enabled": false})'),
     ('kwargs', 'naota_schedule(op = "create", mode = "full", enabled = false)'),
-]:
-    check(
-        f'ab grade: a {note} tool call covers the loop facts',
-        ab.grade(ans, loop_case)['coverage'] == 1.0,
-        ab.grade(ans, loop_case),
-    )
-agent_case = next(c for c in ab.CASES if c['id'] == 'agent')
-good = 'File `agents/x.md` (not `Naota/agents/`)\ntype: agent\nslug: x\nrole: r\ntags: [a]'
+):
+    graded = ab.grade(answer, loop_case)
+    check(f'ab grade: a {style} tool call covers the loop facts', graded['coverage'] == 1.0, graded)
+agent_case = case('agent')
+right_folder = 'File `agents/x.md` (not `Naota/agents/`)\ntype: agent\nslug: x\nrole: r\ntags: [a]'
 check(
     'ab grade: warning against the old folder is not a fault',
-    ab.grade(good, agent_case)['violations'] == [],
+    ab.grade(right_folder, agent_case)['violations'] == [],
 )
+old_folder = right_folder.replace('`agents/x.md`', '`Naota/agents/x.md`')
 check(
-    'ab grade: writing into the old folder is',
-    ab.grade(good.replace('`agents/x.md`', '`Naota/agents/x.md`'), agent_case)['violations'] != [],
+    'ab grade: writing into the old folder is', ab.grade(old_folder, agent_case)['violations'] != []
 )
-wf_case = next(c for c in ab.CASES if c['id'] == 'workflow')
+roleless = "workflows/w.md\ntype: workflow\nstatus: 'off'\nsteps:\nagents/a.md description: x"
 check(
     'ab grade: a workflow whose new agents lack role: is not full',
-    ab.grade(
-        "workflows/w.md\ntype: workflow\nstatus: 'off'\nsteps:\nagents/a.md description: x", wf_case
-    )['missing']
-    == ['role:'],
+    ab.grade(roleless, case('workflow'))['missing'] == ['role:'],
 )
 check(
     'ab grade: a banned dash is a fault',
-    ab.grade('x \u2014 y', ab.CASES[0])['violations'] == ['\u2014'],
+    ab.grade(f'x {DASH} y', ab.CASES[0])['violations'] == [DASH],
 )
 
 print()

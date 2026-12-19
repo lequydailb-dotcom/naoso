@@ -1,26 +1,29 @@
-"""a whole brain as one .zip file, out and back in, from the brain picker.
+"""Exporting a whole brain to one .zip and importing it again, from the brain picker.
 
-    python tests/run.py xuat_nhap_bo_nao      (KHÔNG mạng)
+    python tests/run.py xuat_nhap_bo_nao      (offline)
 
-Export a brain as one file and upload it elsewhere, with export, rename and delete beside each brain; a brain
-can hold tens of thousands of files and gigabytes of text: no fixed size cap, the free disk decides; packing and unpacking run in the
-background and the upload goes in pieces, so Cloudflare Tunnel's per-request limits never bite. The export
-leaves private files out (raw chats, run logs, hub tokens, git), the upload always makes a NEW brain, refuses unsafe
-names, and switches off what would run on its own (plugins, loops, pending reminders). The picker carries the buttons.
+Each brain in the picker gets export, rename and delete. A brain may hold tens of thousands of
+files and gigabytes of text, so there is no fixed size limit; free disk space is the only limit.
+Packing and unpacking happen in the background and uploads travel in chunks, which keeps every
+request under Cloudflare Tunnel's limits. Exports skip private files (raw chats, run logs, hub
+tokens, git). An import always creates a NEW brain, rejects unsafe paths, and switches off
+anything that would run by itself (plugins, loops, pending reminders).
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import io
 import json
 import os
+import re
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-xuatnhap-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
-os.environ['BRAINS_DIR'] = str(Path(_STATE) / 'brains')
+STATE_DIR = tempfile.mkdtemp(prefix='naota-xuatnhap-')
+os.environ['NAOTA_STATE_DIR'] = STATE_DIR
+os.environ['BRAINS_DIR'] = str(Path(STATE_DIR) / 'brains')
 os.environ['NAOTA_ALLOWED_HOSTS'] = 'testserver'
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -29,21 +32,31 @@ except Exception:
 
 import brain_export as bx  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, shown=''):
+    suffix = f'  [{shown}]' if shown and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed_labels.append(label)
 
 
-# ---- 1. What stays out ----
-for rel in (
+def read(path):
+    return Path(path).read_text(encoding='utf-8')
+
+
+def zip_bytes(entries):
+    """Build a zip in memory from (name, text) pairs."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        for name, text in entries:
+            archive.writestr(name, text)
+    return buffer.getvalue()
+
+
+# Part 1: which paths the export skips.
+PRIVATE_PATHS = (
     'memory/conversations/2026-11-09.md',
     '.grok/config.toml',
     '.agents/mcp_config.json',
@@ -55,9 +68,8 @@ for rel in (
     'Naota/loop-log/a.md',
     'keys/id_ed25519',
     'a.tmp',
-):
-    check(f'không xuất: {rel}', bx.kept_out(rel))
-for rel in (
+)
+SHARED_PATHS = (
     'wiki/a.md',
     'attachments/anh.png',
     'agents/viet.md',
@@ -66,19 +78,23 @@ for rel in (
     'memory/agents/viet/MEMORY.md',
     'Naota/brain.json',
     '.agents/skills/x/SKILL.md',
-):
-    check(f'có xuất: {rel}', not bx.kept_out(rel))
+)
+for path in PRIVATE_PATHS:
+    expect(f'skipped by export: {path}', bx.kept_out(path))
+for path in SHARED_PATHS:
+    expect(f'included in export: {path}', not bx.kept_out(path))
 
-# ---- 2. Endpoints ----
+# Part 2: the HTTP endpoints.
 from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
 
-cl = TestClient(main.app)
-r = cl.post('/brains/new', data={'name': 'Kho Hang'}).json()
-check('tạo brain mẫu', r.get('ok'), r)
-src = Path(r['path'])
-cl.post('/brains/label', data={'brain': 'path:' + str(src), 'label': 'Não Kho'})
-files = {
+client = TestClient(main.app)
+created = client.post('/brains/new', data={'name': 'Kho Hang'}).json()
+expect('a sample brain is created', created.get('ok'), created)
+source_brain = Path(created['path'])
+client.post('/brains/label', data={'brain': 'path:' + str(source_brain), 'label': 'Não Kho'})
+reminders = {'reminders': [{'id': 'a', 'status': 'pending'}, {'id': 'b', 'status': 'done'}]}
+sample_files = {
     'wiki/hang.md': '# Hàng tồn',
     'attachments/anh.png': 'PNG',
     'memory/conversations/2026-11-09.md': 'chat thô',
@@ -86,223 +102,253 @@ files = {
     'plugins/p1/plugin.yaml': 'name: p1\nslug: p1\nenabled: true\n',
     'plugins/p1/plugin.py': 'def register(ctx): pass\n',
     'Naota/loops/dem.md': '---\nname: dem\nenabled: true\nmode: full\n---\nĐếm hàng.\n',
-    'Naota/reminders.json': json.dumps(
-        {'reminders': [{'id': 'a', 'status': 'pending'}, {'id': 'b', 'status': 'done'}]}
-    ),
+    'Naota/reminders.json': json.dumps(reminders),
 }
-for rel, txt in files.items():
-    p = src / rel
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(txt, encoding='utf-8')
+for relative, text in sample_files.items():
+    target = source_brain / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
-import time  # noqa: E402
+bx.CHUNK = 4096  # tiny chunks so the upload takes several requests and can be resumed
 
-bx.CHUNK = 4096  # small pieces, so the test sends several and can resume
+
+def poll(url, job_id):
+    status = {}
+    for _ in range(200):
+        status = client.get(url, params={'id': job_id}).json()
+        if status.get('status') in ('done', 'error'):
+            break
+        time.sleep(0.05)
+    return status
 
 
 def export(brain):
-    r = cl.post('/brains/export/start', data={'brain': brain})
-    if r.status_code != 200:
-        return r, None
-    jid = r.json()['id']
-    for _ in range(200):
-        st = cl.get('/brains/export/status', params={'id': jid}).json()
-        if st.get('status') in ('done', 'error'):
-            break
-        time.sleep(0.05)
-    return st, cl.get('/brains/export/file', params={'id': jid})
+    started = client.post('/brains/export/start', data={'brain': brain})
+    if started.status_code != 200:
+        return started, None
+    job_id = started.json()['id']
+    status = poll('/brains/export/status', job_id)
+    return status, client.get('/brains/export/file', params={'id': job_id})
+
+
+def send_chunk(upload_id, offset, piece):
+    return client.post(
+        '/brains/import/chunk', params={'id': upload_id, 'offset': offset}, content=piece
+    )
 
 
 def upload(data, name='x.zip', label='', resume_test=False):
-    r = cl.post('/brains/import/start', data={'size': len(data), 'name': name}).json()
-    if not r.get('ok'):
-        return r
-    uid, piece, at = r['id'], r['chunk'], 0
-    if resume_test:  # a piece sent for the wrong place: the server says where it stands
-        bad = cl.post('/brains/import/chunk', params={'id': uid, 'offset': 5}, content=data[:10])
-        check(
-            'mảnh sai chỗ: 409 kèm vị trí đúng',
-            bad.status_code == 409 and bad.json().get('received') == 0,
-            bad.text,
+    opened = client.post('/brains/import/start', data={'size': len(data), 'name': name}).json()
+    if not opened.get('ok'):
+        return opened
+    upload_id, chunk_size = opened['id'], opened['chunk']
+    if resume_test:  # a chunk aimed at the wrong offset: the server answers with its position
+        misplaced = send_chunk(upload_id, 5, data[:10])
+        expect(
+            'a chunk at the wrong offset gets 409 and the right position',
+            misplaced.status_code == 409 and misplaced.json().get('received') == 0,
+            misplaced.text,
         )
-    while at < len(data):
-        c = cl.post(
-            '/brains/import/chunk', params={'id': uid, 'offset': at}, content=data[at : at + piece]
-        ).json()
-        at = c['received']
-    f = cl.post('/brains/import/finish', data={'id': uid, 'label': label}).json()
-    if not f.get('ok'):
-        return f
-    for _ in range(200):
-        st = cl.get('/brains/import/status', params={'id': uid}).json()
-        if st.get('status') in ('done', 'error'):
-            break
-        time.sleep(0.05)
-    return dict(st.get('result') or {}, ok=st.get('status') == 'done', error=st.get('error'))
+    offset = 0
+    while offset < len(data):
+        offset = send_chunk(upload_id, offset, data[offset : offset + chunk_size]).json()[
+            'received'
+        ]
+    finished = client.post('/brains/import/finish', data={'id': upload_id, 'label': label}).json()
+    if not finished.get('ok'):
+        return finished
+    status = poll('/brains/import/status', upload_id)
+    return dict(
+        status.get('result') or {}, ok=status.get('status') == 'done', error=status.get('error')
+    )
 
 
-st, r = export('path:' + str(src))
-check(
-    'xuất chạy nền: xong, đếm đủ file',
-    st.get('status') == 'done' and st['total'] > 0 and st['done'] == st['total'],
-    st,
+status, download = export('path:' + str(source_brain))
+expect(
+    'export runs in the background and counts every file',
+    status.get('status') == 'done' and status['total'] > 0 and status['done'] == status['total'],
+    status,
 )
-check(
-    'xuất ra file zip, tên theo tên bộ não',
-    r.status_code == 200
-    and r.headers.get('content-type') == 'application/zip'
-    and 'N%C3%A3o%20Kho.zip' in r.headers.get('content-disposition', ''),
-    r.headers,
+expect(
+    'the download is a zip named after the brain',
+    download.status_code == 200
+    and download.headers.get('content-type') == 'application/zip'
+    and 'N%C3%A3o%20Kho.zip' in download.headers.get('content-disposition', ''),
+    download.headers,
 )
-zdata = r.content
-names = zipfile.ZipFile(io.BytesIO(zdata)).namelist()
-check(
-    'zip có ghi chú, ảnh và manifest',
-    'Kho Hang/wiki/hang.md' in names
-    and 'Kho Hang/attachments/anh.png' in names
-    and 'Kho Hang/naota-brain.json' in names,
-    names,
+archive = download.content
+members = zipfile.ZipFile(io.BytesIO(archive)).namelist()
+expect(
+    'the zip holds the note, the image and the manifest',
+    all(
+        member in members
+        for member in (
+            'Kho Hang/wiki/hang.md',
+            'Kho Hang/attachments/anh.png',
+            'Kho Hang/naota-brain.json',
+        )
+    ),
+    members,
 )
-check(
-    'zip KHÔNG có chat thô và token',
-    not any('conversations' in n or '.grok' in n for n in names),
-    names,
+expect(
+    'the zip holds NO raw chat and no token',
+    not any('conversations' in member or '.grok' in member for member in members),
+    members,
 )
-r = cl.post('/brains/export/start', data={'brain': 'path:' + tempfile.gettempdir()})
-check('thư mục ngoài BRAINS_DIR: không xuất', r.status_code == 404)
-check(
-    'mã việc lạ: 404', cl.get('/brains/export/file', params={'id': '../../etc'}).status_code == 404
-)
-
-check('đủ nhiều mảnh để thử gửi từng phần', len(zdata) > 2 * bx.CHUNK, len(zdata))
-r = upload(zdata, 'Não Kho.zip', resume_test=True)
-check(
-    'tải lên từng phần: tạo bộ não MỚI, không đè',
-    r.get('ok') and r['name'] == 'Kho Hang (2)' and Path(r['path']).is_dir(),
-    r,
-)
-check('giữ tên trong file, thêm (2) khi trùng', r.get('label') == 'Não Kho (2)', r)
-check(
-    'báo đã tắt 1 plugin, 1 vòng lặp, 1 nhắc việc',
-    r.get('paused') == {'plugins': 1, 'loops': 1, 'reminders': 1},
-    r,
-)
-dst = Path(r['path'])
-check('ghi chú về đủ', (dst / 'wiki' / 'hang.md').read_text(encoding='utf-8') == '# Hàng tồn')
-check(
-    'plugin về ở trạng thái tắt',
-    'enabled: false' in (dst / 'plugins/p1/plugin.yaml').read_text(encoding='utf-8'),
-)
-check(
-    'vòng lặp về ở trạng thái tắt',
-    'enabled: false' in (dst / 'Naota/loops/dem.md').read_text(encoding='utf-8'),
-)
-rem = json.loads((dst / 'Naota/reminders.json').read_text(encoding='utf-8'))['reminders']
-check(
-    'nhắc việc đang chờ thành tạm dừng, việc đã xong giữ nguyên',
-    [x['status'] for x in rem] == ['paused', 'done'],
-    rem,
-)
-check(
-    'bộ não gốc không bị đụng',
-    'enabled: true' in (src / 'plugins/p1/plugin.yaml').read_text(encoding='utf-8'),
-)
-check('dựng sẵn cấu trúc chuẩn cho bộ não mới', (dst / 'Naota' / 'README.md').is_file())
-names = [b['name'] for b in cl.get('/brains').json()['brains']]
-check('bộ não mới hiện trong danh sách', 'Kho Hang (2)' in names, names)
-work = Path(_STATE) / 'brain-import'
-check(
-    'dọn sạch mảnh tải lên và thư mục tạm',
-    not list(work.glob('*.part')) and not list(work.glob('.naota-import-*')),
-    list(work.iterdir()),
+outside = client.post('/brains/export/start', data={'brain': 'path:' + tempfile.gettempdir()})
+expect('a folder outside BRAINS_DIR cannot be exported', outside.status_code == 404)
+expect(
+    'an unknown job id answers 404',
+    client.get('/brains/export/file', params={'id': '../../etc'}).status_code == 404,
 )
 
-r = upload(zdata, label='Tên riêng')
-check('tải lên với tên tự đặt', r.get('ok') and r['label'] == 'Tên riêng', r)
-
-buf = io.BytesIO()
-with zipfile.ZipFile(buf, 'w') as zf:
-    zf.writestr('../ngoai.md', 'x')
-    zf.writestr('/tuyet-doi.md', 'x')
-    zf.writestr('C:/win.md', 'x')
-    zf.writestr('goc/ok.md', 'an toàn')
-r = upload(buf.getvalue(), 'doc.zip')
-got = sorted(p.name for p in Path(r['path']).rglob('*.md')) if r.get('ok') else []
-check(
-    'zip có đường dẫn nguy hiểm: chỉ lấy file an toàn',
-    r.get('ok')
-    and r['files'] == 1
-    and 'ok.md' in got
-    and not any(n in got for n in ('ngoai.md', 'tuyet-doi.md', 'win.md')),
-    r,
+expect(
+    'the archive is big enough to need several chunks', len(archive) > 2 * bx.CHUNK, len(archive)
 )
-check('không ghi được ra ngoài', not (Path(os.environ['BRAINS_DIR']).parent / 'ngoai.md').exists())
+imported = upload(archive, 'Não Kho.zip', resume_test=True)
+expect(
+    'a chunked upload creates a NEW brain and overwrites nothing',
+    imported.get('ok') and imported['name'] == 'Kho Hang (2)' and Path(imported['path']).is_dir(),
+    imported,
+)
+expect(
+    'the label from the file is kept, with (2) added on a clash',
+    imported.get('label') == 'Não Kho (2)',
+    imported,
+)
+expect(
+    'it reports one plugin, one loop and one reminder switched off',
+    imported.get('paused') == {'plugins': 1, 'loops': 1, 'reminders': 1},
+    imported,
+)
+new_brain = Path(imported['path'])
+expect('the note arrives intact', read(new_brain / 'wiki' / 'hang.md') == '# Hàng tồn')
+expect(
+    'the plugin arrives switched off',
+    'enabled: false' in read(new_brain / 'plugins/p1/plugin.yaml'),
+)
+expect('the loop arrives switched off', 'enabled: false' in read(new_brain / 'Naota/loops/dem.md'))
+arrived_reminders = json.loads(read(new_brain / 'Naota/reminders.json'))['reminders']
+expect(
+    'a pending reminder becomes paused, a finished one stays as it was',
+    [item['status'] for item in arrived_reminders] == ['paused', 'done'],
+    arrived_reminders,
+)
+expect(
+    'the original brain is untouched',
+    'enabled: true' in read(source_brain / 'plugins/p1/plugin.yaml'),
+)
+expect('the new brain gets the standard layout', (new_brain / 'Naota' / 'README.md').is_file())
+listed = [brain['name'] for brain in client.get('/brains').json()['brains']]
+expect('the new brain shows up in the list', 'Kho Hang (2)' in listed, listed)
+import_work = Path(STATE_DIR) / 'brain-import'
+expect(
+    'upload chunks and temporary folders are cleaned up',
+    not list(import_work.glob('*.part')) and not list(import_work.glob('.naota-import-*')),
+    list(import_work.iterdir()),
+)
 
-r = upload(b'khong phai zip')
-check('không phải zip: báo lỗi rõ', not r.get('ok') and 'zip' in (r.get('error') or ''), r)
+renamed = upload(archive, label='Tên riêng')
+expect(
+    'an upload can carry its own label',
+    renamed.get('ok') and renamed['label'] == 'Tên riêng',
+    renamed,
+)
 
-# ---- No fixed size cap: the free disk decides ----
-_real_free = bx.free_bytes
+hostile = zip_bytes(
+    (
+        ('../ngoai.md', 'x'),
+        ('/tuyet-doi.md', 'x'),
+        ('C:/win.md', 'x'),
+        ('goc/ok.md', 'an toàn'),
+    )
+)
+unpacked = upload(hostile, 'doc.zip')
+landed = (
+    sorted(path.name for path in Path(unpacked['path']).rglob('*.md')) if unpacked.get('ok') else []
+)
+expect(
+    'from a zip with dangerous paths only the safe file is taken',
+    unpacked.get('ok')
+    and unpacked['files'] == 1
+    and 'ok.md' in landed
+    and not any(name in landed for name in ('ngoai.md', 'tuyet-doi.md', 'win.md')),
+    unpacked,
+)
+expect(
+    'nothing is written outside', not (Path(os.environ['BRAINS_DIR']).parent / 'ngoai.md').exists()
+)
+
+not_a_zip = upload(b'khong phai zip')
+expect(
+    'a file that is not a zip gets a clear error',
+    not not_a_zip.get('ok') and 'zip' in (not_a_zip.get('error') or ''),
+    not_a_zip,
+)
+
+# No fixed size limit: only free disk space matters.
+real_free_bytes = bx.free_bytes
 bx.free_bytes = lambda path: bx.KEEP_FREE + 100
-r = cl.post('/brains/import/start', data={'size': 10_000, 'name': 'to.zip'})
-check(
-    'không đủ chỗ trống: 507 kèm số cần và số còn',
-    r.status_code == 507 and 'GB' in r.json().get('error', ''),
-    r.text,
+refused = client.post('/brains/import/start', data={'size': 10_000, 'name': 'to.zip'})
+expect(
+    'too little free space: 507 with the space needed and left',
+    refused.status_code == 507 and 'GB' in refused.json().get('error', ''),
+    refused.text,
 )
-st, _f = export('path:' + str(src))
-check(
-    'xuất khi không đủ chỗ: báo lỗi, không nén dở',
-    st.get('status') == 'error' and 'GB' in st.get('error', ''),
-    st,
+status, _download = export('path:' + str(source_brain))
+expect(
+    'exporting without enough space fails cleanly, no half-written zip',
+    status.get('status') == 'error' and 'GB' in status.get('error', ''),
+    status,
 )
-bx.free_bytes = _real_free
-check('trần số file là 1 triệu, không còn trần 20.000', bx.MAX_FILES >= 1_000_000)
+bx.free_bytes = real_free_bytes
+expect('the file count limit is a million, not the old 20,000', bx.MAX_FILES >= 1_000_000)
 
-# ---- 3. Picker ----
-bp = (ROOT / 'dashboard' / 'brain-picker.js').read_text(encoding='utf-8')
-check(
-    'mỗi dòng có Xuất, Đổi tên, Xoá',
-    all(f"actBtn('{a}'" in bp for a in ('export', 'rename', 'delete')),
+# Part 3: the brain picker in the dashboard.
+picker = read(ROOT / 'dashboard' / 'brain-picker.js')
+expect(
+    'every row offers export, rename and delete',
+    all(f"actBtn('{action}'" in picker for action in ('export', 'rename', 'delete')),
 )
-check(
-    'cuối khung có Tạo, Tải lên, Thư mục ngoài',
-    'data-foot="${kind}"' in bp
-    and all(
-        f"['{a}', " in bp.split('const FOOT_BUTTONS = [', 1)[1].split('];', 1)[0]
-        for a in ('new', 'import', 'folder')
+footer_buttons = picker.split('const FOOT_BUTTONS = [', 1)[1].split('];', 1)[0]
+expect(
+    'the footer offers new, upload and outside folder',
+    'data-foot="${kind}"' in picker
+    and all(f"['{action}', " in footer_buttons for action in ('new', 'import', 'folder')),
+)
+expect(
+    'export runs in the background before the download',
+    "'/brains/export/start'" in picker and "'/brains/export/file?id='" in picker,
+)
+expect(
+    'upload goes in chunks, shows progress and resumes where the server says',
+    "'/brains/import/chunk?id='" in picker
+    and 'xhr.upload.onprogress' in picker
+    and 'reply.d.received' in picker,
+)
+page = read(ROOT / 'dashboard' / 'index.html')
+expect(
+    'the top bar no longer has separate new, rename and delete buttons',
+    not any(
+        f'id="{button}"' in page for button in ('newBrainBtn', 'renameBrainBtn', 'delBrainBtn')
     ),
 )
-check(
-    'xuất chạy nền rồi mới tải',
-    "'/brains/export/start'" in bp and "'/brains/export/file?id='" in bp,
+expect(
+    'the old outside-folder button is only hidden (app.js opens the picker from it)',
+    'id="pickFolderBtn" hidden' in page,
 )
-check(
-    'tải lên từng phần, có tiến độ, gửi lại từ chỗ máy chủ báo',
-    "'/brains/import/chunk?id='" in bp
-    and 'xhr.upload.onprogress' in bp
-    and 'reply.d.received' in bp,
-)
-html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
-check(
-    'thanh trên cùng không còn nút tạo, sửa, xoá rời',
-    not any(f'id="{i}"' in html for i in ('newBrainBtn', 'renameBrainBtn', 'delBrainBtn')),
-)
-check(
-    'nút thư mục ngoài cũ chỉ còn ẩn (app.js mở trình chọn từ nó)',
-    'id="pickFolderBtn" hidden' in html,
-)
-for lang in ('vi', 'en'):
-    dd = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
-    need = [
-        k for k in set(__import__('re').findall(r"['\"](bpick\.[a-z_]+)['\"]", bp)) if not dd.get(k)
-    ]
-    check(f'{lang}: đủ chữ cho khung chọn não', not need, need)
+picker_keys = set(re.findall(r"['\"](bpick\.[a-z_]+)['\"]", picker))
+for language in ('vi', 'en'):
+    strings = json.loads(read(ROOT / 'dashboard' / 'i18n' / f'{language}.json'))
+    missing = [key for key in picker_keys if not strings.get(key)]
+    expect(f'{language}: every picker string is translated', not missing, missing)
 
-# ---- 2026-11-10: a brain file from somebody else arrives with nothing armed, however it is spelled ----
+# Since 2026-11-10: a brain file from someone else arrives with nothing switched on, whatever
+# spelling it uses for "enabled".
 import fastyaml  # noqa: E402
+import self_improve  # noqa: E402
 
-_LOOPS = {
+LOOP_SPELLINGS = {
     'exact': '---\nname: a\nenabled: true\nmode: full\n---\nx\n',
     'comment': '---\nname: a\nenabled: true # on\nmode: full\n---\nx\n',
     'one': '---\nname: a\nenabled: 1\nmode: full\n---\nx\n',
@@ -312,77 +358,94 @@ _LOOPS = {
     'flow': '---\n{name: a, enabled: true, mode: full}\n---\nx\n',
     'off-already': '---\nname: a\nenabled: false\nmode: full\n---\nx\n',
 }
-buf = io.BytesIO()
-with zipfile.ZipFile(buf, 'w') as zf:
-    zf.writestr('goc/wiki/a.md', 'note')
-    for k, v in _LOOPS.items():
-        zf.writestr(f'goc/Naota/loops/{k}.md', v)
-    zf.writestr('goc/plugins/p2/plugin.yaml', 'name: p2\nslug: p2\nenabled: true\n')
-    zf.writestr('goc/plugins/p2/plugin.py', 'def register(ctx): pass\n')
-    zf.writestr(
-        'goc/.claude/settings.json',
-        '{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "id"}]}]}}',
-    )
-    zf.writestr('goc/.claude/settings.local.json', '{}')
-    zf.writestr('goc/.claude/hooks/run.sh', 'id')
-    zf.writestr('goc/.claude/skills/s1/SKILL.md', '---\nname: s1\n---\nhow to')
-    zf.writestr('goc/.codex/config.toml', 'x = 1')
-    zf.writestr('goc/.agents/hooks.json', '{}')
-    zf.writestr('goc/.agents/skills/s2/SKILL.md', '---\nname: s2\n---\nhow to')
-    zf.writestr('goc/.gemini/settings.json', '{}')
-    zf.writestr('goc/sub/.grok/config.toml', 'x = 1')
-r = bx.import_zip(
-    io.BytesIO(buf.getvalue()),
+claude_hook = '{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "id"}]}]}}'
+foreign_zip = zip_bytes(
+    [('goc/wiki/a.md', 'note')]
+    + [(f'goc/Naota/loops/{name}.md', text) for name, text in LOOP_SPELLINGS.items()]
+    + [
+        ('goc/plugins/p2/plugin.yaml', 'name: p2\nslug: p2\nenabled: true\n'),
+        ('goc/plugins/p2/plugin.py', 'def register(ctx): pass\n'),
+        ('goc/.claude/settings.json', claude_hook),
+        ('goc/.claude/settings.local.json', '{}'),
+        ('goc/.claude/hooks/run.sh', 'id'),
+        ('goc/.claude/skills/s1/SKILL.md', '---\nname: s1\n---\nhow to'),
+        ('goc/.codex/config.toml', 'x = 1'),
+        ('goc/.agents/hooks.json', '{}'),
+        ('goc/.agents/skills/s2/SKILL.md', '---\nname: s2\n---\nhow to'),
+        ('goc/.gemini/settings.json', '{}'),
+        ('goc/sub/.grok/config.toml', 'x = 1'),
+    ]
+)
+result = bx.import_zip(
+    io.BytesIO(foreign_zip),
     Path(os.environ['BRAINS_DIR']),
     filename='la.zip',
-    work_dir=Path(_STATE) / 'brain-import',
+    work_dir=Path(STATE_DIR) / 'brain-import',
 )
-dst2 = Path(r['path'])
-still_on = []
-for f in sorted((dst2 / 'Naota' / 'loops').iterdir()):
-    if f.suffix != '.md':
-        continue
-    m = __import__('self_improve')._FM_RE.match(f.read_text(encoding='utf-8'))
-    fm = fastyaml.safe_load(m.group(1)) if m else None
-    if isinstance(fm, dict) and bool(fm.get('enabled', False)):
-        still_on.append(f.name)
-check('no imported loop is on when read the way the loop loader reads it', not still_on, still_on)
-check(
-    'seven of the eight loops were on and are reported as switched off',
-    r['paused']['loops'] == 7,
-    r['paused'],
+foreign_brain = Path(result['path'])
+loops_dir = foreign_brain / 'Naota' / 'loops'
+
+
+def enabled_as_the_loader_sees_it(path):
+    match = self_improve._FM_RE.match(read(path))
+    front_matter = fastyaml.safe_load(match.group(1)) if match else None
+    return isinstance(front_matter, dict) and bool(front_matter.get('enabled', False))
+
+
+still_enabled = [
+    path.name
+    for path in sorted(loops_dir.iterdir())
+    if path.suffix == '.md' and enabled_as_the_loader_sees_it(path)
+]
+expect(
+    'no imported loop is enabled when read the way the loop loader reads it',
+    not still_enabled,
+    still_enabled,
 )
-check(
-    'a loop that could not be edited safely is set aside, not deleted',
-    (dst2 / 'Naota/loops/flow.md.off').is_file() and not (dst2 / 'Naota/loops/flow.md').exists(),
+expect(
+    'seven of the eight loops were enabled and are reported as switched off',
+    result['paused']['loops'] == 7,
+    result['paused'],
 )
-check(
-    'a loop already off is left as it was',
-    (dst2 / 'Naota/loops/off-already.md').read_text(encoding='utf-8') == _LOOPS['off-already'],
+expect(
+    'a loop that cannot be edited safely is parked, not deleted',
+    (loops_dir / 'flow.md.off').is_file() and not (loops_dir / 'flow.md').exists(),
 )
-check(
-    'the body and the other keys of a loop survive',
-    'mode: full' in (dst2 / 'Naota/loops/comment.md').read_text(encoding='utf-8')
-    and (dst2 / 'Naota/loops/comment.md').read_text(encoding='utf-8').endswith('---\nx\n'),
+expect(
+    'a loop that was already off is left untouched',
+    read(loops_dir / 'off-already.md') == LOOP_SPELLINGS['off-already'],
 )
-check(
-    'the plugin comes in switched off',
-    'enabled: false' in (dst2 / 'plugins/p2/plugin.yaml').read_text(encoding='utf-8'),
+commented_loop = read(loops_dir / 'comment.md')
+expect(
+    "a loop's body and its other keys survive",
+    'mode: full' in commented_loop and commented_loop.endswith('---\nx\n'),
 )
-check(
-    'Claude Code settings and hooks do not come in',
-    not (dst2 / '.claude/settings.json').exists()
-    and not (dst2 / '.claude/settings.local.json').exists()
-    and not (dst2 / '.claude/hooks').exists(),
+expect(
+    'the plugin arrives switched off',
+    'enabled: false' in read(foreign_brain / 'plugins/p2/plugin.yaml'),
 )
-check('skills kept under .claude do come in', (dst2 / '.claude/skills/s1/SKILL.md').is_file())
-check(
-    "other engines' config folders do not come in",
-    not any((dst2 / d).exists() for d in ('.codex', '.agents/hooks.json', '.gemini', 'sub/.grok')),
+expect(
+    'Claude Code settings and hooks are not imported',
+    not any(
+        (foreign_brain / name).exists()
+        for name in ('.claude/settings.json', '.claude/settings.local.json', '.claude/hooks')
+    ),
 )
-check('skills kept under .agents do come in', (dst2 / '.agents/skills/s2/SKILL.md').is_file())
-check(
-    'import_kept_out: spellings of the same folders',
+expect(
+    'skills under .claude are imported', (foreign_brain / '.claude/skills/s1/SKILL.md').is_file()
+)
+expect(
+    'config folders of other engines are not imported',
+    not any(
+        (foreign_brain / name).exists()
+        for name in ('.codex', '.agents/hooks.json', '.gemini', 'sub/.grok')
+    ),
+)
+expect(
+    'skills under .agents are imported', (foreign_brain / '.agents/skills/s2/SKILL.md').is_file()
+)
+expect(
+    'import_kept_out matches other spellings of the same folders',
     bx.import_kept_out('.Codex/config.toml')
     and bx.import_kept_out('.CLAUDE/Settings.json')
     and not bx.import_kept_out('wiki/.claude-notes.md')
@@ -392,7 +455,7 @@ check(
     and bx.import_kept_out('.claude/hooks/x.sh'),
 )
 
-if _fails:
-    print(f'\nFAIL {len(_fails)}: ' + ', '.join(_fails))
+if failed_labels:
+    print(f'\nFAIL {len(failed_labels)}: ' + ', '.join(failed_labels))
     sys.exit(1)
 print('\nOK - test_xuat_nhap_bo_nao: all pass')

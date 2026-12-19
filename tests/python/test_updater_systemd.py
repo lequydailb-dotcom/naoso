@@ -1,10 +1,11 @@
-"""the updater finds its own systemd unit and leaves that unit's cgroup before stopping it.
+"""The updater must find its own systemd unit and step out of that unit's cgroup before stopping it.
 
-Two bugs in the old updater on a native Linux install:
-- `systemctl stop naota` was hard-coded, so an install named with NAOTA_NAME (install.sh: naota-shop.service) stopped
-  the wrong instance, or none, and "naota.service" was looked up as a substring.
-- the updater ran inside the service's cgroup (start_new_session does not leave it). With KillMode=mixed, stopping the
-  service killed the updater too, halfway through, and Naota stayed down.
+The old updater had two faults on a native Linux install:
+- it always ran `systemctl stop naota`. An install named through NAOTA_NAME (install.sh makes
+  naota-shop.service) stopped some other instance or nothing, and "naota.service" was matched
+  as a substring.
+- it lived inside the service's cgroup, which start_new_session does not leave. Under
+  KillMode=mixed, stopping the service killed the updater halfway and Naota stayed down.
 
     python tests/python/test_updater_systemd.py
 """
@@ -18,7 +19,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'server'))
-import _paths  # noqa: E402,F401  - thư mục tạm riêng, tự xoá khi thoát (xem _paths.py)
+import _paths  # noqa: E402,F401  - private temp folder, removed on exit (see _paths.py)
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-upd-systemd-')
 import updater  # noqa: E402
@@ -29,150 +30,173 @@ fails = 0
 
 def check(name, cond, extra=''):
     global fails
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or not extra else f'  {extra}'))
-    if not cond:
-        fails += 1
+    if cond:
+        print('ok   ' + name)
+        return
+    fails += 1
+    print('FAIL ' + name + (f'  {extra}' if extra else ''))
 
 
-CG_V2 = '0::/system.slice/naota-shop.service\n'
-CG_V1 = '12:pids:/system.slice/naota.service\n1:name=systemd:/system.slice/naota.service\n'
-CG_USER = '0::/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-1.scope\n'
-check(
-    'unit name: NAOTA_NAME wins', updater.systemd_service_name('naota-shop', CG_V1) == 'naota-shop'
-)
+def answer(code=0, out='', err=''):
+    return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+
+
+def unit_files(listing):
+    return lambda *a, **k: answer(out=listing)
+
+
+def fresh_state():
+    us.write_state({'phase': 'preparing', 'result': None, 'error': None})
+
+
+V2_CGROUP = '0::/system.slice/naota-shop.service\n'
+V1_CGROUP = '12:pids:/system.slice/naota.service\n1:name=systemd:/system.slice/naota.service\n'
+TERMINAL_CGROUP = '0::/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-1.scope\n'
+name_of = updater.systemd_service_name
+
+check('unit name: NAOTA_NAME wins', name_of('naota-shop', V1_CGROUP) == 'naota-shop')
 check(
     'unit name: a NAOTA_NAME with odd characters is ignored',
-    updater.systemd_service_name('bad name;rm', CG_V2) == 'naota-shop',
+    name_of('bad name;rm', V2_CGROUP) == 'naota-shop',
 )
 check(
     'unit name: read from the cgroup (v2 and v1)',
-    updater.systemd_service_name('', CG_V2) == 'naota-shop'
-    and updater.systemd_service_name('', CG_V1) == 'naota',
+    name_of('', V2_CGROUP) == 'naota-shop' and name_of('', V1_CGROUP) == 'naota',
 )
-check(
-    'unit name: a terminal session falls back to naota',
-    updater.systemd_service_name('', CG_USER) == 'naota',
-)
-
-
-def unit_files(text):
-    return lambda *a, **k: SimpleNamespace(returncode=0, stdout=text, stderr='')
-
+check('unit name: a terminal session falls back to naota', name_of('', TERMINAL_CGROUP) == 'naota')
 
 with patch.dict(os.environ, {'NAOTA_NAME': 'naota'}):
-    with patch.object(
-        updater.subprocess, 'run', unit_files('naota-shop.service enabled enabled\n')
-    ):
+    listing = unit_files('naota-shop.service enabled enabled\n')
+    with patch.object(updater.subprocess, 'run', listing):
         check(
             'has_systemd: naota.service is not found inside naota-shop.service',
             updater.has_systemd() is False,
         )
-    with patch.object(updater.subprocess, 'run', unit_files('naota.service enabled enabled\n')):
+    listing = unit_files('naota.service enabled enabled\n')
+    with patch.object(updater.subprocess, 'run', listing):
         check('has_systemd: the exact unit is found', updater.has_systemd() is True)
 
-if hasattr(os, 'getuid'):
-    a = SimpleNamespace(
-        old_sha='abc123', old_version='0.1.0', target='0.2.0', port='7778', server_pid=42
+
+def launch_args(port):
+    return SimpleNamespace(
+        old_sha='abc123', old_version='0.1.0', target='0.2.0', port=port, server_pid=42
     )
-    cmd = updater._systemd_worker_command(a, 'naota-shop')
+
+
+def after(cmd, flag):
+    return cmd[cmd.index(flag) + 1]
+
+
+def systemd_mode(*a, **k):
+    return 'systemd'
+
+
+def fake_run(replies, seen):
+    """Stand in for subprocess.run: a normal user may not create system units, only user ones."""
+
+    def run(cmd, **kw):
+        seen.append((cmd, kw.get('env')))
+        if cmd[:2] == ['systemctl', 'show']:
+            return answer(out=replies.get(cmd[3], '') + '\n')
+        if cmd[:2] == ['systemd-run', '--user']:
+            return replies['user']
+        if cmd[0] == 'systemd-run':
+            return answer(
+                1,
+                err='Failed to start transient service unit: Interactive authentication required.',
+            )
+        return answer()
+
+    return run
+
+
+def user_launches(seen):
+    return [cmd for cmd, _ in seen if cmd[:2] == ['systemd-run', '--user']]
+
+
+if hasattr(os, 'getuid'):
+    worker = updater._systemd_worker_command(launch_args('7778'), 'naota-shop')
     check(
         "worker: started as its own transient unit, outside the service's cgroup",
-        cmd[0] == 'systemd-run' and any(x.startswith('--unit=naota-update-') for x in cmd),
+        worker[0] == 'systemd-run' and any(x.startswith('--unit=naota-update-') for x in worker),
     )
+    wanted = [
+        '--setenv=NAOTA_NAME=naota-shop',
+        '--setenv=NAOTA_PORT=7778',
+        f'--setenv=NAOTA_STATE_DIR={us.STATE_DIR}',
+        f'--property=User={os.getuid()}',
+    ]
     check(
         'worker: keeps the unit name, port and state folder, runs as the same user',
-        '--setenv=NAOTA_NAME=naota-shop' in cmd
-        and '--setenv=NAOTA_PORT=7778' in cmd
-        and f'--setenv=NAOTA_STATE_DIR={us.STATE_DIR}' in cmd
-        and f'--property=User={os.getuid()}' in cmd,
+        all(item in worker for item in wanted),
     )
     check(
         'worker: same arguments plus --systemd-worker, so it does not split again',
-        cmd[-1] == '--systemd-worker'
-        and cmd[cmd.index('--old-sha') + 1] == 'abc123'
-        and cmd[cmd.index('--target') + 1] == '0.2.0'
-        and cmd[cmd.index('--server-pid') + 1] == '42',
+        worker[-1] == '--systemd-worker'
+        and after(worker, '--old-sha') == 'abc123'
+        and after(worker, '--target') == '0.2.0'
+        and after(worker, '--server-pid') == '42',
     )
 
+    first_argv = ['updater.py', '--old-sha', 'abc', '--port', '7777']
     ran = []
+
+    def record_command(cmd, **kw):
+        ran.append(cmd[0])
+        return answer()
+
     with (
-        patch.object(updater, 'service_mode', lambda *x, **k: 'systemd'),
+        patch.object(updater, 'service_mode', systemd_mode),
         patch.object(updater, 'stop_server', lambda *x, **k: ran.append('stop')),
-        patch.object(
-            updater.subprocess,
-            'run',
-            lambda c, **k: ran.append(c[0]) or SimpleNamespace(returncode=0, stdout='', stderr=''),
-        ),
-        patch.object(sys, 'argv', ['updater.py', '--old-sha', 'abc', '--port', '7777']),
+        patch.object(updater.subprocess, 'run', record_command),
+        patch.object(sys, 'argv', first_argv),
     ):
-        rc = updater.main()
+        code = updater.main()
     check(
         'systemd: the first updater only hands over to the worker, it never stops the service itself',
-        rc == 0 and ran == ['systemd-run'],
+        code == 0 and ran == ['systemd-run'],
         ran,
     )
 
-    us.write_state({'phase': 'preparing', 'result': None, 'error': None})
+    fresh_state()
     with (
-        patch.object(updater, 'service_mode', lambda *x, **k: 'systemd'),
+        patch.object(updater, 'service_mode', systemd_mode),
         patch.object(updater, 'stop_server', lambda *x, **k: ran.append('stop')),
-        patch.object(
-            updater.subprocess,
-            'run',
-            lambda c, **k: SimpleNamespace(returncode=1, stdout='', stderr='Access denied'),
-        ),
-        patch.object(sys, 'argv', ['updater.py', '--old-sha', 'abc', '--port', '7777']),
+        patch.object(updater.subprocess, 'run', lambda c, **k: answer(1, err='Access denied')),
+        patch.object(sys, 'argv', first_argv),
     ):
-        rc = updater.main()
-    st = us.read_state()
+        code = updater.main()
+    saved = us.read_state()
     check(
         'systemd-run refused: Naota is left running and the screen says why',
-        rc == 1
+        code == 1
         and 'stop' not in ran
-        and st.get('phase') == 'error'
-        and 'Access denied' in (st.get('error') or ''),
-        st,
+        and saved.get('phase') == 'error'
+        and 'Access denied' in (saved.get('error') or ''),
+        saved,
     )
 
-    # ---- a service running as a normal user (User= in the unit) ----
-    # Real case: every click on Update failed with "Failed to start transient service unit: Interactive
-    # authentication required", because a normal user may not create system units. The worker now falls back to the
-    # user's own systemd manager and restarts Naota by signal, which needs no privileges.
-    def fake_run(answers, seen):
-        def _run(c, **k):
-            seen.append((c, k.get('env')))
-            if c[:2] == ['systemctl', 'show']:
-                return SimpleNamespace(returncode=0, stdout=answers.get(c[3], '') + '\n', stderr='')
-            if c[:2] == ['systemd-run', '--user']:
-                return answers['user']
-            if c[0] == 'systemd-run':
-                return SimpleNamespace(
-                    returncode=1,
-                    stdout='',
-                    stderr='Failed to start transient service unit: Interactive authentication required.',
-                )
-            return SimpleNamespace(returncode=0, stdout='', stderr='')
-
-        return _run
-
-    OK = SimpleNamespace(returncode=0, stdout='', stderr='')
-    NO_BUS = SimpleNamespace(
-        returncode=1, stdout='', stderr='Failed to connect to bus: No medium found'
-    )
-    a = SimpleNamespace(
-        old_sha='abc123', old_version='0.1.0', target='0.2.0', port='7777', server_pid=42
-    )
+    # Service running as a plain user (User= in the unit). Seen in the field: every Update click
+    # failed with "Interactive authentication required" because only root may create system
+    # units. The worker now moves to the user's own systemd manager and restarts Naota with a
+    # signal, which needs no extra rights.
+    GOOD = answer()
+    NO_BUS = answer(1, err='Failed to connect to bus: No medium found')
+    args = launch_args('7777')
+    as_user = patch.object(updater.os, 'geteuid', lambda: 1000)
 
     seen = []
     with (
-        patch.object(updater.os, 'geteuid', lambda: 1000),
-        patch.object(updater.subprocess, 'run', fake_run({'Restart': 'always', 'user': OK}, seen)),
+        as_user,
+        patch.object(
+            updater.subprocess, 'run', fake_run({'Restart': 'always', 'user': GOOD}, seen)
+        ),
     ):
-        ok = updater._launch_systemd_worker(a)
-    user_cmd = next((c for c, _ in seen if c[:2] == ['systemd-run', '--user']), None)
+        launched = updater._launch_systemd_worker(args)
+    user_cmd = next(iter(user_launches(seen)), None)
     check(
         "normal user: the system unit is refused, the user's own manager takes the worker",
-        ok and user_cmd,
+        launched and user_cmd,
         seen,
     )
     check(
@@ -181,116 +205,110 @@ if hasattr(os, 'getuid'):
         and user_cmd[-2:] == ['--systemd-worker', '--restart-by-signal']
         and not any(x.startswith('--property=User=') for x in user_cmd),
     )
+    runtime_dir = Path(f'/run/user/{os.getuid()}')
     check(
         'normal user: the worker gets the user bus even from inside a system service',
         all(
-            (env or {}).get('XDG_RUNTIME_DIR') is not None
-            or not Path(f'/run/user/{os.getuid()}').is_dir()
-            for c, env in seen
-            if c[:2] == ['systemd-run', '--user']
+            (env or {}).get('XDG_RUNTIME_DIR') is not None or not runtime_dir.is_dir()
+            for cmd, env in seen
+            if cmd[:2] == ['systemd-run', '--user']
         ),
     )
 
-    us.write_state({'phase': 'preparing', 'result': None, 'error': None})
+    fresh_state()
     seen = []
     with (
-        patch.object(updater.os, 'geteuid', lambda: 1000),
+        as_user,
         patch.object(
             updater.subprocess, 'run', fake_run({'Restart': 'always', 'user': NO_BUS}, seen)
         ),
     ):
-        ok = updater._launch_systemd_worker(a)
-    err = us.read_state().get('error') or ''
+        launched = updater._launch_systemd_worker(args)
+    message = us.read_state().get('error') or ''
+    needed = [
+        'Interactive authentication required',
+        'git pull --ff-only',
+        'systemctl restart',
+        'enable-linger',
+    ]
     check(
         'no user manager either: Naota is left running and the screen says how to update and how to fix the button',
-        not ok
-        and 'Interactive authentication required' in err
-        and 'git pull --ff-only' in err
-        and 'systemctl restart' in err
-        and 'enable-linger' in err,
-        err,
+        not launched and all(part in message for part in needed),
+        message,
     )
 
-    # Real case on a VPS without linger: /run/user is root-only, so even checking it raised PermissionError, the
-    # updater died and the page waited at "preparing" for good. It must carry on to the readable error instead.
-    us.write_state({'phase': 'preparing', 'result': None, 'error': None})
+    # Field case on a VPS with no linger: /run/user is readable by root only, so the mere check
+    # raised PermissionError, the updater died and the page sat on "preparing" forever. It has to
+    # reach the readable error instead.
+    fresh_state()
     seen = []
 
     class _RunUserRefused(type(Path())):
-        # Only the runtime dir probe is refused; the state file and the repo paths must still work.
+        # Only the runtime folder probe fails; the state file and repo paths keep working.
         def is_dir(self):
             if 'user' in self.parts:
                 raise PermissionError(13, 'Permission denied', str(self))
             return super().is_dir()
 
     with (
-        patch.object(updater.os, 'geteuid', lambda: 1000),
+        as_user,
         patch.dict(updater.os.environ, {'XDG_RUNTIME_DIR': '/run/user/988'}),
         patch.object(updater, 'Path', _RunUserRefused),
         patch.object(
             updater.subprocess, 'run', fake_run({'Restart': 'always', 'user': NO_BUS}, seen)
         ),
     ):
-        ok = updater._launch_systemd_worker(a)
+        launched = updater._launch_systemd_worker(args)
+    saved = us.read_state()
     check(
         'a root-only /run/user does not crash the updater: the page gets the error and the fix',
-        not ok
-        and us.read_state().get('phase') == 'error'
-        and 'enable-linger' in (us.read_state().get('error') or ''),
-        us.read_state(),
+        not launched
+        and saved.get('phase') == 'error'
+        and 'enable-linger' in (saved.get('error') or ''),
+        saved,
     )
 
-    us.write_state({'phase': 'preparing', 'result': None, 'error': None})
+    fresh_state()
     seen = []
     with (
-        patch.object(updater.os, 'geteuid', lambda: 1000),
+        as_user,
         patch.object(
-            updater.subprocess, 'run', fake_run({'Restart': 'on-failure', 'user': OK}, seen)
+            updater.subprocess, 'run', fake_run({'Restart': 'on-failure', 'user': GOOD}, seen)
         ),
     ):
-        ok = updater._launch_systemd_worker(a)
+        launched = updater._launch_systemd_worker(args)
     check(
         'only Restart=always is restarted by signal (on-failure treats SIGTERM as clean and stays down)',
-        not ok and not any(c[:2] == ['systemd-run', '--user'] for c, _ in seen),
+        not launched and not user_launches(seen),
         seen,
     )
 
-    # The worker in signal mode: the old server keeps running while the release is merged, then one signal swaps it.
-    killed, logs = [], []
+    # Signal mode: the old server keeps serving while the release is merged, one signal swaps it.
+    signalled, notes = [], []
     with (
         patch.object(updater, '_unit_main_pid', lambda name: 4242),
-        patch.object(updater, '_kill_pid', lambda pid, timeout_s=15: killed.append(pid)),
-        patch.object(updater, 'log', logs.append),
+        patch.object(updater, '_kill_pid', lambda pid, timeout_s=15: signalled.append(pid)),
+        patch.object(updater, 'log', notes.append),
     ):
         updater.stop_server('systemd-signal', 4242, '7777')
-        check('signal mode: stopping does not touch the running server', killed == [])
+        check('signal mode: stopping does not touch the running server', signalled == [])
         updater.start_server('systemd-signal', '7777')
         check(
             "signal mode: starting signals the unit's main process so systemd brings up the new code",
-            killed == [4242],
+            signalled == [4242],
         )
 
     modes = []
+
+    def stop_and_bail(mode, *x, **k):
+        modes.append(mode)
+        raise SystemExit(7)
+
+    worker_argv = first_argv + ['--systemd-worker', '--restart-by-signal']
     with (
-        patch.object(updater, 'service_mode', lambda *x, **k: 'systemd'),
-        patch.object(
-            updater,
-            'stop_server',
-            lambda m, *x, **k: modes.append(m) or (_ for _ in ()).throw(SystemExit(7)),
-        ),
-        patch.object(
-            sys,
-            'argv',
-            [
-                'updater.py',
-                '--old-sha',
-                'abc',
-                '--port',
-                '7777',
-                '--systemd-worker',
-                '--restart-by-signal',
-            ],
-        ),
+        patch.object(updater, 'service_mode', systemd_mode),
+        patch.object(updater, 'stop_server', stop_and_bail),
+        patch.object(sys, 'argv', worker_argv),
     ):
         try:
             updater.main()

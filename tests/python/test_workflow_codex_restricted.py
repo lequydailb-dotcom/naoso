@@ -1,4 +1,4 @@
-"""A restricted workflow step picks ChatGPT, but does not inherit the full hub or native powers."""
+"""A workflow step with limited rights may run on ChatGPT, yet never gets the whole hub or native tools."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 import asyncio
@@ -15,13 +15,13 @@ import mcp_hub
 import workflow_codex
 from starlette.requests import Request
 
-STATE_ROOT = os.environ['NAOTA_STATE_DIR']
-CHATGPT_MODEL = 'gpt-6-astra'
-ALLOWLIST_HEADER = 'mcp_servers.naota.http_headers.X-Naota-Tool-Allowlist='
+BRAIN_DIR = os.environ['NAOTA_STATE_DIR']
+GPT_MODEL = 'gpt-6-astra'
+SCOPE_HEADER_PREFIX = 'mcp_servers.naota.http_headers.X-Naota-Tool-Allowlist='
 
-# Settings every restricted Codex step must carry, whatever its mode: no shell, apps, plugins,
-# computer use or sub-agents, the user's own MCP servers switched off, and Naota's hub mandatory.
-LOCKED_DOWN_CONFIG = [
+# Present on every limited Codex step in any mode: shell, apps, plugins, computer use and
+# sub-agents are off, the user's own MCP servers are disabled, and Naota's hub is required.
+REQUIRED_LOCKS = (
     'features.shell_tool=false',
     'features.apps=false',
     'features.plugins=false',
@@ -29,35 +29,39 @@ LOCKED_DOWN_CONFIG = [
     'features.multi_agent=false',
     'mcp_servers.node_repl.enabled=false',
     'mcp_servers.naota.required=true',
-]
-READ_TOOLS = {'naota_read_file', 'naota_list_dir', 'naota_search_files', 'audio_review'}
-WRITE_TOOLS = {'naota_write_file', 'naota_edit_file'}
+)
+READING_TOOLS = {'naota_read_file', 'naota_list_dir', 'naota_search_files', 'audio_review'}
+WRITING_TOOLS = {'naota_write_file', 'naota_edit_file'}
 
 
-def apply_hub(cli, root):
+def attach_test_hub(cli, root):
     cli.profile = 'test'
     cli.hub_turn = True
     cli.vault_root = root
 
 
-def allowlisted_tools(cli):
-    header = next(item for item in cli.extra_config if item.startswith(ALLOWLIST_HEADER))
-    # The header value is JSON quoted as a JSON string, so it decodes twice.
+def scoped_tool_names(cli):
+    header = next(line for line in cli.extra_config if line.startswith(SCOPE_HEADER_PREFIX))
+    # The value is a JSON list wrapped once more as a JSON string, hence two decodes.
     return set(json.loads(json.loads(header.split('=', 1)[1])))
 
 
-def tool_call(request_id, tool_name):
-    return {
-        'id': request_id,
-        'method': 'tools/call',
-        'params': {'name': tool_name, 'arguments': {}},
-    }
+def jsonrpc_tool_call(request_id, name):
+    return {'id': request_id, 'method': 'tools/call', 'params': {'name': name, 'arguments': {}}}
+
+
+def must_raise_value_error(action, complaint):
+    try:
+        action()
+    except ValueError:
+        return
+    raise AssertionError(complaint)
 
 
 def check_codex_factory():
     with (
-        patch.object(main, '_brain_root', return_value=Path(STATE_ROOT)),
-        patch.object(main, '_apply_codex_hub', side_effect=apply_hub),
+        patch.object(main, '_brain_root', return_value=Path(BRAIN_DIR)),
+        patch.object(main, '_apply_codex_hub', side_effect=attach_test_hub),
         patch.object(main, '_codex_user_mcp_servers', return_value=['node_repl']),
         patch.object(main, '_codex_safe_model', side_effect=lambda model: model),
         patch.object(main.openai_oauth, 'write_codex_auth'),
@@ -66,193 +70,183 @@ def check_codex_factory():
         patch.object(workflow_codex.CodexCLI, 'is_available', return_value=True),
     ):
         main.codex_models.efforts_for = lambda model: ['high']
-        for mode in ['suggest', 'auto']:
-            allowed = main.READONLY_TOOLS if mode == 'suggest' else main.SAFE_FILE_TOOLS
-            factory, *_ = main._workflow_agent_helpers('brain', allowed, mode)
-            cli = factory(
-                'test',
-                CHATGPT_MODEL,
-                'openai-oauth',
-                extra_tools=['audio_review'],
-                reasoning='high',
+        for mode, granted in (('suggest', main.READONLY_TOOLS), ('auto', main.SAFE_FILE_TOOLS)):
+            make_engine, *_ = main._workflow_agent_helpers('brain', granted, mode)
+            cli = make_engine(
+                'test', GPT_MODEL, 'openai-oauth', extra_tools=['audio_review'], reasoning='high'
             )
-            assert 'model_reasoning_effort=high' in cli.extra_config
+            config = cli.extra_config
+            assert 'model_reasoning_effort=high' in config
             assert cli.sandbox == 'read-only'
-            assert f'{mcp_hub.CODEX_MODE_KEY}="{mode}"' in cli.extra_config
-            for setting in LOCKED_DOWN_CONFIG:
-                assert setting in cli.extra_config
-            expected_tools = READ_TOOLS | WRITE_TOOLS if mode == 'auto' else READ_TOOLS
-            assert allowlisted_tools(cli) == expected_tools
-            assert cli.model == CHATGPT_MODEL
+            assert f'{mcp_hub.CODEX_MODE_KEY}="{mode}"' in config
+            for lock in REQUIRED_LOCKS:
+                assert lock in config
+            wanted = READING_TOOLS | WRITING_TOOLS if mode == 'auto' else READING_TOOLS
+            assert scoped_tool_names(cli) == wanted
+            assert cli.model == GPT_MODEL
             print('PASS factory ChatGPT', mode, 'scoped hub and native restrictions')
 
 
-class FakeClaude:
-    def __init__(self, **kw):
-        self.kw = kw
+class StubClaudeEngine:
+    def __init__(self, **options):
+        self.kw = options
         self.extra_config = []
 
 
 def check_fallback_to_gated_claude():
-    # If the restricted Codex setup cannot be assembled (no Codex CLI, no hub profile...), the step
-    # goes down the gated Claude Code path every such step used before, rather than breaking a
-    # workflow that works today.
-    engines_built = []
+    # When the limited Codex setup cannot be put together (Codex CLI missing, no hub profile...),
+    # the step falls back to the gated Claude Code route these steps always used, so a workflow
+    # that works today keeps working.
+    built = []
 
-    def build_fake_claude(**kw):
-        engines_built.append(FakeClaude(**kw))
-        return engines_built[-1]
+    def make_stub(**options):
+        built.append(StubClaudeEngine(**options))
+        return built[-1]
 
     with (
-        patch.object(main, '_brain_root', return_value=Path(STATE_ROOT)),
-        patch.object(main, '_apply_codex_hub', side_effect=apply_hub),
+        patch.object(main, '_brain_root', return_value=Path(BRAIN_DIR)),
+        patch.object(main, '_apply_codex_hub', side_effect=attach_test_hub),
         patch.object(main, '_codex_user_mcp_servers', return_value=[]),
         patch.object(
             main.openai_oauth, 'write_codex_auth', side_effect=AssertionError('Codex auth written')
         ),
-        patch.object(main, 'claude_engine', side_effect=build_fake_claude),
+        patch.object(main, 'claude_engine', side_effect=make_stub),
         patch.object(workflow_codex.CodexCLI, 'is_available', return_value=False),
     ):
-        factory, *_ = main._workflow_agent_helpers('brain', main.READONLY_TOOLS, 'suggest')
-        engine = factory('test', CHATGPT_MODEL, 'openai-oauth')
-        assert engines_built and engine is not None, 'the gated Claude Code engine was not built'
-        claude = engines_built[-1]
-        assert list(claude.kw['allowed_tools']) == list(main.READONLY_TOOLS), claude.kw
-        assert claude.kw['tag'] == 'workflow'
-        assert {'Bash', 'WebFetch', 'WebSearch', 'Task'} <= set(claude.disallowed_tools)
-        assert claude.model != CHATGPT_MODEL, 'a ChatGPT model name must not reach Claude Code'
-        print('PASS a restricted ChatGPT step without Codex runs on the gated Claude Code path')
+        make_engine, *_ = main._workflow_agent_helpers('brain', main.READONLY_TOOLS, 'suggest')
+        result = make_engine('test', GPT_MODEL, 'openai-oauth')
+    assert built and result is not None, 'the gated Claude Code engine was not built'
+    stub = built[-1]
+    assert list(stub.kw['allowed_tools']) == list(main.READONLY_TOOLS), stub.kw
+    assert stub.kw['tag'] == 'workflow'
+    assert {'Bash', 'WebFetch', 'WebSearch', 'Task'} <= set(stub.disallowed_tools)
+    assert stub.model != GPT_MODEL, 'a ChatGPT model name must not reach Claude Code'
+    print('PASS a restricted ChatGPT step without Codex runs on the gated Claude Code path')
 
 
 def check_static_guards():
-    main_source = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+    server_main = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
     assert (
-        'return _step_engine(codex, "openai-oauth")' in main_source
+        'return _step_engine(codex, "openai-oauth")' in server_main
     ), 'the restricted ChatGPT step lost its account rotation'
 
-    # Native powers the hub cannot scope must be refused, not quietly widened.
-    for native in [['Bash'], ['Task']]:
-        try:
-            workflow_codex.hub_allowlist(native)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError('Unsupported native permission was widened')
+    # Native rights the hub has no way to scope are rejected outright, never silently widened.
+    for native_tools in (['Bash'], ['Task']):
+        must_raise_value_error(
+            lambda: workflow_codex.hub_allowlist(native_tools),
+            'Unsupported native permission was widened',
+        )
 
-    # A server name with dots would smuggle extra keys into the CLI config.
+    # Dots in a server name would inject extra keys into the CLI config.
     with patch.object(workflow_codex, 'codex_sandbox_cho_mode', return_value='read-only'):
-        try:
-            workflow_codex.build(
+        must_raise_value_error(
+            lambda: workflow_codex.build(
                 cwd='.',
                 model=None,
                 instructions='',
                 allowed=[],
                 mode='suggest',
-                apply_hub=apply_hub,
+                apply_hub=attach_test_hub,
                 extra_servers=['server.with.dots'],
-            )
-        except ValueError:
-            pass
-        else:
-            raise AssertionError('Unsafe CLI configuration key was accepted')
+            ),
+            'Unsafe CLI configuration key was accepted',
+        )
 
 
 async def check_hub_scoping():
-    invoked = []
+    calls_made = []
 
-    async def fake_read(args):
-        invoked.append('read')
-        return 'read-ok'
+    def recording_tool(label):
+        async def run(args):
+            calls_made.append(label)
+            return f'{label}-ok'
 
-    async def fake_write(args):
-        invoked.append('write')
-        return 'write-ok'
+        return run
 
-    tool_names = ['naota_read_file', 'naota_write_file']
-    specs = [{'fn': name, 'description': name, 'schema': {}} for name in tool_names]
-    routes = {'naota_read_file': {'call': fake_read}, 'naota_write_file': {'call': fake_write}}
+    names = ('naota_read_file', 'naota_write_file')
+    specs = [{'fn': name, 'description': name, 'schema': {}} for name in names]
+    routes = {
+        'naota_read_file': {'call': recording_tool('read')},
+        'naota_write_file': {'call': recording_tool('write')},
+    }
 
-    async def no_external_mcp(*args, **kwargs):
+    async def nothing_external(*args, **kwargs):
         return [], {}
 
-    def discover(allowlist):
-        return mcp_hub.discover_all(
-            'auto', STATE_ROOT, include_plugins=False, tool_allowlist=allowlist
-        )
+    def discover(scope):
+        return mcp_hub.discover_all('auto', BRAIN_DIR, include_plugins=False, tool_allowlist=scope)
 
-    def call(request_id, tool_name):
+    def send(request_id, name):
         return mcp_hub._handle_one(
-            tool_call(request_id, tool_name),
+            jsonrpc_tool_call(request_id, name),
             'auto',
             include_plugins=False,
-            vault_root=STATE_ROOT,
+            vault_root=BRAIN_DIR,
             tool_allowlist=['naota_read_file'],
         )
 
     with (
         patch.object(mcp_hub.mcp_store, 'resolved', return_value=[]),
-        patch.object(mcp_hub.mcp_client, 'discover_resolved', side_effect=no_external_mcp),
+        patch.object(mcp_hub.mcp_client, 'discover_resolved', side_effect=nothing_external),
         patch.object(mcp_hub, '_builtin_tools', return_value=(specs, routes)),
         patch.object(main.plugins_host, 'has_tool_hooks', return_value=False),
     ):
         mcp_hub._cache.clear()
-        read_tools, read_routes = await discover(['naota_read_file'])
+        read_specs, read_routes = await discover(['naota_read_file'])
         _, write_routes = await discover(['naota_write_file'])
-        # Two scopes must not share a cache entry.
-        assert {tool['fn'] for tool in read_tools} == {'naota_read_file'}
+        # Each scope gets its own cache entry.
+        assert {spec['fn'] for spec in read_specs} == {'naota_read_file'}
         assert set(read_routes) == {'naota_read_file'} and set(write_routes) == {'naota_write_file'}
-        # An empty allowlist means nothing at all, not everything.
-        no_tools, no_routes = await discover([])
-        assert no_tools == [] and no_routes == {}
-        forged = await call(1, 'naota_write_file')
-        assert forged['result']['isError'] and not invoked
-        allowed = await call(2, 'naota_read_file')
-        assert not allowed['result']['isError'] and invoked == ['read']
-        print('PASS hub denies forged calls, isolates scope caches and treats [] as deny-all')
+        # [] grants no tools at all, it is not "no limit".
+        empty_specs, empty_routes = await discover([])
+        assert empty_specs == [] and empty_routes == {}
+        out_of_scope = await send(1, 'naota_write_file')
+        assert out_of_scope['result']['isError'] and not calls_made
+        in_scope = await send(2, 'naota_read_file')
+        assert not in_scope['result']['isError'] and calls_made == ['read']
+    print('PASS hub denies forged calls, isolates scope caches and treats [] as deny-all')
 
 
-INVALID_ALLOWLIST_HEADERS = [
+BAD_SCOPE_HEADERS = (
     'null',
     '{}',
     '"read"',
     '["bad name"]',
     '[2]',
     '[' + ','.join(['"a"'] * 257) + ']',
-]
+)
 
 
 async def check_http_scope():
-    async def receive():
+    async def body():
         return {'type': 'http.request', 'body': b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'}
 
-    def hub_request(allowlist_header):
-        scope = {
-            'type': 'http',
-            'method': 'POST',
-            'path': '/hub/mcp',
-            'headers': [
-                (b'authorization', b'Bearer TEST'),
-                (b'x-naota-tool-allowlist', allowlist_header.encode()),
-            ],
-        }
-        return Request(scope, receive)
+    def post_to_hub(scope_header):
+        headers = [
+            (b'authorization', b'Bearer TEST'),
+            (b'x-naota-tool-allowlist', scope_header.encode()),
+        ]
+        return Request(
+            {'type': 'http', 'method': 'POST', 'path': '/hub/mcp', 'headers': headers}, body
+        )
 
     with patch.object(mcp_hub, 'hub_token', return_value='TEST'):
-        for header in INVALID_ALLOWLIST_HEADERS:
-            assert (await mcp_hub.handle_http(hub_request(header))).status_code == 400
-        with patch.object(mcp_hub, 'tra_loi_jsonrpc', new=AsyncMock(return_value='OK')) as dispatch:
-            assert await mcp_hub.handle_http(hub_request('[]')) == 'OK'
-            assert dispatch.call_args.kwargs['tool_allowlist'] == []
-        # Even a wildcard scope may not reach the chat bridge through naota_run_tool.
-        bridge_escape = AsyncMock(side_effect=AssertionError('bridge escape'))
-        with patch('chat_bridge.goi_tool', new=bridge_escape):
-            denied = await mcp_hub._handle_one(
-                tool_call(1, 'naota_run_tool'), 'auto', gate={}, tool_allowlist=['*']
+        for header in BAD_SCOPE_HEADERS:
+            assert (await mcp_hub.handle_http(post_to_hub(header))).status_code == 400
+        with patch.object(mcp_hub, 'tra_loi_jsonrpc', new=AsyncMock(return_value='OK')) as answer:
+            assert await mcp_hub.handle_http(post_to_hub('[]')) == 'OK'
+            assert answer.call_args.kwargs['tool_allowlist'] == []
+        # A '*' scope still cannot get to the chat bridge by way of naota_run_tool.
+        with patch(
+            'chat_bridge.goi_tool', new=AsyncMock(side_effect=AssertionError('bridge escape'))
+        ):
+            refused = await mcp_hub._handle_one(
+                jsonrpc_tool_call(1, 'naota_run_tool'), 'auto', gate={}, tool_allowlist=['*']
             )
-            assert denied['result']['isError']
-        doc_specs = [{'fn': 'read_doc', 'description': 'read', 'schema': {}}]
+            assert refused['result']['isError']
+        doc_tool = [{'fn': 'read_doc', 'description': 'read', 'schema': {}}]
         with patch.object(
-            mcp_hub.chatbot_doc_tools, 'build', return_value=(doc_specs, {'read_doc': {}})
+            mcp_hub.chatbot_doc_tools, 'build', return_value=(doc_tool, {'read_doc': {}})
         ):
             doc_mode = mcp_hub.chatbot_doc_tools.MODE
             assert await mcp_hub.discover_all(doc_mode, tool_allowlist=[]) == ([], {})

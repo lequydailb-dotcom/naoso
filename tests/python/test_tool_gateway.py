@@ -1,13 +1,14 @@
-"""Tools hidden behind a gateway (Composio, a Composio or Gmail connector on the Claude account) are found.
+"""Tools that sit behind a gateway (Composio, or a Composio/Gmail connector on the Claude account)
+can still be found.
 
     python tests/run.py tool_gateway      (no network)
 
-Owner report 2026-11-23: Composio lists a handful of meta tools (COMPOSIO_SEARCH_TOOLS, COMPOSIO_MULTI_EXECUTE_TOOL)
-while the hundreds of app tools behind them (GMAIL_SEND_EMAIL, NOTION_CREATE_PAGE...) never reach Naota's tool list.
-naota_search_tools ranked only what it could see, so "gmail" came back as Resend, "gửi tin slack" as Zalo, and the
-model said the app was not connected. A claude.ai account connector matched only when the request said its exact
-name, so "đọc email mới nhất" never pointed at the Gmail connector, and a "Composio" connector on the Claude account
-never matched "notion".
+Reported by the owner on 2026-11-23. Composio exposes only a few meta tools
+(COMPOSIO_SEARCH_TOOLS, COMPOSIO_MULTI_EXECUTE_TOOL); the hundreds of app tools behind them
+(GMAIL_SEND_EMAIL, NOTION_CREATE_PAGE...) never show up in Naota's list. naota_search_tools ranked
+only what it saw, so "gmail" turned into Resend, "gửi tin slack" into Zalo, and the model claimed
+the app was missing. A claude.ai account connector matched only on its exact name, so "đọc email
+mới nhất" never reached the Gmail connector and an account "Composio" never matched "notion".
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -17,30 +18,76 @@ import os
 import tempfile
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-toolgateway-'))
-# The Codex hub profile is written under ~/.codex: keep it out of the real home.
+# The Codex hub profile lands in ~/.codex, so point HOME somewhere disposable.
 os.environ['HOME'] = tempfile.mkdtemp(prefix='naota-toolgateway-home-')
 
 import tool_finder  # noqa: E402
 import mcp_hub  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, them=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or them is None else f'  [{them}]'))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, info=None):
+    note = '' if passed or info is None else f'  [{info}]'
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failed.append(label)
 
 
-# The search tool's description as Composio really sends it (shortened), connected apps included.
-_SEARCH_DESC = (
-    'Tool Server Info: Composio connects 500+ apps\u2014Slack, GitHub, Notion, Google Workspace (Gmail, Sheets, '
-    'Drive, Calendar), Microsoft (Outlook, Teams), X/Twitter, Figma, and more\u2014for seamless cross-app '
-    'automation.\n  Use this tool to discover relevant tools plus the recommended plan.\n'
-    '- User has manually connected the apps: ahrefs_mcp, facebook, gmail, google_analytics, googlecalendar, '
-    'googledrive, googlesheets, pinterest. Prefer these apps when intent is unclear.\n'
-    'Splitting guidelines (Important):\n  1. Atomic queries: 1 query = 1 tool call.'
+# Composio's real search tool description, trimmed, including the list of connected apps.
+COMPOSIO_SEARCH_DESC = (
+    'Tool Server Info: Composio connects 500+ apps\u2014Slack, GitHub, Notion, Google Workspace '
+    '(Gmail, Sheets, Drive, Calendar), Microsoft (Outlook, Teams), X/Twitter, Figma, and '
+    'more\u2014for seamless cross-app automation.\n  Use this tool to discover relevant tools plus '
+    'the recommended plan.\n- User has manually connected the apps: ahrefs_mcp, facebook, gmail, '
+    'google_analytics, googlecalendar, googledrive, googlesheets, pinterest. Prefer these apps '
+    'when intent is unclear.\nSplitting guidelines (Important):\n  1. Atomic queries: 1 query = 1 '
+    'tool call.'
 )
+
+DIRECT_SOURCES = [
+    (
+        'pos-demo',
+        'Demo Shop',
+        'pos',
+        'pos_list_orders',
+        'List orders of the shop, filter by status and created date.',
+    ),
+    (
+        'pos-demo',
+        'Demo Shop',
+        'pos',
+        'pos_statistic_revenue',
+        'Revenue statistics: total sales and order count per day.',
+    ),
+    (
+        'zalo-owner',
+        'Shop Owner',
+        'zalo',
+        'zalo_send_message',
+        'Send a text message to a Zalo user or group thread.',
+    ),
+    (
+        'zalo-owner',
+        'Shop Owner',
+        'zalo',
+        'zalo_get_history',
+        'Get the message history of a Zalo thread.',
+    ),
+    ('resend', 'Resend', 'resend', 'send-email', 'Send an email with Resend.'),
+    ('resend', 'Resend', 'resend', 'list-emails', 'List sent emails.'),
+]
+COMPOSIO_TOOLS = [
+    ('COMPOSIO_SEARCH_TOOLS', COMPOSIO_SEARCH_DESC),
+    (
+        'COMPOSIO_MULTI_EXECUTE_TOOL',
+        'Fast and parallel tool executor for tools discovered through COMPOSIO_SEARCH_TOOLS.',
+    ),
+    (
+        'COMPOSIO_MANAGE_CONNECTIONS',
+        "Create or manage connections to user's apps. Supports multiple accounts per toolkit.",
+    ),
+]
 
 
 def tool(ns, name, desc, cid='', label=''):
@@ -56,94 +103,53 @@ def tool(ns, name, desc, cid='', label=''):
     }
 
 
-def _pool(with_composio=True):
-    pool = [
-        tool(
-            'pos-demo',
-            'pos_list_orders',
-            'List orders of the shop, filter by status and created date.',
-            'pos',
-            'Demo Shop',
-        ),
-        tool(
-            'pos-demo',
-            'pos_statistic_revenue',
-            'Revenue statistics: total sales and order count per day.',
-            'pos',
-            'Demo Shop',
-        ),
-        tool(
-            'zalo-owner',
-            'zalo_send_message',
-            'Send a text message to a Zalo user or group thread.',
-            'zalo',
-            'Shop Owner',
-        ),
-        tool(
-            'zalo-owner',
-            'zalo_get_history',
-            'Get the message history of a Zalo thread.',
-            'zalo',
-            'Shop Owner',
-        ),
-        tool('resend', 'send-email', 'Send an email with Resend.', 'resend', 'Resend'),
-        tool('resend', 'list-emails', 'List sent emails.', 'resend', 'Resend'),
-    ]
+def make_pool(with_composio=True):
+    tools = [tool(ns, name, desc, cid, label) for ns, label, cid, name, desc in DIRECT_SOURCES]
     if with_composio:
-        pool += [
-            tool('composio', 'COMPOSIO_SEARCH_TOOLS', _SEARCH_DESC, 'composio', 'Composio'),
-            tool(
-                'composio',
-                'COMPOSIO_MULTI_EXECUTE_TOOL',
-                'Fast and parallel tool executor for tools discovered through COMPOSIO_SEARCH_TOOLS.',
-                'composio',
-                'Composio',
-            ),
-            tool(
-                'composio',
-                'COMPOSIO_MANAGE_CONNECTIONS',
-                "Create or manage connections to user's apps. Supports multiple accounts per toolkit.",
-                'composio',
-                'Composio',
-            ),
+        tools += [
+            tool('composio', name, desc, 'composio', 'Composio') for name, desc in COMPOSIO_TOOLS
         ]
-    return pool
+    return tools
 
 
-# ---- 1. Reading a gateway ----------------------------------------------------------------------------------------
-gw = tool_finder.gateway_info([t for t in _pool() if t['namespace'] == 'composio'])
-check('Composio is recognised as a gateway', bool(gw))
+def in_namespace(ns):
+    return [t for t in make_pool() if t['namespace'] == ns]
+
+
+# === 1. recognising a gateway
+gateway = tool_finder.gateway_info(in_namespace('composio'))
+check('Composio counts as a gateway', bool(gateway))
 check(
-    'its search tool is COMPOSIO_SEARCH_TOOLS', gw and gw['tool']['name'] == 'COMPOSIO_SEARCH_TOOLS'
+    'COMPOSIO_SEARCH_TOOLS is its search tool',
+    gateway and gateway['tool']['name'] == 'COMPOSIO_SEARCH_TOOLS',
 )
 check(
-    'connected apps are read from its description, slugs normalised',
-    gw and gw['connected'][:3] == ['ahrefs', 'facebook', 'gmail'],
-    gw and gw['connected'],
+    'the connected apps come from its description with normalised slugs',
+    gateway and gateway['connected'][:3] == ['ahrefs', 'facebook', 'gmail'],
+    gateway and gateway['connected'],
 )
-check("'500+ apps' makes it reach any known app", gw and gw['universal'])
+check("'500+ apps' lets it cover every known app", gateway and gateway['universal'])
+check('a plain source is no gateway', tool_finder.gateway_info(in_namespace('pos-demo')) is None)
+spellings = ('googlecalendar', 'Google Calendar', 'google_calendar')
 check(
-    'an ordinary source is not a gateway',
-    tool_finder.gateway_info([t for t in _pool() if t['namespace'] == 'pos-demo']) is None,
+    'googlecalendar, Google Calendar and google_calendar share one app id',
+    {tool_finder.app_id(s) for s in spellings} == {'googlecalendar'},
 )
+check('apps_in understands a Composio slug', tool_finder.apps_in('GMAIL_SEND_EMAIL') == ['gmail'])
 check(
-    'app ids: googlecalendar / Google Calendar / google_calendar are one app',
-    {tool_finder.app_id(s) for s in ('googlecalendar', 'Google Calendar', 'google_calendar')}
-    == {'googlecalendar'},
+    'apps_in finds no app where none is named', tool_finder.apps_in('doanh thu pos hôm nay') == []
 )
-check('apps_in reads a Composio slug', tool_finder.apps_in('GMAIL_SEND_EMAIL') == ['gmail'])
-check('apps_in ignores a request naming no app', tool_finder.apps_in('doanh thu pos hôm nay') == [])
 
-# ---- 2. Ranking ----------------------------------------------------------------------------------------------------
-idx = tool_finder.Index(_pool())
+# === 2. ranking
+index = tool_finder.Index(make_pool())
 
 
-def top(q):
-    r = idx.search(q)
-    return [t['name'] for t, _s in r['hits']], r
+def ranked(query, idx=index):
+    found = idx.search(query)
+    return [t['name'] for t, _score in found['hits']], found
 
 
-for q in (
+APP_REQUESTS = [
     'gmail',
     'đọc email gmail mới nhất',
     'tạo trang notion',
@@ -152,248 +158,267 @@ for q in (
     'ghi vào google sheet',
     'xem lịch google calendar hôm nay',
     'GMAIL_SEND_EMAIL',
-):
-    names, r = top(q)
+]
+for query in APP_REQUESTS:
+    names, found = ranked(query)
     check(
-        f"'{q}' -> the Composio search comes first",
+        f"'{query}' puts the Composio search on top",
         names[:1] == ['COMPOSIO_SEARCH_TOOLS'],
         names[:3],
     )
-    check(f"'{q}' -> named in via", any(v['named'] for v in r['via']), r['via'])
+    check(f"'{query}' is named in via", any(v['named'] for v in found['via']), found['via'])
 
-names, r = top('đọc email mới nhất')
+names, found = ranked('đọc email mới nhất')
+via = found['via']
 check(
-    "an app's job without its name -> gateway offered as related, not above the hits",
-    [v['apps'] for v in r['via']] == [['gmail']] and not r['via'][0]['named'],
-    r['via'],
+    'an app task with no app name gets the gateway as related only, not above the hits',
+    [v['apps'] for v in via] == [['gmail']] and not via[0]['named'],
+    via,
 )
-names, r = top('doanh thu pos hôm nay')
+names, found = ranked('doanh thu pos hôm nay')
 check(
-    'a request for a direct source is untouched',
-    names[:1] == ['pos_statistic_revenue'] and not r['via'],
+    'a request for a direct source is left alone',
+    names[:1] == ['pos_statistic_revenue'] and not found['via'],
     names,
 )
-names, r = top('gửi tin zalo cho Lan')
-check('Zalo stays Zalo', names[:1] == ['zalo_send_message'] and not r['via'], names)
-names, r = top('COMPOSIO_MANAGE_CONNECTIONS')
-check('an exact tool name still wins', names == ['COMPOSIO_MANAGE_CONNECTIONS'], names)
+names, found = ranked('gửi tin zalo cho Lan')
+check('Zalo still means Zalo', names[:1] == ['zalo_send_message'] and not found['via'], names)
+names, found = ranked('COMPOSIO_MANAGE_CONNECTIONS')
+check('an exact tool name still comes first', names == ['COMPOSIO_MANAGE_CONNECTIONS'], names)
 
-# A pool with a direct Gmail source: that source first, the gateway only next to it.
-direct = _pool() + [
-    tool('gmail', 'gmail_search_threads', 'Search Gmail threads.', 'gmail', 'Gmail')
-]
-names, r = (
-    [t['name'] for t, _s in tool_finder.Index(direct).search('gmail')['hits']],
-    tool_finder.Index(direct).search('gmail'),
+# With Gmail connected directly, that source leads and the gateway only sits beside it.
+gmail_tool = tool('gmail', 'gmail_search_threads', 'Search Gmail threads.', 'gmail', 'Gmail')
+names, found = ranked('gmail', tool_finder.Index(make_pool() + [gmail_tool]))
+check('a direct Gmail source outranks the gateway', names[:1] == ['gmail_search_threads'], names)
+check(
+    '... while the gateway is still mentioned',
+    any(v['ns'] == 'composio' for v in found['via']),
+    found['via'],
 )
-check('a direct Gmail connection beats the gateway', names[:1] == ['gmail_search_threads'], names)
-check('... and the gateway is still named', any(v['ns'] == 'composio' for v in r['via']), r['via'])
 
-# No gateway at all: nothing changes.
-r = tool_finder.Index(_pool(with_composio=False)).search('tạo trang notion')
-check('no gateway -> no via', r['via'] == [])
+# Without any gateway nothing is different.
+found = tool_finder.Index(make_pool(with_composio=False)).search('tạo trang notion')
+check('no gateway means no via', found['via'] == [])
 
-# ---- 3. The hub's search answer ------------------------------------------------------------------------------------
-pool = _pool()
+# === 3. what the hub's search tool answers
+pool = make_pool()
 route = {t['fn']: {'call': None} for t in pool}
-tools, r = mcp_hub._lazy_tools_and_route([], {}, pool, route, 8)
-search_desc = next(t['description'] for t in tools if t['fn'] == 'naota_search_tools')
+
+
+def hub_tools(ambient=None):
+    return mcp_hub._lazy_tools_and_route([], {}, pool, route, 8, ambient=ambient)
+
+
+def search_description(tools):
+    return next(t['description'] for t in tools if t['fn'] == 'naota_search_tools')
+
+
+def search_call(router, query):
+    return asyncio.run(router['naota_search_tools']['call']({'query': query}))
+
+
+menu = search_description(hub_tools()[0])
 check(
-    'the source menu names the apps behind the gateway',
-    'cổng tới app đã nối: ahrefs, facebook, gmail' in search_desc,
+    'the source menu lists the apps behind the gateway',
+    'cổng tới app đã nối: ahrefs, facebook, gmail' in menu,
 )
 
 
-def ask(q, ambient=None):
-    _t, rr = mcp_hub._lazy_tools_and_route([], {}, pool, route, 8, ambient=ambient)
-    out = asyncio.run(rr['naota_search_tools']['call']({'query': q}))
-    return json.loads(out) if out.startswith('{') else out
+def ask(query, ambient=None):
+    reply = search_call(hub_tools(ambient)[1], query)
+    return json.loads(reply) if reply.startswith('{') else reply
 
 
-ans = ask('tạo trang notion')
-g = (ans.get('qua_cong') or [{}])[0] if isinstance(ans, dict) else {}
+reply = ask('tạo trang notion')
+guide = (reply.get('qua_cong') or [{}])[0] if isinstance(reply, dict) else {}
 check(
-    'search answer has a qua_cong guide',
-    g.get('tim_tool_an') == 'composio__COMPOSIO_SEARCH_TOOLS',
-    ans,
+    'the answer carries a qua_cong guide',
+    guide.get('tim_tool_an') == 'composio__COMPOSIO_SEARCH_TOOLS',
+    reply,
 )
-check("... with the catalog's search arguments", '"use_case"' in g.get('cach_goi', ''), g)
+how = guide.get('cach_goi', '')
+check("... using the catalog's search arguments", '"use_case"' in how, guide)
 check(
-    '... and the executor with the source prefix',
-    'composio__COMPOSIO_MULTI_EXECUTE_TOOL' in g.get('cach_goi', ''),
-    g,
-)
-check(
-    '... the search tool itself is in the hits with its schema',
-    ans['tools'][0]['name'] == 'composio__COMPOSIO_SEARCH_TOOLS',
-)
-ans = ask('doanh thu pos hôm nay')
-check('a POS request gets no gateway guide', isinstance(ans, dict) and 'qua_cong' not in ans, ans)
-
-# ---- 4. Claude account connectors ----------------------------------------------------------------------------------
-AMB = [{'name': 'Gmail'}, {'name': 'Google Calendar'}, {'name': 'Composio'}, {'name': 'Notion'}]
-
-
-def amb(q):
-    return [s['name'] for s in mcp_hub._match_ambient(AMB, q)]
-
-
-check(
-    "'đọc email mới nhất' -> the Gmail connector, though it never says Gmail",
-    amb('đọc email mới nhất') == ['Gmail'],
-    amb('đọc email mới nhất'),
+    '... and naming the executor with its source prefix',
+    'composio__COMPOSIO_MULTI_EXECUTE_TOOL' in how,
+    guide,
 )
 check(
-    "'lịch hẹn tuần này' -> Google Calendar",
-    amb('lịch hẹn tuần này') == ['Google Calendar'],
-    amb('lịch hẹn tuần này'),
+    '... and the search tool itself is the first hit, schema included',
+    reply['tools'][0]['name'] == 'composio__COMPOSIO_SEARCH_TOOLS',
 )
+reply = ask('doanh thu pos hôm nay')
 check(
-    "'tạo issue github' -> the Composio connector on the account",
-    amb('tạo issue github') == ['Composio'],
-    amb('tạo issue github'),
-)
-check(
-    "'tạo trang notion' -> Notion and Composio",
-    amb('tạo trang notion') == ['Composio', 'Notion'],
-    amb('tạo trang notion'),
-)
-check("'doanh thu pos' -> nothing", amb('doanh thu pos') == [], amb('doanh thu pos'))
-check("'gửi tin zalo' -> nothing", amb('gửi tin zalo cho Lan') == [], amb('gửi tin zalo cho Lan'))
-ans = ask('tạo issue github', ambient=AMB)
-check(
-    "the hub answer points at the account's Composio connector too",
-    [a['connector'] for a in ans.get('tai_khoan_claude', [])] == ['Composio'],
-    ans.get('tai_khoan_claude'),
+    'a POS request gets no gateway guide',
+    isinstance(reply, dict) and 'qua_cong' not in reply,
+    reply,
 )
 
-# ---- 5. The user's own Codex MCP servers ----------------------------------------------------------------------
-# Composio or Notion added straight to ~/.codex/config.toml: Codex calls them natively, outside the hub. The hub
-# never named them, so a Codex turn searching for "notion" heard "no tool" (owner request 2026-11-23).
+# === 4. connectors on the Claude account
+ACCOUNT = [{'name': n} for n in ('Gmail', 'Google Calendar', 'Composio', 'Notion')]
+
+
+def account_match(query):
+    return [s['name'] for s in mcp_hub._match_ambient(ACCOUNT, query)]
+
+
+ACCOUNT_CASES = [
+    (
+        "'đọc email mới nhất' -> Gmail connector, though Gmail is never said",
+        'đọc email mới nhất',
+        ['Gmail'],
+    ),
+    ("'lịch hẹn tuần này' -> Google Calendar", 'lịch hẹn tuần này', ['Google Calendar']),
+    ("'tạo issue github' -> the account's Composio connector", 'tạo issue github', ['Composio']),
+    ("'tạo trang notion' -> Composio and Notion", 'tạo trang notion', ['Composio', 'Notion']),
+    ("'doanh thu pos' -> none", 'doanh thu pos', []),
+    ("'gửi tin zalo' -> none", 'gửi tin zalo cho Lan', []),
+]
+for label, query, wanted in ACCOUNT_CASES:
+    got = account_match(query)
+    check(label, got == wanted, got)
+reply = ask('tạo issue github', ambient=ACCOUNT)
+on_account = reply.get('tai_khoan_claude')
+check(
+    "the hub's answer also points at the Composio connector on the account",
+    [a['connector'] for a in reply.get('tai_khoan_claude', [])] == ['Composio'],
+    on_account,
+)
+
+# === 5. MCP servers the user put in their own Codex config
+# Composio or Notion written straight into ~/.codex/config.toml is called by Codex itself, not
+# through the hub. The hub never mentioned them, so a Codex turn looking for "notion" was told
+# there was no such tool (owner request 2026-11-23).
 import claude_cli  # noqa: E402
 
-_home = tempfile.mkdtemp(prefix='naota-codexhome-')
-os.environ['CODEX_HOME'] = _home
-with open(os.path.join(_home, 'config.toml'), 'w', encoding='utf-8') as f:
-    f.write(
-        'model = "gpt-5"\n\n[mcp_servers.composio]\nurl = "https://connect.composio.dev/mcp"\n\n'
-        '[mcp_servers.notion]\ncommand = "npx"\n\n[mcp_servers.old]\ncommand = "x"\nenabled = false\n\n'
-        '[mcp_servers.naota]\nurl = "http://127.0.0.1/hub/mcp"\n'
-    )
-check('CODEX_HOME is honoured', str(claude_cli._codex_home()) == _home)
-check(
-    '_ambient_kind: Claude stays Claude',
-    mcp_hub._ambient_kind(True) == 'claude' and mcp_hub._ambient_kind('claude') == 'claude',
+codex_home = tempfile.mkdtemp(prefix='naota-codexhome-')
+os.environ['CODEX_HOME'] = codex_home
+CODEX_TOML = (
+    'model = "gpt-5"\n\n'
+    '[mcp_servers.composio]\nurl = "https://connect.composio.dev/mcp"\n\n'
+    '[mcp_servers.notion]\ncommand = "npx"\n\n'
+    '[mcp_servers.old]\ncommand = "x"\nenabled = false\n\n'
+    '[mcp_servers.naota]\nurl = "http://127.0.0.1/hub/mcp"\n'
 )
-check('_ambient_kind: codex', mcp_hub._ambient_kind('codex') == 'codex')
+with open(os.path.join(codex_home, 'config.toml'), 'w', encoding='utf-8') as fh:
+    fh.write(CODEX_TOML)
+check('CODEX_HOME is respected', str(claude_cli._codex_home()) == codex_home)
+kind = mcp_hub._ambient_kind
 check(
-    '_ambient_kind: anything else is off',
-    mcp_hub._ambient_kind('') == ''
-    and mcp_hub._ambient_kind('gemini') == ''
-    and mcp_hub._ambient_kind(False) == '',
+    "_ambient_kind: Claude remains 'claude'", kind(True) == 'claude' and kind('claude') == 'claude'
 )
-cx = mcp_hub._ambient_for('codex')
+check("_ambient_kind: 'codex'", kind('codex') == 'codex')
 check(
-    'Codex servers are read, naota and disabled ones left out',
-    [s['name'] for s in cx] == ['composio', 'notion'],
-    cx,
+    '_ambient_kind: everything else is off',
+    kind('') == '' and kind('gemini') == '' and kind(False) == '',
 )
-check('... marked as the Codex config', all(s['source'] == 'codex_config' for s in cx))
+codex = mcp_hub._ambient_for('codex')
 check(
-    "Codex search: 'tạo trang notion' names both",
-    [s['name'] for s in mcp_hub._match_ambient(cx, 'tạo trang notion')] == ['composio', 'notion'],
+    'Codex servers are read, skipping naota and disabled entries',
+    [s['name'] for s in codex] == ['composio', 'notion'],
+    codex,
+)
+check(
+    '... each tagged as coming from the Codex config',
+    all(s['source'] == 'codex_config' for s in codex),
+)
+check(
+    "Codex search for 'tạo trang notion' names both",
+    [s['name'] for s in mcp_hub._match_ambient(codex, 'tạo trang notion')]
+    == ['composio', 'notion'],
 )
 
-_t, rr = mcp_hub._lazy_tools_and_route([], {}, pool, route, 8, ambient=cx)
-desc = next(t['description'] for t in _t if t['fn'] == 'naota_search_tools')
+codex_tools, codex_router = hub_tools(codex)
+menu = search_description(codex_tools)
 check(
-    "the source menu names Codex's own servers",
-    'mcp__notion__* (notion, cấu hình Codex riêng' in desc,
-    desc[-300:],
+    "the source menu mentions Codex's own servers",
+    'mcp__notion__* (notion, cấu hình Codex riêng' in menu,
+    menu[-300:],
 )
-ans = json.loads(asyncio.run(rr['naota_search_tools']['call']({'query': 'tạo trang notion'})))
+reply = json.loads(search_call(codex_router, 'tạo trang notion'))
 check(
     "the search answer points at Codex's own servers",
-    [a['connector'] for a in ans.get('codex_rieng', [])] == ['composio', 'notion'],
-    ans.get('codex_rieng'),
+    [a['connector'] for a in reply.get('codex_rieng', [])] == ['composio', 'notion'],
+    reply.get('codex_rieng'),
 )
-check('... not filed as Claude account connectors', 'tai_khoan_claude' not in ans)
-check('... with the Codex hint', 'config.toml' in ans['codex_rieng'][0]['goi_the_nao'])
-cj = json.loads(mcp_hub._connections_json(include_ambient='codex'))
+check('... and does not file them under the Claude account', 'tai_khoan_claude' not in reply)
+check('... with the Codex hint attached', 'config.toml' in reply['codex_rieng'][0]['goi_the_nao'])
+listed = json.loads(mcp_hub._connections_json(include_ambient='codex'))
 check(
-    'naota_connections lists them on Codex',
-    [c['connector'] for c in cj if c.get('source') == 'codex_config'] == ['composio', 'notion'],
+    'naota_connections shows them on Codex',
+    [c['connector'] for c in listed if c.get('source') == 'codex_config'] == ['composio', 'notion'],
 )
+profile_written = mcp_hub.codex_profile('full')
 check(
-    'the Codex hub profile tells the hub it is Codex',
-    'X-Naota-Engine" = "codex"' in open(mcp_hub.codex_profile_path(), encoding='utf-8').read()
-    if mcp_hub.codex_profile('full')
-    else False,
+    'the Codex hub profile tells the hub the engine is Codex',
+    profile_written
+    and 'X-Naota-Engine" = "codex"' in open(mcp_hub.codex_profile_path(), encoding='utf-8').read(),
 )
 
-# ---- 6. Grok Build and Antigravity: their own MCP servers too --------------------------------------------------
-_h = os.environ['HOME']
-os.makedirs(os.path.join(_h, '.grok'), exist_ok=True)
-with open(os.path.join(_h, '.grok', 'config.toml'), 'w', encoding='utf-8') as f:
-    f.write(
+# === 6. Grok Build and Antigravity keep their own MCP servers as well
+home = os.environ['HOME']
+grok_dir = os.path.join(home, '.grok')
+os.makedirs(grok_dir, exist_ok=True)
+with open(os.path.join(grok_dir, 'config.toml'), 'w', encoding='utf-8') as fh:
+    fh.write(
         '[mcp_servers.composio]\nurl = "https://connect.composio.dev/mcp"\n\n'
         '[mcp_servers.naota]\nurl = "http://127.0.0.1/hub/mcp"\n'
     )
-os.makedirs(os.path.join(_h, '.gemini', 'config'), exist_ok=True)
-with open(os.path.join(_h, '.gemini', 'config', 'mcp_config.json'), 'w', encoding='utf-8') as f:
-    json.dump(
-        {
-            'mcpServers': {
-                'notion': {'serverUrl': 'https://mcp.notion.com/mcp'},
-                'cu': {'command': 'x', 'disabled': True},
-                'naota': {'serverUrl': 'http://127.0.0.1/hub/mcp'},
-            }
-        },
-        f,
-    )
+agy_dir = os.path.join(home, '.gemini', 'config')
+os.makedirs(agy_dir, exist_ok=True)
+agy_servers = {
+    'notion': {'serverUrl': 'https://mcp.notion.com/mcp'},
+    'cu': {'command': 'x', 'disabled': True},
+    'naota': {'serverUrl': 'http://127.0.0.1/hub/mcp'},
+}
+with open(os.path.join(agy_dir, 'mcp_config.json'), 'w', encoding='utf-8') as fh:
+    json.dump({'mcpServers': agy_servers}, fh)
 check(
-    '_ambient_kind knows grok and antigravity',
-    mcp_hub._ambient_kind('grok') == 'grok'
-    and mcp_hub._ambient_kind('antigravity') == 'antigravity',
+    '_ambient_kind recognises grok and antigravity',
+    kind('grok') == 'grok' and kind('antigravity') == 'antigravity',
 )
-gx = mcp_hub._ambient_for('grok')
-check('Grok: ~/.grok/config.toml read, naota left out', [s['name'] for s in gx] == ['composio'], gx)
-ax = mcp_hub._ambient_for('antigravity')
+grok = mcp_hub._ambient_for('grok')
 check(
-    'Antigravity: mcp_config.json read, naota and disabled left out',
-    [s['name'] for s in ax] == ['notion'],
-    ax,
+    'Grok: ~/.grok/config.toml is read, naota skipped',
+    [s['name'] for s in grok] == ['composio'],
+    grok,
+)
+agy = mcp_hub._ambient_for('antigravity')
+check(
+    'Antigravity: mcp_config.json is read, naota and disabled skipped',
+    [s['name'] for s in agy] == ['notion'],
+    agy,
 )
 check(
-    'Grok and Antigravity are not given a made-up mcp__ pattern',
-    mcp_hub._amb_tools(gx[0]) == "tool của MCP 'composio'"
-    and mcp_hub._amb_tools(ax[0]) == "tool của MCP 'notion'",
+    'Grok and Antigravity get no invented mcp__ pattern',
+    mcp_hub._amb_tools(grok[0]) == "tool của MCP 'composio'"
+    and mcp_hub._amb_tools(agy[0]) == "tool của MCP 'notion'",
 )
-check('Codex keeps its mcp__ pattern', mcp_hub._amb_tools(cx[0]) == 'mcp__composio__*')
-_t, rr = mcp_hub._lazy_tools_and_route([], {}, pool, route, 8, ambient=ax)
-ans = json.loads(asyncio.run(rr['naota_search_tools']['call']({'query': 'tạo trang notion'})))
+check('Codex still has its mcp__ pattern', mcp_hub._amb_tools(codex[0]) == 'mcp__composio__*')
+reply = json.loads(search_call(hub_tools(agy)[1], 'tạo trang notion'))
 check(
     'an Antigravity search names its own Notion server',
-    [a['connector'] for a in ans.get('antigravity_rieng', [])] == ['notion'],
-    ans.get('antigravity_rieng'),
+    [a['connector'] for a in reply.get('antigravity_rieng', [])] == ['notion'],
+    reply.get('antigravity_rieng'),
 )
 check(
-    '... with the Antigravity hint', 'mcp_config.json' in ans['antigravity_rieng'][0]['goi_the_nao']
+    '... with the Antigravity hint attached',
+    'mcp_config.json' in reply['antigravity_rieng'][0]['goi_the_nao'],
 )
-cj = json.loads(mcp_hub._connections_json(include_ambient='grok'))
+listed = json.loads(mcp_hub._connections_json(include_ambient='grok'))
 check(
-    "naota_connections lists Grok's own servers",
-    [c['connector'] for c in cj if c.get('source') == 'grok_config'] == ['composio'],
+    "naota_connections shows Grok's own servers",
+    [c['connector'] for c in listed if c.get('source') == 'grok_config'] == ['composio'],
 )
-_agy = mcp_hub.antigravity_config_path('full', None)
+with open(mcp_hub.antigravity_config_path('full', None), encoding='utf-8') as fh:
+    agy_hub = json.load(fh)
 check(
-    'the Antigravity hub file tells the hub it is Antigravity',
-    json.load(open(_agy, encoding='utf-8'))['mcpServers']['naota']['headers'].get('X-Naota-Engine')
-    == 'antigravity',
+    'the Antigravity hub file tells the hub the engine is Antigravity',
+    agy_hub['mcpServers']['naota']['headers'].get('X-Naota-Engine') == 'antigravity',
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failed:
+    print(f'{len(failed)} FAIL')
     raise SystemExit(1)
 print('all ok')

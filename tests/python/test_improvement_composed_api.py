@@ -1,6 +1,7 @@
-"""Creating an experiment over the owner's HTTP route keeps the reserved compose policy.
+"""The owner's create-experiment route keeps the compose budget the policy reserves.
 
-Only the experiment definition is written; no native work, call or trial follows.
+A successful call writes the experiment definition and nothing else: no native work, no agent
+call and no trial.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -18,70 +19,63 @@ from improvement_trial_service import OwnerTrialService
 import test_improvement_comparison_plans as plans_fixture
 
 CREATE_ROUTE = '/improvement-experiments'
-SIDE_EFFECT_TABLES = ('agent_calls', 'improvement_trials')
-EXPECTED_POLICY = {'id': 'paired-skill-v1', 'version': 1, 'multiple_tests': 3}
+UNTOUCHED_TABLES = ('agent_calls', 'improvement_trials')
+RESERVED_POLICY = {'id': 'paired-skill-v1', 'version': 1, 'multiple_tests': 3}
+EXPERIMENTS_TABLE = "SELECT 1 FROM sqlite_master WHERE name='improvement_experiments'"
 
 
 class ComposedApiTests(unittest.IsolatedAsyncioTestCase):
-    def build_app(self, plan_tests):
-        trials = OwnerTrialService(plan_tests.host)
-        experiments = ExperimentService(plan_tests.plans(), trials)
+    def plan_fixture(self):
+        plans = plans_fixture.ComparisonPlanTests()
+        plans.setUp()
+        self.addCleanup(plans.doCleanups)
+        return plans
+
+    def app_for(self, plans):
+        """An ASGI app whose experiment routes sit on top of the fixture's real store."""
+        trials = OwnerTrialService(plans.host)
+        experiments = ExperimentService(plans.plans(), trials)
         self.addAsyncCleanup(trials.close)
         self.addAsyncCleanup(experiments.close)
-        app = FastAPI()
-        dependencies = ExperimentApiDeps(
-            read_store=lambda: plan_tests.assets,
-            resolve_brain=lambda brain: plan_tests.owner.brain_id,
+        deps = ExperimentApiDeps(
+            read_store=lambda: plans.assets,
+            resolve_brain=lambda brain: plans.owner.brain_id,
             owner_session=lambda request: None,
             service=lambda: experiments,
         )
-        register(app, dependencies)
+        app = FastAPI()
+        register(app, deps)
         return app
 
-    def experiments_table_entry(self, store):
-        with closing(store._conn()) as connection:
-            return connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='improvement_experiments'"
-            ).fetchone()
+    def untouched_counts(self, plans):
+        return tuple(plans.count(table) for table in UNTOUCHED_TABLES)
 
-    def stored_definition(self, store):
-        with closing(store._conn()) as connection:
-            raw = connection.execute(
-                'SELECT definition_json FROM improvement_experiments'
-            ).fetchone()[0]
-        return json.loads(raw)
+    async def test_create_over_http_reserves_three_tests_and_refuses_a_budget_field(self):
+        plans = self.plan_fixture()
+        app = self.app_for(plans)
+        body = plans.request(candidate_policy='two_proposals_and_one_compose')
+        body['event_key'] = 'owner-http-reserved-composed-policy'
+        before = self.untouched_counts(plans)
 
-    async def test_actual_http_create_reserves_three_and_rejects_an_additional_budget_knob(self):
-        plan_tests = plans_fixture.ComparisonPlanTests()
-        plan_tests.setUp()
-        self.addCleanup(plan_tests.doCleanups)
-        app = self.build_app(plan_tests)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url='http://test'
+        ) as client:
+            # The policy fixes multiple_tests; a caller sending it is turned away.
+            refused = await client.post(CREATE_ROUTE, json={**body, 'multiple_tests': 3})
+            self.assertEqual(refused.status_code, 400)
+            with closing(plans.store._conn()) as db:
+                table = db.execute(EXPERIMENTS_TABLE).fetchone()
+            self.assertIsNone(table, 'a refused request still migrated the fixture schema')
+            created = await client.post(CREATE_ROUTE, json=body)
+            self.assertEqual(created.status_code, 200, created.text)
+            self.assertTrue(created.json()['ok'])
 
-        body = {
-            **plan_tests.request(candidate_policy='two_proposals_and_one_compose'),
-            'event_key': 'owner-http-reserved-composed-policy',
-        }
-        counts_before = tuple(plan_tests.count(table) for table in SIDE_EFFECT_TABLES)
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
-            # multiple_tests is fixed by the policy; the caller may not set it.
-            rejected = await client.post(CREATE_ROUTE, json={**body, 'multiple_tests': 3})
-            self.assertEqual(rejected.status_code, 400)
-            self.assertIsNone(
-                self.experiments_table_entry(plan_tests.store),
-                'Invalid HTTP request must not even migrate the released fixture schema',
-            )
-            accepted = await client.post(CREATE_ROUTE, json=body)
-            self.assertEqual(accepted.status_code, 200, accepted.text)
-            self.assertTrue(accepted.json()['ok'])
-
-        self.assertEqual(
-            self.stored_definition(plan_tests.store)['decision_policy'], EXPECTED_POLICY
-        )
-        counts_after = tuple(plan_tests.count(table) for table in SIDE_EFFECT_TABLES)
-        self.assertEqual(counts_after, counts_before)
-        self.assertEqual(plan_tests.count('improvement_compose_authorizations'), 0)
-        self.assertEqual(plan_tests.count('improvement_operations'), 0)
+        with closing(plans.store._conn()) as db:
+            stored = db.execute('SELECT definition_json FROM improvement_experiments').fetchone()
+        self.assertEqual(json.loads(stored[0])['decision_policy'], RESERVED_POLICY)
+        self.assertEqual(self.untouched_counts(plans), before)
+        self.assertEqual(plans.count('improvement_compose_authorizations'), 0)
+        self.assertEqual(plans.count('improvement_operations'), 0)
 
 
 if __name__ == '__main__':

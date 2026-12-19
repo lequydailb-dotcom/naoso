@@ -1,18 +1,19 @@
-"""T4: kiểm vận hành xuyên T1-T3 qua host thật (thiết kế mục 11, GOAL mục 10).
+"""T4: operational checks across T1-T3 through the real host (design section 11, GOAL section 10).
 
-    python tests/run.py team_t4_ops -v
+Run with `python tests/run.py team_t4_ops -v`.
 
-main.app qua TestClient, engine GIẢ cho lượt nhóm, lô phán xử và lượt quét (chốt chặn engine thật trong _t4_host). Các ca:
-nhiều tab, mất kết nối rồi nối lại, khởi động lại (mở lại kho), huỷ, thử lại, thành viên rời nhóm, đổi trưởng nhóm, tắt/bật
-Auto (Cộng hưởng), thu hồi Toàn quyền, lỗi kho khi chiếu tác động, lệch đồng hồ, nhóm bị chặn hay agent ngủ không chiếm suất
-của nhóm có việc. Ca nào đã có test chuyên sâu ở T1-T3 thì ở đây chỉ kiểm lại MỘT lần qua đường host đầy đủ sau khi ghép.
+main.app behind a TestClient, with scripted engines for team turns, judge batches and pulse sweeps
+(_t4_host blocks any real engine). Covered: several tabs, a dropped connection that comes back, a
+restart (stores reopened), cancel, retry, a member leaving, a new leader, Auto (resonance) switched
+off and on, full authority revoked, a store error while projecting effects, a skewed clock, and
+blocked teams or sleeping agents not taking the slot of a team that has work. Anything T1-T3 tests
+in depth is checked here only ONCE more, through the full host path after the merge.
 """
 
 from _t4_host import (
-    BR,
     Q,
     api,
-    c,
+    c as client,
     check,
     dispatch,
     drain,
@@ -21,533 +22,571 @@ from _t4_host import (
     main,
     new_team,
     send,
-    sent,  # noqa: E402
+    sent,
     toggle_auto,
 )
 import asyncio  # noqa: E402
 import sqlite3  # noqa: E402
+import re  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import agent_pulse as AP  # noqa: E402
 import config as cfgmod  # noqa: E402
-import sessions as SS  # noqa: E402
+import sessions as SS  # noqa: E402,F401
 import team_store as TS  # noqa: E402
 
 STATE = Path(cfgmod.STATE_DIR)
-toggle_auto('minh', True)
-toggle_auto('hoa', True)
-T, K = new_team('Vận hành')
-TID, SID = T['team_id'], T['session_id']
-
-# ═════ nhiều tab ═════
-send(TID, 'Minh viết giúp mô tả sản phẩm', mentions=[K['minh']], cm='tab-1')
-msgs = c.get(f'/teams/{TID}/messages{Q}').json()['messages']
-ans = [m for m in msgs if m['author_kind'] == 'agent' and m['author_ref'] == K['minh']]
-check('lượt trả lời bằng engine giả đã lưu', len(ans) == 1 and fakes.team_calls >= 1, msgs)
-mid = ans[-1]['id']
-before = len(sent)
-r1 = c.post(f'/teams/{TID}/messages/{mid}/reaction{Q}', json={'value': 'love', 'nonce': 'tab-a-1'})
-r2 = c.post(f'/teams/{TID}/messages/{mid}/reaction{Q}', json={'value': 'love', 'nonce': 'tab-a-1'})
-check(
-    'tab A thả, gửi lại cùng nonce (tab rớt mạng thử lại): cùng trạng thái, 200',
-    r1.status_code == r2.status_code == 200
-    and r1.json()['reaction']['revision'] == r2.json()['reaction']['revision'],
-    (r1.text, r2.text),
-)
-with sqlite3.connect(STATE / 'team.sqlite3') as db:
-    n_log = db.execute(
-        'SELECT COUNT(*) FROM team_reaction_log WHERE message_id=?', (mid,)
-    ).fetchone()[0]
-check('gửi lại cùng nonce không thêm dòng nhật ký', n_log == 1, n_log)
-drain()
-pk = [
-    e
-    for e in sent[before:]
-    if e.get('type') == 'team_message' and (e.get('message') or {}).get('id') == mid
-]
-check(
-    'mọi tab nhận gói team_message mang reaction mới (phát cho mọi tab)',
-    pk and pk[-1]['message']['reaction']['value'] == 'love',
-    sent[before:],
-)
-v1 = c.get(f'/teams/{TID}/messages{Q}').json()['messages']
-v2 = c.get(f'/teams/{TID}/messages{Q}').json()['messages']
-check(
-    'hai tab tải lại thấy cùng trạng thái',
-    [m.get('reaction') for m in v1] == [m.get('reaction') for m in v2],
-)
-# Hai tab thật đăng ký vào ChatRuntime (đường fan-out thật, không phải gói bắt ở chỗ publish) và một tab có socket đã chết.
-fake_publish = main._CHAT_RUNTIME.publish
-del main._CHAT_RUNTIME.publish  # dùng lại phương thức thật của lớp
-tab_a, tab_b = [], []
+DAY = 86400
 
 
-async def writer_a(ev):
-    tab_a.append(ev)
+def team_messages(team_id):
+    return client.get(f'/teams/{team_id}/messages{Q}').json()['messages']
 
 
-async def writer_b(ev):
-    tab_b.append(ev)
+def message_by_id(team_id, message_id):
+    return next(m for m in team_messages(team_id) if m['id'] == message_id)
 
 
-async def writer_dead(ev):
-    raise ConnectionResetError('tab đã đóng')
+def react(team_id, message_id, **body):
+    return client.post(f'/teams/{team_id}/messages/{message_id}/reaction{Q}', json=body)
 
 
-main._CHAT_RUNTIME.add_client('tab-a', writer_a)
-main._CHAT_RUNTIME.add_client('tab-b', writer_b)
-main._CHAT_RUNTIME.add_client('tab-dead', writer_dead)
-try:
-    r3 = c.post(
-        f'/teams/{TID}/messages/{mid}/reaction{Q}', json={'value': 'wow', 'nonce': 'tab-b-1'}
-    )
-    drain()
-finally:
-    for cid in ('tab-a', 'tab-b', 'tab-dead'):
-        main._CHAT_RUNTIME.remove_client(cid)
-    main._CHAT_RUNTIME.publish = fake_publish
+def team_db_value(sql, args=()):
+    with sqlite3.connect(STATE / 'team.sqlite3') as db:
+        return db.execute(sql, args).fetchone()[0]
 
 
-def team_msg_for(tab):
+def effect_state(nonce):
+    return team_db_value('SELECT effect_state FROM team_reaction_log WHERE nonce=?', (nonce,))
+
+
+def packets_about(events, message_id):
     return [
         e
-        for e in tab
-        if e.get('type') == 'team_message' and (e.get('message') or {}).get('id') == mid
+        for e in events
+        if e.get('type') == 'team_message' and (e.get('message') or {}).get('id') == message_id
     ]
 
 
-ga, gb = team_msg_for(tab_a), team_msg_for(tab_b)
+def reply_rows(team_id, message_id):
+    return api.teams().replies_for(team_id, [message_id]).get(message_id) or []
+
+
+toggle_auto('minh', True)
+toggle_auto('hoa', True)
+TEAM, KEYS = new_team('Vận hành')
+TID, SID = TEAM['team_id'], TEAM['session_id']
+
+# ----- several tabs -----
+send(TID, 'Minh viết giúp mô tả sản phẩm', mentions=[KEYS['minh']], cm='tab-1')
+listing = team_messages(TID)
+minh_answers = [
+    m for m in listing if m['author_kind'] == 'agent' and m['author_ref'] == KEYS['minh']
+]
+check(
+    'lượt trả lời bằng engine giả đã lưu',
+    len(minh_answers) == 1 and fakes.team_calls >= 1,
+    listing,
+)
+MID = minh_answers[-1]['id']
+sent_before = len(sent)
+first_try = react(TID, MID, value='love', nonce='tab-a-1')
+resend = react(TID, MID, value='love', nonce='tab-a-1')
+check(
+    'tab A thả, gửi lại cùng nonce (tab rớt mạng thử lại): cùng trạng thái, 200',
+    first_try.status_code == resend.status_code == 200
+    and first_try.json()['reaction']['revision'] == resend.json()['reaction']['revision'],
+    (first_try.text, resend.text),
+)
+log_rows = team_db_value('SELECT COUNT(*) FROM team_reaction_log WHERE message_id=?', (MID,))
+check('gửi lại cùng nonce không thêm dòng nhật ký', log_rows == 1, log_rows)
+drain()
+broadcast = packets_about(sent[sent_before:], MID)
+check(
+    'mọi tab nhận gói team_message mang reaction mới (phát cho mọi tab)',
+    broadcast and broadcast[-1]['message']['reaction']['value'] == 'love',
+    sent[sent_before:],
+)
+first_tab_view = team_messages(TID)
+second_tab_view = team_messages(TID)
+check(
+    'hai tab tải lại thấy cùng trạng thái',
+    [m.get('reaction') for m in first_tab_view] == [m.get('reaction') for m in second_tab_view],
+)
+
+# Two real tabs registered with ChatRuntime (the real fan-out, not the packets captured at
+# publish), plus one tab whose socket is already dead.
+captured_publish = main._CHAT_RUNTIME.publish
+del main._CHAT_RUNTIME.publish  # fall back to the class's real method
+tab_a, tab_b = [], []
+
+
+async def write_tab_a(event):
+    tab_a.append(event)
+
+
+async def write_tab_b(event):
+    tab_b.append(event)
+
+
+async def write_dead_tab(event):
+    raise ConnectionResetError('tab đã đóng')
+
+
+TABS = {'tab-a': write_tab_a, 'tab-b': write_tab_b, 'tab-dead': write_dead_tab}
+for tab_id, writer in TABS.items():
+    main._CHAT_RUNTIME.add_client(tab_id, writer)
+try:
+    switched = react(TID, MID, value='wow', nonce='tab-b-1')
+    drain()
+finally:
+    for tab_id in TABS:
+        main._CHAT_RUNTIME.remove_client(tab_id)
+    main._CHAT_RUNTIME.publish = captured_publish
+
+seen_a, seen_b = packets_about(tab_a, MID), packets_about(tab_b, MID)
 check(
     'tab B đổi sang wow: tab A và tab B đều NHẬN gói team_message mang wow (dù một tab khác đã chết)',
-    r3.status_code == 200
-    and ga
-    and gb
-    and ga[-1]['message']['reaction']['value'] == 'wow'
-    and gb[-1]['message']['reaction']['value'] == 'wow',
+    switched.status_code == 200
+    and seen_a
+    and seen_b
+    and seen_a[-1]['message']['reaction']['value'] == 'wow'
+    and seen_b[-1]['message']['reaction']['value'] == 'wow',
     (len(tab_a), len(tab_b)),
 )
 check(
     'hai tab nhận cùng nội dung gói (cùng content_sha, cùng revision)',
-    ga
-    and gb
-    and ga[-1]['message'].get('content_sha') == gb[-1]['message'].get('content_sha')
-    and ga[-1]['message']['reaction']['revision'] == gb[-1]['message']['reaction']['revision'],
+    seen_a
+    and seen_b
+    and seen_a[-1]['message'].get('content_sha') == seen_b[-1]['message'].get('content_sha')
+    and seen_a[-1]['message']['reaction']['revision']
+    == seen_b[-1]['message']['reaction']['revision'],
 )
-check(
-    'tab A tải lại thấy wow',
-    next(m for m in c.get(f'/teams/{TID}/messages{Q}').json()['messages'] if m['id'] == mid)[
-        'reaction'
-    ]['value']
-    == 'wow',
-)
-
-# ═════ mất kết nối rồi nối lại ═════
+check('tab A tải lại thấy wow', message_by_id(TID, MID)['reaction']['value'] == 'wow')
 
 
-async def broken_publish(ev):
+# ----- connection lost, then back -----
+async def publish_to_closed_socket(event):
     raise ConnectionError('socket đã đóng')
 
 
-main._CHAT_RUNTIME.publish = broken_publish
-r = c.post(
-    f'/teams/{TID}/messages/{mid}/reaction{Q}',
-    json={'value': 'like', 'reasons': ['too_long'], 'nonce': 'dc-1'},
-)
-errs = drain(tolerate=True)
+async def publish_and_record(event):
+    sent.append(event)
+
+
+main._CHAT_RUNTIME.publish = publish_to_closed_socket
+offline = react(TID, MID, value='like', reasons=['too_long'], nonce='dc-1')
+errors = drain(tolerate=True)
 check(
     'gói WS gửi lỗi (mất kết nối): thao tác vẫn 200, lỗi chỉ ở việc gửi gói',
-    r.status_code == 200 and errs and all(isinstance(e, ConnectionError) for e in errs),
-    (r.text, errs),
+    offline.status_code == 200 and errors and all(isinstance(e, ConnectionError) for e in errors),
+    (offline.text, errors),
 )
-
-
-async def ok_publish(ev):
-    sent.append(ev)
-
-
-main._CHAT_RUNTIME.publish = ok_publish
-got = next(m for m in c.get(f'/teams/{TID}/messages{Q}').json()['messages'] if m['id'] == mid)
+main._CHAT_RUNTIME.publish = publish_and_record
+reloaded = message_by_id(TID, MID)
 check(
     'nối lại và tải lại trang (team_resync): thấy trạng thái đã lưu trong lúc mất kết nối',
-    got['reaction']['value'] == 'like' and got['reaction']['reasons'] == ['too_long'],
-    got.get('reaction'),
+    reloaded['reaction']['value'] == 'like' and reloaded['reaction']['reasons'] == ['too_long'],
+    reloaded.get('reaction'),
 )
-rep = [m for m in c.get(f'/teams/{TID}/messages{Q}').json()['messages'] if m.get('replies')]
+with_replies = [m for m in team_messages(TID) if m.get('replies')]
 check(
     'kết cục lượt trả lời đi kèm tin của chủ (tải lại vẫn thấy)',
-    rep and rep[0]['replies'][0]['status'] == 'done',
-    rep,
+    with_replies and with_replies[0]['replies'][0]['status'] == 'done',
+    with_replies,
 )
 
-# ═════ khởi động lại: mở lại kho ═════
-tm2 = TS.TeamStore(STATE / 'team.sqlite3')
+# ----- restart: reopen the stores -----
+reopened_teams = TS.TeamStore(STATE / 'team.sqlite3')
 check(
     'khởi động lại: reaction còn nguyên sau khi mở lại kho nhóm',
-    (tm2.reaction_of(SID, mid) or {}).get('value') == 'like',
+    (reopened_teams.reaction_of(SID, MID) or {}).get('value') == 'like',
 )
-ps = main._pulse_store()
-AP.ensure(ps)
-AP.wake(ps, K['minh'], f'team:{TID}', 'direct')
+pulse_store = main._pulse_store()
+AP.ensure(pulse_store)
+AP.wake(pulse_store, KEYS['minh'], f'team:{TID}', 'direct')
 import resonance_store as RS  # noqa: E402
 
-gs2 = RS.GoalStore(STATE / 'resonance.sqlite3')
-AP.ensure(gs2, force=True)
-v = AP.view(gs2, K['minh'])
+reopened_goals = RS.GoalStore(STATE / 'resonance.sqlite3')
+AP.ensure(reopened_goals, force=True)
+pulse_view = AP.view(reopened_goals, KEYS['minh'])
 check(
     'khởi động lại: trạng thái nhịp theo ngữ cảnh còn sau khi mở lại kho',
-    any(x.get('context_ref') == f'team:{TID}' for x in (v.get('contexts') or [])),
-    v,
+    any(x.get('context_ref') == f'team:{TID}' for x in (pulse_view.get('contexts') or [])),
+    pulse_view,
 )
 
-# Khởi động lại thật: bộ chạy MỚI (như tiến trình mới) trên một việc đang chạy chưa tới engine và một việc có lượt đã
-# tới mốc engine. Việc thứ nhất chạy tiếp tới xong; việc thứ hai bị chặn "interrupted", lượt tính một lần.
-import team_runner as TRM  # noqa: E402
+# A genuine restart: a NEW runner (as in a new process) meets one running job that never reached
+# the engine and one whose turn had. The first runs on to done; the second's turn ends
+# "interrupted" and is counted once.
+import team_runner as TRM  # noqa: E402,F401
 
-tsx = main.tasks_feature.store
-RT, RK = new_team('Khởi động lại', members=('lan', 'minh'), leader='lan')
-j_resume = send(
-    RT['team_id'], 'Việc dở trước khi tắt', mentions=[RK['minh']], as_job=True, cm='rs-1', run=False
+task_db = main.tasks_feature.store
+RESUME_TEAM, RESUME_KEYS = new_team('Khởi động lại', members=('lan', 'minh'), leader='lan')
+resume_job = send(
+    RESUME_TEAM['team_id'],
+    'Việc dở trước khi tắt',
+    mentions=[RESUME_KEYS['minh']],
+    as_job=True,
+    cm='rs-1',
+    run=False,
 )
-tsx.claim_team_next(RT['team_id'], 'tien-trinh-cu')
-# Tiến trình cũ đã nhận việc và tạo bước đầu (như _claim_batch) rồi chết trước khi lượt tới engine.
-api.teams().add_step(j_resume['task_id'], RT['team_id'], 'work', RK['minh'], 1, 'làm phần dở', [])
-R2, RK2 = new_team('Khởi động lại 2', members=('lan', 'minh'), leader='lan')
-j_int = send(
-    R2['team_id'],
+task_db.claim_team_next(RESUME_TEAM['team_id'], 'tien-trinh-cu')
+# The old process claimed the job and made its first step (as _claim_batch does), then died before
+# the turn reached the engine.
+api.teams().add_step(
+    resume_job['task_id'], RESUME_TEAM['team_id'], 'work', RESUME_KEYS['minh'], 1, 'làm phần dở', []
+)
+MID_TEAM, MID_KEYS = new_team('Khởi động lại 2', members=('lan', 'minh'), leader='lan')
+engine_job = send(
+    MID_TEAM['team_id'],
     'Việc đang ở engine khi tắt',
-    mentions=[RK2['minh']],
+    mentions=[MID_KEYS['minh']],
     as_job=True,
     cm='rs-2',
     run=False,
 )
-tsx.claim_team_next(R2['team_id'], 'tien-trinh-cu')
-st_int = api.teams().add_step(j_int['task_id'], R2['team_id'], 'work', RK2['minh'], 1, 'làm', [])
-turn_int = api.teams().reserve_turn(
-    R2['team_id'], j_int['task_id'], st_int['step_id'], RK2['minh'], 'work'
+task_db.claim_team_next(MID_TEAM['team_id'], 'tien-trinh-cu')
+engine_step = api.teams().add_step(
+    engine_job['task_id'], MID_TEAM['team_id'], 'work', MID_KEYS['minh'], 1, 'làm', []
 )
-api.teams().mark_engine(turn_int, 'fake', 'fake-model')
-old_runner = api.runner()
-api._runner = None  # tiến trình mới: bộ chạy dựng lại từ deps
-new_runner = api.runner()
+engine_turn = api.teams().reserve_turn(
+    MID_TEAM['team_id'], engine_job['task_id'], engine_step['step_id'], MID_KEYS['minh'], 'work'
+)
+api.teams().mark_engine(engine_turn, 'fake', 'fake-model')
+previous_runner = api.runner()
+api._runner = None  # a new process: the runner is rebuilt from deps
+fresh_runner = api.runner()
 check(
     'khởi động lại: bộ chạy mới là đối tượng khác, pool trống',
-    new_runner is not old_runner and not new_runner._pool,
+    fresh_runner is not previous_runner and not fresh_runner._pool,
 )
-rep = new_runner.recover()
+recovery = fresh_runner.recover()
 check(
     'phục hồi: việc chưa tới engine được nhận lại để chạy tiếp',
-    j_resume['task_id'] in rep['resumed'],
-    rep,
+    resume_job['task_id'] in recovery['resumed'],
+    recovery,
 )
-# 16/11/2026 (owner: "sau mỗi lần cập nhật thì các team tự khởi động lại để tiếp tục công việc"): such a job is no longer
-# blocked for the owner to press Continue; it carries on with a new step (tests/python/test_team_resume_after_restart.py).
+# 16/11/2026, the owner asked that teams carry on by themselves after every update, so such a job
+# is no longer parked for a Continue click; it goes on with a fresh step
+# (tests/python/test_team_resume_after_restart.py).
 check(
     'phục hồi: việc có lượt đã tới engine tự làm tiếp bằng một bước mới',
-    j_int['task_id'] in rep['resumed']
-    and tsx.get_task(j_int['task_id'])['status'] == 'team_running',
-    (rep, tsx.get_task(j_int['task_id'])['status']),
+    engine_job['task_id'] in recovery['resumed']
+    and task_db.get_task(engine_job['task_id'])['status'] == 'team_running',
+    (recovery, task_db.get_task(engine_job['task_id'])['status']),
+)
+engine_turn_row = next(
+    t for t in api.teams().turns(MID_TEAM['team_id']) if t['turn_id'] == engine_turn
 )
 check(
     'phục hồi: lượt đã tới engine chốt interrupted (tính một lần, không hoàn)',
-    next(t for t in api.teams().turns(R2['team_id']) if t['turn_id'] == turn_int)['status']
-    == 'interrupted',
+    engine_turn_row['status'] == 'interrupted',
 )
-calls_rs = fakes.team_calls
+calls_before_resume = fakes.team_calls
 
 
-async def _resume():
-    new_runner._bind_loop()
-    await new_runner.resume_jobs(rep['resumed'])
-    await new_runner.wait_jobs()
+async def resume_on_fresh_runner():
+    fresh_runner._bind_loop()
+    await fresh_runner.resume_jobs(recovery['resumed'])
+    await fresh_runner.wait_jobs()
 
 
-asyncio.run(_resume())
+asyncio.run(resume_on_fresh_runner())
 drain()
+resumed_task = task_db.get_task(resume_job['task_id'])
 check(
     'bộ chạy mới chạy tiếp việc dở tới xong bằng engine giả',
-    tsx.get_task(j_resume['task_id'])['status'] == 'done' and fakes.team_calls > calls_rs,
+    resumed_task['status'] == 'done' and fakes.team_calls > calls_before_resume,
     (
-        {k: tsx.get_task(j_resume['task_id'])[k] for k in ('status', 'block_kind', 'block_reason')},
-        calls_rs,
+        {key: resumed_task[key] for key in ('status', 'block_kind', 'block_reason')},
+        calls_before_resume,
         fakes.team_calls,
     ),
 )
 check(
     'khởi động lại không để khoá bận nào treo',
-    api.teams().busy_of(RK2['minh']) is None and api.teams().busy_of(RK['minh']) is None,
+    api.teams().busy_of(MID_KEYS['minh']) is None
+    and api.teams().busy_of(RESUME_KEYS['minh']) is None,
 )
 
-# ═════ huỷ ═════
-job = send(
-    TID, 'Việc dài: lập báo cáo quý', mentions=[K['hoa']], as_job=True, cm='job-cancel', run=False
+# ----- cancel -----
+long_job = send(
+    TID,
+    'Việc dài: lập báo cáo quý',
+    mentions=[KEYS['hoa']],
+    as_job=True,
+    cm='job-cancel',
+    run=False,
 )
-calls0 = fakes.team_calls
-r = c.post(f"/teams/{TID}/tasks/{job['task_id']}/cancel{Q}", json={})
+cancel_url = f"/teams/{TID}/tasks/{long_job['task_id']}/cancel{Q}"
+calls_before = fakes.team_calls
+cancelled = client.post(cancel_url, json={})
 check(
     'huỷ việc đang chờ: 200, việc thành cancelled',
-    r.status_code == 200
-    and main.tasks_feature.store.get_task(job['task_id'])['status'] == 'cancelled',
-    r.text,
+    cancelled.status_code == 200
+    and main.tasks_feature.store.get_task(long_job['task_id'])['status'] == 'cancelled',
+    cancelled.text,
 )
 dispatch()
-check('việc đã huỷ không mở lượt model nào', fakes.team_calls == calls0, (calls0, fakes.team_calls))
-r = c.post(f"/teams/{TID}/tasks/{job['task_id']}/cancel{Q}", json={})
-check('huỷ lặp lại không làm hỏng gì (không 500)', r.status_code < 500, r.status_code)
-
-# ═════ thử lại ═════
-fakes.team_error = RuntimeError('engine giả lỗi')
-sub = send(TID, 'Hoa trả lời giúp câu này', mentions=[K['hoa']], cm='retry-1')
-fakes.team_error = None
-rows = api.teams().replies_for(TID, [sub['message_id']]).get(sub['message_id']) or []
-check('lượt lỗi ghi kết cục error', rows and rows[0]['status'] == 'error', rows)
-calls0 = fakes.team_calls
-r = c.post(f"/teams/{TID}/messages/{sub['message_id']}/replies/{K['hoa']}/retry{Q}", json={})
-drain()
-rows = api.teams().replies_for(TID, [sub['message_id']]).get(sub['message_id']) or []
 check(
-    'Thử lại: đúng một lượt mới, kết cục done',
-    r.status_code == 200
-    and rows
-    and rows[0]['status'] == 'done'
-    and fakes.team_calls == calls0 + 1,
-    (r.text, rows, calls0, fakes.team_calls),
+    'việc đã huỷ không mở lượt model nào',
+    fakes.team_calls == calls_before,
+    (calls_before, fakes.team_calls),
+)
+cancelled_again = client.post(cancel_url, json={})
+check(
+    'huỷ lặp lại không làm hỏng gì (không 500)',
+    cancelled_again.status_code < 500,
+    cancelled_again.status_code,
 )
 
-# ═════ thành viên rời nhóm ═════
-r = c.delete(f"/teams/{TID}/members/{K['hoa']}{Q}")
-check('bỏ thành viên: 200', r.status_code == 200, r.text)
-JS = main._agent_judge().store(True)
-hoa0 = len(JS.decisions(K['hoa'], f'team:{TID}', 500))
-minh0 = len(JS.decisions(K['minh'], f'team:{TID}', 500))
+# ----- retry -----
+fakes.team_error = RuntimeError('engine giả lỗi')
+question = send(TID, 'Hoa trả lời giúp câu này', mentions=[KEYS['hoa']], cm='retry-1')
+fakes.team_error = None
+rows = reply_rows(TID, question['message_id'])
+check('lượt lỗi ghi kết cục error', rows and rows[0]['status'] == 'error', rows)
+calls_before = fakes.team_calls
+retried = client.post(
+    f"/teams/{TID}/messages/{question['message_id']}/replies/{KEYS['hoa']}/retry{Q}", json={}
+)
+drain()
+rows = reply_rows(TID, question['message_id'])
+check(
+    'Thử lại: đúng một lượt mới, kết cục done',
+    retried.status_code == 200
+    and rows
+    and rows[0]['status'] == 'done'
+    and fakes.team_calls == calls_before + 1,
+    (retried.text, rows, calls_before, fakes.team_calls),
+)
+
+# ----- a member leaves -----
+removed = client.delete(f"/teams/{TID}/members/{KEYS['hoa']}{Q}")
+check('bỏ thành viên: 200', removed.status_code == 200, removed.text)
+judge_store = main._agent_judge().store(True)
+context = f'team:{TID}'
+
+
+def judged(agent):
+    return len(judge_store.decisions(KEYS[agent], context, 500))
+
+
+hoa_judged, minh_judged = judged('hoa'), judged('minh')
 send(TID, 'Cả nhóm ơi, ai xem giúp kế hoạch nhập hàng được không?', cm='after-leave')
 check(
     'người đã rời không còn được phán xử cho tin mới (thành viên còn lại thì có)',
-    len(JS.decisions(K['hoa'], f'team:{TID}', 500)) == hoa0
-    and len(JS.decisions(K['minh'], f'team:{TID}', 500)) > minh0,
-    (hoa0, len(JS.decisions(K['hoa'], f'team:{TID}', 500)), minh0),
+    judged('hoa') == hoa_judged and judged('minh') > minh_judged,
+    (hoa_judged, judged('hoa'), minh_judged),
 )
 
-# ═════ đổi trưởng nhóm ═════
-r = c.post(f'/teams/{TID}/leader{Q}', json={'agent_key': K['minh']})
+# ----- a new leader -----
+promoted = client.post(f'/teams/{TID}/leader{Q}', json={'agent_key': KEYS['minh']})
 check(
     'đổi trưởng nhóm sang Minh: 200',
-    r.status_code == 200 and r.json()['team']['leader_key'] == K['minh'],
-    r.text,
+    promoted.status_code == 200 and promoted.json()['team']['leader_key'] == KEYS['minh'],
+    promoted.text,
 )
 send(TID, 'Trưởng nhóm tóm tắt giúp tiến độ', mentions=[], cm='new-leader')
-msgs = c.get(f'/teams/{TID}/messages{Q}').json()['messages']
-last_agent = [m for m in msgs if m['author_kind'] == 'agent'][-1]
-check('tin không @ do trưởng nhóm MỚI trả lời', last_agent['author_ref'] == K['minh'], last_agent)
-
-# ═════ tắt/bật Auto ═════
-toggle_auto('minh', False)
-r = c.post(
-    f"/teams/{TID}/messages/{last_agent['id']}/reaction{Q}",
-    json={'value': 'love', 'nonce': 'auto-off-1'},
+newest_agent = [m for m in team_messages(TID) if m['author_kind'] == 'agent'][-1]
+check(
+    'tin không @ do trưởng nhóm MỚI trả lời',
+    newest_agent['author_ref'] == KEYS['minh'],
+    newest_agent,
 )
+
+# ----- Auto off, then on again -----
+toggle_auto('minh', False)
+react(TID, newest_agent['id'], value='love', nonce='auto-off-1')
 drain()
 asyncio.run(main._feedback_pulse_tick())
-st = next(
-    m for m in c.get(f'/teams/{TID}/messages{Q}').json()['messages'] if m['id'] == last_agent['id']
-)['reaction']
-check('Auto tắt: phản hồi chỉ lưu (stored_only)', st['status'] == 'stored_only', st)
+reaction = message_by_id(TID, newest_agent['id'])['reaction']
+check('Auto tắt: phản hồi chỉ lưu (stored_only)', reaction['status'] == 'stored_only', reaction)
 toggle_auto('minh', True)
 asyncio.run(main._feedback_pulse_tick())
-st2 = next(
-    m for m in c.get(f'/teams/{TID}/messages{Q}').json()['messages'] if m['id'] == last_agent['id']
-)['reaction']
+reaction = message_by_id(TID, newest_agent['id'])['reaction']
 check(
     'bật lại Auto: phản hồi cũ không bị phát lại (vẫn stored_only)',
-    st2['status'] == 'stored_only',
-    st2,
+    reaction['status'] == 'stored_only',
+    reaction,
 )
 
-# ═════ thu hồi Toàn quyền ═════
+# ----- full authority revoked -----
+authority_url = f'/teams/{TID}/authority{Q}'
 grant = {
     'caps': {},
     'ceilings': {'daily_turns': 150},
     'providers_unlimited': [],
     'can_interrupt': False,
 }
-r = c.post(f'/teams/{TID}/authority{Q}', json={'mode': 'full', 'grant': grant})
-check('cấp Toàn quyền: 200', r.status_code == 200, r.text)
+granted = client.post(authority_url, json={'mode': 'full', 'grant': grant})
+check('cấp Toàn quyền: 200', granted.status_code == 200, granted.text)
 check(
     'trưởng nhóm có Toàn quyền: lượt quét được phép xếp việc',
-    main._pulse_can_enqueue(K['minh'], f'team:{TID}'),
+    main._pulse_can_enqueue(KEYS['minh'], context),
 )
-r = c.post(f'/teams/{TID}/authority{Q}', json={'mode': 'limited', 'reason': 'thử thu hồi'})
+revoked = client.post(authority_url, json={'mode': 'limited', 'reason': 'thử thu hồi'})
 check(
     'thu hồi: 200, không còn Toàn quyền',
-    r.status_code == 200 and api.teams().active_authority(TID) is None,
-    r.text,
+    revoked.status_code == 200 and api.teams().active_authority(TID) is None,
+    revoked.text,
 )
 check(
     'sau thu hồi: lượt quét chỉ còn đề xuất (không xếp việc)',
-    not main._pulse_can_enqueue(K['minh'], f'team:{TID}'),
+    not main._pulse_can_enqueue(KEYS['minh'], context),
 )
 
-# ═════ lỗi kho khi chiếu tác động (outbox) ═════
+# ----- a store error while projecting the effect (outbox) -----
 runner = api.runner()
 real_project = runner.projector.project
-box = {'n': 0}
+projection_attempts = []
 
 
-def flaky(kind, log_id):
-    box['n'] += 1
+def locked_projection(kind, log_id):
+    projection_attempts.append(log_id)
     raise sqlite3.OperationalError('database is locked (giả)')
 
 
-runner.projector.project = flaky
-r = c.post(
-    f'/teams/{TID}/messages/{mid}/reaction{Q}', json={'value': 'haha', 'nonce': 'store-err-1'}
-)
+runner.projector.project = locked_projection
+during_error = react(TID, MID, value='haha', nonce='store-err-1')
 runner.projector.project = real_project
 check(
     'kho lỗi lúc chiếu: thao tác vẫn 200, reaction đã lưu',
-    r.status_code == 200 and r.json()['reaction']['value'] == 'haha' and box['n'] == 1,
-    r.text,
+    during_error.status_code == 200
+    and during_error.json()['reaction']['value'] == 'haha'
+    and len(projection_attempts) == 1,
+    during_error.text,
 )
-with sqlite3.connect(STATE / 'team.sqlite3') as db:
-    eff = db.execute(
-        "SELECT effect_state FROM team_reaction_log WHERE nonce='store-err-1'"
-    ).fetchone()[0]
-check('dòng nhật ký giữ pending để chiếu lại', eff == 'pending', eff)
+state_after_error = effect_state('store-err-1')
+check('dòng nhật ký giữ pending để chiếu lại', state_after_error == 'pending', state_after_error)
 asyncio.run(main._feedback_pulse_tick())
-with sqlite3.connect(STATE / 'team.sqlite3') as db:
-    eff2 = db.execute(
-        "SELECT effect_state FROM team_reaction_log WHERE nonce='store-err-1'"
-    ).fetchone()[0]
+state_after_tick = effect_state('store-err-1')
 check(
     'nhịp chiếu lại: dòng nhật ký hết pending (không mất, không tác động kép)',
-    eff2 != 'pending',
-    eff2,
+    state_after_tick != 'pending',
+    state_after_tick,
 )
 
-# ═════ lệch đồng hồ ═════
-t0 = time.time()
-AP.wake(ps, K['minh'], f'team:{TID}', 'direct', at=t0)
+# ----- clock skew -----
+now = time.time()
+AP.wake(pulse_store, KEYS['minh'], context, 'direct', at=now)
 try:
-    out = AP.evaluate(ps, K['minh'], f'team:{TID}', at=t0 - 3600)
-    ok = out['tier'] in range(0, 10) and out['state'] in AP.STATES
+    verdict = AP.evaluate(pulse_store, KEYS['minh'], context, at=now - 3600)
+    sane = verdict['tier'] in range(0, 10) and verdict['state'] in AP.STATES
 except Exception as ex:  # noqa: BLE001
-    ok, out = False, f'{type(ex).__name__}: {ex}'
-check('đồng hồ lùi 1 giờ: đánh giá nhịp không lỗi, bậc và trạng thái hợp lệ', ok, out)
-saved = runner.clock
-runner.clock = lambda: t0 - 2 * 86400
+    sane, verdict = False, f'{type(ex).__name__}: {ex}'
+check('đồng hồ lùi 1 giờ: đánh giá nhịp không lỗi, bậc và trạng thái hợp lệ', sane, verdict)
+real_clock = runner.clock
+runner.clock = lambda: now - 2 * DAY
 try:
-    ctx = runner._context(api.teams().get(TID), K['minh'], 'member_reply', None, None)
+    prompt = runner._context(api.teams().get(TID), KEYS['minh'], 'member_reply', None, None)
 finally:
-    runner.clock = saved
-fb_block = (
-    ctx.split('## Phản hồi gần đây của chủ nhóm')[1].split('\n## ')[0]
-    if '## Phản hồi gần đây của chủ nhóm' in ctx
-    else ''
-)
+    runner.clock = real_clock
+feedback_heading = '## Phản hồi gần đây của chủ nhóm'
+feedback = prompt.split(feedback_heading)[1].split('\n## ')[0] if feedback_heading in prompt else ''
 check(
     'đồng hồ bộ chạy lùi 2 ngày: khối phản hồi vẫn có đúng dòng của tin đó (phản hồi không biến mất)',
-    f'[#{mid}]' in fb_block and 'cảm xúc:' in fb_block,
-    ctx[-1500:],
+    f'[#{MID}]' in feedback and 'cảm xúc:' in feedback,
+    prompt[-1500:],
 )
 
-# ═════ nhóm bị chặn / agent ngủ không chiếm suất ═════
+# ----- blocked teams and sleeping agents do not hold a slot -----
 runner = api.runner()
 runner.max_parallel_teams = 1
-A, KA = new_team('Bị chặn A', members=('tuan',), leader='tuan')
-B, KB = new_team('Bị chặn B', members=('tuan',), leader='tuan')
-C, KC = new_team('Có việc C', members=('lan',), leader='lan')
-ts = main.tasks_feature.store
-# A và B bị chặn NGAY TRONG lượt của bộ chạy (engine giả lỗi), mỗi lần pool chỉ một chỗ.
-for tm_, kk in ((A, KA), (B, KB)):
-    j = send(
-        tm_['team_id'],
+BLOCKED_A, BLOCKED_A_KEYS = new_team('Bị chặn A', members=('tuan',), leader='tuan')
+BLOCKED_B, BLOCKED_B_KEYS = new_team('Bị chặn B', members=('tuan',), leader='tuan')
+BUSY_C, BUSY_C_KEYS = new_team('Có việc C', members=('lan',), leader='lan')
+# A and B get blocked INSIDE the runner's own turn (the scripted engine fails), one pool slot each
+# time.
+for team, team_keys in ((BLOCKED_A, BLOCKED_A_KEYS), (BLOCKED_B, BLOCKED_B_KEYS)):
+    doomed = send(
+        team['team_id'],
         'Việc sẽ bị chặn',
-        mentions=[kk['tuan']],
+        mentions=[team_keys['tuan']],
         as_job=True,
-        cm=f"blk-{tm_['team_id']}",
+        cm=f"blk-{team['team_id']}",
         run=False,
     )
     fakes.team_error = RuntimeError('engine giả lỗi giữa lượt')
     try:
-        got_claim = asyncio.run(runner.dispatch_once(wait=True))
+        claimed = asyncio.run(runner.dispatch_once(wait=True))
         drain()
     finally:
         fakes.team_error = None
+    doomed_status = task_db.get_task(doomed['task_id'])['status']
     check(
-        f"{tm_['name']}: bộ chạy nhận việc, lượt lỗi giữa chừng thì việc bị chặn",
-        j['task_id'] in got_claim and ts.get_task(j['task_id'])['status'] == 'team_blocked',
-        (got_claim, ts.get_task(j['task_id'])['status']),
+        f"{team['name']}: bộ chạy nhận việc, lượt lỗi giữa chừng thì việc bị chặn",
+        doomed['task_id'] in claimed and doomed_status == 'team_blocked',
+        (claimed, doomed_status),
     )
-    check(f"{tm_['name']}: việc bị chặn trả chỗ pool ngay", not runner._pool, runner._pool)
-# Agent của nhóm C đang ngủ đông ở ngữ cảnh nhóm C: việc được giao vẫn chạy (nghĩa vụ không theo nhịp chủ động).
+    check(f"{team['name']}: việc bị chặn trả chỗ pool ngay", not runner._pool, runner._pool)
+
+# Team C's agent is hibernating in team C's context, yet the job it was given still runs: duties do
+# not follow the proactive pulse.
 toggle_auto('lan', True)
-AP.ensure_row(ps, KC['lan'], f"team:{C['team_id']}")
-with ps._Tx(ps) as cx:
-    cx.execute(
+c_context = f"team:{BUSY_C['team_id']}"
+AP.ensure_row(pulse_store, BUSY_C_KEYS['lan'], c_context)
+with pulse_store._Tx(pulse_store) as conn:
+    conn.execute(
         "UPDATE agent_pulse SET state='hibernating', tier=?, next_due_at=NULL WHERE agent_key=? AND context_ref=?",
-        (AP.HIBERNATE, KC['lan'], f"team:{C['team_id']}"),
+        (AP.HIBERNATE, BUSY_C_KEYS['lan'], c_context),
     )
-jc = send(
-    C['team_id'], 'Việc thật của nhóm C', mentions=[KC['lan']], as_job=True, cm='c-job', run=False
+c_job = send(
+    BUSY_C['team_id'],
+    'Việc thật của nhóm C',
+    mentions=[BUSY_C_KEYS['lan']],
+    as_job=True,
+    cm='c-job',
+    run=False,
 )
 claimed = asyncio.run(runner.dispatch_once(wait=True))
 drain()
 check(
     'pool một chỗ, hai nhóm vừa bị chặn trong lượt: nhóm C có việc vẫn được nhận và chạy',
-    jc['task_id'] in claimed,
+    c_job['task_id'] in claimed,
     claimed,
 )
-check(
-    'việc của agent đang ngủ đông vẫn chạy xong (nghĩa vụ giữ)',
-    ts.get_task(jc['task_id'])['status'] == 'done',
-    ts.get_task(jc['task_id'])['status'],
-)
+c_status = task_db.get_task(c_job['task_id'])['status']
+check('việc của agent đang ngủ đông vẫn chạy xong (nghĩa vụ giữ)', c_status == 'done', c_status)
 check('không nhóm bị chặn nào giữ chỗ trong pool sau lượt', not runner._pool, runner._pool)
-check('pulse ngủ đông không giữ khoá bận của agent', api.teams().busy_of(KC['lan']) is None)
-
-# ═════ kịch bản đo VPS: chuẩn bị sẵn, không tự chạy ═════
-import re  # noqa: E402
-import subprocess  # noqa: E402
-import sys  # noqa: E402
-
-VPS = Path(__file__).resolve().parents[2] / 'tools' / 'team_adaptive_vps_measure.py'
-p1 = subprocess.run(
-    [sys.executable, '-X', 'utf8', str(VPS)],
-    capture_output=True,
-    text=True,
-    encoding='utf-8',
-    timeout=60,
+check(
+    'pulse ngủ đông không giữ khoá bận của agent', api.teams().busy_of(BUSY_C_KEYS['lan']) is None
 )
+
+# ----- the VPS measurement script: ready to use, never runs by itself -----
+VPS_SCRIPT = Path(__file__).resolve().parents[2] / 'tools' / 'team_adaptive_vps_measure.py'
+
+
+def run_vps_script(*args):
+    return subprocess.run(
+        [sys.executable, '-X', 'utf8', str(VPS_SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        timeout=60,
+    )
+
+
+unapproved = run_vps_script()
 check(
     'kịch bản VPS không có duyệt của chủ: dừng mã 2, không đo gì',
-    p1.returncode == 2 and 'duyệt' in p1.stderr,
-    p1.stderr[-300:],
+    unapproved.returncode == 2 and 'duyệt' in unapproved.stderr,
+    unapproved.stderr[-300:],
 )
-p2 = subprocess.run(
-    [
-        sys.executable,
-        '-X',
-        'utf8',
-        str(VPS),
-        '--owner-approved',
-        'x',
-        '--base-url',
-        'https://vps.example',
-    ],
-    capture_output=True,
-    text=True,
-    encoding='utf-8',
-    timeout=60,
-)
+outside = run_vps_script('--owner-approved', 'x', '--base-url', 'https://vps.example')
 check(
     'kịch bản VPS trỏ ra ngoài container: dừng mã 2 trước khi kết nối',
-    p2.returncode == 2 and '127.0.0.1' in p2.stderr,
-    p2.stderr[-300:],
+    outside.returncode == 2 and '127.0.0.1' in outside.stderr,
+    outside.stderr[-300:],
 )
+script_text = VPS_SCRIPT.read_text(encoding='utf-8')
 check(
     'kịch bản VPS ghi rõ CHƯA CHẠY và chỉ GET',
-    VPS.read_text(encoding='utf-8').startswith('"""CHƯA CHẠY')
-    and re.search(r'method=["\']GET["\']', VPS.read_text(encoding='utf-8')) is not None,
+    script_text.startswith('"""CHƯA CHẠY') and re.search(r'method=["\']GET["\']', script_text) is not None,
 )
 
 finish()

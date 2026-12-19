@@ -1,8 +1,7 @@
-"""Size limits of the stop/drain scope once compose exists; nothing is executed or readied.
+"""How big the stop/drain scope may grow now that compose exists. Nothing runs or gets readied.
 
-The in-memory table fixture from experiment_bounds only supplies SQL rows. The real
-OperationRecords parser still reads each request; no operation, provider or
-qualification step runs.
+The in-memory tables of experiment_bounds give only SQL rows. Each request still goes through the
+real OperationRecords parser, while no operation, provider or qualification step is started.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -10,149 +9,144 @@ from _paths import ROOT, SERVER  # noqa: F401
 import unittest
 from types import SimpleNamespace
 
-import improvement_store as IM
+from improvement_store import ConflictError, _hash, _json
 from improvement_experiment_service import ExperimentService
 from improvement_operation_records import OperationRecords
 import test_improvement_experiment_bounds as bounds_fixture
 
-REQUEST_HASH = 'a' * 64
-
-# Columns the operation parser needs that the minimal fixture schema leaves out.
-OPERATION_COLUMNS = (
-    ('request_json', 'TEXT'),
-    ('request_hash', 'TEXT'),
-    ('context_id', 'TEXT'),
-    ('kind', 'TEXT'),
-    ('role', 'TEXT'),
-    ('purpose', 'TEXT'),
-    ('candidate_id', 'TEXT'),
-    ('parent_id', 'TEXT'),
-    ('input_hash', 'TEXT'),
-    ('input_blob_hash', 'TEXT'),
-    ('status', 'TEXT'),
-    ('generation', 'INTEGER'),
-    ('attempt', 'INTEGER'),
-    ('created_at', 'REAL'),
-)
-COPIED_FROM_REQUEST = (
-    'context_id',
-    'kind',
-    'role',
-    'purpose',
-    'candidate_id',
-    'parent_id',
-    'input_hash',
-)
-# Index order matters: six fit (propose, repair, compose, three reviewers), the seventh
-# (a fourth reviewer) is one too many.
-ROLE_SEQUENCE = [
+INPUT = 'a' * 64
+# Operation columns the parser reads that the small fixture schema does not create.
+EXTRA_COLUMNS = {
+    'request_json': 'TEXT',
+    'request_hash': 'TEXT',
+    'context_id': 'TEXT',
+    'kind': 'TEXT',
+    'role': 'TEXT',
+    'purpose': 'TEXT',
+    'candidate_id': 'TEXT',
+    'parent_id': 'TEXT',
+    'input_hash': 'TEXT',
+    'input_blob_hash': 'TEXT',
+    'status': 'TEXT',
+    'generation': 'INTEGER',
+    'attempt': 'INTEGER',
+    'created_at': 'REAL',
+}
+MIRRORED = ['context_id', 'kind', 'role', 'purpose', 'candidate_id', 'parent_id', 'input_hash']
+REVIEWER = ('semantic', 'semantic_reviewer', 'improve_evaluate')
+# Order matters. Six roles fit (propose, repair, compose and three reviewers); a fourth
+# reviewer in seventh place is one too many.
+ROLES = [
     ('propose', 'improver', 'improve_propose'),
     ('repair', 'improver', 'improve_propose'),
     ('compose', 'composer', 'improve_compose'),
-] + [('semantic', 'semantic_reviewer', 'improve_evaluate')] * 4
+    REVIEWER,
+    REVIEWER,
+    REVIEWER,
+    REVIEWER,
+]
 
 
-def operation_request(position):
-    kind, role, purpose = ROLE_SEQUENCE[position]
-    request = {
-        'version': 2 if kind == 'compose' else 1,
-        'experiment_id': 'experiment',
-        'context_id': 'context',
-        'definition_hash': 'b' * 64,
-        'kind': kind,
-        'role': role,
-        'purpose': purpose,
-        'candidate_id': 'candidate_' + str(position) if kind == 'semantic' else None,
-        'parent_id': 'operation_0' if kind == 'repair' else None,
-        'input_hash': REQUEST_HASH,
-    }
-    if kind == 'compose':
-        request['compose_authorization_id'] = 'synthetic_sql_consent'
-    return request
+def request_for(index):
+    kind, role, purpose = ROLES[index]
+    body = dict(
+        version=2 if kind == 'compose' else 1,
+        experiment_id='experiment',
+        context_id='context',
+        definition_hash='b' * 64,
+        kind=kind,
+        role=role,
+        purpose=purpose,
+        candidate_id=f'candidate_{index}' if kind == 'semantic' else None,
+        parent_id='operation_0' if kind == 'repair' else None,
+        input_hash=INPUT,
+    )
+    if purpose == 'improve_compose':
+        body['compose_authorization_id'] = 'synthetic_sql_consent'
+    return body
 
 
-def pending_operation_row(position):
-    request = operation_request(position)
-    return {
-        'id': 'operation_' + str(position),
-        'brain_id': 'brain',
-        'experiment_id': 'experiment',
-        'request_json': IM._json(request),
-        'request_hash': IM._hash(request),
-        **{column: request[column] for column in COPIED_FROM_REQUEST},
-        'input_blob_hash': REQUEST_HASH,
-        'status': 'pending',
-        'generation': 1,
-        'attempt': 0,
-        'created_at': 1.0,
-    }
+def pending_row(index):
+    body = request_for(index)
+    row = dict(
+        id=f'operation_{index}',
+        brain_id='brain',
+        experiment_id='experiment',
+        request_json=_json(body),
+        request_hash=_hash(body),
+    )
+    row.update((name, body[name]) for name in MIRRORED)
+    row.update(input_blob_hash=INPUT, status='pending', generation=1, attempt=0, created_at=1.0)
+    return row
 
 
 class ComposedBoundsTests(unittest.TestCase):
-    def tables(self):
-        tables = bounds_fixture.ExperimentBoundsTests()
-        tables.setUp()
-        self.addCleanup(tables.doCleanups)
-        return tables
+    def fresh_tables(self):
+        bench = bounds_fixture.ExperimentBoundsTests()
+        bench.setUp()
+        self.addCleanup(bench.doCleanups)
+        return bench
 
-    def test_halt_scope_keeps_all_three_tuning_comparisons_and_selected_last(self):
-        tables = self.tables()
-        tables.load(comparison=16000, preparation=2000)
+    def scope_or_fail(self, read, reason):
+        """The scope `read` returns; a ConflictError there fails the test with `reason`."""
         try:
-            links, attempts, roles, role_attempts = tables.snapshot()
-        except IM.ConflictError:
-            self.fail('Valid three tuning plus selected-final scope is refused before drain')
-        self.assertEqual(len(links), 18000)
-        self.assertEqual(len({link['trial_id'] for link in links}), 18000)
-        self.assertEqual(len(attempts), 36000)
-        self.assertEqual((roles, role_attempts), ([], []))
+            return read()
+        except ConflictError:
+            self.fail(reason)
 
-        # One more linked trial goes over the limit.
-        tables.connection.execute(
+    def test_stop_scope_fits_three_tuning_comparisons_plus_the_selected_final(self):
+        bench = self.fresh_tables()
+        bench.load(comparison=16000, preparation=2000)
+        trial_links, trial_attempts, role_rows, role_attempt_rows = self.scope_or_fail(
+            bench.snapshot, 'Three tuning comparisons and the selected final must fit the drain'
+        )
+        self.assertEqual(len(trial_links), 18000)
+        self.assertEqual(len({entry['trial_id'] for entry in trial_links}), 18000)
+        self.assertEqual(len(trial_attempts), 36000)
+        self.assertEqual((role_rows, role_attempt_rows), ([], []))
+
+        # A single extra linked trial pushes the scope past its limit.
+        db = bench.connection
+        db.execute(
             "INSERT INTO improvement_experiment_trial_links VALUES('extra','brain','experiment',?,0,'extra')",
-            (REQUEST_HASH,),
+            (INPUT,),
         )
-        tables.connection.execute(
-            "INSERT INTO improvement_trials VALUES('extra','brain','cancelled',2,0,?)",
-            (REQUEST_HASH,),
+        db.execute(
+            "INSERT INTO improvement_trials VALUES('extra','brain','cancelled',2,0,?)", (INPUT,)
         )
-        with self.assertRaises(IM.ConflictError):
-            tables.snapshot()
+        with self.assertRaises(ConflictError):
+            bench.snapshot()
 
-    def test_halt_scope_reads_six_roles_without_truncation_and_refuses_seventh(self):
-        connection = self.tables().connection
-        for column, column_type in OPERATION_COLUMNS:
-            connection.execute(
-                'ALTER TABLE improvement_operations ADD COLUMN ' + column + ' ' + column_type
+    def test_stop_scope_reads_six_roles_whole_and_refuses_a_seventh(self):
+        db = self.fresh_tables().connection
+        for name, sql_type in EXTRA_COLUMNS.items():
+            db.execute(f'ALTER TABLE improvement_operations ADD COLUMN {name} {sql_type}')
+
+        def add(index):
+            row = pending_row(index)
+            names = ','.join(row)
+            marks = ','.join('?' * len(row))
+            db.execute(
+                f'INSERT INTO improvement_operations({names}) VALUES({marks})', list(row.values())
             )
 
-        def insert_operation(position):
-            row = pending_operation_row(position)
-            columns = ','.join(row)
-            placeholders = ','.join('?' for _ in row)
-            connection.execute(
-                f'INSERT INTO improvement_operations({columns}) VALUES({placeholders})',
-                tuple(row.values()),
-            )
+        def read_scope():
+            return ExperimentService._snapshot(owner, db, 'brain', 'experiment')
 
-        for position in range(6):
-            insert_operation(position)
-        # The real parser reads these pending rows; with zero attempts nothing would
-        # ever be handed to an executor.
-        service = SimpleNamespace(execution=SimpleNamespace(records=OperationRecords))
-        try:
-            snapshot = ExperimentService._snapshot(service, connection, 'brain', 'experiment')
-        except IM.ConflictError:
-            self.fail('Propose, repair, compose and three reviewers cannot all reach drain')
-        self.assertEqual(
-            [role['id'] for role in snapshot[2]],
-            ['operation_' + str(position) for position in range(6)],
+        for n in range(6):
+            add(n)
+        # The real parser reads the pending rows. With no attempts, nothing would ever reach
+        # an executor.
+        owner = SimpleNamespace(execution=SimpleNamespace(records=OperationRecords))
+        scope = self.scope_or_fail(
+            read_scope, 'Propose, repair, compose and three reviewers must all fit the drain'
         )
-        self.assertEqual(snapshot[3], [])
+        self.assertEqual([entry['id'] for entry in scope[2]], [f'operation_{i}' for i in range(6)])
+        self.assertEqual(scope[3], [])
 
-        insert_operation(6)
-        with self.assertRaises(IM.ConflictError):
-            ExperimentService._snapshot(service, connection, 'brain', 'experiment')
+        add(6)
+        with self.assertRaises(ConflictError):
+            read_scope()
 
 
 if __name__ == '__main__':

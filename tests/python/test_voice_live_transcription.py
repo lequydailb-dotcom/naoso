@@ -1,8 +1,9 @@
-"""Gemini Live transcription frames as documented, with user input handled apart from model turns.
+"""How GeminiLive turns Live API transcription frames into Naota transcript events.
 
-The reference (https://ai.google.dev/api/live?hl=en) gives text/languageCode and no "finished"
-flag. So final=True in Naota means "commit the segment just received", not "this utterance id is
-complete".
+Google's reference (https://ai.google.dev/api/live?hl=en) only sends text and languageCode, with
+nothing that marks an utterance as finished. Naota therefore reads final=True as "store this
+segment now", never as "the utterance with this id is over". What the user said is handled
+separately from the model's turns.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -13,86 +14,83 @@ from unittest.mock import patch, AsyncMock
 from voice_live import GeminiLive
 
 TURN_DONE = {'type': 'turn_done'}
+READY = {'type': 'ready'}
+
+
+def transcript(role, text, final):
+    return {'type': 'transcript', 'role': role, 'text': text, 'final': final}
 
 
 def user_line(text, final=True):
-    return {'type': 'transcript', 'role': 'user', 'text': text, 'final': final}
+    return transcript('user', text, final)
 
 
-def server_message(payload):
-    return json.dumps(payload)
-
-
-async def let_loop_run(passes=5):
-    for _ in range(passes):
+async def yield_to_loop(rounds=5):
+    for _ in range(rounds):
         await asyncio.sleep(0)
 
 
-class GeminiTranscriptionTests(unittest.TestCase):
+class TranscriptionFrames(unittest.TestCase):
     def setUp(self):
-        self.provider = GeminiLive('unused-test-key')
+        self.live = GeminiLive('unused-test-key')
 
-    def frame(self, **content):
-        """Translate one serverContent frame and return the events it produced."""
-        return self.provider.translate({'serverContent': content})
+    def content(self, **fields):
+        """Feed one serverContent frame and hand back the events it produced."""
+        return self.live.translate({'serverContent': fields})
 
-    def heard(self, text, **extra):
-        return self.frame(inputTranscription={'text': text, **extra})
+    def user_said(self, text, **extra):
+        return self.content(inputTranscription=dict(text=text, **extra))
 
-    def test_input_segment_is_committed_without_waiting_for_model_turn(self):
-        self.assertEqual(self.heard('xin chào', languageCode='vi-VN'), [user_line('xin chào')])
-        self.assertEqual(self.frame(turnComplete=True), [TURN_DONE])
+    def end_turn(self):
+        return self.content(turnComplete=True)
 
-    def test_late_input_after_turn_complete_is_committed_immediately(self):
-        self.frame(turnComplete=True)
-        self.assertEqual(self.heard('synthetic sentence'), [user_line('synthetic sentence')])
+    def test_user_segment_is_stored_before_the_model_finishes(self):
+        self.assertEqual(self.user_said('xin chào', languageCode='vi-VN'), [user_line('xin chào')])
+        self.assertEqual(self.end_turn(), [TURN_DONE])
 
-    def test_independent_input_segments_never_concatenate_across_turns(self):
-        self.frame(turnComplete=True)
-        both = self.heard('first sentence') + self.heard('second sentence')
-        self.assertEqual([event['text'] for event in both], ['first sentence', 'second sentence'])
-        self.assertTrue(all(event['final'] for event in both))
+    def test_user_segment_after_turn_end_is_stored_at_once(self):
+        self.end_turn()
+        self.assertEqual(self.user_said('synthetic sentence'), [user_line('synthetic sentence')])
 
-    def test_interim_updates_replace_preview_and_do_not_pollute_committed_text(self):
-        self.frame(interimInputTranscription={'text': 'xin'})
-        self.assertEqual(
-            self.frame(interimInputTranscription={'text': 'xin chào'}),
-            [user_line('xin chào', final=False)],
-        )
-        self.assertEqual(self.heard('xin chào'), [user_line('xin chào')])
+    def test_separate_segments_stay_separate(self):
+        self.end_turn()
+        events = self.user_said('first sentence') + self.user_said('second sentence')
+        self.assertEqual([item['text'] for item in events], ['first sentence', 'second sentence'])
+        self.assertTrue(all(item['final'] for item in events))
 
-    def test_same_frame_processes_transcripts_and_turn_without_duplicate_commit(self):
-        events = self.frame(
+    def test_interim_text_only_updates_the_preview(self):
+        self.content(interimInputTranscription={'text': 'xin'})
+        preview = self.content(interimInputTranscription={'text': 'xin chào'})
+        self.assertEqual(preview, [user_line('xin chào', final=False)])
+        self.assertEqual(self.user_said('xin chào'), [user_line('xin chào')])
+
+    def test_one_frame_with_both_sides_and_turn_end_stores_once(self):
+        events = self.content(
             inputTranscription={'text': 'synthetic'},
             outputTranscription={'text': 'answer'},
             turnComplete=True,
         )
-        assistant_preview = {
-            'type': 'transcript',
-            'role': 'assistant',
-            'text': 'answer',
-            'final': False,
-        }
-        self.assertEqual(events, [user_line('synthetic'), assistant_preview, TURN_DONE])
-        self.assertEqual(self.frame(turnComplete=True), [TURN_DONE])
+        expected = [user_line('synthetic'), transcript('assistant', 'answer', False), TURN_DONE]
+        self.assertEqual(events, expected)
+        self.assertEqual(self.end_turn(), [TURN_DONE])
 
-    def test_empty_transcription_does_not_commit_a_blank_message(self):
-        self.assertEqual(self.heard(''), [])
+    def test_blank_transcription_produces_no_event(self):
+        self.assertEqual(self.user_said(''), [])
 
 
-class FakeSocket:
-    """Replaces only the websocket I/O; the provider's own connect/close lifecycle runs for real."""
+class StubSocket:
+    """Stands in for the websocket only; GeminiLive's own connect and close logic still runs."""
 
     def __init__(self):
-        self.from_server = asyncio.Queue()
-        self.to_server = []
+        self.inbox = asyncio.Queue()
+        self.sent = []
         self.closed = False
 
     async def send(self, data):
-        self.to_server.append(json.loads(data))
+        self.sent.append(json.loads(data))
 
     async def recv(self):
-        return await self.from_server.get()
+        return await self.inbox.get()
 
     def __aiter__(self):
         return self
@@ -103,66 +101,64 @@ class FakeSocket:
     async def close(self):
         self.closed = True
 
-    def deliver(self, payload):
-        self.from_server.put_nowait(server_message(payload))
+    def push(self, payload):
+        self.inbox.put_nowait(json.dumps(payload))
 
 
-class GeminiHandshakeTests(unittest.IsolatedAsyncioTestCase):
+class SetupHandshake(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.provider = GeminiLive('unused')
-        self.socket = FakeSocket()
+        self.live = GeminiLive('unused')
+        self.socket = StubSocket()
 
-    def connect_patch(self):
+    def patched_connect(self):
         return patch('websockets.connect', new=AsyncMock(return_value=self.socket))
 
-    async def test_connect_waits_for_setup_and_preserves_early_events(self):
-        with self.connect_patch():
-            connecting = asyncio.create_task(self.provider.connect())
-            await let_loop_run()
-            self.assertFalse(
-                connecting.done(), 'connect must not report ready before setupComplete'
-            )
-            self.assertEqual(len(self.socket.to_server), 1)
-            self.assertIn('setup', self.socket.to_server[0])
-            # A transcript that beats the setup ack must still reach the caller, in order.
-            self.socket.deliver({'serverContent': {'inputTranscription': {'text': 'early'}}})
-            self.socket.deliver({'setupComplete': {}})
-            await asyncio.wait_for(connecting, 1)
-            events = self.provider.events()
-            self.assertEqual(await anext(events), user_line('early'))
-            self.assertEqual(await anext(events), {'type': 'ready'})
-            await events.aclose()
-            await self.provider.close()
+    async def test_connect_blocks_until_setup_and_keeps_earlier_events(self):
+        with self.patched_connect():
+            pending = asyncio.create_task(self.live.connect())
+            await yield_to_loop()
+            self.assertFalse(pending.done(), 'connect must not report ready before setupComplete')
+            self.assertEqual(len(self.socket.sent), 1)
+            self.assertIn('setup', self.socket.sent[0])
+            # A transcript arriving ahead of the setup ack is still delivered, and first.
+            self.socket.push({'serverContent': {'inputTranscription': {'text': 'early'}}})
+            self.socket.push({'setupComplete': {}})
+            await asyncio.wait_for(pending, 1)
+            stream = self.live.events()
+            self.assertEqual(await anext(stream), user_line('early'))
+            self.assertEqual(await anext(stream), READY)
+            await stream.aclose()
+            await self.live.close()
 
-    async def test_audio_waits_for_setup_ack_including_reconnect_window(self):
-        with self.connect_patch():
-            connecting = asyncio.create_task(self.provider.connect())
-            await let_loop_run()
-            sending_audio = asyncio.create_task(self.provider.send_audio(b'\x00\x00'))
-            await let_loop_run()
+    async def test_audio_is_held_until_the_setup_ack(self):
+        with self.patched_connect():
+            pending = asyncio.create_task(self.live.connect())
+            await yield_to_loop()
+            audio = asyncio.create_task(self.live.send_audio(b'\x00\x00'))
+            await yield_to_loop()
             self.assertEqual(
-                len(self.socket.to_server), 1, 'nothing but setup may go out before the ack'
+                len(self.socket.sent), 1, 'nothing but setup may go out before the ack'
             )
-            self.socket.deliver({'setupComplete': {}})
-            await asyncio.wait_for(connecting, 1)
-            await asyncio.wait_for(sending_audio, 1)
-            self.assertIn('realtimeInput', self.socket.to_server[1])
-            await self.provider.close()
+            self.socket.push({'setupComplete': {}})
+            await asyncio.wait_for(pending, 1)
+            await asyncio.wait_for(audio, 1)
+            self.assertIn('realtimeInput', self.socket.sent[1])
+            await self.live.close()
 
-    async def assert_connect_fails_and_closes(self, error_type):
-        with self.connect_patch():
+    async def expect_failed_connect(self, error_type):
+        with self.patched_connect():
             with self.assertRaises(error_type):
-                await self.provider.connect()
+                await self.live.connect()
         self.assertTrue(self.socket.closed)
-        self.assertIsNone(self.provider.ws)
+        self.assertIsNone(self.live.ws)
 
-    async def test_setup_timeout_closes_socket(self):
-        self.provider.SETUP_TIMEOUT = 0.01
-        await self.assert_connect_fails_and_closes(TimeoutError)
+    async def test_setup_timeout_closes_the_socket(self):
+        self.live.SETUP_TIMEOUT = 0.01
+        await self.expect_failed_connect(TimeoutError)
 
-    async def test_setup_rejection_closes_socket_instead_of_starting_audio(self):
-        self.socket.deliver({'error': {'message': 'synthetic rejection'}})
-        await self.assert_connect_fails_and_closes(RuntimeError)
+    async def test_setup_error_closes_the_socket_and_sends_no_audio(self):
+        self.socket.push({'error': {'message': 'synthetic rejection'}})
+        await self.expect_failed_connect(RuntimeError)
 
 
 if __name__ == '__main__':
