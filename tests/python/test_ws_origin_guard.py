@@ -1,20 +1,21 @@
-"""Every WebSocket handshake passes the Origin/Host rules.
+"""WebSocket handshakes obey the same Origin and Host rules as ordinary HTTP requests.
 
-    python tests/run.py ws_origin_guard      (no network)
+    python tests/run.py ws_origin_guard      (offline)
 
-The HTTP middleware never sees WebSocket scopes, and the WS routes only checked a session when a
-password was set. On a default install (127.0.0.1, no password) a web page the user happened to open
-could connect to /ws/terminal or /ws from the user's own browser. web_security.WebSocketGuard closes
-any cross-origin handshake before a route sees it.
+Starlette never passes a WebSocket scope to HTTP middleware, and the socket routes only demanded
+a session once a password was set. A default install (127.0.0.1, no password) therefore let any
+site open in the owner's browser connect to /ws/terminal or /ws. web_security.WebSocketGuard now
+closes a cross-origin handshake before a route is reached.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
 import sys
 import tempfile
 
-os.environ["NAOTA_STATE_DIR"] = tempfile.mkdtemp(prefix="naota-wsguard-")
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-wsguard-')
 try:
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
@@ -25,58 +26,104 @@ from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
 import web_security as ws  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond, them=""):
-    print(("ok   " if cond else "FAIL ") + name + (("  [" + str(them) + "]") if them and not cond else ""))
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, shown=''):
+    suffix = f'  [{shown}]' if shown and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed_labels.append(label)
 
 
-# ---- 1. pure decision ------------------------------------------------------------------
-d = ws.ws_decision
-check("same origin passes", d("127.0.0.1:7777", "http://127.0.0.1:7777", False) is None)
-check("localhost page to 127.0.0.1 socket passes (both loopback)",
-      d("127.0.0.1:7777", "http://localhost:7777", False) is None)
-check("no Origin (not a browser) passes", d("127.0.0.1:7777", None, False) is None)
-check("CANARY: foreign page blocked with no password", d("127.0.0.1:7777", "https://evil.example", False) is not None)
-check("foreign page blocked with a password too", d("127.0.0.1:7777", "https://evil.example", True) is not None)
-check("Origin null (sandboxed iframe, file://) blocked", d("127.0.0.1:7777", "null", False) is not None)
-check("DNS rebinding Host blocked without a password", d("evil.example:7777", "http://evil.example:7777", False) is not None)
-check("LAN IP same origin passes", d("192.168.1.10:7777", "http://192.168.1.10:7777", False) is None)
-check("malformed Host refused", d("a/b", None, False) is not None)
+HOST = '127.0.0.1:7777'
+OWN_ORIGIN = 'http://127.0.0.1:7777'
+HOSTILE_ORIGIN = 'https://evil.example'
+ALLOW, REFUSE = True, False
+
+# Part 1: ws_decision on its own. Columns: label, Host, Origin, password set, expected outcome.
+cases = (
+    ('the same origin gets through', HOST, OWN_ORIGIN, False, ALLOW),
+    (
+        'a localhost page talking to the 127.0.0.1 socket gets through (both are loopback)',
+        HOST,
+        'http://localhost:7777',
+        False,
+        ALLOW,
+    ),
+    ('a client sending no Origin (not a browser) gets through', HOST, None, False, ALLOW),
+    (
+        'CANARY: a foreign site is refused while no password is set',
+        HOST,
+        HOSTILE_ORIGIN,
+        False,
+        REFUSE,
+    ),
+    ('a foreign site is refused with a password set as well', HOST, HOSTILE_ORIGIN, True, REFUSE),
+    ('Origin "null" (sandboxed iframe, file://) is refused', HOST, 'null', False, REFUSE),
+    (
+        'a rebinding Host is refused while no password is set',
+        'evil.example:7777',
+        'http://evil.example:7777',
+        False,
+        REFUSE,
+    ),
+    (
+        'a LAN address reaching itself gets through',
+        '192.168.1.10:7777',
+        'http://192.168.1.10:7777',
+        False,
+        ALLOW,
+    ),
+    ('a Host that does not parse is refused', 'a/b', None, False, REFUSE),
+)
+for label, host, origin, password_set, expected in cases:
+    refusal = ws.ws_decision(host, origin, password_set)
+    expect(label, (refusal is None) == expected)
 
 
-# ---- 2. middleware on a small app --------------------------------------------------------
-async def echo(websocket):
+# Part 2: the guard in front of a one-route app.
+async def greet(websocket):
     await websocket.accept()
-    await websocket.send_text("hi")
+    await websocket.send_text('hi')
     await websocket.close()
 
-inner = Starlette(routes=[WebSocketRoute("/ws/terminal", echo)])
-app = ws.WebSocketGuard(inner, gate_active=lambda: False)
-client = TestClient(app, base_url="http://127.0.0.1:7777")
 
-with client.websocket_connect("/ws/terminal", headers={"host": "127.0.0.1:7777", "origin": "http://127.0.0.1:7777"}) as s:
-    check("dashboard's own socket still connects", s.receive_text() == "hi")
+tiny_app = Starlette(routes=[WebSocketRoute('/ws/terminal', greet)])
+client = TestClient(
+    ws.WebSocketGuard(tiny_app, gate_active=lambda: False), base_url='http://127.0.0.1:7777'
+)
 
-try:
-    with client.websocket_connect("/ws/terminal", headers={"host": "127.0.0.1:7777", "origin": "https://evil.example"}) as s:
-        s.receive_text()
-    bi_chan = False
-except WebSocketDisconnect as e:
-    bi_chan = e.code == 1008
-except Exception:      # noqa: BLE001 - some versions raise a different error for a refused handshake
-    bi_chan = True
-check("CANARY: foreign page cannot open the terminal socket", bi_chan)
 
-# ---- 3. main wires it ---------------------------------------------------------------------
+def open_terminal(origin):
+    return client.websocket_connect('/ws/terminal', headers={'host': HOST, 'origin': origin})
+
+
+with open_terminal(OWN_ORIGIN) as connection:
+    expect('the dashboard can still open its own socket', connection.receive_text() == 'hi')
+
+
+def hostile_handshake_is_closed():
+    try:
+        with open_terminal(HOSTILE_ORIGIN) as connection:
+            connection.receive_text()
+    except WebSocketDisconnect as closed:
+        return closed.code == 1008
+    except Exception:  # noqa: BLE001 - older Starlette refuses with a different exception
+        return True
+    return False
+
+
+expect('CANARY: a foreign site cannot open the terminal socket', hostile_handshake_is_closed())
+
+# Part 3: the real application has the guard installed.
 import main  # noqa: E402
-check("main.app has WebSocketGuard", any(getattr(m, "cls", None) is ws.WebSocketGuard for m in main.app.user_middleware))
+
+middleware_classes = [getattr(entry, 'cls', None) for entry in main.app.user_middleware]
+expect('WebSocketGuard is part of main.app', ws.WebSocketGuard in middleware_classes)
 
 print()
-if _fails:
-    print(f"{len(_fails)} FAIL")
+if failed_labels:
+    print(f'{len(failed_labels)} FAIL')
     sys.exit(1)
-print("ALL PASS")
+print('ALL PASS')

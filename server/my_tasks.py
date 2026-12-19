@@ -1,42 +1,42 @@
-"""The owner's own tasks for the Tasks page, tab "Mine". Spec: nhiem-vu-spec 8.2.
+"""Tasks the owner keeps for themself: the "Mine" tab of the Tasks page (spec nhiem-vu-spec 8.2).
 
-One JSON store per brain at <brain>/Naota/my-tasks.json:
+Storage: one JSON file per brain, <brain>/Naota/my-tasks.json, shaped
+{"tasks": [...], "projects": [...], "rev": n}.
 
-    {"tasks": [...], "projects": [...], "rev": n}
+What the page shows as TAGS is stored under `projects`. Each task holds `tags`, a list of tag ids;
+the legacy single-value `project` field mirrors the first tag so old readers keep working, and a
+store written before tags existed is read as tags = [project]. `subs` holds the checklist
+[{t, done}]. For a repeating task every new occurrence starts with an empty checklist; what was
+ticked is parked on that day's `done_dates` entry so an untick can bring it back.
 
-The page calls `projects` TAGS. A task carries `tags` (a list of tag ids, several allowed); the old single
-`project` field is kept equal to the first tag so older readers still work, and an older store (project only) is
-read with tags = [project]. `subs` is the task's subtask list [{t, done}], only for the owner's own tasks; a
-repeating task starts each occurrence with its subtasks open again (the ticked ones are kept on that day's
-`done_dates` entry so unticking the occurrence puts them back).
+A repeating task stays a single record. Finished occurrences are keys of `done_dates`
+("YYYY-MM-DD" -> {"at": epoch, "by": "me" | "naota"}). Missed occurrences, streaks and similar
+figures are derived from the schedule plus `done_dates` on the page (dashboard/tasks.js) and are
+never written down.
 
-A repeating task is ONE record; each finished occurrence is a key of `done_dates` ("YYYY-MM-DD" ->
-{"at": epoch, "by": "me" | "naota"}). The missed occurrence shown under Overdue, streaks and the like are
-computed from the schedule and `done_dates` (the page does it, see dashboard/tasks.js), never stored.
+HTTP API. Request bodies are JSON and carry `brain` to pick the store, as in the other stores.
+  GET /my-tasks (query brain): the whole store plus coach lines, clean days and done_total.
+  POST /my-tasks: create a task from the body; answers {ok, task}.
+  POST /my-tasks/update: edit task `id` with whichever fields the body holds.
+  POST /my-tasks/check: mark task `id` done; `date` targets one occurrence of a repeat, `by` says
+    who ticked it. /my-tasks/uncheck reverses that.
+  POST /my-tasks/delete removes task `id`; /my-tasks/restore puts a deleted `task` back (undo).
+  POST /my-tasks/move: move or `copy` task `id` from `from_brain` to `to_brain`.
+  POST /my-tasks/project: create or edit a tag (id, name, color, pinned, order), or with
+    `order_ids` reorder every tag. /my-tasks/project/delete drops tag `id`; its tasks remain.
+  GET /my-tasks/calendar (query brain, days): read-only Google Calendar events via gcal_read.py.
+  POST /my-tasks/mark with kind "over_clear": count one clearing of all overdue tasks (a badge).
 
-Routes (all JSON bodies, `brain` like the other stores):
-    GET  /my-tasks?brain                      -> {ok, tasks, projects, rev, coach, clean, done_total}
-    POST /my-tasks                            create a task, -> {ok, task}
-    POST /my-tasks/update   {id, ...fields}   -> {ok, task}
-    POST /my-tasks/check    {id, date?, by?}  done (one occurrence of a repeating task when `date`)
-    POST /my-tasks/uncheck  {id, date?}
-    POST /my-tasks/delete   {id}
-    POST /my-tasks/restore  {task}            put a deleted task back (undo)
-    POST /my-tasks/move     {id, from_brain, to_brain, copy?}
-    POST /my-tasks/project  {id?, name, color, pinned, order}   create or update a tag
-    POST /my-tasks/project  {order_ids: [...]}                  put the tags in this order
-    POST /my-tasks/project/delete {id}        its tasks keep living, without that tag
-    GET  /my-tasks/calendar?brain&days        read-only Google Calendar events, see gcal_read.py
-    POST /my-tasks/mark     {kind: "over_clear"}   count one clearing of every overdue task (badge)
+Daily pulse: `star` marks one of the day's priorities (the page allows three per day). A repeat may
+carry `skip_dates` ({date: epoch}): occurrences skipped on purpose, handled but never "done". The
+store also keeps `clean` = {days: {date: "c"|"i"|"x"|"e"}, over_clears: n}; see judge_clean_days.
 
-Daily pulse: a task may carry `star` (a priority of its day, at most 3 a day, the page enforces it)
-and a repeat `skip_dates` ({date: epoch}: times skipped on purpose, they count as handled but never as done). The store
-keeps `clean` = {days: {date: "c"|"i"|"x"|"e"}, over_clears: n}, see `judge_clean_days`.
-
-Habit coach: once a day the background model ("NAOSO Core") writes the habit lines the page and the
-reminders use, into <brain>/Naota/habit-coach.json, and learns which style of nudge was followed by the habit
-being done that day (see `coach_prompt`). No model, or a bad answer: the fixed lines stay.
+Habit coach: once a day the background model ("NAOSO Core") writes the encouragement lines used by
+the page and by reminders into <brain>/Naota/habit-coach.json, and keeps a log of which nudge style
+was followed by the habit actually being done (coach_prompt). Without a model, or when its answer
+is unusable, the built-in lines are used.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -50,473 +50,703 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Query
 
 import localefmt
 
-STORE = "my-tasks.json"
+STORE = 'my-tasks.json'
 MAX_TASKS = 2000
-MAX_DONE_DATES = 800            # per repeating task: a bit over two years of daily ticks
-_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_TIME = re.compile(r"^\d{2}:\d{2}$")
-_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
-KINDS = ("task", "appt")
-UNITS = ("day", "week", "month", "year")
-REMINDS = ("auto", "time", "off")
-MAX_TAGS = 20                   # tags on one task
-MAX_SUBS = 100                  # subtasks on one task
-MAX_SKIPS = 400                 # skipped times kept on one repeating task
-CLEAN_BACK = 60                 # how far back the first clean-day judge looks (days)
-CLEAN_KEEP = 400                # judged days kept
-# Reminders for everything in "Mine" ("hãy thông báo tất cả những gì có ở trong phần của tôi").
-APPT_REMIND_DEFAULT = 15        # an appointment with no reminder set: the page shows "15 minutes before", so do that
-AGENDA_AT = "07:30"             # the morning list of today's tasks and appointments
-AGENDA_UNTIL = "21:00"          # a server started late in the evening sends no morning list any more
-AGENDA_MAX = 12                 # items named in the list; the rest are counted
-LATE_GRACE_MIN = 60             # a timed reminder missed (server down) still goes out up to this late
+MAX_DONE_DATES = 800  # finished occurrences kept per repeat, roughly two years of daily ticks
+KINDS = ('task', 'appt')
+UNITS = ('day', 'week', 'month', 'year')
+REMINDS = ('auto', 'time', 'off')
+MAX_TAGS = 20
+MAX_SUBS = 100
+MAX_SKIPS = 400
+CLEAN_BACK = 60  # days the first clean-day pass looks back
+CLEAN_KEEP = 400  # judged days retained in the store
+# Every item in "Mine" gets reminded, not only habits.
+APPT_REMIND_DEFAULT = 15  # matches the page's "15 minutes before" for an appointment left unset
+AGENDA_AT = '07:30'  # the morning summary of today's items
+AGENDA_UNTIL = '21:00'  # after this a late-started server skips that day's summary
+AGENDA_MAX = 12  # items listed by name; any extra are only counted
+LATE_GRACE_MIN = 60  # a timed reminder missed while the server was down still goes out this late
+
+_ISO_DAY_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_CLOCK_RE = re.compile(r'^\d{2}:\d{2}$')
+_HEX_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{6}$')
+_CARD_ID_RE = re.compile(r'[\w.-]{1,80}')
+_CARD_DAY_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
+_DEFAULT_BRAIN = 'brain'
 
 
 @dataclass
 class MyTasksDeps:
     brain_root: Callable[[str], str]
     atomic_write_text: Callable[[str, str], None]
-    # Habit reminders: the brains the scheduler visits, how to reach the owner, and the local time zone.
-    scheduler_brains: Optional[Callable[[], list]] = None
-    notify: Optional[Callable[..., Any]] = None
-    tz: Optional[Callable[[], Any]] = None
-    # Habit coach: async ask(prompt) -> text from the background model, raises when none is ready.
-    ask: Optional[Callable[[str], Any]] = None
-    # Google Calendar: async events(brain, start_iso, end_iso) -> {ok, connected, events, error}.
-    calendar: Optional[Callable[..., Any]] = None
-    # Header countdown: the dashboard's brain-picker value for a brain key, so a click switches to it.
-    brain_ui: Optional[Callable[[str], str]] = None
+    # For reminders: which brains the scheduler walks, how to message the owner, the local zone.
+    scheduler_brains: Callable[[], list] | None = None
+    notify: Callable[..., Any] | None = None
+    tz: Callable[[], Any] | None = None
+    # Habit coach: `await ask(prompt)` returns the background model's text, raises if none is set up.
+    ask: Callable[[str], Any] | None = None
+    # Google Calendar: `await calendar(brain, start_iso, end_iso)` -> {ok, connected, events, error}.
+    calendar: Callable[..., Any] | None = None
+    # Header countdown: maps a brain key to the dashboard's brain-picker value, so a click opens it.
+    brain_ui: Callable[[str], str] | None = None
 
 
 def _now() -> float:
     return time.time()
 
 
-def _err(vi: str, en: str) -> dict:
-    return {"ok": False, "error": localefmt.chu(vi, en)}
+def _today_local() -> str:
+    return time.strftime('%Y-%m-%d')
+
+
+def _failure(vi: str, en: str) -> dict:
+    message = localefmt.chu(vi, en)
+    return dict(ok=False, error=message)
+
+
+def _not_found() -> dict:
+    return _failure('không thấy việc này', 'task not found')
 
 
 def _clean_date(v) -> Optional[str]:
-    v = str(v or "").strip()
-    return v if _DATE.match(v) else None
+    text = str(v or '').strip()
+    if _ISO_DAY_RE.match(text):
+        return text
+    return None
 
 
 def _clean_time(v) -> str:
-    v = str(v or "").strip()
-    return v if _TIME.match(v) and int(v[:2]) < 24 and int(v[3:]) < 60 else ""
+    text = str(v or '').strip()
+    if not _CLOCK_RE.match(text):
+        return ''
+    hours, minutes = int(text[:2]), int(text[3:])
+    return text if hours < 24 and minutes < 60 else ''
+
+
+def _is_clock(value) -> bool:
+    return bool(_CLOCK_RE.match(str(value or '')))
+
+
+def _clock_minutes(hm: str) -> int:
+    hours, minutes = int(hm[:2]), int(hm[3:5])
+    return hours * 60 + minutes
+
+
+def _clock_text(total_minutes: int) -> str:
+    return '%02d:%02d' % divmod(total_minutes, 60)
+
+
+def _is_weekday_number(item) -> bool:
+    return str(item).lstrip('-').isdigit() and 0 <= int(item) <= 6
 
 
 def clean_repeat(r) -> Optional[dict]:
-    """{unit, n, days} or None. `days` are weekdays 0 (Sunday) .. 6, used by a weekly repeat."""
+    """Normalise a repeat rule to {unit, n[, days]}; None when it is not a valid rule.
+    `days` (weekly rules only) are weekday numbers with 0 = Sunday."""
     if not isinstance(r, dict):
         return None
-    unit = str(r.get("unit") or "")
+    unit = str(r.get('unit') or '')
     if unit not in UNITS:
         return None
     try:
-        n = max(1, min(365, int(r.get("n") or 1)))
+        every = int(r.get('n') or 1)
     except (TypeError, ValueError):
-        n = 1
-    out = {"unit": unit, "n": n}
-    if unit == "week":
-        days = sorted({int(d) for d in (r.get("days") or []) if str(d).lstrip("-").isdigit() and 0 <= int(d) <= 6})
-        out["days"] = days
-    return out
+        every = 1
+    rule = {'unit': unit, 'n': min(365, max(1, every))}
+    if unit == 'week':
+        picked = {int(item) for item in (r.get('days') or []) if _is_weekday_number(item)}
+        rule['days'] = sorted(picked)
+    return rule
 
 
 def clean_habit(h) -> Optional[dict]:
     if not isinstance(h, dict):
         return None
-    out = {"start": _clean_date(h.get("start")) or time.strftime("%Y-%m-%d"),
-           "remind": h.get("remind") if h.get("remind") in REMINDS else "auto",
-           "at": _clean_time(h.get("at")) or "21:00"}
-    if h.get("off"):
-        out["off"] = True
-    return out
+    remind = h.get('remind')
+    settings = {
+        'start': _clean_date(h.get('start')) or _today_local(),
+        'remind': remind if remind in REMINDS else 'auto',
+        'at': _clean_time(h.get('at')) or '21:00',
+    }
+    if h.get('off'):
+        settings['off'] = True
+    return settings
 
 
 def clean_tags(v) -> list:
-    """A task's tag ids: strings, no duplicates, in the given order."""
-    out = []
-    for x in (v if isinstance(v, list) else []):
-        x = str(x or "").strip()[:40]
-        if x and x not in out:
-            out.append(x)
-    return out[:MAX_TAGS]
+    """Tag ids as given, trimmed, without repeats, capped at MAX_TAGS."""
+    if not isinstance(v, list):
+        return []
+    unique: list = []
+    for raw in v:
+        tag = str(raw or '').strip()[:40]
+        if tag and tag not in unique:
+            unique.append(tag)
+    return unique[:MAX_TAGS]
 
 
 def task_tags(task: dict) -> list:
-    """The tags of a task, reading an older store (one `project`) the same way."""
-    if isinstance(task.get("tags"), list):
-        return clean_tags(task["tags"])
-    return [task["project"]] if task.get("project") else []
+    """Tags of a task; a pre-tags record with a single `project` reads as that one tag."""
+    tags = task.get('tags')
+    if isinstance(tags, list):
+        return clean_tags(tags)
+    legacy = task.get('project')
+    return [legacy] if legacy else []
 
 
-def _set_tags(task: dict, tags: list) -> None:
-    task["tags"] = tags
-    task["project"] = tags[0] if tags else ""
+def _assign_tags(task: dict, tags: list) -> None:
+    task.update(tags=tags, project=tags[0] if tags else '')
+
+
+def _clean_subtasks(items: list) -> list:
+    kept_items = []
+    for item in items[:MAX_SUBS]:
+        label = str(item.get('t') or '').strip() if isinstance(item, dict) else ''
+        if label:
+            kept_items.append({'t': label[:300], 'done': bool(item.get('done'))})
+    return kept_items
+
+
+_SKIP = object()  # a cleaner's way of saying "leave the stored value alone"
+
+
+def _text_field(limit: int, strip: bool = False):
+    def convert(value):
+        text = str(value or '')
+        if strip:
+            text = text.strip()
+        return text[:limit]
+
+    return convert
+
+
+def _known_kind(value):
+    return value if value in KINDS else _SKIP
+
+
+def _subtask_list(value):
+    return _clean_subtasks(value) if isinstance(value, list) else _SKIP
+
+
+# Every editable field with its cleaner, in the order they are written onto a task.
+# `tags` and `project` both end up in _assign_tags; `project` only counts when `tags` is absent.
+_FIELD_CLEANERS = (
+    ('title', _text_field(300, strip=True)),
+    ('notes', _text_field(5000)),
+    ('kind', _known_kind),
+    ('date', _clean_date),
+    ('time', _clean_time),
+    ('end', _clean_time),
+    ('repeat', clean_repeat),
+    ('tags', clean_tags),
+    ('project', _text_field(40)),
+    ('remind', _text_field(8)),
+    ('location', _text_field(300)),
+    ('subs', _subtask_list),
+    ('habit', clean_habit),
+    ('from_naota', bool),
+    ('prep', _text_field(500)),
+    ('star', bool),
+)
 
 
 def _apply(task: dict, p: dict) -> None:
-    """Copy the editable fields of payload `p` onto `task`, cleaned. Missing keys are left as they are."""
-    if "title" in p:
-        task["title"] = str(p.get("title") or "").strip()[:300]
-    if "notes" in p:
-        task["notes"] = str(p.get("notes") or "")[:5000]
-    if "kind" in p and p.get("kind") in KINDS:
-        task["kind"] = p["kind"]
-    if "date" in p:
-        task["date"] = _clean_date(p.get("date"))
-    if "time" in p:
-        task["time"] = _clean_time(p.get("time"))
-    if "end" in p:
-        task["end"] = _clean_time(p.get("end"))
-    if "repeat" in p:
-        task["repeat"] = clean_repeat(p.get("repeat"))
-    if "tags" in p:
-        _set_tags(task, clean_tags(p.get("tags")))
-    elif "project" in p:
-        pr = str(p.get("project") or "")[:40]
-        _set_tags(task, [pr] if pr else [])
-    if "remind" in p:
-        task["remind"] = str(p.get("remind") or "")[:8]
-    if "location" in p:
-        task["location"] = str(p.get("location") or "")[:300]
-    if "subs" in p and isinstance(p.get("subs"), list):
-        task["subs"] = [{"t": str(x.get("t") or "").strip()[:300], "done": bool(x.get("done"))}
-                        for x in p["subs"][:MAX_SUBS] if isinstance(x, dict) and str(x.get("t") or "").strip()]
-    if "habit" in p:
-        task["habit"] = clean_habit(p.get("habit"))
-    if "from_naota" in p:
-        task["from_naota"] = bool(p.get("from_naota"))
-    if "prep" in p:
-        task["prep"] = str(p.get("prep") or "")[:500]
-    if "star" in p:
-        task["star"] = bool(p.get("star"))
-    if "skip_dates" in p:
-        task["skip_dates"] = clean_skips(p.get("skip_dates"), task.get("skip_dates"))
+    """Write the editable fields found in payload `p` onto `task`, cleaned; absent keys are untouched."""
+    for name, clean in _FIELD_CLEANERS:
+        if name not in p:
+            continue
+        value = clean(p.get(name))
+        if value is _SKIP:
+            continue
+        if name == 'tags':
+            _assign_tags(task, value)
+        elif name == 'project':
+            if 'tags' not in p:
+                _assign_tags(task, [value] if value else [])
+        else:
+            task[name] = value
+    # Needs the stored skips too, so it cannot be a plain cleaner.
+    if 'skip_dates' in p:
+        task['skip_dates'] = clean_skips(p.get('skip_dates'), task.get('skip_dates'))
+
+
+def _real_epoch(value) -> bool:
+    return isinstance(value, (int, float)) and value > 1
 
 
 def clean_skips(new, old=None) -> dict:
-    """Times of a repeat the owner skipped on purpose: {"YYYY-MM-DD": epoch of the skip}. A date already skipped keeps
-    its time (the clean-day judge reads it), a new one gets now, anything that is not a date is dropped."""
-    old = old if isinstance(old, dict) else {}
-    out = {}
-    for k, v in (new.items() if isinstance(new, dict) else []):
-        k = _clean_date(k)
-        if not k or not v:
+    """Occurrences skipped on purpose, {"YYYY-MM-DD": epoch of the skip}. A date that was already
+    skipped keeps its original time (the clean-day judge depends on it), a new date takes the given
+    epoch or now, and keys that are not dates are dropped."""
+    previous = old if isinstance(old, dict) else {}
+    pairs = new.items() if isinstance(new, dict) else []
+    result = {}
+    for raw_day, stamp in pairs:
+        day = _clean_date(raw_day)
+        if not day or not stamp:
             continue
-        keep = old.get(k)
-        out[k] = keep if isinstance(keep, (int, float)) and keep > 1 else (v if isinstance(v, (int, float)) and v > 1 else _now())
-    return dict(sorted(out.items())[-MAX_SKIPS:])
+        earlier = previous.get(day)
+        if _real_epoch(earlier):
+            result[day] = earlier
+        elif _real_epoch(stamp):
+            result[day] = stamp
+        else:
+            result[day] = _now()
+    newest = sorted(result.items())[-MAX_SKIPS:]
+    return dict(newest)
 
 
 # ---------------------------------------------------------------- clean days
-# The streak on the Tasks page ("Nhịp hôm nay"). A day is CLEAN when every task due by then was handled (done, moved,
-# skipped or deleted), nothing overdue was left and at least one task got done. The first unclean day freezes the
-# chain ("i"), a second one in a row loses it ("x"); a day with nothing due and nothing done is empty ("e") and neither
-# adds nor breaks. Each past day is judged once, from the done/skip times in the store, and kept, so a later edit
-# never rewrites history. The page judges today live and only reads this for the days before.
-def _local_day(ts: float, tz) -> str:
-    return datetime.fromtimestamp(float(ts), tz).date().isoformat()
+# Backs the "Nhịp hôm nay" streak on the Tasks page. A day is clean ("c") when everything due by
+# then was dealt with (done, moved, skipped or deleted), nothing overdue remained and at least one
+# task was finished. The first unclean day freezes the chain ("i"), a second in a row breaks it
+# ("x"); a day with nothing due and nothing finished is empty ("e") and leaves the chain alone.
+# Past days are judged exactly once from the timestamps in the store and then stored, so editing
+# a task later cannot rewrite history. Today is judged live by the page.
+def _day_of_epoch(ts: float, tz) -> str:
+    moment = datetime.fromtimestamp(float(ts), tz)
+    return moment.date().isoformat()
 
 
-def _prev_occ(rep: dict, anchor: str, iso: str) -> Optional[str]:
-    """The latest occurrence on or before `iso` (not before `anchor`), or None."""
-    d = date.fromisoformat(iso)
+def _is_active_habit_task(t: dict) -> bool:
+    setup = t.get('habit') or {}
+    return bool(setup) and not setup.get('off')
+
+
+def _counts_as_task(t) -> bool:
+    """True for plain tasks: not an appointment and not a live habit."""
+    return isinstance(t, dict) and t.get('kind') != 'appt' and not _is_active_habit_task(t)
+
+
+def _latest_occurrence(rule: dict, anchor: str, iso: str) -> Optional[str]:
+    """Most recent day on or before `iso` (and not before `anchor`) the rule falls on."""
+    cursor = date.fromisoformat(iso)
     for _ in range(400):
-        x = d.isoformat()
-        if x < anchor:
-            return None
-        if occurs_on(rep, anchor, x):
-            return x
-        d -= timedelta(days=1)
+        candidate = cursor.isoformat()
+        if candidate < anchor:
+            break
+        if occurs_on(rule, anchor, candidate):
+            return candidate
+        cursor -= timedelta(days=1)
     return None
 
 
+def _midnight_after(day: str, tz) -> float:
+    next_day = date.fromisoformat(day) + timedelta(days=1)
+    return datetime.combine(next_day, datetime.min.time(), tz).timestamp()
+
+
+def _repeat_verdict(t: dict, day: str, cutoff: float) -> tuple:
+    """(finished on `day`, latest occurrence still open at `cutoff`) for a repeating task."""
+    finished = t.get('done_dates') or {}
+    skipped = t.get('skip_dates') or {}
+    occurrence = _latest_occurrence(t['repeat'], t.get('date') or day, day)
+    still_open = False
+    if occurrence:
+        tick = finished.get(occurrence)
+        skip = skipped.get(occurrence)
+        ticked_in_time = isinstance(tick, dict) and float(tick.get('at') or 0) < cutoff
+        skipped_in_time = isinstance(skip, (int, float)) and skip < cutoff
+        still_open = not (ticked_in_time or skipped_in_time)
+    return day in finished, still_open
+
+
 def judge_day(tasks: list, day: str, tz=None) -> str:
-    """"c" clean, "u" unclean, "e" empty for one past day, from what the store says about the end of that day."""
-    end = datetime.combine(date.fromisoformat(day) + timedelta(days=1), datetime.min.time(), tz).timestamp()
-    left = done = 0
-    for t in tasks:
-        if not isinstance(t, dict) or t.get("kind") == "appt" or ((t.get("habit") or {}) and not (t.get("habit") or {}).get("off")):
+    """Verdict for one past day as the store saw it at that day's end: "c" clean, "u" unclean,
+    "e" empty."""
+    cutoff = _midnight_after(day, tz)
+    open_count = 0
+    finished_count = 0
+    for task in tasks:
+        if not _counts_as_task(task) or float(task.get('created_at') or 0) >= cutoff:
             continue
-        if float(t.get("created_at") or 0) >= end:
+        if task.get('repeat'):
+            finished, still_open = _repeat_verdict(task, day, cutoff)
+            finished_count += int(finished)
+            open_count += int(still_open)
             continue
-        if t.get("repeat"):
-            dd, sk = t.get("done_dates") or {}, t.get("skip_dates") or {}
-            done += 1 if day in dd else 0
-            anchor = t.get("date") or day
-            o = _prev_occ(t["repeat"], anchor, day)
-            if o:
-                hit, skip = dd.get(o), sk.get(o)
-                handled = (isinstance(hit, dict) and float(hit.get("at") or 0) < end) or (isinstance(skip, (int, float)) and skip < end)
-                left += 0 if handled else 1
-            continue
-        da = float(t.get("done_at") or 0)
-        if t.get("status") == "done" and da and _local_day(da, tz) == day:
-            done += 1
-        if t.get("date") and t["date"] <= day and not (t.get("status") == "done" and da and da < end):
-            left += 1
-    return "u" if left else "c" if done else "e"
+        done_at = float(task.get('done_at') or 0)
+        is_done = task.get('status') == 'done' and bool(done_at)
+        if is_done and _day_of_epoch(done_at, tz) == day:
+            finished_count += 1
+        due = task.get('date')
+        if due and due <= day and not (is_done and done_at < cutoff):
+            open_count += 1
+    if open_count:
+        return 'u'
+    return 'c' if finished_count else 'e'
 
 
 def judge_clean_days(data: dict, today: str, tz=None, back: int = CLEAN_BACK) -> bool:
-    """Judge the days not judged yet, up to yesterday, into data["clean"]["days"]. True when something was added."""
-    cl = data.setdefault("clean", {})
-    days = cl.setdefault("days", {})
-    tasks = data.get("tasks") or []
+    """Fill data["clean"]["days"] for every day up to yesterday that has no verdict yet.
+    Returns True when at least one day was added."""
+    verdicts = data.setdefault('clean', {}).setdefault('days', {})
+    tasks = data.get('tasks') or []
     if not tasks:
         return False
-    first = min((_local_day(t.get("created_at"), tz) for t in tasks if isinstance(t, dict) and t.get("created_at")), default=today)
-    start = max(first, (date.fromisoformat(today) - timedelta(days=back)).isoformat())
-    if days:
-        start = max(start, (date.fromisoformat(max(days)) + timedelta(days=1)).isoformat())
-    d, changed = date.fromisoformat(start), False
-    while d.isoformat() < today:
-        iso = d.isoformat()
-        v = judge_day(tasks, iso, tz)
-        if v == "u":
-            prev = days.get((d - timedelta(days=1)).isoformat())
-            v = "x" if prev in ("i", "x") else "i"
-        days[iso] = v
-        changed = True
-        d += timedelta(days=1)
-    if len(days) > CLEAN_KEEP:
-        for k in sorted(days)[:len(days) - CLEAN_KEEP]:
-            days.pop(k, None)
-    return changed
+    created_days = [
+        _day_of_epoch(t.get('created_at'), tz)
+        for t in tasks
+        if isinstance(t, dict) and t.get('created_at')
+    ]
+    oldest = min(created_days) if created_days else today
+    begin = max(oldest, (date.fromisoformat(today) - timedelta(days=back)).isoformat())
+    if verdicts:
+        after_last = date.fromisoformat(max(verdicts)) + timedelta(days=1)
+        begin = max(begin, after_last.isoformat())
+    added = False
+    cursor = date.fromisoformat(begin)
+    while cursor.isoformat() < today:
+        iso = cursor.isoformat()
+        verdict = judge_day(tasks, iso, tz)
+        if verdict == 'u':
+            yesterday = verdicts.get((cursor - timedelta(days=1)).isoformat())
+            verdict = 'x' if yesterday in ('i', 'x') else 'i'
+        verdicts[iso] = verdict
+        added = True
+        cursor += timedelta(days=1)
+    overflow = len(verdicts) - CLEAN_KEEP
+    if overflow > 0:
+        for old_day in sorted(verdicts)[:overflow]:
+            verdicts.pop(old_day, None)
+    return added
 
 
 def done_total(tasks: list) -> int:
-    """How many of the owner's tasks were ever finished (one-off ticks and each finished time of a repeat; habits and
-    appointments are not tasks here). The page celebrates 10, 25, 50, 100..."""
-    n = 0
-    for t in tasks:
-        if not isinstance(t, dict) or t.get("kind") == "appt" or ((t.get("habit") or {}) and not (t.get("habit") or {}).get("off")):
+    """Lifetime count of finished tasks: one per ticked one-off task, one per finished occurrence of a
+    repeat. Habits and appointments are not counted. The page celebrates 10, 25, 50, 100..."""
+    total = 0
+    for task in tasks:
+        if not _counts_as_task(task):
             continue
-        n += len(t.get("done_dates") or {}) if t.get("repeat") else (1 if t.get("status") == "done" else 0)
-    return n
+        if task.get('repeat'):
+            total += len(task.get('done_dates') or {})
+        elif task.get('status') == 'done':
+            total += 1
+    return total
 
 
 # ---------------------------------------------------------------- habits
-# Mirror of the page's habit maths (dashboard/tasks.js occursOn / habitCalc) for the server-side nudge.
-def _dnum(iso: str) -> int:
-    return date.fromisoformat(iso).toordinal()
+# Same calendar maths as the page (dashboard/tasks.js occursOn / habitCalc), for server-side nudges.
+def _sunday_based_weekday(d: date) -> int:
+    return (d.weekday() + 1) % 7
+
+
+def _monday_week_index(d: date) -> int:
+    return (d.toordinal() - d.weekday()) // 7
+
+
+def _same_day_of_month(first: date, other: date) -> bool:
+    """`other` matches `first`'s day of month, clamped to the last day in shorter months."""
+    month_length = calendar.monthrange(other.year, other.month)[1]
+    if first.day == other.day:
+        return True
+    return first.day > month_length and other.day == month_length
+
+
+def _daily_hit(rule: dict, first: date, target: date, every: int) -> bool:
+    return (target.toordinal() - first.toordinal()) % every == 0
+
+
+def _weekly_hit(rule: dict, first: date, target: date, every: int) -> bool:
+    weekdays = rule.get('days') or [_sunday_based_weekday(first)]
+    if _sunday_based_weekday(target) not in weekdays:
+        return False
+    weeks_apart = _monday_week_index(target) - _monday_week_index(first)
+    return weeks_apart % every == 0
+
+
+def _monthly_hit(rule: dict, first: date, target: date, every: int) -> bool:
+    months_apart = (target.year - first.year) * 12 + target.month - first.month
+    return _same_day_of_month(first, target) and months_apart % every == 0
+
+
+def _yearly_hit(rule: dict, first: date, target: date, every: int) -> bool:
+    same_date = first.month == target.month and _same_day_of_month(first, target)
+    return same_date and (target.year - first.year) % every == 0
+
+
+_UNIT_MATCHERS = {
+    'day': _daily_hit,
+    'week': _weekly_hit,
+    'month': _monthly_hit,
+    'year': _yearly_hit,
+}
 
 
 def occurs_on(rep: Optional[dict], anchor: str, iso: str) -> bool:
-    """Whether a repeat rule anchored on `anchor` falls on `iso` (weeks start on Monday, like the page)."""
-    if not rep or not anchor or iso < anchor:
+    """Does the repeat rule started on `anchor` land on `iso`? Weeks start on Monday, as on the page."""
+    if not (rep and anchor) or iso < anchor:
         return False
-    n = max(1, int(rep.get("n") or 1))
-    d0, d = _dnum(anchor), _dnum(iso)
-    unit = rep.get("unit")
-    if unit == "day":
-        return (d - d0) % n == 0
-    if unit == "week":
-        days = rep.get("days") or [(date.fromisoformat(anchor).weekday() + 1) % 7]
-        if (date.fromisoformat(iso).weekday() + 1) % 7 not in days:
-            return False
-        return ((d - date.fromisoformat(iso).weekday()) // 7 - (d0 - date.fromisoformat(anchor).weekday()) // 7) % n == 0
-    s, x = date.fromisoformat(anchor), date.fromisoformat(iso)
-    last = calendar.monthrange(x.year, x.month)[1]
-    day_ok = s.day == x.day or (s.day > last and x.day == last)
-    if unit == "month":
-        return day_ok and ((x.year - s.year) * 12 + (x.month - s.month)) % n == 0
-    if unit == "year":
-        return s.month == x.month and day_ok and (x.year - s.year) % n == 0
-    return False
+    every = max(1, int(rep.get('n') or 1))
+    first, target = date.fromisoformat(anchor), date.fromisoformat(iso)
+    unit = rep.get('unit')
+    matcher = _UNIT_MATCHERS.get(unit) if isinstance(unit, str) else None
+    return bool(matcher) and matcher(rep, first, target, every)
 
 
 def habit_state(task: dict, today: str) -> dict:
-    """cur, frozen, done_today, rest for one habit (same rules as the page: scheduled days only, one miss freezes,
-    two in a row lose the streak)."""
-    rep, hb = task.get("repeat"), task.get("habit") or {}
-    anchor = task.get("date") or hb.get("start") or today
-    start = max(anchor, hb.get("start") or anchor)
-    dd = task.get("done_dates") or {}
-    cur, miss, prev, days = 0, 0, None, {}
-    d = date.fromisoformat(start)
-    end = date.fromisoformat(today)
-    while d <= end:
-        iso = d.isoformat()
-        if not occurs_on(rep, anchor, iso):
-            days[iso] = "r"
-        elif iso == today and iso not in dd:
-            days[iso] = "todo"
+    """Streak figures for one habit, by the page's rules: only scheduled days count, one miss
+    freezes the streak and a second miss in a row resets it."""
+    rule = task.get('repeat')
+    setup = task.get('habit') or {}
+    anchor = task.get('date') or setup.get('start') or today
+    first_day = max(anchor, setup.get('start') or anchor)
+    ticks = task.get('done_dates') or {}
+    streak = 0
+    misses = 0
+    last_scheduled = None
+    marks: dict = {}
+    cursor = date.fromisoformat(first_day)
+    final = date.fromisoformat(today)
+    while cursor <= final:
+        iso = cursor.isoformat()
+        if not occurs_on(rule, anchor, iso):
+            marks[iso] = 'r'
+        elif iso in ticks:
+            streak += 1
+            misses = 0
+            marks[iso] = 'f'
+        elif iso == today:
+            marks[iso] = 'todo'
             break
-        elif iso in dd:
-            cur, miss, days[iso] = cur + 1, 0, "f"
         else:
-            miss += 1
-            if miss == 1:
-                days[iso] = "i"
+            misses += 1
+            if misses == 1:
+                marks[iso] = 'i'
             else:
-                days[iso] = "x"
-                if prev and days.get(prev) == "i":
-                    days[prev] = "x"
-                cur = 0
-        if days[iso] != "r":
-            prev = iso
-        d += timedelta(days=1)
-    last = prev if prev and prev != today else None
-    rest = days.get(today) == "r"
-    return {"cur": cur, "rest": rest, "done_today": days.get(today) == "f",
-            "frozen": bool(last and days.get(last) == "i" and (days.get(today) == "todo" or rest)), "days": days}
+                marks[iso] = 'x'
+                if last_scheduled and marks.get(last_scheduled) == 'i':
+                    marks[last_scheduled] = 'x'
+                streak = 0
+        if marks[iso] != 'r':
+            last_scheduled = iso
+        cursor += timedelta(days=1)
+    today_mark = marks.get(today)
+    resting = today_mark == 'r'
+    previous = last_scheduled if last_scheduled and last_scheduled != today else None
+    frozen = bool(previous and marks.get(previous) == 'i' and (today_mark == 'todo' or resting))
+    return {
+        'cur': streak,
+        'rest': resting,
+        'done_today': today_mark == 'f',
+        'frozen': frozen,
+        'days': marks,
+    }
 
 
 def usual_time(task: dict, tz=None) -> str:
-    """Median time of the last 30 ticks, "" with fewer than 3."""
-    dd = task.get("done_dates") or {}
-    mins = sorted(
-        (lambda t: t.hour * 60 + t.minute)(datetime.fromtimestamp(float(v.get("at") or 0), tz))
-        for k, v in sorted(dd.items())[-30:] if isinstance(v, dict) and float(v.get("at") or 0) > 0)
-    if len(mins) < 3:
-        return ""
-    m = mins[len(mins) // 2]
-    return f"{m // 60:02d}:{m % 60:02d}"
+    """Median clock time of the latest 30 ticks; "" when there are fewer than 3."""
+    recent = sorted((task.get('done_dates') or {}).items())[-30:]
+    minutes = []
+    for _day, entry in recent:
+        if not isinstance(entry, dict):
+            continue
+        stamp = float(entry.get('at') or 0)
+        if stamp > 0:
+            moment = datetime.fromtimestamp(stamp, tz)
+            minutes.append(moment.hour * 60 + moment.minute)
+    if len(minutes) < 3:
+        return ''
+    minutes.sort()
+    return _clock_text(minutes[len(minutes) // 2])
 
 
 def nudge_time(task: dict, state: dict, tz=None) -> str:
-    """When today's reminder goes out: the set time, or for "NAOSO reminds" half an hour after the usual time
-    (earlier while frozen, so there is room to thaw it)."""
-    hb = task.get("habit") or {}
-    if hb.get("remind") == "time":
-        return hb.get("at") or "21:00"
-    base = usual_time(task, tz) or task.get("time") or hb.get("at") or "21:00"
-    m = int(base[:2]) * 60 + int(base[3:5])
-    m = max(6 * 60, m - 30) if state.get("frozen") else min(23 * 60, m + 30)
-    return f"{m // 60:02d}:{m % 60:02d}"
-
-
-def _hm_min(hm: str) -> int:
-    return int(hm[:2]) * 60 + int(hm[3:5])
+    """Clock time of today's habit reminder: the fixed time when one is set, otherwise half an
+    hour after the usual time (half an hour before it while frozen, leaving time to recover)."""
+    setup = task.get('habit') or {}
+    if setup.get('remind') == 'time':
+        return setup.get('at') or '21:00'
+    base = usual_time(task, tz) or task.get('time') or setup.get('at') or '21:00'
+    at = _clock_minutes(base)
+    if state.get('frozen'):
+        at = max(360, at - 30)
+    else:
+        at = min(1380, at + 30)
+    return _clock_text(at)
 
 
 def is_habit(t: dict) -> bool:
-    hb = t.get("habit") or {}
-    return bool(hb) and not hb.get("off")
+    return _is_active_habit_task(t)
 
 
 def open_on(t: dict, day: str) -> bool:
-    """A task or appointment that falls on `day` and is not done or skipped for it."""
-    rep = t.get("repeat")
-    if rep:
-        if not occurs_on(rep, t.get("date") or day, day):
-            return False
-        return day not in (t.get("done_dates") or {}) and day not in (t.get("skip_dates") or {})
-    return t.get("date") == day and t.get("status") != "done"
+    """The item falls on `day` and has not been done or skipped for that day."""
+    rule = t.get('repeat')
+    if not rule:
+        return t.get('date') == day and t.get('status') != 'done'
+    if not occurs_on(rule, t.get('date') or day, day):
+        return False
+    handled = (t.get('done_dates') or {}, t.get('skip_dates') or {})
+    return all(day not in record for record in handled)
 
 
 def remind_minutes(t: dict) -> Optional[int]:
-    """Minutes before the start a timed item is reminded, None for no reminder. "0" is "no reminder" (the page's
-    choice); an appointment left empty gets the page's default, a task left empty is reminded at its time."""
-    r = str(t.get("remind") or "").strip()
-    if r in ("0", "off"):
+    """Lead time in minutes for a timed item's reminder, None for no reminder. "0" means off (the
+    page's choice). Unset: appointments use the page default, tasks are reminded at their time."""
+    choice = str(t.get('remind') or '').strip()
+    if choice in ('0', 'off'):
         return None
-    if r.isdigit():
-        return int(r)
-    return APPT_REMIND_DEFAULT if t.get("kind") == "appt" else 0
+    if choice.isdigit():
+        return int(choice)
+    if t.get('kind') == 'appt':
+        return APPT_REMIND_DEFAULT
+    return 0
 
 
 def timed_due(t: dict, day: str, hm: str) -> bool:
-    """A timed task or appointment whose reminder is due now: from N minutes before its start until a little after
-    (a server that was down at the time still reminds), once a day (`reminded`). Habits have their own nudge."""
-    if not isinstance(t, dict) or is_habit(t) or not _TIME.match(str(t.get("time") or "")) or t.get("reminded") == day:
+    """Should this timed item be reminded now? The window runs from the lead time before its start
+    until a little after (covering a server that was down), once per day via `reminded`.
+    Habits are left to their own nudge."""
+    if not isinstance(t, dict) or is_habit(t):
         return False
-    mins = remind_minutes(t)
-    if mins is None or not open_on(t, day):
+    if not _is_clock(t.get('time')) or t.get('reminded') == day:
         return False
-    start, now_m = _hm_min(t["time"]), _hm_min(hm)
-    return start - mins <= now_m < start + LATE_GRACE_MIN
+    lead = remind_minutes(t)
+    if lead is None or not open_on(t, day):
+        return False
+    starts = _clock_minutes(t['time'])
+    return starts - lead <= _clock_minutes(hm) < starts + LATE_GRACE_MIN
 
 
 def countdown(tasks: list, day: str, hm: str) -> list:
-    """Appointments of `day` inside their reminder window right now: from the reminder (N minutes before, 15 when
-    unset) until they start. The header status line counts these down (owner). Soonest first."""
-    out = []
-    now_m = _hm_min(hm)
-    for t in tasks or []:
-        if not isinstance(t, dict) or t.get("kind") != "appt" or not _TIME.match(str(t.get("time") or "")):
+    """Today's appointments that are inside their reminder window right now (from the lead time,
+    15 when unset, up to the start). The header counts these down for the owner. Earliest first."""
+    now_minutes = _clock_minutes(hm)
+    upcoming = []
+    for item in tasks or []:
+        if (
+            not isinstance(item, dict)
+            or item.get('kind') != 'appt'
+            or not _is_clock(item.get('time'))
+        ):
             continue
-        mins = remind_minutes(t)
-        if mins is None or not open_on(t, day):
+        lead = remind_minutes(item)
+        if lead is None or not open_on(item, day):
             continue
-        start = _hm_min(t["time"])
-        if start - max(mins, 1) <= now_m < start:
-            out.append(t)
-    out.sort(key=lambda t: t["time"])
-    return out
+        starts = _clock_minutes(item['time'])
+        if starts - max(lead, 1) <= now_minutes < starts:
+            upcoming.append(item)
+    return sorted(upcoming, key=lambda item: item['time'])
 
 
 def timed_text(t: dict, hm: str) -> str:
-    if t.get("kind") == "appt":
+    if t.get('kind') == 'appt':
         return appt_text(t)
-    title, at = t.get("title") or "", t.get("time") or ""
-    if _hm_min(hm) < _hm_min(at):
-        return localefmt.chu(f"Sắp tới giờ: {title} lúc {at}.", f"Coming up: {title} at {at}.")
-    return localefmt.chu(f"Đến giờ: {title} ({at}).", f"Time for: {title} ({at}).")
+    title = t.get('title') or ''
+    at = t.get('time') or ''
+    if _clock_minutes(at) > _clock_minutes(hm):
+        return localefmt.chu(f'Sắp tới giờ: {title} lúc {at}.', f'Coming up: {title} at {at}.')
+    return localefmt.chu(f'Đến giờ: {title} ({at}).', f'Time for: {title} ({at}).')
+
+
+def _agenda_order(t: dict) -> tuple:
+    if _is_clock(t.get('time')):
+        return (0, t['time'])
+    return (1, str(t.get('title') or ''))
+
+
+def _is_overdue_one_off(t: dict, day: str) -> bool:
+    if t.get('repeat') or t.get('kind') == 'appt' or t.get('status') == 'done':
+        return False
+    due = t.get('date')
+    return bool(due) and due < day
 
 
 def agenda(tasks: list, day: str) -> tuple:
-    """(today's open tasks and appointments, timed ones first by time, untimed after; overdue one-off tasks count).
-    Habits are left out: they have their own daily nudge."""
-    today, over = [], 0
-    for t in tasks:
-        if not isinstance(t, dict) or is_habit(t):
+    """(today's open items with timed ones first in time order, number of overdue one-off tasks).
+    Habits are skipped because they get their own daily nudge."""
+    todays: list = []
+    overdue = 0
+    for item in tasks:
+        if not isinstance(item, dict) or is_habit(item):
             continue
-        if open_on(t, day):
-            today.append(t)
-        elif not t.get("repeat") and t.get("kind") != "appt" and t.get("status") != "done" and t.get("date") and t["date"] < day:
-            over += 1
-    today.sort(key=lambda t: (0, t["time"]) if _TIME.match(str(t.get("time") or "")) else (1, str(t.get("title") or "")))
-    return today, over
+        if open_on(item, day):
+            todays.append(item)
+        elif _is_overdue_one_off(item, day):
+            overdue += 1
+    todays.sort(key=_agenda_order)
+    return todays, overdue
 
 
 def agenda_text(items: list, over: int) -> str:
-    """The morning message: what is on today, then how many tasks are overdue. "" when there is nothing at all."""
+    """Morning summary: today's items, then the overdue count. Empty string when there is neither."""
     if not items and not over:
-        return ""
-    lines = []
+        return ''
+    bullet_lines = []
     for t in items[:AGENDA_MAX]:
-        at = t.get("time") if _TIME.match(str(t.get("time") or "")) else ""
-        lines.append("- " + (at + " " if at else "") + str(t.get("title") or "").strip())
-    more = len(items) - AGENDA_MAX
-    vi = [f"Hôm nay bạn có {len(items)} việc:" if items else "Hôm nay chưa có việc nào trong Việc của tôi."] + lines
-    en = [f"Today you have {len(items)} item(s):" if items else "Nothing is on today in Mine."] + lines
-    if more > 0:
-        vi.append(f"... và {more} việc nữa.")
-        en.append(f"... and {more} more.")
+        label = str(t.get('title') or '').strip()
+        at = t.get('time') if _is_clock(t.get('time')) else ''
+        bullet_lines.append('- ' + (f'{at} {label}' if at else label))
+    count = len(items)
+    if items:
+        vi_lines = [f'Hôm nay bạn có {count} việc:']
+        en_lines = [f'Today you have {count} item(s):']
+    else:
+        vi_lines = ['Hôm nay chưa có việc nào trong Việc của tôi.']
+        en_lines = ['Nothing is on today in Mine.']
+    vi_lines += bullet_lines
+    en_lines += bullet_lines
+    hidden = count - AGENDA_MAX
+    if hidden > 0:
+        vi_lines.append(f'... và {hidden} việc nữa.')
+        en_lines.append(f'... and {hidden} more.')
     if over:
-        vi.append(f"Còn {over} việc quá hạn chưa xong.")
-        en.append(f"{over} overdue task(s) still open.")
-    return localefmt.chu("\n".join(vi), "\n".join(en))
+        vi_lines.append(f'Còn {over} việc quá hạn chưa xong.')
+        en_lines.append(f'{over} overdue task(s) still open.')
+    return localefmt.chu('\n'.join(vi_lines), '\n'.join(en_lines))
 
 
 def appt_text(task: dict) -> str:
-    where = task.get("location") or ""
+    title = task.get('title')
+    at = task.get('time')
+    place = task.get('location') or ''
+    vi_place = f' tại {place}' if place else ''
+    en_place = f', {place}' if place else ''
     return localefmt.chu(
-        f"Sắp tới giờ hẹn: {task.get('title')} lúc {task.get('time')}" + (f" tại {where}" if where else "") + ".",
-        f"Coming up: {task.get('title')} at {task.get('time')}" + (f", {where}" if where else "") + ".")
+        f'Sắp tới giờ hẹn: {title} lúc {at}{vi_place}.',
+        f'Coming up: {title} at {at}{en_place}.',
+    )
 
 
 def nudge_text(task: dict, state: dict) -> str:
-    title = task.get("title") or ""
-    if state.get("frozen"):
+    title = task.get('title') or ''
+    streak = state.get('cur')
+    if state.get('frozen'):
+        streak = state['cur']
         return localefmt.chu(
-            f"Nhắc giữ lửa: {title}. Lần trước bạn đã bỏ, làm hôm nay là gỡ băng, bỏ nữa là mất chuỗi {state['cur']} ngày.",
-            f"Habit reminder: {title}. You skipped last time; do it today to thaw it, skip again and the {state['cur']}-day streak is gone.")
-    if state.get("cur"):
-        return localefmt.chu(f"Nhắc giữ lửa: {title}. Chuỗi đang {state['cur']} ngày, làm nốt hôm nay nhé.",
-                             f"Habit reminder: {title}. The streak is at {state['cur']} days, do today's one.")
-    return localefmt.chu(f"Nhắc thói quen: {title}. Làm hôm nay để bắt đầu chuỗi giữ lửa.",
-                         f"Habit reminder: {title}. Do it today to start the streak.")
+            f'Nhắc giữ lửa: {title}. Lần trước bạn đã bỏ, làm hôm nay là gỡ băng, '
+            f'bỏ nữa là mất chuỗi {streak} ngày.',
+            f'Habit reminder: {title}. You skipped last time; do it today to thaw it, '
+            f'skip again and the {streak}-day streak is gone.',
+        )
+    if streak:
+        return localefmt.chu(
+            f'Nhắc giữ lửa: {title}. Chuỗi đang {streak} ngày, làm nốt hôm nay nhé.',
+            f"Habit reminder: {title}. The streak is at {streak} days, do today's one.",
+        )
+    return localefmt.chu(
+        f'Nhắc thói quen: {title}. Làm hôm nay để bắt đầu chuỗi giữ lửa.',
+        f'Habit reminder: {title}. Do it today to start the streak.',
+    )
+
+
+# A reminder from "Mine" ends with the same row the Tasks page shows (tick box, name, open
+# button), so the owner can tick or open the item straight from the message. It is one markdown
+# link, [name](#mt=<h|t|a>:<id>@<day>@<brain>), which chat-render.js turns into that row in the web
+# chat and the bell. Telegram and Zalo only get the plain text, since an in-app link is useless
+# there. Letters: h habit, t task, a appointment (appointments have no tick box).
+_CARD_LETTER = {'habit': 'h', 'appt': 'a'}
+
+
 
 
 # The task card under a reminder of "Mine": the same row as on the Tasks page (tick box, name, open
@@ -537,663 +767,896 @@ def chat_card(task: dict, day: str, brain_ui: str = "brain", kind: str = "task")
 
 
 # ---- habit coach ----
-COACH = "habit-coach.json"
-STYLES = ("cheer", "sulk", "challenge", "why")
-HEAD_KEYS = ("all", "part", "mile", "rest", "week", "start")
-# Which {placeholders} each line may use; the page and nudge_text fill them with today's numbers.
-_SLOTS = {"all": {"n"}, "part": {"done", "due", "left"}, "mile": {"left", "name", "n"}, "rest": {"names"},
-          "week": {"n"}, "start": set(), "frozen": {"name", "n"}, "nudge": {"name", "n"}}
-_LINE_MAX = 160
+COACH = 'habit-coach.json'
+STYLES = ('cheer', 'sulk', 'challenge', 'why')
+HEAD_KEYS = ('all', 'part', 'mile', 'rest', 'week', 'start')
 COACH_LOG_MAX = 300
+_COACH_LINE_LIMIT = 160
+# Placeholders each coach line may contain; the page and the nudge substitute today's numbers.
+_ALLOWED_PLACEHOLDERS = {
+    'all': {'n'},
+    'part': {'done', 'due', 'left'},
+    'mile': {'left', 'name', 'n'},
+    'rest': {'names'},
+    'week': {'n'},
+    'start': set(),
+    'frozen': {'name', 'n'},
+    'nudge': {'name', 'n'},
+}
+_PLACEHOLDER_RE = re.compile(r'\{(\w+)\}')
 
 
-def _clean_line(v, key: str) -> str:
-    """One model-written line: short, single line, no long dashes, only the placeholders its key may use."""
-    t = re.sub(r"\s+", " ", str(v or "")).strip().strip('"')
-    t = re.sub(r"\s*\u2014\s*", ", ", t).replace("\u2013", "-")
-    if not t or len(t) > _LINE_MAX:
-        return ""
-    if not set(re.findall(r"\{(\w+)\}", t)) <= _SLOTS.get(key, set()):
-        return ""
-    return t
+def _coach_line(v, key: str) -> str:
+    """Sanitise one model-written line: one short line, no long dashes, and only placeholders that
+    `key` is allowed to use. Anything else becomes ""."""
+    line = re.sub(r'\s+', ' ', str(v or '')).strip().strip('"')
+    line = re.sub(r'\s*\u2014\s*', ', ', line).replace('\u2013', '-')
+    if not line or len(line) > _COACH_LINE_LIMIT:
+        return ''
+    used = set(_PLACEHOLDER_RE.findall(line))
+    return line if used <= _ALLOWED_PLACEHOLDERS.get(key, set()) else ''
 
 
 def style_stats(log: list) -> dict:
-    """Per nudge style: how many went out, and how many were followed by the habit being done that day."""
-    out = {s: {"sent": 0, "done": 0} for s in STYLES}
-    for e in log or []:
-        st = out.get(e.get("style"))
-        if st is not None and e.get("sent"):
-            st["sent"] += 1
-            st["done"] += 1 if e.get("done") else 0
-    return out
+    """For each nudge style: how many were sent and how many were followed by the habit being done."""
+    tally = {style: {'sent': 0, 'done': 0} for style in STYLES}
+    for entry in log or []:
+        bucket = tally.get(entry.get('style'))
+        if bucket is None or not entry.get('sent'):
+            continue
+        bucket['sent'] += 1
+        if entry.get('done'):
+            bucket['done'] += 1
+    return tally
+
+
+def _flag(value) -> str:
+    return str(value).lower()
+
+
+_STYLE_GUIDE = (
+    'Styles: cheer (warm encouragement), sulk (playful sulking that you are left waiting), '
+    'challenge (dare them to keep the\n'
+    'streak), why (remind what the habit gives them). For each habit\'s "nudge", pick the '
+    'style with the best done rate; while a\n'
+    'style has fewer than 5 sends, try it now and then so you learn. Be specific to the habit, '
+    'never generic.'
+)
+_LINE_RULES = (
+    'Rules: each line at most 120 characters, one sentence or two, plain text, no emoji, never '
+    'the long dash. Use ONLY these\n'
+    "placeholders, the page fills them with today's numbers: all {n} (habits done); "
+    'part {done} {due} {left};\n'
+    'mile {left} (days to the next milestone) {name} {n} (the milestone); rest {names}; '
+    'week {n} (percent this week);\n'
+    'start (none); frozen {name} {n} (streak at stake); nudge {name} {n} (streak).'
+)
+_ANSWER_SHAPE = (
+    'Answer with JSON only, no prose:\n'
+    '{"head": {"all": "...", "part": "...", "mile": "...", "rest": "...", "week": "...", '
+    '"start": "..."},\n'
+    ' "habits": {"<id>": {"frozen": "...", "nudge": "...", "style": "cheer|sulk|challenge|why"}}}'
+)
+
+
+def _habit_prompt_row(h: dict) -> str:
+    cells = [
+        f'- id={h["id"]}',
+        h['title'],
+        f'streak {h["cur"]}',
+        f'frozen={_flag(h["frozen"])}',
+        f'done_today={_flag(h["done_today"])}',
+        f'rest_today={_flag(h["rest"])}',
+        f'usual_time={h["usual"] or "-"}',
+        f'last14={h["last14"]}',
+    ]
+    return ' | '.join(cells)
 
 
 def coach_prompt(habits: list, stats: dict, vi: bool) -> str:
-    """habits: [{id, title, cur, frozen, done_today, rest, usual, last14}] (last14 from oldest: f done, i frozen,
-    x missed, r rest day, t today)."""
-    rows = "\n".join(
-        f"- id={h['id']} | {h['title']} | streak {h['cur']} | frozen={str(h['frozen']).lower()} | "
-        f"done_today={str(h['done_today']).lower()} | rest_today={str(h['rest']).lower()} | usual_time={h['usual'] or '-'} | "
-        f"last14={h['last14']}" for h in habits)
-    rates = "\n".join(f"- {s}: sent {v['sent']}, done after {v['done']}" for s, v in stats.items())
-    lang = "Vietnamese, addressing the user as \"bạn\" and yourself as \"mình\"" if vi else "English"
-    return f"""You are NAOSO, a small star mascot coaching the user's daily habits. Write today's short lines in {lang}.
+    """Prompt for the background model. `habits` rows: {id, title, cur, frozen, done_today, rest,
+    usual, last14}; last14 runs oldest first with f done, i frozen, x missed, r rest day, t today."""
+    if vi:
+        language = 'Vietnamese, addressing the user as "bạn" and yourself as "mình"'
+    else:
+        language = 'English'
+    habit_block = '\n'.join(_habit_prompt_row(h) for h in habits)
+    style_block = '\n'.join(
+        f'- {style}: sent {figures["sent"]}, done after {figures["done"]}'
+        for style, figures in stats.items()
+    )
+    paragraphs = [
+        "You are NAOSO, a small star mascot coaching the user's daily habits. "
+        f"Write today's short lines in {language}.",
+        'Habits today:\n' + habit_block,
+        'How each nudge style worked so far (a nudge "worked" when the habit was done later that '
+        'day):\n' + style_block,
+        _STYLE_GUIDE,
+        _LINE_RULES,
+        _ANSWER_SHAPE,
+    ]
+    return '\n\n'.join(paragraphs)
 
-Habits today:
-{rows}
 
-How each nudge style worked so far (a nudge "worked" when the habit was done later that day):
-{rates}
-
-Styles: cheer (warm encouragement), sulk (playful sulking that you are left waiting), challenge (dare them to keep the
-streak), why (remind what the habit gives them). For each habit's "nudge", pick the style with the best done rate; while a
-style has fewer than 5 sends, try it now and then so you learn. Be specific to the habit, never generic.
-
-Rules: each line at most 120 characters, one sentence or two, plain text, no emoji, never the long dash. Use ONLY these
-placeholders, the page fills them with today's numbers: all {{n}} (habits done); part {{done}} {{due}} {{left}};
-mile {{left}} (days to the next milestone) {{name}} {{n}} (the milestone); rest {{names}}; week {{n}} (percent this week);
-start (none); frozen {{name}} {{n}} (streak at stake); nudge {{name}} {{n}} (streak).
-
-Answer with JSON only, no prose:
-{{"head": {{"all": "...", "part": "...", "mile": "...", "rest": "...", "week": "...", "start": "..."}},
- "habits": {{"<id>": {{"frozen": "...", "nudge": "...", "style": "cheer|sulk|challenge|why"}}}}}}"""
+def _non_empty(mapping: dict) -> dict:
+    return {key: value for key, value in mapping.items() if value}
 
 
 def parse_coach(text: str, ids: set) -> Optional[dict]:
-    m = re.search(r"\{[\s\S]*\}", str(text or ""))
-    if not m:
+    found = re.search(r'\{[\s\S]*\}', str(text or ''))
+    if found is None:
         return None
     try:
-        d = json.loads(m.group(0))
+        answer = json.loads(found.group(0))
     except Exception:
         return None
-    if not isinstance(d, dict):
+    if not isinstance(answer, dict):
         return None
-    head = {k: _clean_line((d.get("head") or {}).get(k), k) for k in HEAD_KEYS}
-    head = {k: v for k, v in head.items() if v}
-    habits = {}
-    for hid, h in (d.get("habits") or {}).items():
-        if hid not in ids or not isinstance(h, dict):
+    head_source = answer.get('head') or {}
+    head = _non_empty({key: _coach_line(head_source.get(key), key) for key in HEAD_KEYS})
+    per_habit = {}
+    for habit_id, raw in (answer.get('habits') or {}).items():
+        if habit_id not in ids or not isinstance(raw, dict):
             continue
-        row = {k: _clean_line(h.get(k), k) for k in ("frozen", "nudge")}
-        row = {k: v for k, v in row.items() if v}
-        if row.get("nudge"):
-            row["style"] = h.get("style") if h.get("style") in STYLES else "cheer"
-        if row:
-            habits[hid] = row
-    return {"head": head, "habits": habits} if head or habits else None
+        lines = _non_empty({key: _coach_line(raw.get(key), key) for key in ('frozen', 'nudge')})
+        if lines.get('nudge'):
+            style = raw.get('style')
+            lines['style'] = style if style in STYLES else 'cheer'
+        if lines:
+            per_habit[habit_id] = lines
+    if not head and not per_habit:
+        return None
+    return {'head': head, 'habits': per_habit}
 
 
 def fill(line: str, **v) -> str:
-    return re.sub(r"\{(\w+)\}", lambda m: str(v.get(m.group(1), m.group(0))), line)
+    def substitute(match):
+        return str(v.get(match.group(1), match.group(0)))
+
+    return _PLACEHOLDER_RE.sub(substitute, line)
 
 
-def _last14(task: dict, today: str) -> str:
-    st = habit_state(task, today)
-    days = st.get("days") or {}
-    d0 = date.fromisoformat(today) - timedelta(days=13)
-    out = ""
-    for i in range(14):
-        iso = (d0 + timedelta(days=i)).isoformat()
-        out += {"f": "f", "i": "i", "x": "x", "r": "r", "todo": "t"}.get(days.get(iso), "-")
-    return out
+_LAST14_LETTER = {'f': 'f', 'i': 'i', 'x': 'x', 'r': 'r', 'todo': 't'}
+
+
+def _two_week_strip(task: dict, today: str) -> str:
+    marks = habit_state(task, today).get('days') or {}
+    oldest = date.fromisoformat(today) - timedelta(days=13)
+    letters = []
+    for offset in range(14):
+        iso = (oldest + timedelta(days=offset)).isoformat()
+        letters.append(_LAST14_LETTER.get(marks.get(iso), '-'))
+    return ''.join(letters)
+
+
+def _coach_row(t: dict, today: str, tz) -> dict:
+    state = habit_state(t, today)
+    return {
+        'id': t['id'],
+        'title': t.get('title') or '',
+        'cur': state['cur'],
+        'frozen': state['frozen'],
+        'done_today': state['done_today'],
+        'rest': state['rest'],
+        'usual': usual_time(t, tz),
+        'last14': _two_week_strip(t, today),
+    }
+
+
+def _empty_store() -> dict:
+    return {'tasks': [], 'projects': [], 'rev': 0}
+
+
+def _new_task_id() -> str:
+    return 'm_' + uuid.uuid4().hex[:10]
+
+
+def _blank_task(title: str, stamp: float) -> dict:
+    return {
+        'id': _new_task_id(),
+        'kind': 'task',
+        'title': title,
+        'notes': '',
+        'date': None,
+        'time': '',
+        'end': '',
+        'repeat': None,
+        'project': '',
+        'tags': [],
+        'status': 'open',
+        'done_at': 0,
+        'done_dates': {},
+        'subs': [],
+        'remind': '',
+        'location': '',
+        'habit': None,
+        'created_at': stamp,
+        'updated_at': stamp,
+    }
+
+
+def _without_id(tasks: list, tid: str) -> list:
+    return [t for t in tasks if t.get('id') != tid]
+
+
+def _brain_of(p: dict) -> str:
+    return str(p.get('brain') or _DEFAULT_BRAIN)
+
+
+def _id_of(p: dict) -> str:
+    return str(p.get('id') or '')
 
 
 class MyTasks:
     def __init__(self, deps: MyTasksDeps):
         self.deps = deps
         self._io = asyncio.Lock()
-        self._coach_tried: dict = {}     # brain root -> the day its coach was last asked (one try a day)
-        self._cal_cache: dict = {}       # (brain, start, end) -> (epoch, result)
-        self.router = self._make_router()
+        self._coach_tried: dict = {}  # brain root -> day the coach was last asked (one try per day)
+        self._calendar_cache: dict = {}  # (brain, start, end) -> (epoch, answer)
+        self.router = self._build_router()
+
+    def _zone(self):
+        return self.deps.tz() if self.deps.tz else None
+
+    def _brain_ui_value(self, brain: str, fallback: str) -> str:
+        if not self.deps.brain_ui:
+            return fallback
+        try:
+            return self.deps.brain_ui(brain)
+        except Exception:
+            return fallback
+
+    def _brains_with_store(self):
+        """Brains the scheduler visits plus the default one, each real folder once, and only those
+        that already have a store file."""
+        try:
+            listed = list(self.deps.scheduler_brains() or []) if self.deps.scheduler_brains else []
+        except Exception:
+            listed = []
+        visited = set()
+        for brain in listed + [_DEFAULT_BRAIN]:
+            try:
+                # Served from memory, safe on the event loop (see kept.py).
+                root = kept.resolved(self.deps.brain_root(brain))
+            except Exception:
+                continue
+            if root in visited or not self._store_path(brain).exists():
+                continue
+            visited.add(root)
+            yield brain, root
 
     # ---- habit coach ----
-    def _coach_path(self, brain: str) -> Path:
-        return Path(self.deps.brain_root(brain)) / "Naota" / COACH
+    def _coach_file(self, brain: str) -> Path:
+        return Path(self.deps.brain_root(brain)) / 'Naota' / COACH
 
     def load_coach(self, brain: str) -> dict:
         try:
-            d = json.loads(self._coach_path(brain).read_text(encoding="utf-8"))
-            if isinstance(d, dict):
-                d.setdefault("log", [])
-                return d
+            stored = json.loads(self._coach_file(brain).read_text(encoding='utf-8'))
         except Exception:
-            pass
-        return {"date": "", "head": {}, "habits": {}, "log": []}
+            stored = None
+        if not isinstance(stored, dict):
+            return dict(date='', head={}, habits={}, log=[])
+        stored.setdefault('log', [])
+        return stored
 
     def save_coach(self, brain: str, d: dict) -> None:
-        d["log"] = (d.get("log") or [])[-COACH_LOG_MAX:]
-        p = self._coach_path(brain)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        self.deps.atomic_write_text(str(p), json.dumps(d, ensure_ascii=False, indent=1))
+        d['log'] = (d.get('log') or [])[-COACH_LOG_MAX:]
+        target = self._coach_file(brain)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self.deps.atomic_write_text(str(target), json.dumps(d, ensure_ascii=False, indent=1))
 
     async def refresh_coach(self, brain: str, today: str) -> bool:
-        """Ask the background model for today's lines. True when new lines were saved."""
+        """Have the background model write today's lines. True when new lines were stored."""
         if not self.deps.ask:
             return False
         async with self._io:
             data = self.load(brain)
-            coach = self.load_coach(brain)
-        tz = self.deps.tz() if self.deps.tz else None
-        habits = []
-        for t in data.get("tasks", []):
-            hb = t.get("habit") or {}
-            if not t.get("repeat") or not hb or hb.get("off"):
-                continue
-            st = habit_state(t, today)
-            habits.append({"id": t["id"], "title": t.get("title") or "", "cur": st["cur"], "frozen": st["frozen"],
-                           "done_today": st["done_today"], "rest": st["rest"], "usual": usual_time(t, tz),
-                           "last14": _last14(t, today)})
-        if not habits:
+            past_coach = self.load_coach(brain)
+        zone = self._zone()
+        rows = [
+            _coach_row(t, today, zone)
+            for t in data.get('tasks', [])
+            if t.get('repeat') and _is_active_habit_task(t)
+        ]
+        if not rows:
             return False
-        vi = localefmt.chu("vi", "en") == "vi"
+        wants_vietnamese = localefmt.chu('vi', 'en') == 'vi'
+        prompt = coach_prompt(rows, style_stats(past_coach.get('log')), wants_vietnamese)
         try:
-            text = await self.deps.ask(coach_prompt(habits, style_stats(coach.get("log")), vi))
-        except Exception as e:
-            print(f"[my-tasks] habit coach: no model answer ({type(e).__name__}: {str(e)[:120]})")
+            reply = await self.deps.ask(prompt)
+        except Exception as exc:
+            print(
+                f'[my-tasks] habit coach: no model answer '
+                f'({type(exc).__name__}: {str(exc)[:120]})'
+            )
             return False
-        got = parse_coach(text, {h["id"] for h in habits})
-        if not got:
-            print("[my-tasks] habit coach: the answer was not usable, keeping the fixed lines")
+        parsed = parse_coach(reply, {row['id'] for row in rows})
+        if not parsed:
+            print('[my-tasks] habit coach: the answer was not usable, keeping the fixed lines')
             return False
         async with self._io:
-            coach = self.load_coach(brain)
-            coach.update({"date": today, "head": got["head"], "habits": got["habits"], "at": _now()})
-            self.save_coach(brain, coach)
+            fresh = self.load_coach(brain)
+            fresh.update(date=today, head=parsed['head'], habits=parsed['habits'], at=_now())
+            self.save_coach(brain, fresh)
         return True
 
-    async def _coach_safe(self, brain: str, today: str) -> None:
+    async def _refresh_coach_quietly(self, brain: str, today: str) -> None:
         try:
             await self.refresh_coach(brain, today)
-        except Exception as e:
-            print(f"[my-tasks] habit coach failed: {type(e).__name__}: {e}")
+        except Exception as exc:
+            print(f'[my-tasks] habit coach failed: {type(exc).__name__}: {exc}')
 
-    def _coach_done(self, brain: str, tid: str, day: str) -> None:
-        """A habit ticked on a day it was nudged: that nudge's style worked (call under self._io)."""
+    def _credit_nudge(self, brain: str, task_id: str, day: str) -> None:
+        """The habit was ticked on a day it got a nudge, so that nudge's style worked.
+        Caller holds self._io."""
         coach = self.load_coach(brain)
-        hit = next((e for e in reversed(coach.get("log") or []) if e.get("id") == tid and e.get("d") == day and not e.get("done")), None)
-        if hit:
-            hit["done"] = _now()
+        for entry in reversed(coach.get('log') or []):
+            if entry.get('id') == task_id and entry.get('d') == day and not entry.get('done'):
+                entry['done'] = _now()
+                self.save_coach(brain, coach)
+                return
+
+    async def _log_nudge(self, brain: str, today: str, task_id, style: str) -> None:
+        async with self._io:
+            coach = self.load_coach(brain)
+            coach.setdefault('log', []).append(
+                {'d': today, 'id': task_id, 'style': style, 'sent': _now(), 'done': 0}
+            )
             self.save_coach(brain, coach)
 
     # ---- store ----
-    def _path(self, brain: str) -> Path:
-        return Path(self.deps.brain_root(brain)) / "Naota" / STORE
+    def _store_path(self, brain: str) -> Path:
+        return Path(self.deps.brain_root(brain)) / 'Naota' / STORE
+
+    @staticmethod
+    def _normalised(stored: dict) -> dict:
+        for key, default in (('tasks', []), ('projects', []), ('rev', 0)):
+            stored.setdefault(key, default)
+        # Older stores have a single `project` per task; give every task a real tags list.
+        for t in stored['tasks']:
+            needs_tags = isinstance(t, dict) and not isinstance(t.get('tags'), list)
+            if needs_tags:
+                t['tags'] = task_tags(t)
+        return stored
 
     def load(self, brain: str) -> dict:
-        p = self._path(brain)
+        path = self._store_path(brain)
         try:
-            d = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(d, dict):
-                d.setdefault("tasks", [])
-                d.setdefault("projects", [])
-                d.setdefault("rev", 0)
-                for t in d["tasks"]:
-                    if isinstance(t, dict) and not isinstance(t.get("tags"), list):
-                        t["tags"] = task_tags(t)
-                return d
+            stored = json.loads(path.read_text(encoding='utf-8'))
+            if isinstance(stored, dict):
+                return self._normalised(stored)
         except FileNotFoundError:
             pass
-        except Exception as e:   # a broken file is kept aside, never silently overwritten
+        except Exception as exc:
+            # Move a damaged file out of the way instead of overwriting it without a trace.
             try:
-                p.rename(p.with_suffix(".broken-%d.json" % int(_now())))
+                path.rename(path.with_suffix('.broken-%d.json' % int(_now())))
             except Exception:
                 pass
-            print(f"[my-tasks] unreadable store {p}: {type(e).__name__}: {e}")
-        return {"tasks": [], "projects": [], "rev": 0}
+            print(f'[my-tasks] unreadable store {path}: {type(exc).__name__}: {exc}')
+        return _empty_store()
 
     def save(self, brain: str, data: dict) -> None:
-        data["rev"] = int(data.get("rev") or 0) + 1
-        data["tasks"] = data.get("tasks", [])[-MAX_TASKS:]
-        p = self._path(brain)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        self.deps.atomic_write_text(str(p), json.dumps(data, ensure_ascii=False, indent=1))
+        data['rev'] = int(data.get('rev') or 0) + 1
+        data['tasks'] = data.get('tasks', [])[-MAX_TASKS:]
+        path = self._store_path(brain)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.deps.atomic_write_text(str(path), json.dumps(data, ensure_ascii=False, indent=1))
 
     @staticmethod
     def _find(data: dict, tid: str) -> Optional[dict]:
-        return next((t for t in data.get("tasks", []) if t.get("id") == tid), None)
+        matches = (t for t in data.get('tasks', []) if t.get('id') == tid)
+        return next(matches, None)
 
-    # ---- operations (sync, call under self._io) ----
+    def _saved_with_task(self, brain: str, store: dict, task: dict) -> dict:
+        self.save(brain, store)
+        return {'ok': True, 'task': task, 'rev': store['rev']}
+
+    def _load_task(self, brain: str, tid: str) -> tuple:
+        """(store, the task with id `tid` or None)."""
+        store = self.load(brain)
+        return store, self._find(store, tid)
+
+    # ---- operations: synchronous, the caller holds self._io ----
     def create(self, brain: str, p: dict) -> dict:
-        title = str(p.get("title") or "").strip()
+        # Same cleaning as an edit; _apply below writes the title again from the payload.
+        title = _FIELD_CLEANERS[0][1](p.get('title'))
         if not title:
-            return _err("thiếu tên việc", "the task needs a title")
-        now = _now()
-        task = {"id": "m_" + uuid.uuid4().hex[:10], "kind": "task", "title": title, "notes": "", "date": None,
-                "time": "", "end": "", "repeat": None, "project": "", "tags": [], "status": "open", "done_at": 0,
-                "done_dates": {}, "subs": [], "remind": "", "location": "", "habit": None,
-                "created_at": now, "updated_at": now}
+            return _failure('thiếu tên việc', 'the task needs a title')
+        task = _blank_task(title, _now())
         _apply(task, p)
-        if task.get("habit") and not task.get("repeat"):
-            task["repeat"] = {"unit": "day", "n": 1}
-        data = self.load(brain)
-        data["tasks"].append(task)
-        self.save(brain, data)
-        return {"ok": True, "task": task, "rev": data["rev"]}
+        # A habit without its own schedule repeats every day.
+        if not task.get('repeat') and task.get('habit'):
+            task['repeat'] = {'unit': 'day', 'n': 1}
+        store = self.load(brain)
+        store['tasks'].append(task)
+        return self._saved_with_task(brain, store, task)
 
     def update(self, brain: str, p: dict) -> dict:
-        data = self.load(brain)
-        task = self._find(data, str(p.get("id") or ""))
+        store, task = self._load_task(brain, _id_of(p))
         if task is None:
-            return _err("không thấy việc này", "task not found")
-        old_date = task.get("date")
+            return _not_found()
+        before = task.get('date')
         _apply(task, p)
-        # a one-off task pushed to a later day counts as moved (stats: "tasks you keep moving").
-        if old_date and task.get("date") and task["date"] > old_date and not task.get("repeat") and task.get("status") != "done":
-            task["moves"] = int(task.get("moves") or 0) + 1
-        if not task.get("title"):
-            return _err("thiếu tên việc", "the task needs a title")
-        task["updated_at"] = _now()
-        self.save(brain, data)
-        return {"ok": True, "task": task, "rev": data["rev"]}
+        after = task.get('date')
+        # Pushing an unfinished one-off task to a later day counts as a move (for "tasks you keep moving").
+        pushed_later = bool(before and after and after > before)
+        if pushed_later and not task.get('repeat') and task.get('status') != 'done':
+            task['moves'] = int(task.get('moves') or 0) + 1
+        if not task.get('title'):
+            return _failure('thiếu tên việc', 'the task needs a title')
+        task['updated_at'] = _now()
+        return self._saved_with_task(brain, store, task)
 
-    def check(self, brain: str, tid: str, date: str = "", by: str = "me", done: bool = True) -> dict:
-        data = self.load(brain)
-        task = self._find(data, tid)
+    def _tick_occurrence(self, brain: str, task: dict, task_id: str, day: str, by: str) -> None:
+        ticks = task.setdefault('done_dates', {})
+        ticks[day] = {'at': _now(), 'by': by}
+        # A new occurrence starts with a clean checklist; the ticked items stay on this day's entry.
+        checklist = task.get('subs') or []
+        if any(item.get('done') for item in checklist):
+            ticks[day]['subs'] = [dict(item) for item in checklist]
+            task['subs'] = [{'t': item.get('t') or '', 'done': False} for item in checklist]
+        if task.get('habit'):
+            try:
+                self._credit_nudge(brain, task_id, day)
+            except Exception as exc:
+                print(f'[my-tasks] habit coach log: {type(exc).__name__}: {exc}')
+        excess = len(ticks) - MAX_DONE_DATES
+        if excess > 0:
+            for old_day in sorted(ticks)[:excess]:
+                ticks.pop(old_day, None)
+
+    @staticmethod
+    def _untick_occurrence(task: dict, day: str) -> None:
+        removed = task.setdefault('done_dates', {}).pop(day, None)
+        if not isinstance(removed, dict) or not isinstance(removed.get('subs'), list):
+            return
+        # Bring the parked checklist back unless the owner has already started ticking it again.
+        if not any(item.get('done') for item in task.get('subs') or []):
+            task['subs'] = removed['subs']
+
+    def check(
+        self, brain: str, tid: str, date: str = '', by: str = 'me', done: bool = True
+    ) -> dict:
+        store, task = self._load_task(brain, tid)
         if task is None:
-            return _err("không thấy việc này", "task not found")
-        by = "naota" if by == "naota" else "me"
-        if task.get("repeat"):
-            d = _clean_date(date) or time.strftime("%Y-%m-%d")
-            dd = task.setdefault("done_dates", {})
+            return _not_found()
+        actor = 'naota' if by == 'naota' else 'me'
+        if task.get('repeat'):
+            day = _clean_date(date) or _today_local()
             if done:
-                dd[d] = {"at": _now(), "by": by}
-                # Each occurrence starts with its subtasks open; the ticked ones stay on this day's entry.
-                subs = task.get("subs") or []
-                if any(x.get("done") for x in subs):
-                    dd[d]["subs"] = [dict(x) for x in subs]
-                    task["subs"] = [{"t": x.get("t") or "", "done": False} for x in subs]
-                if task.get("habit"):
-                    try:
-                        self._coach_done(brain, tid, d)
-                    except Exception as e:
-                        print(f"[my-tasks] habit coach log: {type(e).__name__}: {e}")
-                if len(dd) > MAX_DONE_DATES:
-                    for k in sorted(dd)[:len(dd) - MAX_DONE_DATES]:
-                        dd.pop(k, None)
+                self._tick_occurrence(brain, task, tid, day, actor)
             else:
-                gone = dd.pop(d, None)
-                if isinstance(gone, dict) and isinstance(gone.get("subs"), list) and not any(
-                        x.get("done") for x in task.get("subs") or []):
-                    task["subs"] = gone["subs"]
+                self._untick_occurrence(task, day)
+        elif done:
+            task['status'] = 'done'
+            task['done_at'] = _now()
+            task['done_by'] = actor
         else:
-            task["status"] = "done" if done else "open"
-            task["done_at"] = _now() if done else 0
-            if done:
-                task["done_by"] = by
-        task["updated_at"] = _now()
-        self.save(brain, data)
-        return {"ok": True, "task": task, "rev": data["rev"]}
+            task['status'] = 'open'
+            task['done_at'] = 0
+        task['updated_at'] = _now()
+        return self._saved_with_task(brain, store, task)
 
     def delete(self, brain: str, tid: str, handoff: bool = False) -> dict:
-        data = self.load(brain)
-        task = self._find(data, tid)
+        store, task = self._load_task(brain, tid)
         if task is None:
-            return _err("không thấy việc này", "task not found")
-        data["tasks"] = [t for t in data["tasks"] if t.get("id") != tid]
+            return _not_found()
+        store['tasks'] = _without_id(store['tasks'], tid)
         if handoff:
-            # "Give to NAOSO": the stats count how many tasks the owner handed over.
-            log = data.setdefault("log", {})
-            log["handoffs"] = (list(log.get("handoffs") or []) + [_now()])[-2000:]
-        self.save(brain, data)
-        return {"ok": True, "task": task, "rev": data["rev"]}
+            # "Give to NAOSO": the stats page counts how often the owner hands a task over.
+            history = store.setdefault('log', {})
+            handed = list(history.get('handoffs') or [])
+            handed.append(_now())
+            history['handoffs'] = handed[-2000:]
+        return self._saved_with_task(brain, store, task)
 
     def restore(self, brain: str, task: dict) -> dict:
-        if not isinstance(task, dict) or not str(task.get("id") or "").startswith("m_"):
-            return _err("dữ liệu việc không hợp lệ", "invalid task data")
-        data = self.load(brain)
-        if self._find(data, task["id"]) is None:
-            data["tasks"].append(task)
-            self.save(brain, data)
-        return {"ok": True, "rev": data["rev"]}
+        valid = isinstance(task, dict) and str(task.get('id') or '').startswith('m_')
+        if not valid:
+            return _failure('dữ liệu việc không hợp lệ', 'invalid task data')
+        store, existing = self._load_task(brain, task['id'])
+        if existing is None:
+            store['tasks'].append(task)
+            self.save(brain, store)
+        return {'ok': True, 'rev': store['rev']}
+
+    def _resolved_root(self, brain: str) -> Path:
+        return Path(self.deps.brain_root(brain)).resolve()
 
     def move(self, from_brain: str, to_brain: str, tid: str, copy: bool = False) -> dict:
         try:
-            if Path(self.deps.brain_root(from_brain)).resolve() == Path(self.deps.brain_root(to_brain)).resolve():
-                return _err("brain nguồn và đích trùng nhau", "source and target brain are the same")
+            if self._resolved_root(from_brain) == self._resolved_root(to_brain):
+                return _failure(
+                    'brain nguồn và đích trùng nhau', 'source and target brain are the same'
+                )
         except Exception:
-            return _err("brain không hợp lệ", "invalid brain")
-        src = self.load(from_brain)
-        task = self._find(src, tid)
-        if task is None:
-            return _err("không thấy việc này", "task not found")
-        item = json.loads(json.dumps(task))
+            return _failure('brain không hợp lệ', 'invalid brain')
+        source, original = self._load_task(from_brain, tid)
+        if original is None:
+            return _not_found()
+        moved = json.loads(json.dumps(original))
         if copy:
-            item["id"] = "m_" + uuid.uuid4().hex[:10]
-            item["created_at"] = item["updated_at"] = _now()
-        _set_tags(item, [])   # tags belong to a brain
-        dst = self.load(to_brain)
-        dst["tasks"].append(item)
-        self.save(to_brain, dst)          # target first: a crash in between leaves a duplicate, not a loss
+            moved['id'] = _new_task_id()
+            stamp = _now()
+            moved['created_at'] = stamp
+            moved['updated_at'] = stamp
+        _assign_tags(moved, [])  # tag ids only mean something inside their own brain
+        target = self.load(to_brain)
+        target['tasks'].append(moved)
+        # Write the target first: a crash in between leaves a duplicate rather than losing the task.
+        self.save(to_brain, target)
         if not copy:
-            src["tasks"] = [t for t in src["tasks"] if t.get("id") != tid]
-            self.save(from_brain, src)
-        return {"ok": True, "task": item}
+            source['tasks'] = [t for t in source['tasks'] if t.get('id') != tid]
+            self.save(from_brain, source)
+        return {'ok': True, 'task': moved}
+
+    def _reorder_tags(self, brain: str, store: dict, wanted: list) -> dict:
+        # Drag and drop or "move up/down": listed tags in that order, unlisted ones after them.
+        order_ids = [str(item) for item in wanted]
+        position = {tag_id: index for index, tag_id in enumerate(order_ids)}
+        fallback = len(order_ids)
+
+        def rank(tag: dict) -> tuple:
+            return position.get(tag.get('id'), fallback), int(tag.get('order') or 0)
+
+        store['projects'].sort(key=rank)
+        for index, tag in enumerate(store['projects']):
+            tag['order'] = index
+        self.save(brain, store)
+        return {'ok': True, 'projects': store['projects'], 'rev': store['rev']}
 
     def project(self, brain: str, p: dict) -> dict:
-        data = self.load(brain)
-        if isinstance(p.get("order_ids"), list):
-            # Drag or "move up/down" on the page: the tags in this order, any not listed keep their place after.
-            ids = [str(x) for x in p["order_ids"]]
-            rank = {x: i for i, x in enumerate(ids)}
-            data["projects"].sort(key=lambda x: (rank.get(x.get("id"), len(ids)), int(x.get("order") or 0)))
-            for i, x in enumerate(data["projects"]):
-                x["order"] = i
-            self.save(brain, data)
-            return {"ok": True, "projects": data["projects"], "rev": data["rev"]}
-        pid = str(p.get("id") or "")
-        cur = next((x for x in data["projects"] if x.get("id") == pid), None) if pid else None
-        if cur is None:
-            name = str(p.get("name") or "").strip()
-            if not name:
-                return _err("thiếu tên tag", "the tag needs a name")
-            cur = {"id": "p_" + uuid.uuid4().hex[:8], "name": name[:80], "color": "#3b82f6", "pinned": False,
-                   "order": len(data["projects"])}
-            data["projects"].append(cur)
-        if str(p.get("name") or "").strip():
-            cur["name"] = str(p["name"]).strip()[:80]
-        if _COLOR.match(str(p.get("color") or "")):
-            cur["color"] = str(p["color"]).lower()
-        if "pinned" in p:
-            cur["pinned"] = bool(p.get("pinned"))
-        if "order" in p:
+        store = self.load(brain)
+        if isinstance(p.get('order_ids'), list):
+            return self._reorder_tags(brain, store, p['order_ids'])
+        tag_id = _id_of(p)
+        tag = None
+        if tag_id:
+            tag = next((item for item in store['projects'] if item.get('id') == tag_id), None)
+        new_name = str(p.get('name') or '').strip()
+        if tag is None:
+            if not new_name:
+                return _failure('thiếu tên tag', 'the tag needs a name')
+            tag = {
+                'id': 'p_' + uuid.uuid4().hex[:8],
+                'name': new_name[:80],
+                'color': '#3b82f6',
+                'pinned': False,
+                'order': len(store['projects']),
+            }
+            store['projects'].append(tag)
+        if new_name:
+            tag['name'] = new_name[:80]
+        color = str(p.get('color') or '')
+        if _HEX_COLOR_RE.match(color):
+            tag['color'] = color.lower()
+        if 'pinned' in p:
+            tag['pinned'] = bool(p.get('pinned'))
+        if 'order' in p:
             try:
-                cur["order"] = int(p.get("order"))
+                tag['order'] = int(p.get('order'))
             except (TypeError, ValueError):
                 pass
-        self.save(brain, data)
-        return {"ok": True, "project": cur, "rev": data["rev"]}
+        self.save(brain, store)
+        return {'ok': True, 'project': tag, 'rev': store['rev']}
 
     def project_delete(self, brain: str, pid: str) -> dict:
-        data = self.load(brain)
-        cur = next((x for x in data["projects"] if x.get("id") == pid), None)
-        if cur is None:
-            return _err("không thấy tag này", "tag not found")
-        data["projects"] = [x for x in data["projects"] if x.get("id") != pid]
-        moved = [t["id"] for t in data["tasks"] if pid in task_tags(t)]
-        for t in data["tasks"]:
-            if pid in task_tags(t):
-                _set_tags(t, [x for x in task_tags(t) if x != pid])
-        self.save(brain, data)
-        return {"ok": True, "project": cur, "tasks": moved, "rev": data["rev"]}
+        store = self.load(brain)
+        removed = next((item for item in store['projects'] if item.get('id') == pid), None)
+        if removed is None:
+            return _failure('không thấy tag này', 'tag not found')
+        store['projects'] = [item for item in store['projects'] if item.get('id') != pid]
+        affected = []
+        for t in store['tasks']:
+            tags = task_tags(t)
+            if pid in tags:
+                affected.append(t['id'])
+                _assign_tags(t, [tag for tag in tags if tag != pid])
+        self.save(brain, store)
+        return {'ok': True, 'project': removed, 'tasks': affected, 'rev': store['rev']}
 
     async def upcoming(self, now: Optional[datetime] = None) -> list:
-        """`countdown` over the brains the scheduler visits, each item with its brain and the epoch it starts at."""
-        tz = self.deps.tz() if self.deps.tz else None
-        now = now or datetime.now(tz)
-        today, hm = now.date().isoformat(), now.strftime("%H:%M")
-        try:
-            brains = list(self.deps.scheduler_brains() or []) if self.deps.scheduler_brains else []
-        except Exception:
-            brains = []
-        items, seen = [], set()
-        for brain in brains + ["brain"]:
-            try:
-                root = kept.resolved(self.deps.brain_root(brain))
-            except Exception:
-                continue
-            if root in seen or not self._path(brain).exists():
-                continue
-            seen.add(root)
+        """`countdown` across every brain the scheduler visits; each item also carries its brain
+        and the epoch at which it starts."""
+        moment = now or datetime.now(self._zone())
+        today = moment.date().isoformat()
+        hm = moment.strftime('%H:%M')
+        found = []
+        for brain, _root in self._brains_with_store():
             async with self._io:
-                tasks = list(self.load(brain).get("tasks", []))
-            for t in countdown(tasks, today, hm):
-                hh, mm = (int(x) for x in t["time"].split(":"))
-                start = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-                ui = brain
-                if self.deps.brain_ui:
-                    try:
-                        ui = self.deps.brain_ui(brain)
-                    except Exception:
-                        ui = brain
-                items.append({"id": t.get("id"), "title": str(t.get("title") or "")[:160], "time": t["time"],
-                              "start_ts": start.timestamp(), "brain": brain, "brain_ui": ui})
-        items.sort(key=lambda x: x["start_ts"])
-        return items
+                snapshot = list(self.load(brain).get('tasks', []))
+            for appt in countdown(snapshot, today, hm):
+                hours, minutes = (int(part) for part in appt['time'].split(':'))
+                starts = moment.replace(hour=hours, minute=minutes, second=0, microsecond=0)
+                found.append(
+                    {
+                        'id': appt.get('id'),
+                        'title': str(appt.get('title') or '')[:160],
+                        'time': appt['time'],
+                        'start_ts': starts.timestamp(),
+                        'brain': brain,
+                        'brain_ui': self._brain_ui_value(brain, brain),
+                    }
+                )
+        found.sort(key=lambda item: item['start_ts'])
+        return found
 
-    # ---- habit reminders ----
+    # ---- reminders ----
+    def _maybe_start_coach(self, brain: str, root, today: str, hm: str) -> None:
+        if not self.deps.ask or hm < '05:00' or self._coach_tried.get(root) == today:
+            return
+        self._coach_tried[root] = today
+        if self.load_coach(brain).get('date') != today:
+            asyncio.create_task(self._refresh_coach_quietly(brain, today))
+
+    @staticmethod
+    def _wants_habit_nudge(t: dict, today: str) -> bool:
+        setup = t.get('habit') or {}
+        if not t.get('repeat') or not setup or setup.get('off'):
+            return False
+        return setup.get('remind') != 'off' and setup.get('nudged') != today
+
+    def _collect_due(self, store: dict, today: str, hm: str, zone) -> list:
+        """Mark and return (task, habit state or None) for every reminder due now."""
+        due = []
+        for t in store.get('tasks', []):
+            if not isinstance(t, dict):
+                continue
+            if timed_due(t, today, hm):
+                # Timed task or appointment, from its lead time (15 for an unset appointment).
+                t['reminded'] = today
+                due.append((t, None))
+                continue
+            if t.get('kind') == 'appt' or not self._wants_habit_nudge(t, today):
+                continue
+            state = habit_state(t, today)
+            if state['rest'] or state['done_today'] or hm < nudge_time(t, state, zone):
+                continue
+            t['habit']['nudged'] = today
+            due.append((t, state))
+        return due
+
+    async def _send_reminder(self, brain: str, today: str, hm: str, t: dict, state, coach) -> None:
+        coached = {}
+        if state is not None and coach.get('date') == today:
+            coached = (coach.get('habits') or {}).get(t.get('id')) or {}
+        if state is None:
+            message = timed_text(t, hm)
+        elif coached.get('nudge'):
+            message = fill(coached['nudge'], name=t.get('title') or '', n=state['cur'])
+        else:
+            message = nudge_text(t, state)
+        if state is not None:
+            await self._log_nudge(brain, today, t.get('id'), coached.get('style') or 'fixed')
+        if state is not None:
+            kind = 'habit'
+        elif t.get('kind') == 'appt':
+            kind = 'appt'
+        else:
+            kind = 'task'
+        card = chat_card(t, today, self._brain_ui_value(brain, 'brain') or 'brain', kind)
+        body = message + '\n\n' + card if card else message
+        dedup_key = f'{kind}:{t.get("id")}:{today}'
+        extra = {'source': 'mytask'} if state is None else {}
+        await self.deps.notify('', body, brain=brain, dedup=dedup_key, ngan=message, **extra)
+
     async def tick(self) -> int:
-        """Send what is due in "Mine": the morning list of today (once a day from AGENDA_AT), a timed task or
-        appointment N minutes before or at its time (`timed_due`), and habit reminders (once a day per habit, only on a
-        scheduled day not done yet, at the set time or half an hour after the usual time). Returns how many went out."""
+        """Deliver whatever in "Mine" is due: the morning list (once a day from AGENDA_AT), timed
+        tasks and appointments around their time (`timed_due`), and habit nudges (once a day per
+        habit, on a scheduled day not yet done, at the set time or after the usual time).
+        Returns how many messages went out."""
         if not self.deps.notify:
             return 0
-        tz = self.deps.tz() if self.deps.tz else None
-        now = datetime.now(tz)
-        today, hm = now.date().isoformat(), now.strftime("%H:%M")
-        try:
-            brains = list(self.deps.scheduler_brains() or []) if self.deps.scheduler_brains else []
-        except Exception:
-            brains = []
-        sent, seen = 0, set()
-        for brain in brains + ["brain"]:
-            try:
-                root = kept.resolved(self.deps.brain_root(brain))   # from memory on the event loop (kept.py)
-            except Exception:
-                continue
-            if root in seen or not self._path(brain).exists():
-                continue
-            seen.add(root)
-            due = []
-            if self.deps.ask and hm >= "05:00" and self._coach_tried.get(root) != today:
-                self._coach_tried[root] = today
-                if self.load_coach(brain).get("date") != today:
-                    asyncio.create_task(self._coach_safe(brain, today))
-            agenda_msg = ""
+        zone = self._zone()
+        moment = datetime.now(zone)
+        today = moment.date().isoformat()
+        hm = moment.strftime('%H:%M')
+        sent = 0
+        for brain, root in self._brains_with_store():
+            self._maybe_start_coach(brain, root, today, hm)
+            morning_list = ''
             async with self._io:
                 data = self.load(brain)
-                # everything in "Mine" reaches the bell (and Telegram, push), not only habits and the
-                # appointments that had a reminder set. Once a day, the morning list of today.
-                # Opt out of the standalone 07:30 agenda per brain when a
-                # separate morning brief already covers the owner's tasks.
-                # This never disables timed task, appointment or habit nudges.
-                if (data.get("agenda_enabled") is not False
-                        and AGENDA_AT <= hm < AGENDA_UNTIL and data.get("agenda_sent") != today):
-                    data["agenda_sent"] = today
-                    agenda_msg = agenda_text(*agenda(data.get("tasks", []), today))
-                    due_save = True
-                else:
-                    due_save = False
-                for t in data.get("tasks", []):
-                    if not isinstance(t, dict):
-                        continue
-                    if timed_due(t, today, hm):
-                        # A timed task or appointment: N minutes before (appointments, 15 when unset) or at its time.
-                        t["reminded"] = today
-                        due.append((t, None))
-                        continue
-                    if t.get("kind") == "appt":
-                        continue
-                    hb = t.get("habit") or {}
-                    if not t.get("repeat") or not hb or hb.get("off") or hb.get("remind") == "off" or hb.get("nudged") == today:
-                        continue
-                    st = habit_state(t, today)
-                    if st["rest"] or st["done_today"] or hm < nudge_time(t, st, tz):
-                        continue
-                    hb["nudged"] = today
-                    due.append((t, st))
-                if due or due_save:
+                # Everything in "Mine" reaches the bell (plus Telegram and push), once a day as
+                # the morning list. A brain whose separate morning brief already lists the owner's
+                # tasks can switch only this list off (agenda_enabled: false); timed and habit
+                # reminders are unaffected.
+                send_list = (
+                    data.get('agenda_enabled') is not False
+                    and AGENDA_AT <= hm < AGENDA_UNTIL
+                    and data.get('agenda_sent') != today
+                )
+                if send_list:
+                    data['agenda_sent'] = today
+                    morning_list = agenda_text(*agenda(data.get('tasks', []), today))
+                due = self._collect_due(data, today, hm, zone)
+                if due or send_list:
                     self.save(brain, data)
-            if agenda_msg:
+            if morning_list:
                 try:
-                    await self.deps.notify("", agenda_msg, brain=brain, dedup=f"agenda:{today}", source="mytask")
+                    await self.deps.notify(
+                        '', morning_list, brain=brain, dedup=f'agenda:{today}', source='mytask'
+                    )
                     sent += 1
-                except Exception as e:
-                    print(f"[my-tasks] morning list not sent: {type(e).__name__}: {e}")
-            coach = self.load_coach(brain) if any(st is not None for _, st in due) else {}
-            for t, st in due:
+                except Exception as exc:
+                    print(f'[my-tasks] morning list not sent: {type(exc).__name__}: {exc}')
+            has_habit = any(state is not None for _t, state in due)
+            coach = self.load_coach(brain) if has_habit else {}
+            for t, state in due:
                 try:
-                    line = ((coach.get("habits") or {}).get(t.get("id")) or {}) if st is not None and coach.get("date") == today else {}
-                    if st is None:
-                        text = timed_text(t, hm)
-                    elif line.get("nudge"):
-                        text = fill(line["nudge"], name=t.get("title") or "", n=st["cur"])
-                    else:
-                        text = nudge_text(t, st)
-                    if st is not None:
-                        async with self._io:
-                            c2 = self.load_coach(brain)
-                            c2.setdefault("log", []).append({"d": today, "id": t.get("id"), "style": line.get("style") or "fixed",
-                                                             "sent": _now(), "done": 0})
-                            self.save_coach(brain, c2)
-                    kind = "habit" if st is not None else "appt" if t.get("kind") == "appt" else "task"
-                    ui = "brain"
-                    if self.deps.brain_ui:
-                        try:
-                            ui = self.deps.brain_ui(brain) or "brain"
-                        except Exception:
-                            ui = "brain"
-                    card = chat_card(t, today, ui, kind)
-                    full = (text + "\n\n" + card) if card else text
-                    if st is None:
-                        await self.deps.notify("", full, brain=brain, dedup=f"{kind}:{t.get('id')}:{today}", source="mytask",
-                                               ngan=text)
-                    else:
-                        await self.deps.notify("", full, brain=brain, dedup=f"{kind}:{t.get('id')}:{today}", ngan=text)
+                    await self._send_reminder(brain, today, hm, t, state, coach)
                     sent += 1
-                except Exception as e:
-                    print(f"[my-tasks] habit reminder not sent: {type(e).__name__}: {e}")
+                except Exception as exc:
+                    print(f'[my-tasks] habit reminder not sent: {type(exc).__name__}: {exc}')
         return sent
 
-    # ---- routes ----
-    def _make_router(self) -> APIRouter:
+    # ---- HTTP ----
+    def _list_payload(self, d: dict, c: dict, today: str) -> dict:
+        frozen_lines = {
+            habit_id: {'frozen': lines.get('frozen', '')}
+            for habit_id, lines in (c.get('habits') or {}).items()
+            if lines.get('frozen')
+        }
+        coach = {'date': c.get('date') or '', 'head': c.get('head') or {}, 'habits': frozen_lines}
+        clean_block = d.get('clean') or {}
+        window_start = (date.fromisoformat(today) - timedelta(days=CLEAN_BACK)).isoformat()
+        recent_days = {
+            day: verdict
+            for day, verdict in (clean_block.get('days') or {}).items()
+            if day >= window_start
+        }
+        clean = {'days': recent_days, 'over_clears': int(clean_block.get('over_clears') or 0)}
+        return {
+            'ok': True,
+            'tasks': d['tasks'],
+            'projects': d['projects'],
+            'rev': d['rev'],
+            'coach': coach,
+            'clean': clean,
+            'done_total': done_total(d['tasks']),
+        }
+
+    async def _calendar_events(self, brain: str, days: int) -> dict:
+        if not self.deps.calendar:
+            return {'ok': True, 'connected': False, 'events': []}
+        midnight = datetime.now(self._zone()).replace(hour=0, minute=0, second=0, microsecond=0)
+        if midnight.tzinfo is None:
+            midnight = midnight.astimezone()
+        span = max(1, min(int(days or 14), 62))
+        start = midnight.isoformat()
+        end = (midnight + timedelta(days=span)).isoformat()
+        cache_key = (brain, start, end)
+        cached = self._calendar_cache.get(cache_key)
+        if cached and _now() - cached[0] < 300:
+            return cached[1]
+        try:
+            answer = await self.deps.calendar(brain, start, end)
+        except Exception as exc:
+            answer = {
+                'ok': False,
+                'connected': True,
+                'events': [],
+                'error': f'{type(exc).__name__}: {str(exc)[:200]}',
+            }
+        if len(self._calendar_cache) > 50:
+            self._calendar_cache.clear()
+        self._calendar_cache[cache_key] = (_now(), answer)
+        return answer
+
+    async def _locked(self, action, *args):
+        async with self._io:
+            return action(*args)
+
+    def _build_router(self) -> APIRouter:
         router = APIRouter()
 
-        @router.get("/my-tasks")
-        async def my_tasks_list(brain: str = Query("brain")):
-            tz = self.deps.tz() if self.deps.tz else None
-            today = datetime.now(tz).date().isoformat()
+        @router.get('/my-tasks')
+        async def my_tasks_list(brain: str = Query('brain')):
+            zone = self._zone()
+            today = datetime.now(zone).date().isoformat()
             async with self._io:
-                d = self.load(brain)
-                c = self.load_coach(brain)
-                # Clean days: the days since the last visit are judged once, here, and kept.
-                if judge_clean_days(d, today, tz):
-                    self.save(brain, d)
-            coach = {"date": c.get("date") or "", "head": c.get("head") or {},
-                     "habits": {k: {"frozen": v.get("frozen", "")} for k, v in (c.get("habits") or {}).items() if v.get("frozen")}}
-            cl = d.get("clean") or {}
-            recent = (date.fromisoformat(today) - timedelta(days=CLEAN_BACK)).isoformat()
-            clean = {"days": {k: v for k, v in (cl.get("days") or {}).items() if k >= recent},
-                     "over_clears": int(cl.get("over_clears") or 0)}
-            return {"ok": True, "tasks": d["tasks"], "projects": d["projects"], "rev": d["rev"], "coach": coach,
-                    "clean": clean, "done_total": done_total(d["tasks"])}
+                store = self.load(brain)
+                coach = self.load_coach(brain)
+                # Days since the previous visit are judged here, once, and stored.
+                if judge_clean_days(store, today, zone):
+                    self.save(brain, store)
+            return self._list_payload(store, coach, today)
 
-        @router.get("/my-tasks/next")
+        @router.get('/my-tasks/next')
         async def my_tasks_next():
-            """Appointments about to start, in every brain the reminders visit (`countdown`). The header status line
-            asks once a minute; reading the stores is cheap and changes nothing."""
-            return {"ok": True, "items": await self.upcoming()}
+            """Appointments about to start in any brain the reminders visit (`countdown`). The
+            header polls this every minute; it only reads the stores."""
+            return {'ok': True, 'items': await self.upcoming()}
 
-        @router.post("/my-tasks/mark")
+        @router.post('/my-tasks/mark')
         async def my_tasks_mark(payload: dict = Body(None)):
-            """A moment the page celebrates and the store counts. Only {kind: "over_clear"} for now: the owner just
-            cleared every overdue task (the badge counts how many times)."""
-            p = payload or {}
-            if p.get("kind") != "over_clear":
-                return _err("không rõ sự kiện", "unknown event")
-            brain = str(p.get("brain") or "brain")
+            """Record a moment the page celebrates. Only {kind: "over_clear"} exists so far: the
+            owner just cleared every overdue task, and the badge counts how often."""
+            body = payload or {}
+            if body.get('kind') != 'over_clear':
+                return _failure('không rõ sự kiện', 'unknown event')
+            brain = _brain_of(body)
             async with self._io:
-                d = self.load(brain)
-                cl = d.setdefault("clean", {})
-                cl["over_clears"] = int(cl.get("over_clears") or 0) + 1
-                self.save(brain, d)
-            return {"ok": True, "over_clears": cl["over_clears"]}
+                data = self.load(brain)
+                counters = data.setdefault('clean', {})
+                counters['over_clears'] = int(counters.get('over_clears') or 0) + 1
+                self.save(brain, data)
+            return {'ok': True, 'over_clears': counters['over_clears']}
 
-        @router.get("/my-tasks/calendar")
-        async def my_tasks_calendar(brain: str = Query("brain"), days: int = Query(14)):
-            """Read-only events from a connected calendar MCP, today 00:00 for `days` days (cached 5 minutes)."""
-            if not self.deps.calendar:
-                return {"ok": True, "connected": False, "events": []}
-            tz = self.deps.tz() if self.deps.tz else None
-            d0 = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
-            if d0.tzinfo is None:
-                d0 = d0.astimezone()
-            start, end = d0.isoformat(), (d0 + timedelta(days=max(1, min(int(days or 14), 62)))).isoformat()
-            key = (brain, start, end)
-            hit = self._cal_cache.get(key)
-            if hit and _now() - hit[0] < 300:
-                return hit[1]
-            try:
-                res = await self.deps.calendar(brain, start, end)
-            except Exception as e:
-                res = {"ok": False, "connected": True, "events": [], "error": f"{type(e).__name__}: {str(e)[:200]}"}
-            if len(self._cal_cache) > 50:
-                self._cal_cache.clear()
-            self._cal_cache[key] = (_now(), res)
-            return res
+        @router.get('/my-tasks/calendar')
+        async def my_tasks_calendar(brain: str = Query('brain'), days: int = Query(14)):
+            """Events from a connected calendar MCP, read only, from today 00:00 for `days` days.
+            Answers are cached for five minutes."""
+            return await self._calendar_events(brain, days)
 
-        @router.post("/my-tasks")
+        @router.post('/my-tasks')
         async def my_tasks_create(payload: dict = Body(None)):
-            p = payload or {}
-            async with self._io:
-                return self.create(str(p.get("brain") or "brain"), p)
+            body = payload or {}
+            return await self._locked(self.create, _brain_of(body), body)
 
-        @router.post("/my-tasks/update")
+        @router.post('/my-tasks/update')
         async def my_tasks_update(payload: dict = Body(None)):
-            p = payload or {}
-            async with self._io:
-                return self.update(str(p.get("brain") or "brain"), p)
+            body = payload or {}
+            return await self._locked(self.update, _brain_of(body), body)
 
-        @router.post("/my-tasks/check")
+        @router.post('/my-tasks/check')
         async def my_tasks_check(payload: dict = Body(None)):
-            p = payload or {}
-            async with self._io:
-                return self.check(str(p.get("brain") or "brain"), str(p.get("id") or ""), str(p.get("date") or ""),
-                                  str(p.get("by") or "me"), True)
+            body = payload or {}
+            day = str(body.get('date') or '')
+            actor = str(body.get('by') or 'me')
+            return await self._locked(self.check, _brain_of(body), _id_of(body), day, actor, True)
 
-        @router.post("/my-tasks/uncheck")
+        @router.post('/my-tasks/uncheck')
         async def my_tasks_uncheck(payload: dict = Body(None)):
-            p = payload or {}
-            async with self._io:
-                return self.check(str(p.get("brain") or "brain"), str(p.get("id") or ""), str(p.get("date") or ""),
-                                  "me", False)
+            body = payload or {}
+            day = str(body.get('date') or '')
+            return await self._locked(self.check, _brain_of(body), _id_of(body), day, 'me', False)
 
-        @router.post("/my-tasks/delete")
+        @router.post('/my-tasks/delete')
         async def my_tasks_delete(payload: dict = Body(None)):
-            p = payload or {}
-            async with self._io:
-                return self.delete(str(p.get("brain") or "brain"), str(p.get("id") or ""), bool(p.get("handoff")))
+            body = payload or {}
+            handoff = bool(body.get('handoff'))
+            return await self._locked(self.delete, _brain_of(body), _id_of(body), handoff)
 
-        @router.post("/my-tasks/restore")
+        @router.post('/my-tasks/restore')
         async def my_tasks_restore(payload: dict = Body(None)):
-            p = payload or {}
-            async with self._io:
-                return self.restore(str(p.get("brain") or "brain"), p.get("task"))
+            body = payload or {}
+            return await self._locked(self.restore, _brain_of(body), body.get('task'))
 
-        @router.post("/my-tasks/move")
+        @router.post('/my-tasks/move')
         async def my_tasks_move(payload: dict = Body(None)):
-            p = payload or {}
-            async with self._io:
-                return self.move(str(p.get("from_brain") or "brain"), str(p.get("to_brain") or ""),
-                                 str(p.get("id") or ""), bool(p.get("copy")))
+            body = payload or {}
+            origin = str(body.get('from_brain') or _DEFAULT_BRAIN)
+            destination = str(body.get('to_brain') or '')
+            return await self._locked(
+                self.move, origin, destination, _id_of(body), bool(body.get('copy'))
+            )
 
-        @router.post("/my-tasks/project")
+        @router.post('/my-tasks/project')
         async def my_tasks_project(payload: dict = Body(None)):
-            p = payload or {}
-            async with self._io:
-                return self.project(str(p.get("brain") or "brain"), p)
+            body = payload or {}
+            return await self._locked(self.project, _brain_of(body), body)
 
-        @router.post("/my-tasks/project/delete")
+        @router.post('/my-tasks/project/delete')
         async def my_tasks_project_delete(payload: dict = Body(None)):
-            p = payload or {}
-            async with self._io:
-                return self.project_delete(str(p.get("brain") or "brain"), str(p.get("id") or ""))
+            body = payload or {}
+            return await self._locked(self.project_delete, _brain_of(body), _id_of(body))
 
         return router
 
 
-# The running store, for the bundled plugin naota-mine (in-process, like tasks.current()).
-_FEATURE: Optional["MyTasks"] = None
+# The live instance, used in-process by the bundled naota-mine plugin (same idea as tasks.current()).
+_FEATURE: Optional['MyTasks'] = None
 
 
-def current() -> Optional["MyTasks"]:
+def current() -> Optional['MyTasks']:
     return _FEATURE
 
 
 def register(app, deps: MyTasksDeps) -> MyTasks:
     global _FEATURE
-    feat = MyTasks(deps)
-    app.include_router(feat.router)
-    _FEATURE = feat
-    return feat
+    feature = MyTasks(deps)
+    app.include_router(feature.router)
+    _FEATURE = feature
+    return feature

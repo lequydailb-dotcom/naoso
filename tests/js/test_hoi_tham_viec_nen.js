@@ -1,132 +1,190 @@
-/* Naota TỰ HỎI THĂM khi việc nền chạy lâu.
+/* NAOSO speaks up BY ITSELF while background work takes a long time.
 
        node tests/js/test_hoi_tham_viec_nen.js
 
-   Ghi nhận: giao việc xong thì im lặng hàng phút, "anh không rõ nó có chạy nền thật hay
-   không"; anh ấy muốn nó nói kiểu "để em xem nhé", "chờ em tý", "em vẫn chưa xong".
+   The report: after handing off a job the app went silent for minutes, and the owner could not tell
+   whether anything was really running in the background. They wanted short lines along the lines of
+   "let me check", "one moment", "still not done".
 
-   Người thật nhận một việc lâu thì thỉnh thoảng ngẩng lên nói một câu. Nhưng nói dày là tra
-   tấn, và chen vào giữa lời người ta là đúng cái tội mà ngắt lời sinh ra để chữa. Nên ba luật:
-     - THƯA DẦN: 25 giây, 60, 120, rồi mỗi 180 giây.
-     - Chỉ nói khi đạo diễn cho phép (không ai đang nói, loa đang im).
-     - Chỉ khi đang rảnh tay và loa bật.
-   Số việc lấy từ /background (sổ THẬT của server), không đếm mò ở trình duyệt. */
-const fs = require("fs");
-const path = require("path");
-const root = path.join(__dirname, "..", "..");
-const read = (p) => fs.readFileSync(path.join(root, p), "utf8");
-const app = read("dashboard/app.js");
-const strip = read("dashboard/background-strip.js");
-const vi = JSON.parse(read("dashboard/i18n/vi.json"));
-const en = JSON.parse(read("dashboard/i18n/en.json"));
+   A person doing a long task looks up now and then to say a word. Saying it too often is torture,
+   though, and talking over someone is the very fault barge-in exists to fix. Hence three rules:
+     - SPACED OUT: 25 seconds, then 60, then 120, then every 180 seconds.
+     - Speak only when the turn director allows it (nobody talking, speaker idle).
+     - Only in hands-free mode with the speaker on.
+   The job count comes from /background (the server's REAL ledger), never guessed in the browser. */
+const fs = require('fs');
+const path = require('path');
 
-let fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? "ok   " : "FAIL ") + name + (cond || extra === undefined ? "" : "  [" + extra + "]"));
-  if (!cond) fails.push(name);
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepo = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+const appJs = readRepo('dashboard/app.js');
+const stripJs = readRepo('dashboard/background-strip.js');
+const viDictionary = JSON.parse(readRepo('dashboard/i18n/vi.json'));
+const enDictionary = JSON.parse(readRepo('dashboard/i18n/en.json'));
+
+const failed = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
 }
 
-// ---- 1. Đường số liệu: server -> dải trạng thái -> app ----
-check("dải trạng thái đẩy voice_count sang app",
-  /window\.NaotaOrb\.setVoiceJobs\(\(d && d\.voice_count\) \|\| 0\)/.test(strip));
-check("app nhận qua NaotaOrb.setVoiceJobs", /setVoiceJobs: \(n\) => datSoViecGiong\(n\)/.test(app));
-check("có câu hỏi thăm trong cả hai ngôn ngữ",
-  !!vi["app.voice_cho_viec"] && !!en["app.voice_cho_viec"]
-  && !!vi["app.voice_cho_viec_lau"] && !!en["app.voice_cho_viec_lau"]);
-check("mỗi khoá có nhiều câu để không lặp một câu duy nhất",
-  vi["app.voice_cho_viec"].split("|").length >= 3 && en["app.voice_cho_viec"].split("|").length >= 3);
-check("câu tiếng Việt CÓ DẤU", /[ạảãáàâăêôơưđ]/i.test(vi["app.voice_cho_viec"]));
-check("không có em dash trong câu hỏi thăm",
-  (vi["app.voice_cho_viec"] + vi["app.voice_cho_viec_lau"] + en["app.voice_cho_viec"]
-   + en["app.voice_cho_viec_lau"]).indexOf("\u2014") === -1);
+// ---------- 1. data path: server -> status strip -> app ----------
+check(
+  'the status strip hands voice_count to the app',
+  /const voiceJobs = \(answer && answer\.voice_count\) \|\| 0;/.test(stripJs) &&
+    /window\.NaotaOrb\.setVoiceJobs\(voiceJobs\)/.test(stripJs),
+);
+check(
+  'the app receives it through NaotaOrb.setVoiceJobs',
+  /setVoiceJobs: \(num\) => setVoiceJobCount\(num\)/.test(appJs),
+);
+const SHORT_KEY = 'app.voice_cho_viec';
+const LONG_KEY = 'app.voice_cho_viec_lau';
+check(
+  'the check-in lines exist in both languages',
+  !!viDictionary[SHORT_KEY] &&
+    !!enDictionary[SHORT_KEY] &&
+    !!viDictionary[LONG_KEY] &&
+    !!enDictionary[LONG_KEY],
+);
+check(
+  'each key holds several lines so one sentence is not repeated forever',
+  viDictionary[SHORT_KEY].split('|').length >= 3 && enDictionary[SHORT_KEY].split('|').length >= 3,
+);
+check('the Vietnamese lines carry diacritics', /[ạảãáàâăêôơưđ]/i.test(viDictionary[SHORT_KEY]));
+const allLines = [viDictionary, enDictionary]
+  .map((dictionary) => dictionary[SHORT_KEY] + dictionary[LONG_KEY])
+  .join('');
+check('no em dash in the check-in lines', allLines.indexOf('\u2014') === -1);
 
-// ---- 2. Nhấc nguyên khối logic ra chạy thật ----
-const m = app.match(/let _soViecGiong = 0[\s\S]*?\n_hoiThamTimer = setInterval\(hoiThamViecNen, 2000\);/);
-check("tìm được khối hỏi thăm trong app.js", !!m);
+// ---------- 2. lift the whole block out of app.js and run it ----------
+const blockMatch = appJs.match(
+  /let voiceJobCount = 0[\s\S]*?\ncheckInTimer = setInterval\(checkBackgroundJobs, 2000\);/,
+);
+check('check-in block found in app.js', !!blockMatch);
 
-let gio = 1000000;                       // đồng hồ giả
-const daNoi = [];
-const voiceGia = { ttsEnabled: true, enqueueSpeak: (t, o) => daNoi.push({ t: t, o: o }) };
-const turnGia = { rp: true, canSpeakNow: function () { return this.rp; } };
-const winGia = { t: (k) => (k === "app.voice_cho_viec_lau"
-  ? "Việc này lâu hơn em tưởng.|Vẫn chưa xong, em không quên đâu."
-  : "Em vẫn đang xem, chờ chút nhé.|Chưa xong đâu, đợi em tí.") };
-const api = new Function("handsFree", "voice", "turn", "window", "setInterval", "Date",
-  (m ? m[0] : "") + `
+let now = 1000000; // fake clock
+const spoken = [];
+const fakeVoice = {
+  ttsEnabled: true,
+  enqueueSpeak: (text, options) => spoken.push({ t: text, o: options }),
+};
+const fakeTurn = {
+  rp: true,
+  canSpeakNow() {
+    return this.rp;
+  },
+};
+const fakeWindow = {
+  t: (key) =>
+    key === LONG_KEY
+      ? 'Việc này lâu hơn em tưởng.|Vẫn chưa xong, em không quên đâu.'
+      : 'Em vẫn đang xem, chờ chút nhé.|Chưa xong đâu, đợi em tí.',
+};
+const EXPORTS = `
   return {
-    dat: datSoViecGiong, hoi: hoiThamViecNen, nhip: nhipHoiTham,
-    ranhTay: (v) => { handsFree = v; },
-    xem: () => ({ so: _soViecGiong, lan: _lanHoiTham, moc: _mocViecGiong })
-  };`)(
-  true, voiceGia, turnGia, winGia, () => 0, { now: () => gio });
+    setJobs: setVoiceJobCount,
+    tick: checkBackgroundJobs,
+    interval: scheduleCheckIn,
+    setHandsFree: (value) => { talkMode = value; },
+    state: () => ({ count: voiceJobCount, rounds: checkInCount, since: voiceJobMark }),
+  };`;
+const build = new Function(
+  'talkMode',
+  'voice',
+  'turnTaker',
+  'window',
+  'setInterval',
+  'Date',
+  (blockMatch ? blockMatch[0] : '') + EXPORTS,
+);
+const checkIn = build(true, fakeVoice, fakeTurn, fakeWindow, () => 0, { now: () => now });
 
-// Chưa có việc nào: im.
-api.hoi();
-check("không có việc nền thì không nói gì", daNoi.length === 0);
+// Move the clock forward, then let the 2-second timer fire once.
+function after(ms) {
+  now += ms;
+  checkIn.tick();
+}
 
-// Việc nền bắt đầu.
-api.dat(1);
-check("nhận việc thì ghi mốc", api.xem().so === 1 && api.xem().moc === gio);
-gio += 10000;
-api.hoi();
-check("mới 10 giây: chưa hỏi thăm (nhắc dày là tra tấn)", daNoi.length === 0);
-gio += 16000;                            // tổng 26 giây
-api.hoi();
-check("quá 25 giây: hỏi thăm lần đầu", daNoi.length === 1, JSON.stringify(daNoi));
-check("câu hỏi thăm không tính vào chữ hiện theo lời đọc", daNoi[0].o && daNoi[0].o.uncounted === true);
-check("dùng bộ câu NGẮN khi mới chờ", daNoi[0].t.indexOf("lâu hơn em tưởng") === -1);
+// Nothing running yet: silence.
+checkIn.tick();
+check('no background job, nothing is said', spoken.length === 0);
 
-// Nhịp thưa dần.
-gio += 30000;
-api.hoi();
-check("30 giây sau lần đầu: chưa tới nhịp thứ hai (60 giây)", daNoi.length === 1);
-gio += 35000;                            // 65 giây kể từ lần hỏi trước
-api.hoi();
-check("quá 60 giây: hỏi thăm lần hai", daNoi.length === 2);
-check("nhịp thứ ba là 120 giây", api.nhip() === 120000);
-gio += 125000;
-api.hoi();
-check("quá 120 giây: hỏi thăm lần ba", daNoi.length === 3);
-check("từ lần bốn trở đi lặp 180 giây", api.nhip() === 180000);
-check("chờ lâu thì đổi sang bộ câu THỪA NHẬN LÂU",
-  daNoi[2].t.indexOf("lâu hơn em tưởng") >= 0 || daNoi[2].t.indexOf("không quên") >= 0,
-  daNoi[2].t);
+// A job starts.
+checkIn.setJobs(1);
+check(
+  'a new job records its start time',
+  checkIn.state().count === 1 && checkIn.state().since === now,
+);
+after(10000);
+check('only 10 seconds in: no check-in yet (nagging is torture)', spoken.length === 0);
+after(16000); // 26 seconds in total
+check('past 25 seconds: first check-in', spoken.length === 1, JSON.stringify(spoken));
+check(
+  'the check-in line is not counted in the read-along text',
+  spoken[0].o && spoken[0].o.uncounted === true,
+);
+check('early on the SHORT set of lines is used', spoken[0].t.indexOf('lâu hơn em tưởng') === -1);
 
-// ---- 3. Ba chốt giữ cho nó không phiền ----
-const truoc = daNoi.length;
-turnGia.rp = false;                      // người dùng đang nói, hoặc loa đang bận
-gio += 400000;
-api.hoi();
-check("đang nói chuyện dở thì TUYỆT ĐỐI không chen câu hỏi thăm", daNoi.length === truoc);
-turnGia.rp = true;
-api.hoi();
-check("rảnh trở lại thì mới nói", daNoi.length === truoc + 1);
+// The gaps grow.
+after(30000);
+check('30 seconds after the first: not yet time for the second (60 s)', spoken.length === 1);
+after(35000); // 65 seconds since the previous check-in
+check('past 60 seconds: second check-in', spoken.length === 2);
+check('the third gap is 120 seconds', checkIn.interval() === 120000);
+after(125000);
+check('past 120 seconds: third check-in', spoken.length === 3);
+check('from the fourth on it repeats every 180 seconds', checkIn.interval() === 180000);
+check(
+  'a long wait switches to the lines that ADMIT it is taking long',
+  spoken[2].t.indexOf('lâu hơn em tưởng') >= 0 || spoken[2].t.indexOf('không quên') >= 0,
+  spoken[2].t,
+);
 
-api.ranhTay(false);
-gio += 400000;
-api.hoi();
-check("tắt rảnh tay (quay về gõ chữ) thì im, dải việc nền đã hiện trên màn hình rồi",
-  daNoi.length === truoc + 1);
-api.ranhTay(true);
+// ---------- 3. three guards that keep it from being a nuisance ----------
+const spokenSoFar = spoken.length;
+fakeTurn.rp = false; // the user is talking, or the speaker is busy
+after(400000);
+check('mid-conversation it NEVER cuts in with a check-in', spoken.length === spokenSoFar);
+fakeTurn.rp = true;
+checkIn.tick();
+check('only once the floor is free does it speak', spoken.length === spokenSoFar + 1);
 
-voiceGia.ttsEnabled = false;
-gio += 400000;
-api.hoi();
-check("tắt loa thì im", daNoi.length === truoc + 1);
-voiceGia.ttsEnabled = true;
+checkIn.setHandsFree(false);
+after(400000);
+check(
+  'hands-free off (back to typing): silent, the job strip is already on screen',
+  spoken.length === spokenSoFar + 1,
+);
+checkIn.setHandsFree(true);
 
-// ---- 4. Việc xong thì thôi hỏi thăm ----
-api.dat(0);
-check("hết việc thì xoá mốc và số lần", api.xem().so === 0 && api.xem().moc === 0 && api.xem().lan === 0);
-gio += 400000;
-api.hoi();
-const sau = daNoi.length;
-api.hoi();
-check("hết việc thì không bao giờ nói nữa", daNoi.length === sau && sau === truoc + 1);
+fakeVoice.ttsEnabled = false;
+after(400000);
+check('speaker off: silent', spoken.length === spokenSoFar + 1);
+fakeVoice.ttsEnabled = true;
 
-// Giao việc mới thì đếm lại từ đầu, không kế thừa nhịp thưa của đợt trước.
-api.dat(2);
-check("đợt việc mới: nhịp về lại 25 giây", api.nhip() === 25000 && api.xem().moc === gio);
+// ---------- 4. once the work is done the check-ins stop ----------
+checkIn.setJobs(0);
+const cleared = checkIn.state();
+check(
+  'no jobs left: start time and round count are reset',
+  cleared.count === 0 && cleared.since === 0 && cleared.rounds === 0,
+);
+after(400000);
+const spokenAfterDone = spoken.length;
+checkIn.tick();
+check(
+  'with nothing left it never speaks again',
+  spoken.length === spokenAfterDone && spokenAfterDone === spokenSoFar + 1,
+);
 
-console.log(fails.length ? "\n" + fails.length + " FAIL" : "\nTat ca OK");
-process.exit(fails.length ? 1 : 0);
+// A fresh batch of work starts the count over instead of inheriting the old, wider gaps.
+checkIn.setJobs(2);
+check(
+  'new batch of jobs: the gap is back to 25 seconds',
+  checkIn.interval() === 25000 && checkIn.state().since === now,
+);
+
+console.log(failed.length ? '\n' + failed.length + ' FAIL' : '\nTat ca OK');
+process.exit(failed.length ? 1 : 0);

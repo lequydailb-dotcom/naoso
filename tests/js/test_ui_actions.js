@@ -1,87 +1,142 @@
-/* Dashboard kiểm lại lệnh ui_action trước khi chạy (dashboard/ui-actions.js).
+/* Rào kiểm lệnh ui_action phía trình duyệt (dashboard/ui-actions.js).
+   Run: node tests/js/test_ui_actions.js
 
-       node tests/js/test_ui_actions.js
+   Theo mục 6 của đặc tả Voice V1: phía thực hiện không tin hẳn vào server. Dù plugin đã lọc một
+   lần, ở đây vẫn chặn lại trang lạ, đường dẫn tuyệt đối, `..`, scheme và mã việc lạ.
 
-   Voice V1 spec mục 6. Bên thực hiện KHÔNG tin server tuyệt đối: trang lạ, đường dẫn tuyệt
-   đối, `..`, scheme, mã việc lạ đều bị chặn ở đây dù plugin đã kiểm một lần. Danh sách trang
-   phải khớp RAIL_ITEMS của console.js và PAGES của server/ui_targets.py (bảng dùng chung của
-   tool naota_ui lẫn đường tắt giọng nói), không thì "mở trang X" ở một đầu nhận mà đầu kia
-   từ chối. */
-const fs = require("fs");
-const path = require("path");
-const root = path.join(__dirname, "..", "..");
-const A = require(path.join(root, "dashboard", "ui-actions.js"));
-const consoleJs = fs.readFileSync(path.join(root, "dashboard", "console.js"), "utf8");
-const plugin = fs.readFileSync(path.join(root, "server", "ui_targets.py"), "utf8");
-const app = fs.readFileSync(path.join(root, "dashboard", "app.js"), "utf8");
-const main = fs.readFileSync(path.join(root, "server", "main.py"), "utf8");
-const tasksJs = fs.readFileSync(path.join(root, "dashboard", "tasks.js"), "utf8");
-const src = fs.readFileSync(path.join(root, "dashboard", "ui-actions.js"), "utf8");
+   Danh sách trang và nhóm còn phải trùng ở ba chỗ: RAIL_ITEMS / RAIL_GROUPS trong console.js,
+   PAGES / GROUPS trong server/ui_targets.py (bảng chung của tool naota_ui và lối tắt giọng nói),
+   và bảng của ui-actions.js. Lệch nhau thì "mở trang X" được đầu này nhận mà đầu kia từ chối. */
+const fs = require('fs');
+const path = require('path');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? "ok   " : "FAIL ") + name);
-  if (!cond) fails.push(name);
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepo = (...parts) => fs.readFileSync(path.join(repoRoot, ...parts), 'utf8');
+
+const UiActions = require(path.join(repoRoot, 'dashboard', 'ui-actions.js'));
+const consoleSource = readRepo('dashboard', 'console.js');
+const uiTargetsSource = readRepo('server', 'ui_targets.py');
+const appSource = readRepo('dashboard', 'app.js');
+const mainSource = readRepo('server', 'main.py');
+const tasksSource = readRepo('dashboard', 'tasks.js');
+const uiActionsSource = readRepo('dashboard', 'ui-actions.js');
+
+let failedLabels = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedLabels.push(label);
 }
 
-check("open_page kanban: ok", A.validate({ action: "open_page", target: "kanban" }).ok);
-check("open_page trang lạ: chặn", !A.validate({ action: "open_page", target: "admin" }).ok);
-check("open_file tương đối: ok, chuẩn hoá \\ thành /", A.validate({ action: "open_file", target: "Wiki\\a.md" }).target === "Wiki/a.md");
-check("open_file ..: chặn", !A.validate({ action: "open_file", target: "../x.md" }).ok);
-check("open_file tuyệt đối Windows: chặn", !A.validate({ action: "open_file", target: "C:/x.md" }).ok);
-check("open_file tuyệt đối POSIX: chặn", !A.validate({ action: "open_file", target: "/etc/passwd" }).ok);
-check("open_file scheme: chặn", !A.validate({ action: "open_file", target: "file:///x" }).ok);
-check("open_file rỗng: chặn", !A.validate({ action: "open_file", target: "" }).ok);
-check("open_task mã hợp lệ: ok", A.validate({ action: "open_task", target: "t_2026-09-14_ab12" }).ok);
-check("open_task mã có khoảng trắng: chặn", !A.validate({ action: "open_task", target: "a b" }).ok);
-check("scroll top: ok", A.validate({ action: "scroll", target: "top" }).ok);
-check("scroll left: chặn", !A.validate({ action: "scroll", target: "left" }).ok);
-check("action lạ: chặn", !A.validate({ action: "eval", target: "x" }).ok);
-check("frame null: chặn không nổ", !A.validate(null).ok);
-// Câu báo lỗi đã về từ điển (ui.err_*). Ngoài trình duyệt hàm rào tra vi.json và điền chỗ
-// {ten}, nên model vẫn nhận đúng câu cũ, không phải mã khoá trần.
-check("lỗi validate là chữ đọc được, đã điền chỗ trống",
-      A.validate({ action: "eval", target: "x" }).error === "action không hỗ trợ: eval"
-      && A.validate({ action: "scroll", target: "left" }).error.indexOf("chat_bottom") > 0);
+const judge = (action, target) => UiActions.validate({ action, target });
+const sameList = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
-// Danh sách trang khớp ba nơi
-const railM = consoleJs.match(/const RAIL_ITEMS = \[\s*([\s\S]*?)\]\.map/);
-const rail = railM ? railM[1].match(/"([a-z]+)"/g).map(x => x.replace(/"/g, "")) : [];
-check("PAGES của ui-actions == RAIL_ITEMS của console.js", JSON.stringify(rail) === JSON.stringify(A.PAGES));
-const pm = plugin.match(/PAGES = \(([\s\S]*?)\)/);
-const ppages = pm ? pm[1].match(/"([a-z]+)"/g).map(x => x.replace(/"/g, "")) : [];
-check("PAGES của ui_targets.py == RAIL_ITEMS", JSON.stringify(rail) === JSON.stringify(ppages));
+// Từng lệnh đơn lẻ: [nhãn, action, target, có được cho qua không].
+const verdictCases = [
+  ['open_page kanban is allowed', 'open_page', 'kanban', true],
+  ['open_page to an unknown page is blocked', 'open_page', 'admin', false],
+  ['open_file with .. is blocked', 'open_file', '../x.md', false],
+  ['open_file with a Windows absolute path is blocked', 'open_file', 'C:/x.md', false],
+  ['open_file with a POSIX absolute path is blocked', 'open_file', '/etc/passwd', false],
+  ['open_file with a scheme is blocked', 'open_file', 'file:///x', false],
+  ['open_file with an empty target is blocked', 'open_file', '', false],
+  ['open_task with a valid id is allowed', 'open_task', 't_2026-09-14_ab12', true],
+  ['open_task id containing a space is blocked', 'open_task', 'a b', false],
+  ['scroll to top is allowed', 'scroll', 'top', true],
+  ['scroll left is blocked', 'scroll', 'left', false],
+  ['unknown action is blocked', 'eval', 'x', false],
+];
+for (const [label, action, target, allowed] of verdictCases) {
+  const accepted = judge(action, target).ok;
+  check(label, allowed ? accepted : !accepted);
+}
 
-// ---- Nhóm thanh bên: mở NHÓM khác mở TRANG ----
-check("open_group nhóm có thật: ok", A.validate({ action: "open_group", target: "nang_luc" }).ok);
-check("open_group nhóm lạ: chặn", !A.validate({ action: "open_group", target: "admin" }).ok);
-// the Code group left the rail (Terminal now sits in Advanced); an old "code" opens nang_cao.
-check("open_group 'code' (removed group) opens Advanced", (() => {
-  const v = A.validate({ action: "open_group", target: "code" });
-  return v.ok && v.target === "nang_cao" && A.GROUPS.indexOf("code") < 0;
-})());
-check("sidebar open/close: ok", A.validate({ action: "sidebar", target: "open" }).ok
-  && A.validate({ action: "sidebar", target: "close" }).ok);
-check("sidebar target lạ: chặn", !A.validate({ action: "sidebar", target: "half" }).ok);
-// Ba nơi phải cùng danh sách nhóm, y như PAGES.
-const grM = consoleJs.match(/const RAIL_GROUPS = \[([\s\S]*?)\n  \];/);
-const grail = grM ? (grM[1].match(/id: "([a-z_]+)"/g) || []).map(x => x.replace(/id: "|"/g, "")) : [];
-check("GROUPS của ui-actions == RAIL_GROUPS của console.js", JSON.stringify(grail) === JSON.stringify(A.GROUPS));
-const gpm = plugin.match(/GROUPS = \(([\s\S]*?)\)/);
-const pgroups = gpm ? gpm[1].match(/"([a-z_]+)"/g).map(x => x.replace(/"/g, "")) : [];
-check("GROUPS của ui_targets.py == RAIL_GROUPS", JSON.stringify(grail) === JSON.stringify(pgroups));
-// Mở trang bằng lời PHẢI bung luôn nhóm chứa nó: NaotaNav.go đi qua store Alpine (store.go
-// mới có dòng `this.openGroup = gl`), gọi thẳng navigateTo thì thanh bên vẫn gập.
-check("NaotaNav.go đi qua store Alpine để bung nhóm", /go\(id\) \{ const s = _navStore\(\);/.test(consoleJs));
-check("console.js xuất NaotaNav.openGroup và setCollapsed",
-  /openGroup\(groupId\)/.test(consoleJs) && /setCollapsed\(thu\)/.test(consoleJs));
+check(
+  'relative open_file passes and \\ is turned into /',
+  judge('open_file', 'Wiki\\a.md').target === 'Wiki/a.md',
+);
+check('a null frame is blocked without throwing', !UiActions.validate(null).ok);
 
-// Dây nối: app.js chuyển frame ui_action sang NaotaUiActions, tasks.js xuất NaotaTasks.show (việc Kanban
-// nằm ở trang Nhiệm vụ), server có nhánh ui_result.
-check("app.js xử lý frame ui_action", /data\.type === "ui_action"/.test(app) && /NaotaUiActions\.handle\(/.test(app));
-check("tasks.js xuất NaotaTasks.show và ready", /window\.NaotaTasks = \{[^}]*show: show, ready:/.test(tasksJs));
-check("open_task mở trang Nhiệm vụ rồi gọi NaotaTasks.show", /NaotaNav\.go\("tasks"\)/.test(src) && /await nv\.show\(v\.target\)/.test(src));
-check("main.py có nhánh ui_result", /action == "ui_result"/.test(main));
+// Câu báo lỗi giờ lấy từ từ điển (ui.err_*). Chạy ngoài trình duyệt, hàm rào đọc vi.json và điền
+// chỗ {ten}, nên model vẫn nhận nguyên câu như trước chứ không phải mã khoá trần.
+check(
+  'validation errors are readable text with placeholders filled',
+  judge('eval', 'x').error === 'action không hỗ trợ: eval' &&
+    judge('scroll', 'left').error.indexOf('chat_bottom') > 0,
+);
 
-if (fails.length) { console.log("\nFAIL:", fails.length, fails); process.exit(1); }
-console.log("\nOK - ui-actions");
+// Danh sách trang phải trùng ở cả ba nơi.
+const railItemsBlock = consoleSource.match(/const RAIL_ITEMS = \[\s*([\s\S]*?)\]\.map/);
+const railPages = railItemsBlock
+  ? railItemsBlock[1].match(/['"]([a-z]+)['"]/g).map((quoted) => quoted.replace(/['"]/g, ''))
+  : [];
+check('ui-actions PAGES equals console.js RAIL_ITEMS', sameList(railPages, UiActions.PAGES));
+const serverPagesBlock = uiTargetsSource.match(/PAGES = \(([\s\S]*?)\)/);
+const serverPages = serverPagesBlock
+  ? serverPagesBlock[1].match(/"([a-z]+)"/g).map((quoted) => quoted.replace(/"/g, ''))
+  : [];
+check('ui_targets.py PAGES equals RAIL_ITEMS', sameList(railPages, serverPages));
+
+// Nhóm trên thanh bên: mở một NHÓM là việc khác với mở một TRANG.
+check('open_group on a real group is allowed', judge('open_group', 'nang_luc').ok);
+check('open_group on an unknown group is blocked', !judge('open_group', 'admin').ok);
+// Nhóm Code đã rời thanh bên (Terminal chuyển sang Nâng cao), nên "code" cũ dẫn tới nang_cao.
+const legacyCodeGroup = judge('open_group', 'code');
+check(
+  "open_group 'code' (a removed group) opens Advanced",
+  legacyCodeGroup.ok &&
+    legacyCodeGroup.target === 'nang_cao' &&
+    UiActions.GROUPS.indexOf('code') < 0,
+);
+check(
+  'sidebar open and close are allowed',
+  judge('sidebar', 'open').ok && judge('sidebar', 'close').ok,
+);
+check('sidebar with an unknown target is blocked', !judge('sidebar', 'half').ok);
+
+// Danh sách nhóm cũng phải trùng ở ba nơi, giống PAGES.
+const railGroupsBlock = consoleSource.match(/const RAIL_GROUPS = \[([\s\S]*?)\n\t\];/);
+const railGroups = railGroupsBlock
+  ? (railGroupsBlock[1].match(/id: ['"]([a-z_]+)['"]/g) || []).map((entry) =>
+      entry.replace(/id: ['"]|['"]/g, ''),
+    )
+  : [];
+check('ui-actions GROUPS equals console.js RAIL_GROUPS', sameList(railGroups, UiActions.GROUPS));
+const serverGroupsBlock = uiTargetsSource.match(/GROUPS = \(([\s\S]*?)\)/);
+const serverGroups = serverGroupsBlock
+  ? serverGroupsBlock[1].match(/"([a-z_]+)"/g).map((quoted) => quoted.replace(/"/g, ''))
+  : [];
+check('ui_targets.py GROUPS equals RAIL_GROUPS', sameList(railGroups, serverGroups));
+
+// Mở trang bằng giọng nói phải bung cả nhóm chứa trang đó. NaotaNav.go đi qua store Alpine
+// (store.go mới có dòng `this.openGroup = gl`); gọi thẳng navigateTo thì thanh bên vẫn gập.
+check(
+  'NaotaNav.go goes through the Alpine store so the group expands',
+  /go\((\w+)\) \{\s*const \w+ = _navStore\(\);/.test(consoleSource),
+);
+check(
+  'console.js exposes NaotaNav.openGroup and setCollapsed',
+  /openGroup\(groupId\)/.test(consoleSource) && /setCollapsed\(\w+\) \{/.test(consoleSource),
+);
+
+// Phần nối dây: app.js chuyển frame ui_action cho NaotaUiActions; tasks.js đưa ra NaotaTasks.show
+// (việc Kanban nằm ở trang Nhiệm vụ); server có nhánh ui_result.
+check(
+  'app.js handles the ui_action frame',
+  /pkt\.type === 'ui_action'/.test(appSource) && /NaotaUiActions\.handle\(/.test(appSource),
+);
+check(
+  'tasks.js exposes NaotaTasks.show and ready',
+  /window\.NaotaTasks = \{[^}]*show: showJob,\s*ready:/.test(tasksSource),
+);
+check(
+  'open_task opens the Tasks page and then calls NaotaTasks.show',
+  /go\('tasks'\)/.test(uiActionsSource) &&
+    /await board\.show\(id\)/.test(uiActionsSource),
+);
+check('main.py has a ui_result branch', /action == "ui_result"/.test(mainSource));
+
+if (failedLabels.length) {
+  console.log('\nFAIL:', failedLabels.length, failedLabels);
+  process.exit(1);
+}
+console.log('\nOK - ui-actions');

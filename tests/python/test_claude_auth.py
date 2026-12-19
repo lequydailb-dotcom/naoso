@@ -1,99 +1,134 @@
-"""Gói Claude Code xác thực bằng gì, và cảnh báo có nói đúng lúc không.
+"""How the Claude Code plan authenticates, and whether the warning speaks up at the right moment.
 
     python tests/run.py claude_auth
 
-Vì sao file này tồn tại: đã gỡ đường Naota tự đọc token đăng nhập Claude Code rồi gọi
-thẳng api.anthropic.com (Anthropic cấm, đã có người bị khoá tài khoản). Người dùng CHỦ Ý không
-tắt cứng đường chạy nền bằng gói subscription - đó là lựa chọn của người dùng. Đổi lại, hai
-thứ phải luôn đúng, và đó là những gì file này canh:
+Background: the path where NAOSO read the Claude Code sign-in token itself and called
+api.anthropic.com directly is gone (Anthropic forbids it, and someone had an account locked over
+it). Running background work on the subscription plan is deliberately NOT hard-blocked, since that
+is the owner's call. In exchange two things must always hold, and this file guards both:
 
-  1. Chọn `api_key` thì key PHẢI xuống được tới tiến trình `claude`, và không được làm chết
-     lượt chat khi người dùng chọn api_key mà quên dán key.
-  2. Cảnh báo phải hiện ĐÚNG lúc đáng lo (gói subscription đang gánh việc nền) và im lúc
-     không đáng - cảnh báo nhá suốt thì người ta học cách bỏ qua nó.
+  1. With `api_key` chosen, the key MUST reach the `claude` process, and picking api_key without
+     pasting a key must not break chat turns.
+  2. The warning shows exactly when it matters (the subscription carries background work) and
+     stays quiet otherwise; a warning that flashes all the time teaches people to ignore it.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import re
 import sys
 
-import claude_auth   # noqa: E402
+import claude_auth  # noqa: E402
 
-_fails = []
+broken = []
 
 
 def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
+    print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        broken.append(name)
 
 
-def S(auth=None, key="", aux_prov=None):
-    m = {}
+def model_settings(auth=None, key='', background=None):
+    """A settings dict with just the model fields this module reads."""
+    model = {}
     if auth is not None:
-        m["claude_auth"] = auth
+        model['claude_auth'] = auth
     if key:
-        m["anthropic_api_key"] = key
-    if aux_prov is not None:
-        m["auxiliary"] = {"provider": aux_prov, "model": ""}
-    return {"model": m}
+        model['anthropic_api_key'] = key
+    if background is not None:
+        model['auxiliary'] = {'provider': background, 'model': ''}
+    return {'model': model}
 
 
-# ---- 1. Đọc chế độ ----
-check("mặc định là gói subscription", claude_auth.che_do(S()) == claude_auth.SUBSCRIPTION)
-check("chọn api_key thì đọc ra api_key",
-      claude_auth.che_do(S(auth="api_key")) == claude_auth.API_KEY)
-check("hoa/thường và khoảng trắng không làm lệch",
-      claude_auth.che_do(S(auth="  API_KEY ")) == claude_auth.API_KEY)
-for _xau in ("", None, "apikey", "subscription", "full", 1, True):
-    check(f"giá trị lạ {_xau!r} -> về subscription (fail-safe về cái không tốn tiền)",
-          claude_auth.che_do(S(auth=_xau)) == claude_auth.SUBSCRIPTION)
-check("cấu hình rỗng hoàn toàn cũng không nổ", claude_auth.che_do({}) == claude_auth.SUBSCRIPTION)
+mode_of = claude_auth.che_do
+env_of = claude_auth.env_cho_cli
+warning_of = claude_auth.canh_bao_neu_can
+SUBSCRIPTION, API_KEY = claude_auth.SUBSCRIPTION, claude_auth.API_KEY
 
-# ---- 2. Biến môi trường xuống tiến trình `claude` ----
-check("chế độ subscription -> KHÔNG truyền env (để CLI dùng phiên đăng nhập sẵn)",
-      claude_auth.env_cho_cli(S(key="sk-ant-x")) == {})
-check("chế độ api_key + có key -> truyền ANTHROPIC_API_KEY",
-      claude_auth.env_cho_cli(S(auth="api_key", key="sk-ant-x"))
-      == {"ANTHROPIC_API_KEY": "sk-ant-x"})
-# Ca thật hay gặp: bấm chọn "API key" trước, đi tìm key sau. Trả env rỗng là lui về phiên đăng
-# nhập sẵn có; trả {"ANTHROPIC_API_KEY": ""} là mọi lượt chat chết bằng lỗi xác thực.
-check("chọn api_key mà QUÊN dán key -> lui về phiên sẵn có, không làm chết lượt chat",
-      claude_auth.env_cho_cli(S(auth="api_key")) == {})
+# --- 1. reading the mode
+check('mặc định là gói subscription', mode_of(model_settings()) == SUBSCRIPTION)
+check('chọn api_key thì đọc ra api_key', mode_of(model_settings(auth='api_key')) == API_KEY)
+check(
+    'hoa/thường và khoảng trắng không làm lệch',
+    mode_of(model_settings(auth='  API_KEY ')) == API_KEY,
+)
+for odd in ('', None, 'apikey', 'subscription', 'full', 1, True):
+    check(
+        f'giá trị lạ {odd!r} -> về subscription (fail-safe về cái không tốn tiền)',
+        mode_of(model_settings(auth=odd)) == SUBSCRIPTION,
+    )
+check('cấu hình rỗng hoàn toàn cũng không nổ', mode_of({}) == SUBSCRIPTION)
 
-# ---- 3. Cảnh báo: đúng lúc, và im lúc không đáng ----
-check("subscription + việc nền chạy Claude -> CÓ cảnh báo",
-      claude_auth.canh_bao_neu_can(S(aux_prov="anthropic-cli")) != "")
-check("việc nền thiếu hẳn provider (cấu hình cũ = Claude) -> vẫn CÓ cảnh báo",
-      claude_auth.canh_bao_neu_can(S()) != "")
-check("subscription nhưng việc nền đã trỏ provider khác -> im",
-      claude_auth.canh_bao_neu_can(S(aux_prov="groq")) == "")
-check("đã chuyển sang api_key -> im, kể cả khi việc nền vẫn là Claude",
-      claude_auth.canh_bao_neu_can(S(auth="api_key", key="sk", aux_prov="anthropic-cli")) == "")
+# --- 2. environment handed to the `claude` process
+check(
+    'chế độ subscription -> KHÔNG truyền env (để CLI dùng phiên đăng nhập sẵn)',
+    env_of(model_settings(key='sk-ant-x')) == {},
+)
+check(
+    'chế độ api_key + có key -> truyền ANTHROPIC_API_KEY',
+    env_of(model_settings(auth='api_key', key='sk-ant-x')) == {'ANTHROPIC_API_KEY': 'sk-ant-x'},
+)
+# A common real sequence: the owner picks "API key" first and goes looking for the key later. An
+# empty env falls back to the existing sign-in; {"ANTHROPIC_API_KEY": ""} would fail every turn on
+# authentication.
+check(
+    'chọn api_key mà QUÊN dán key -> lui về phiên sẵn có, không làm chết lượt chat',
+    env_of(model_settings(auth='api_key')) == {},
+)
 
-_cb = claude_auth.canh_bao_neu_can(S())
-for _phai_co in ("cá nhân", "VPS", "khoá tài khoản", "API key"):
-    check(f"cảnh báo nói rõ {_phai_co!r}", _phai_co in _cb)
-check("cảnh báo không dùng em dash (luật trình bày của Naota)", "—" not in _cb)
-check("câu ngắn cũng không dùng em dash", "—" not in claude_auth.CANH_BAO_NGAN)
+# --- 3. the warning: on when it matters, silent when it does not
+check(
+    'subscription + việc nền chạy Claude -> CÓ cảnh báo',
+    warning_of(model_settings(background='anthropic-cli')) != '',
+)
+check(
+    'việc nền thiếu hẳn provider (cấu hình cũ = Claude) -> vẫn CÓ cảnh báo',
+    warning_of(model_settings()) != '',
+)
+check(
+    'subscription nhưng việc nền đã trỏ provider khác -> im',
+    warning_of(model_settings(background='groq')) == '',
+)
+check(
+    'đã chuyển sang api_key -> im, kể cả khi việc nền vẫn là Claude',
+    warning_of(model_settings(auth='api_key', key='sk', background='anthropic-cli')) == '',
+)
 
-# ---- 4. Engine SDK thật sự có đọc chế độ này ----
-_sdk = (SERVER / "claude_sdk_engine.py").read_text(encoding="utf-8")
-check("engine SDK gọi claude_auth.env_cho_cli", "claude_auth.env_cho_cli()" in _sdk)
-# Thay nguyên env thay vì merge là tiến trình con mất PATH/HOME và chết trước khi kịp chào.
-check("env được MERGE với os.environ, không thay thế", "{**os.environ, **_env}" in _sdk)
-check("có nhánh system prompt trần cho đường tiết kiệm", "self.system_prompt_raw" in _sdk)
+full_warning = warning_of(model_settings())
+for phrase in ('cá nhân', 'VPS', 'khoá tài khoản', 'API key'):
+    check(f'cảnh báo nói rõ {phrase!r}', phrase in full_warning)
+EM_DASH = '\u2014'
+check('cảnh báo không dùng em dash (luật trình bày của NAOSO)', EM_DASH not in full_warning)
+check('câu ngắn cũng không dùng em dash', EM_DASH not in claude_auth.CANH_BAO_NGAN)
 
-# ---- 5. Server nhận và chuẩn hoá lựa chọn từ trang Models ----
-_main = (SERVER / "main.py").read_text(encoding="utf-8")
-check("POST /settings nhận khoá claude_auth", '"claude_auth" in patch' in _main)
-check("/providers trả chế độ + cảnh báo cho thẻ Claude Code",
-      'item["auth_mode"] = claude_auth.che_do(cfg)' in _main
-      and 'item["auth_warning"] = claude_auth.canh_bao_neu_can(cfg)' in _main)
-_js = (ROOT / "dashboard" / "console.js").read_text(encoding="utf-8")
-check("trang Models có ô chọn và có gửi lên server",
-      'name="claudeAuth"' in _js and 'saveSetting("model", { claude_auth: r.value })' in _js)
+# --- 4. the SDK engine really reads this mode
+sdk_src = (SERVER / 'claude_sdk_engine.py').read_text(encoding='utf-8')
+check('engine SDK gọi claude_auth.env_cho_cli', 'claude_auth.env_cho_cli()' in sdk_src)
+# Replacing the env outright instead of merging leaves the child without PATH/HOME, and it dies
+# before saying hello.
+check('env được MERGE với os.environ, không thay thế', '{**os.environ, **auth_env}' in sdk_src)
+check('có nhánh system prompt trần cho đường tiết kiệm', 'self.system_prompt_raw' in sdk_src)
+
+# --- 5. the server accepts and normalises the choice made on the Models page
+main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+check('POST /settings nhận khoá claude_auth', '"claude_auth" in patch' in main_src)
+check(
+    '/providers trả chế độ + cảnh báo cho thẻ Claude Code',
+    '"auth_mode": claude_auth.che_do(cfg)' in main_src
+    and '"auth_warning": claude_auth.canh_bao_neu_can(cfg)' in main_src,
+)
+console_js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+SAVE_ON_CHANGE = re.compile(
+    r"querySelectorAll\('input\[name=\"claudeAuth\"\]'\)\.forEach\(\((\w+)\) =>[\s\S]{0,200}"
+    r"saveSetting\(['\"]model['\"], \{ claude_auth: \1\.value \}\)"
+)
+check(
+    'trang Models có ô chọn và có gửi lên server',
+    'name="claudeAuth"' in console_js and SAVE_ON_CHANGE.search(console_js) is not None,
+)
 
 print()
-if _fails:
-    print(f"{len(_fails)} test HỎNG: " + ", ".join(_fails))
+if broken:
+    print(f'{len(broken)} test HỎNG: ' + ', '.join(broken))
     sys.exit(1)
-print("Tất cả test claude_auth đã qua.")
+print('Tất cả test claude_auth đã qua.')

@@ -1,114 +1,138 @@
-"""Server cho pilot A5: ĐÚNG `main.app` của checkout, chỉ bọc hàm dựng engine việc nền `main._resonance_engine` bằng sổ
-lượt theo vai của pilot (`_a5_pilot_ledger.py`). Không đổi mã sản phẩm, không đổi luồng nào khác.
+"""Launcher for the A5 pilot server, started by test_resonance_a5_pilot.py.
 
-    python tests/python/_a5_pilot_server.py        # bộ chạy test_resonance_a5_pilot.py dựng tiến trình này
+It serves this checkout's unmodified `main.app`. The only thing swapped is the background-job
+engine factory `main._resonance_engine`, which gets wrapped by the pilot's per-role call ledger
+from `_a5_pilot_ledger.py`. No product code or other flow is touched.
 
-Biến môi trường (bộ chạy đặt; không có mặc định nào cho phép gọi model):
-- NAOTA_A5_PILOT_MODE: `dry` hay `real`. Thiếu hay lạ thì từ chối khởi động.
-- NAOTA_A5_PILOT_LEDGER: sổ lượt theo vai (JSON). BẮT BUỘC có sẵn (bộ chạy tạo một lần đầu đợt).
-- NAOTA_A5_PILOT_CAPS: JSON {"maker": n, "reviewer": n}: trần của GIAI ĐOẠN này (đếm cộng dồn trong sổ); vai khác
-  (bộ lập mục tiêu, mọi lời dặn hệ thống khác) luôn là 0.
-- NAOTA_A5_PILOT_SCRIPT (chỉ dry): file JSON {"work": [...], "review": [...]} cho engine giả.
+    python tests/python/_a5_pilot_server.py
 
-Kết cục mỗi lượt theo đúng luật lỗi của host (xem `_a5_pilot_ledger.Counted`); thêm lớp bọc `GoalDeps._ask` để kết luận
-cuối của host (lỗi sau khi đã gọi engine) cũng hạ dòng sổ.
+The runner provides the environment, and nothing defaults to "model calls allowed":
+- NAOTA_A5_PILOT_MODE is `dry` or `real`; anything else (or nothing) and the server will not start.
+- NAOTA_A5_PILOT_LEDGER names the per-role ledger JSON, which the runner has already created.
+- NAOTA_A5_PILOT_CAPS is JSON like {"maker": n, "reviewer": n}: the ceiling for the current phase,
+  counted cumulatively in the ledger. Roles not listed (the goal planner, any other system prompt)
+  get a ceiling of 0.
+- NAOTA_A5_PILOT_SCRIPT, dry mode only: JSON {"work": [...], "review": [...]} for the fake engine.
 
-Lượt bị chặn (sổ đóng, hết trần): hàm dựng trả (None, lý do) mà không chạm engine thật; host coi là engine chưa dựng được
-và hoàn lượt theo đường not-run của A5.
+How a call ends is decided by the host's own error rules (`_a5_pilot_ledger.Counted`). A second
+wrapper sits on `GoalDeps._ask`, so that when the host itself rules the call an error after the
+engine ran, the ledger row is lowered as well.
 
-dry: hàm dựng "thật" là BẪY (chạm tới là ghi sự kiện `tripwire` và trả None); engine giả chỉ đọc kịch bản; settings dry
-dùng provider không tồn tại. Không có đường nào tới engine thật.
+When the ledger refuses a call (ledger closed or cap reached) the factory returns (None, reason)
+and never builds an engine. The host treats that as "engine unavailable" and ends the turn through
+A5's not-run path.
+
+In dry mode the real factory is a trap: reaching it records a `tripwire` event and yields no
+engine. The fake engine only replays the script and the dry settings name a provider that does not
+exist, so no route leads to a real model.
 """
+
 import asyncio
 import json
 import os
 import sys
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent.parent
-MODE = os.environ.get("NAOTA_A5_PILOT_MODE", "")
-LEDGER = os.environ.get("NAOTA_A5_PILOT_LEDGER", "")
-if MODE not in ("dry", "real") or not LEDGER or not Path(LEDGER).is_file():
-    print("[a5-pilot] từ chối khởi động: thiếu NAOTA_A5_PILOT_MODE hay sổ lượt", file=sys.stderr)
+THIS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = THIS_DIR.parent.parent
+SERVER_DIR = REPO_ROOT / 'server'
+RUN_MODE = os.environ.get('NAOTA_A5_PILOT_MODE', '')
+LEDGER_PATH = os.environ.get('NAOTA_A5_PILOT_LEDGER', '')
+
+ledger_ready = bool(LEDGER_PATH) and Path(LEDGER_PATH).is_file()
+if RUN_MODE not in ('dry', 'real') or not ledger_ready:
+    print('[a5-pilot] từ chối khởi động: thiếu NAOTA_A5_PILOT_MODE hay sổ lượt', file=sys.stderr)
     sys.exit(3)
-CAPS = json.loads(os.environ.get("NAOTA_A5_PILOT_CAPS") or "{}")
-if MODE == "dry":
-    # Dry không bao giờ chạm model thật (review T3 J P2-2): chặn cả engine phán xử theo agent và lượt học của T3, vốn không
-    # đi qua bẫy của pilot. Đặt TRƯỚC khi nạp main.
-    os.environ["NAOTA_NO_REAL_JUDGE_ENGINE"] = "1"
-    os.environ["NAOTA_NO_REAL_REVIEW_ENGINE"] = "1"
-    os.environ["NAOTA_NO_REAL_TEAM_ENGINE"] = "1"
+CALL_CAPS = json.loads(os.environ.get('NAOTA_A5_PILOT_CAPS') or '{}')
+DRY = RUN_MODE == 'dry'
 
-sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(ROOT / "server"))
-os.chdir(str(ROOT / "server"))
-import _a5_pilot_ledger as PL  # noqa: E402
+if DRY:
+    # The judge engine and the team learning turn would get around the tripwire, so a dry run
+    # switches them off as well. These must be in place before main is imported.
+    os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = '1'
+    os.environ['NAOTA_NO_REAL_REVIEW_ENGINE'] = '1'
+    os.environ['NAOTA_NO_REAL_TEAM_ENGINE'] = '1'
+
+sys.path.insert(0, str(THIS_DIR))
+sys.path.insert(0, str(SERVER_DIR))
+os.chdir(str(SERVER_DIR))
+import _a5_pilot_ledger as ledger_mod  # noqa: E402
 import main  # noqa: E402
-import resonance as R  # noqa: E402
+import resonance as resonance_mod  # noqa: E402
 
-LED = PL.RoleLedger(LEDGER, CAPS)
-
-
-def role_of(system_prompt: str) -> str:
-    if system_prompt == R.REVIEW_SYSTEM:
-        return "reviewer"
-    if system_prompt == R.SYSTEM_PROMPT:
-        return "maker"
-    return "other"
+role_ledger = ledger_mod.RoleLedger(LEDGER_PATH, CALL_CAPS)
 
 
-if MODE == "dry":
-    SCRIPT = Path(os.environ.get("NAOTA_A5_PILOT_SCRIPT", ""))
+def role_of(sys_prompt: str) -> str:
+    """Ledger role for a system prompt: the reviewer, the maker, or anything else."""
+    roles = {resonance_mod.REVIEW_SYSTEM: 'reviewer', resonance_mod.SYSTEM_PROMPT: 'maker'}
+    return roles.get(sys_prompt, 'other')
 
-    def _tripwire(system_prompt, tag="resonance"):
-        LED.tripwire(role_of(system_prompt))
-        return None, {"blocked": "dry_tripwire"}
 
-    class _Fake:
+def _next_scripted_step(script_file: Path, role: str):
+    """Pop the next step for `role` from the dry script; the last step is kept and repeats."""
+    try:
+        script = json.loads(script_file.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        script = {}
+    lane = 'review' if role == 'reviewer' else 'work'
+    steps = script.get(lane) or []
+    if not steps:
+        return {'error': 'kịch bản dry trống'}
+    if len(steps) > 1:
+        script[lane] = steps[1:]
+        script_file.write_text(json.dumps(script, ensure_ascii=False), encoding='utf-8')
+    return steps[0]
+
+
+def _install_dry_factory():
+    script_file = Path(os.environ.get('NAOTA_A5_PILOT_SCRIPT', ''))
+
+    def tripwire_factory(sys_prompt, tag='resonance'):
+        # Only the forced-real dry case gets here: note the attempt and hand back no engine.
+        role_ledger.tripwire(role_of(sys_prompt))
+        return None, {'blocked': 'dry_tripwire'}
+
+    class ScriptedEngine:
         def __init__(self, role):
-            self.role, self.max_wall_s = role, None
+            self.role = role
+            self.max_wall_s = None
 
         def is_available(self):
             return True
 
         async def query(self, prompt):
-            try:
-                sc = json.loads(SCRIPT.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                sc = {}
-            key = "review" if self.role == "reviewer" else "work"
-            lst = sc.get(key) or []
-            item = lst[0] if lst else {"error": "kịch bản dry trống"}
-            if len(lst) > 1:
-                sc[key] = lst[1:]
-                SCRIPT.write_text(json.dumps(sc, ensure_ascii=False), encoding="utf-8")
-            if isinstance(item, dict) and item.get("sleep"):
-                # Ca dry hết giờ: engine treo lâu hơn trần thời gian của giai đoạn việc nền.
-                await asyncio.sleep(float(item["sleep"]))
-                return
-            if isinstance(item, dict) and item.get("events"):
-                for ev in item["events"]:
-                    yield ev
-                return
-            if isinstance(item, dict) and item.get("error"):
-                yield {"type": "error", "content": item["error"]}
-                return
-            yield {"type": "final", "content": item, "tokens_in": 1, "tokens_out": 1}
+            step = _next_scripted_step(script_file, self.role)
+            spec = step if isinstance(step, dict) else {}
+            if spec.get('sleep'):
+                # Pretend to hang past the time limit of the background phase.
+                await asyncio.sleep(float(spec['sleep']))
+            elif spec.get('events'):
+                for frame in spec['events']:
+                    yield frame
+            elif spec.get('error'):
+                yield {'type': 'error', 'content': spec['error']}
+            else:
+                yield {'type': 'final', 'content': step, 'tokens_in': 1, 'tokens_out': 1}
 
-    def _fake_factory(system_prompt, tag="resonance"):
-        if os.environ.get("NAOTA_A5_PILOT_DRY_FORCE_REAL") == "1":
-            # Ca dry `tripwire`: đi đúng đường của real tới hàm dựng "thật"; ở dry hàm đó là bẫy.
-            return _tripwire(system_prompt, tag)
-        return _Fake(role_of(system_prompt)), {"provider": "pilot-dry", "model": "fake", "text_only": True}
+    def scripted_factory(sys_prompt, tag='resonance'):
+        if os.environ.get('NAOTA_A5_PILOT_DRY_FORCE_REAL') == '1':
+            return tripwire_factory(sys_prompt, tag)
+        settings = {'provider': 'pilot-dry', 'model': 'fake', 'text_only': True}
+        return ScriptedEngine(role_of(sys_prompt)), settings
 
-    main._resonance_engine = PL.wrap_factory(_fake_factory, LED, role_of)
-else:
-    main._resonance_engine = PL.wrap_factory(main._resonance_engine, LED, role_of)
-# Lớp thứ hai: kết luận cuối của host (`GoalDeps._ask`) cho đúng lượt vừa dựng; host báo lỗi thì dòng sổ không còn `ok`.
-R.GoalDeps._ask = PL.wrap_ask(R.GoalDeps._ask, LED)
+    return scripted_factory
 
-print(f"[a5-pilot] mode={MODE} caps={CAPS} sổ đã gắn", file=sys.stderr)
+
+engine_factory = _install_dry_factory() if DRY else main._resonance_engine
+main._resonance_engine = ledger_mod.wrap_factory(engine_factory, role_ledger, role_of)
+
+# The host's own verdict on the call it just made: an error there lowers the ledger row too.
+resonance_mod.GoalDeps._ask = ledger_mod.wrap_ask(resonance_mod.GoalDeps._ask, role_ledger)
+
+print(f'[a5-pilot] mode={RUN_MODE} caps={CALL_CAPS} sổ đã gắn', file=sys.stderr)
 
 import uvicorn  # noqa: E402
-uvicorn.run(main.app, host="127.0.0.1", port=int(os.environ.get("NAOTA_PORT", "7793")), reload=False)
+
+port = int(os.environ.get('NAOTA_PORT', '7793'))
+uvicorn.run(main.app, host='127.0.0.1', port=port, reload=False)

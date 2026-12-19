@@ -1,19 +1,30 @@
 #!/usr/bin/env python
-"""Updater tách rời của NAOSO cho bản GIT checkout (Windows + systemd + launchd + nohup).
-Server spawn DETACHED:
+"""Stand-alone updater for a NAOSO installed from a git checkout.
+
+The server launches it DETACHED, so it keeps going while the server it updates goes down:
 
     python updater.py --old-sha <sha> --old-version <v> --target <v> --port <p> --server-pid <pid>
 
-Chuỗi: stop server -> fetch/merge bản phát hành (stash nếu cây bẩn) -> pip -> start -> health.
-/health không lên → git reset --hard <old-sha> -> pip -> start (rollback tự động).
-4 chế độ restart (service_mode): windows (bat/vbs), systemd (systemctl), launchd (Mac có
-job KeepAlive: KHÔNG kill PID mà `launchctl kickstart -k` - xem has_launchd_job), nohup
-(Mac không launchd hoặc Linux không systemd: kill PID rồi tự chạy lại uvicorn nền).
-Chỉ dùng stdlib (chạy được cả khi bản mới hỏng dependency)."""
+Order of work: stop the server, fetch and merge the release (local edits are stashed first), pip
+install, start, wait for /health. If /health never answers, the checkout is reset to <old-sha>,
+pip runs again and the old server is started: an automatic rollback.
+
+How the server is stopped and started depends on the platform (`service_mode`):
+- windows: the stop/start .bat and .vbs scripts;
+- systemd: systemctl (or a signal, when the unit runs as a normal user);
+- launchd: a Mac with a KeepAlive job. The PID is NOT killed; `launchctl kickstart -k` swaps the
+  process, see has_launchd_job;
+- nohup: no service manager (a Mac without the job, a Linux without systemd). The PID is killed
+  and uvicorn is started again in the background.
+
+Standard library only, so the updater still runs when the new release broke a dependency.
+"""
+
 import argparse
 import datetime
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -21,331 +32,467 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "server"))
+sys.path.insert(0, str(ROOT / 'server'))
+import release_repo  # noqa: E402  kho phát hành của NAOSO
 import update_state as us  # noqa: E402
 import winproc  # noqa: E402
 
-# Updater được server spawn DETACHED, tức nó chạy KHÔNG CÓ console. Trên Windows, một tiến trình
-# không console mà gọi chương trình console (git, pip, systemctl...) thì hệ điều hành tự cấp cho
-# đứa con một cửa sổ mới - người dùng thấy màn hình nháy đen liên tục suốt lượt cập nhật. Nên
-# mọi lời gọi dưới đây đều truyền cờ này. Hai chỗ CỐ Ý không truyền là lúc khởi động lại NAOSO,
-# vì tiến trình đó phải sống lâu hơn updater.
-_CAM = winproc.no_window()
+# Started detached, the updater owns no console. On Windows a console-less process that runs a
+# console program (git, pip, systemctl...) makes the system open a fresh window for that child, so
+# the screen would flash black for the whole update. Every call below therefore passes this flag.
+# The two exceptions on purpose are the starts of NAOSO itself: that process must outlive us.
+_NO_WINDOW = winproc.no_window()
+
+# The same official release branch that /version in main.py checks.
+_RELEASE = (f'https://github.com/{release_repo.REPO}.git', release_repo.BRANCH)
+_PORCELAIN = ['git', 'status', '--porcelain', '--untracked-files=no']
+_PIP_ARGS = ('-m', 'pip', 'install', '-r', 'requirements.txt', '-q', '--prefer-binary')
+_DEFAULT_PORT = '7777'
 
 
-def _now():
-    return datetime.datetime.now().isoformat(timespec="seconds")
+def _timestamp():
+    return datetime.datetime.now().isoformat(timespec='seconds')
 
 
-def _chu(vi, en):
-    """Câu hiện trên màn hình cập nhật, theo ngôn ngữ giao diện của máy (`locale.ui_lang`).
+def _say(vi, en):
+    """A sentence for the update screen, in the machine's interface language (`locale.ui_lang`).
 
-    Nạp `localefmt` LƯỜI và nuốt mọi lỗi: updater phải chạy được cả khi cây mã đang dở dang giữa
-    hai bản, nên hỏng ở đây thì rơi về tiếng Việt chứ không được làm gãy lượt cập nhật."""
+    `localefmt` is imported late and any failure is swallowed: the code tree may be half way
+    between two releases while we run, and a broken import must fall back to Vietnamese rather
+    than break the update."""
     try:
         import localefmt
+
         return localefmt.chu(vi, en)
     except Exception:
         return vi
 
 
+def _still_stashed(stash_oid):
+    short = stash_oid[:12]
+    return _say(
+        f'Bản sao sửa đổi {short} vẫn trong git stash.',
+        f'The copy of your changes {short} is still in git stash.',
+    )
+
+
+def _no_worker_text():
+    return _say(
+        'Không chạy được updater độc lập; NAOSO vẫn được giữ nguyên. ',
+        'Could not start an independent updater; NAOSO has been left running. ',
+    )
+
+
+def _fail(result, error, phase='error'):
+    """Write the final state of a failed run."""
+    us.write_state({'phase': phase, 'result': result, 'error': error, 'finished_at': _timestamp()})
+
+
 def log(msg):
-    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
-    print(line, flush=True)
+    stamped = '[' + time.strftime('%H:%M:%S') + '] ' + str(msg)
+    print(stamped, flush=True)
     try:
-        with open(us.STATE_DIR / "update.log", "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        with open(us.STATE_DIR / 'update.log', 'a', encoding='utf-8') as sink:
+            sink.write(stamped + '\n')
     except Exception:
         pass
 
 
 def run(cmd):
-    log("$ " + " ".join(cmd))
-    r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True,
-                       creationflags=_CAM)
-    if r.returncode != 0:
-        log(f"  (rc={r.returncode}) " + (r.stderr or r.stdout or "").strip()[:500])
-    return r
+    log('$ ' + ' '.join(cmd))
+    done = subprocess.run(
+        cmd, cwd=str(ROOT), capture_output=True, text=True, creationflags=_NO_WINDOW
+    )
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or '').strip()
+        log(f'  (rc={done.returncode}) ' + detail[:500])
+    return done
 
 
 def venv_python():
-    p = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    return str(p) if p.exists() else sys.executable
+    inside = 'Scripts/python.exe' if os.name == 'nt' else 'bin/python'
+    candidate = ROOT / '.venv' / inside
+    if candidate.exists():
+        return str(candidate)
+    return sys.executable
 
 
-def has_systemd():
-    unit = f"{systemd_service_name()}.service"
-    try:
-        r = subprocess.run(["systemctl", "list-unit-files"], capture_output=True, text=True,
-                           creationflags=_CAM)
-        return r.returncode == 0 and re.search(
-            rf"^{re.escape(unit)}\s", r.stdout or "", re.MULTILINE) is not None
-    except Exception:
-        return False
+# ----- which service manager runs this install -----
 
 
 def systemd_service_name(env_name=None, cgroup=None):
-    """Resolve this installation's unit, including instances installed under a custom name."""
-    name = os.getenv("NAOTA_NAME", "") if env_name is None else env_name
-    if name and re.fullmatch(r"[A-Za-z0-9._-]+", name):
-        return name
+    """The unit of this install, also when it was installed under a custom name."""
+    chosen = os.getenv('NAOTA_NAME', '') if env_name is None else env_name
+    if chosen and re.fullmatch(r'[A-Za-z0-9._-]+', chosen):
+        return chosen
     if cgroup is None:
         try:
-            cgroup = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+            cgroup = Path('/proc/self/cgroup').read_text(encoding='utf-8')
         except OSError:
-            cgroup = ""
-    match = re.search(r"(?:^|/)([A-Za-z0-9._-]+)\.service(?:/|$)", cgroup or "", re.MULTILINE)
-    return match.group(1) if match else "naota"
+            cgroup = ''
+    unit = re.search(r'(?:^|/)([A-Za-z0-9._-]+)\.service(?:/|$)', cgroup or '', re.MULTILINE)
+    if unit:
+        return unit.group(1)
+    return 'naota'
 
 
-LAUNCHD_LABEL = os.getenv("NAOTA_LAUNCHD_LABEL", "com.naota.os")
-
-
-def _launchd_target():
-    return f"gui/{os.getuid()}/{LAUNCHD_LABEL}"
-
-
-def has_launchd_job():
-    """Mac chạy NAOSO dưới launchd (job KeepAlive) thì restart PHẢI qua launchd.
-
-    Bài học: updater kill PID server -> launchd KeepAlive respawn ngay tức thì,
-    trong khi updater cũng Popen một bản uvicorn của riêng nó -> hai tiến trình giành cổng
-    7777, naota.log đầy "[Errno 48] address already in use". Nhãn job đổi được qua env
-    NAOTA_LAUNCHD_LABEL (mặc định com.naota.os)."""
-    if sys.platform != "darwin":
-        return False
+def _probe(command, timeout=None):
+    """Run a read-only helper (systemctl, launchctl, lsof, journalctl) without a window. None when
+    the program cannot be run at all (missing, timed out...)."""
     try:
-        r = subprocess.run(["launchctl", "print", _launchd_target()],
-                           capture_output=True, text=True, creationflags=_CAM)
-        if r.returncode == 0:
-            return True
+        return subprocess.run(
+            command, capture_output=True, text=True, creationflags=_NO_WINDOW, timeout=timeout
+        )
     except Exception:
-        pass
-    # 2026-11-19: `launchctl print` can fail when the updater runs outside the login session (started from a
-    # remote shell, for one). The updater then fell back to nohup and started a uvicorn launchd did not know about;
-    # that copy held port 7777 for 8 days while launchd's KeepAlive copy failed to bind every 10 s. Our own plist
-    # on disk is enough to know launchd owns this install.
-    return launchd_plist_path() is not None
+        return None
+
+
+def has_systemd():
+    wanted = re.compile('^' + re.escape(systemd_service_name() + '.service') + r'\s', re.MULTILINE)
+    listing = _probe(['systemctl', 'list-unit-files'])
+    if listing is None:
+        return False
+    return listing.returncode == 0 and wanted.search(listing.stdout or '') is not None
+
+
+LAUNCHD_LABEL = os.getenv('NAOTA_LAUNCHD_LABEL', 'com.naota.os')
+
+
+def _launchd_job_target():
+    return 'gui/' + str(os.getuid()) + '/' + LAUNCHD_LABEL
 
 
 def launchd_plist_path(home=None):
-    """This install's LaunchAgent plist, or None when there is none or it points at another checkout."""
-    p = Path(home or Path.home()) / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+    """The LaunchAgent plist of this install; None when missing or written for another checkout."""
+    plist = Path(home or Path.home()) / 'Library' / 'LaunchAgents' / (LAUNCHD_LABEL + '.plist')
     try:
-        text = p.read_text(encoding="utf-8", errors="replace")
+        body = plist.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return None
-    return p if str(ROOT / "server") in text else None
+    if str(ROOT / 'server') not in body:
+        return None
+    return plist
+
+
+def has_launchd_job():
+    """On a Mac where launchd runs NAOSO (a KeepAlive job) every restart MUST go through launchd.
+
+    Lesson learned: the updater killed the server PID, KeepAlive respawned it at once while the
+    updater also started its own uvicorn, and the two fought over port 7777 ("[Errno 48] address
+    already in use" all over naota.log). The job label can be changed with NAOTA_LAUNCHD_LABEL
+    (com.naota.os by default)."""
+    if sys.platform != 'darwin':
+        return False
+    try:
+        printed = _probe(['launchctl', 'print', _launchd_job_target()])
+    except Exception:  # building the target needs os.getuid, absent on some platforms
+        printed = None
+    if printed is not None and printed.returncode == 0:
+        return True
+    # 2026-11-19: `launchctl print` fails when we run outside the login session (from a remote
+    # shell, say). We then fell back to nohup and started a uvicorn unknown to launchd, which sat
+    # on port 7777 for 8 days while the KeepAlive copy failed to bind every 10 s. Finding our own
+    # plist on disk is proof enough that launchd owns this install.
+    return launchd_plist_path() is not None
 
 
 def service_mode(osname=None, systemd=None, launchd=None):
-    """windows | systemd | launchd | nohup - cách stop/start server theo nền tảng. Mac không
-    có launchd job (và Linux không systemd) chạy kiểu nohup: kill PID + tự chạy lại uvicorn."""
-    osname = osname or os.name
-    if osname == "nt":
-        return "windows"
+    """How the server is stopped and started here: windows, systemd, launchd or nohup. A Mac
+    without a launchd job and a Linux without systemd both use nohup (kill the PID, start uvicorn)."""
+    if (osname or os.name) == 'nt':
+        return 'windows'
     if launchd is None:
         launchd = has_launchd_job()
     if launchd:
-        return "launchd"
+        return 'launchd'
     if systemd is None:
         systemd = has_systemd()
-    return "systemd" if systemd else "nohup"
+    return 'systemd' if systemd else 'nohup'
 
 
-def _pid_alive(pid):
+# ----- processes -----
+
+
+def _poll(check, timeout_s, pause):
+    """Call `check` every `pause` seconds until it is true (True) or `timeout_s` passed (False)."""
+    give_up_at = time.time() + timeout_s
+    while time.time() < give_up_at:
+        if check():
+            return True
+        time.sleep(pause)
+    return False
+
+
+def _process_exists(pid):
     try:
-        os.kill(pid, 0)
-        return True
+        os.kill(pid, 0)  # signal 0 only asks whether the process exists
     except OSError:
         return False
+    return True
+
+
+def _send(pid, signum):
+    """Deliver a signal; False when the process is already gone (or not ours)."""
+    try:
+        os.kill(pid, signum)
+    except OSError:
+        return False
+    return True
 
 
 def _kill_pid(pid, timeout_s=15):
-    import signal
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
+    """SIGTERM, then SIGKILL if the process is still there after `timeout_s` seconds."""
+    if not _send(pid, signal.SIGTERM):
         return
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        if not _pid_alive(pid):
-            return
-        time.sleep(0.5)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
+    if _poll(lambda: not _process_exists(pid), timeout_s, 0.5):
+        return
+    _send(pid, signal.SIGKILL)
 
 
 def _pids_on_port(port):
-    """PID đang giữ cổng (lsof có sẵn trên Mac lẫn đa số Linux). Fallback khi thiếu --server-pid.
-
-    Only the LISTENING process: plain `lsof -ti tcp:<port>` also lists every client connected to the port
-    (cloudflared, the browser), and stopping those is not stopping the server."""
+    """PIDs LISTENING on the port (lsof exists on Macs and most Linux systems); used when no
+    --server-pid was given. A bare `lsof -ti tcp:<port>` would also list every client connected to
+    the port (cloudflared, the browser), and killing those does not stop the server."""
+    listing = _probe(['lsof', '-t', f'-iTCP:{port}', '-sTCP:LISTEN'])
+    if listing is None:
+        return []
+    words = (listing.stdout or '').split()
     try:
-        r = subprocess.run(["lsof", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"], capture_output=True, text=True,
-                           creationflags=_CAM)
-        return [int(x) for x in (r.stdout or "").split() if x.strip().isdigit()]
-    except Exception:
+        return [int(word) for word in words if word.strip().isdigit()]
+    except ValueError:  # a digit int() refuses, such as a superscript
         return []
 
 
-def _unit_property(service_name, prop):
-    """One property of the systemd unit (`systemctl show` needs no privileges), "" when unknown."""
-    try:
-        r = subprocess.run(["systemctl", "show", "-p", prop, "--value", f"{service_name}.service"],
-                           capture_output=True, text=True, creationflags=_CAM, timeout=15)
-        return (r.stdout or "").strip() if r.returncode == 0 else ""
-    except Exception:
-        return ""
+def _other_pids_on_port(port):
+    me = os.getpid()
+    return [pid for pid in _pids_on_port(port) if pid != me]
+
+
+def _unit_value(service_name, prop):
+    """One property of the systemd unit, '' when unknown (`systemctl show` needs no privileges)."""
+    shown = _probe(['systemctl', 'show', '-p', prop, '--value', f'{service_name}.service'], 15)
+    if shown is None or shown.returncode != 0:
+        return ''
+    return (shown.stdout or '').strip()
 
 
 def _unit_main_pid(service_name):
-    v = _unit_property(service_name, "MainPID")
-    return int(v) if v.isdigit() else 0
+    value = _unit_value(service_name, 'MainPID')
+    if not value.isdigit():
+        return 0
+    return int(value)
 
 
-def stop_server(mode, server_pid=0, port=""):
-    if mode == "systemd-signal":
-        # No right to stop a system unit as a normal user: the old server keeps serving while the release is merged
-        # and installed; start_server swaps it by signal and systemd's Restart= brings up the new code.
-        log("Không có quyền dừng service hệ thống: server cũ chạy tiếp tới bước khởi động lại.")
-    elif mode == "windows":
-        run(["cmd", "/c", str(ROOT / "stop-naota.bat")])
-    elif mode == "systemd":
-        subprocess.run(["systemctl", "stop", systemd_service_name()], capture_output=True, text=True,
-                       creationflags=_CAM)
-    elif mode == "launchd":
-        # CỐ Ý không dừng gì: kill lúc này thì KeepAlive respawn ngay và bản respawn đó sẽ
-        # giành cổng với bản mình bật sau. Server cũ cứ phục vụ tiếp trong lúc pull + pip
-        # (git không đụng tiến trình đang chạy); cú đổi ca duy nhất là kickstart -k ở bước start.
-        log(f"launchd đang giữ job {_launchd_target()} → bỏ qua bước dừng, "
-            "đổi ca bằng launchctl kickstart -k ở bước khởi động.")
-    else:  # nohup: kill đúng PID server (mình là session riêng nên không chết theo)
-        pids = [server_pid] if server_pid else []
-        pids += [p for p in _pids_on_port(port) if p not in pids and p != os.getpid()]
-        if not pids:
-            log("Không tìm thấy tiến trình server để dừng (có thể đã tắt).")
-        for p in pids:
-            log(f"Dừng PID {p}…")
-            _kill_pid(p)
+def _systemctl(action):
+    subprocess.run(
+        ['systemctl', action, systemd_service_name()],
+        capture_output=True,
+        text=True,
+        creationflags=_NO_WINDOW,
+    )
 
 
-def start_server(mode, port=""):
-    if mode == "systemd-signal":
-        # Same user as the service, so a signal needs no privileges. Wait until the old process is gone, or
-        # poll_health would answer from it; then systemd restarts the unit (Restart=, RestartSec=) on the new code.
-        name = systemd_service_name()
-        pids = [p for p in [_unit_main_pid(name)] if p] or [p for p in _pids_on_port(port) if p != os.getpid()]
-        if not pids:
-            log(f"{name}.service không có tiến trình đang chạy, chờ systemd tự bật lại.")
-        for p in pids:
-            log(f"Khởi động lại {name}.service bằng tín hiệu (PID {p})…")
-            _kill_pid(p, 30)
-    elif mode == "windows":
-        subprocess.Popen(["wscript.exe", "//nologo", str(ROOT / "start-naota.vbs")],
-                         cwd=str(ROOT), creationflags=0x00000008)  # DETACHED_PROCESS
-    elif mode == "systemd":
-        subprocess.run(["systemctl", "start", systemd_service_name()], capture_output=True, text=True,
-                       creationflags=_CAM)
-    elif mode == "launchd":
-        # kickstart -k: launchd tự hạ bản đang chạy rồi bật bản mới - MỘT người điều phối,
-        # không còn cửa cho hai tiến trình cùng bind cổng.
-        if run(["launchctl", "kickstart", "-k", _launchd_target()]).returncode == 0:
-            return
-        # The job is not loaded in this session (or launchctl cannot reach it): load our plist, then try again.
-        plist = launchd_plist_path()
-        if plist is not None:
-            run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist)])
-            if run(["launchctl", "kickstart", "-k", _launchd_target()]).returncode == 0:
-                return
-        # Still nothing: stop the running copy and let KeepAlive bring the new code up. Do not start a uvicorn of our
-        # own while launchd may still do it, a copy outside launchd is exactly what held the port on 2026-11-19.
-        pids = [p for p in _pids_on_port(port or "7777") if p != os.getpid()]
-        log(_chu("launchctl không đổi ca được: dừng bản đang chạy để launchd KeepAlive tự bật lại.",
-                 "launchctl could not swap the server: stopping the running copy so launchd KeepAlive restarts it.")
-            if pids else _chu("launchctl không đổi ca được và không có bản nào đang chạy.",
-                              "launchctl could not swap the server and no copy is running."))
-        for p in pids:
-            _kill_pid(p)
-        # Last resort: if launchd does not bring a server up (the plist is left over from an old install, or the
-        # agent was switched off), NAOSO must not stay down until someone opens it by hand. A copy outside launchd
-        # is still better than none, and port_guard hands the port back to launchd once its own copy starts.
-        if not _wait_for_listener(port or "7777", LAUNCHD_RESPAWN_WAIT_S):
-            log(_chu("launchd không bật lại NAOSO: khởi động trực tiếp để NAOSO không nằm chết.",
-                     "launchd did not bring NAOSO back: starting it directly so it does not stay down."))
-            _start_nohup(port)
-    else:  # nohup: chạy lại uvicorn nền y như install.sh (fallback không systemd)
+# ----- stop and start -----
+
+
+def stop_server(mode, server_pid=0, port=''):
+    if mode == 'windows':
+        run(['cmd', '/c', str(ROOT / 'stop-naota.bat')])
+        return
+    if mode == 'systemd':
+        _systemctl('stop')
+        return
+    if mode == 'systemd-signal':
+        # A normal user may not stop a system unit. The old server keeps serving while the release
+        # is merged and installed; start_server replaces it by signal and systemd's Restart= then
+        # brings the new code up.
+        log('Không có quyền dừng service hệ thống: server cũ chạy tiếp tới bước khởi động lại.')
+        return
+    if mode == 'launchd':
+        # Deliberately stop nothing: a kill now makes KeepAlive respawn at once, and that copy would
+        # fight over the port with the one we start later. The old server keeps serving during
+        # pull and pip (git does not touch a running process); the only swap is kickstart -k.
+        log(
+            f'launchd đang giữ job {_launchd_job_target()} → bỏ qua bước dừng, '
+            + 'đổi ca bằng launchctl kickstart -k ở bước khởi động.'
+        )
+        return
+    # nohup: kill exactly the server's PID. We run in our own session, so we survive it.
+    victims = [server_pid] if server_pid else []
+    me = os.getpid()
+    victims += [pid for pid in _pids_on_port(port) if pid not in victims and pid != me]
+    if not victims:
+        log('Không tìm thấy tiến trình server để dừng (có thể đã tắt).')
+    for pid in victims:
+        log(f'Dừng PID {pid}…')
+        _kill_pid(pid)
+
+
+def start_server(mode, port=''):
+    if mode == 'windows':
+        subprocess.Popen(
+            ['wscript.exe', '//nologo', str(ROOT / 'start-naota.vbs')],
+            cwd=str(ROOT),
+            creationflags=0x00000008,  # DETACHED_PROCESS: the new server must outlive the updater
+        )
+    elif mode == 'systemd':
+        _systemctl('start')
+    elif mode == 'systemd-signal':
+        _restart_unit_by_signal(port)
+    elif mode == 'launchd':
+        _restart_under_launchd(port)
+    else:  # nohup: start uvicorn in the background like install.sh (no systemd)
         _start_nohup(port)
 
 
-# How long the launchd path waits for KeepAlive to bring a server up before starting one itself.
+def _restart_unit_by_signal(port):
+    """Signal the unit's process; we run as the same user, so no privileges are needed. We wait for
+    the old process to exit (or poll_health would get its answer), then systemd's Restart= and
+    RestartSec= bring the unit back on the new code."""
+    unit = systemd_service_name()
+    main_pid = _unit_main_pid(unit)
+    targets = [main_pid] if main_pid else _other_pids_on_port(port)
+    if not targets:
+        log(f'{unit}.service không có tiến trình đang chạy, chờ systemd tự bật lại.')
+    for pid in targets:
+        log(f'Khởi động lại {unit}.service bằng tín hiệu (PID {pid})…')
+        _kill_pid(pid, 30)
+
+
+# Seconds we give launchd KeepAlive to start a server before we start one ourselves.
 LAUNCHD_RESPAWN_WAIT_S = 45
 
 
-def _wait_for_listener(port, timeout_s):
-    """True once some process listens on `port` again, False after `timeout_s` seconds of nothing."""
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
-    while True:
-        if [p for p in _pids_on_port(port) if p != os.getpid()]:
-            return True
-        if time.monotonic() >= deadline:
+def _kickstart():
+    return run(['launchctl', 'kickstart', '-k', _launchd_job_target()]).returncode == 0
+
+
+def _restart_under_launchd(port):
+    # kickstart -k: launchd stops the running copy and starts the new one itself. One single
+    # conductor, so two processes can never bind the port together.
+    if _kickstart():
+        return
+    # The job is not loaded in this session (or launchctl cannot reach it): load our plist and retry.
+    plist = launchd_plist_path()
+    if plist is not None:
+        run(['launchctl', 'bootstrap', f'gui/{os.getuid()}', str(plist)])
+        if _kickstart():
+            return
+    # Still nothing. Stop the running copy and let KeepAlive start the new code. We do not start our
+    # own uvicorn while launchd might: such an outside copy is exactly what held the port on
+    # 2026-11-19.
+    listen_port = port or _DEFAULT_PORT
+    running = _other_pids_on_port(listen_port)
+    if running:
+        log(
+            _say(
+                'launchctl không đổi ca được: dừng bản đang chạy để launchd KeepAlive tự bật lại.',
+                'launchctl could not swap the server: '
+                'stopping the running copy so launchd KeepAlive restarts it.',
+            )
+        )
+    else:
+        log(
+            _say(
+                'launchctl không đổi ca được và không có bản nào đang chạy.',
+                'launchctl could not swap the server and no copy is running.',
+            )
+        )
+    for pid in running:
+        _kill_pid(pid)
+    # Last resort: when launchd brings nothing up (a plist left from an old install, an agent that
+    # was switched off) NAOSO must not stay dead until someone starts it by hand. An outside copy
+    # beats none, and port_guard returns the port to launchd once launchd's own copy starts.
+    if _listener_appears(listen_port, LAUNCHD_RESPAWN_WAIT_S):
+        return
+    log(
+        _say(
+            'launchd không bật lại NAOSO: khởi động trực tiếp để NAOSO không nằm chết.',
+            'launchd did not bring NAOSO back: starting it directly so it does not stay down.',
+        )
+    )
+    _start_nohup(port)
+
+
+def _listener_appears(port, timeout_s):
+    """True as soon as some other process listens on `port`; False after `timeout_s` seconds."""
+    stop_at = time.monotonic() + max(0.0, float(timeout_s))
+    while not _other_pids_on_port(port):
+        if time.monotonic() >= stop_at:
             return False
         time.sleep(1)
+    return True
 
 
-def _start_nohup(port=""):
-    """Start uvicorn in the background exactly as install.sh does (the fallback with no service manager)."""
-    host = os.getenv("NAOTA_HOST", "127.0.0.1")
-    logf = open(us.STATE_DIR / "naota.log", "a", encoding="utf-8")
-    subprocess.Popen(   # noqa: NAOTA_CONSOLE - server mới phải sống lâu hơn updater
-        [venv_python(), "-m", "uvicorn", "main:app", "--host", host, "--port", str(port or "7777")],
-        cwd=str(ROOT / "server"), stdout=logf, stderr=subprocess.STDOUT,
+def _start_nohup(port=''):
+    """Run uvicorn in the background the way install.sh does (when no service manager exists)."""
+    bind_host = os.getenv('NAOTA_HOST', '127.0.0.1')
+    output = open(us.STATE_DIR / 'naota.log', 'a', encoding='utf-8')
+    child_env = dict(os.environ)
+    child_env['NAOTA_STATE_DIR'] = os.getenv('NAOTA_STATE_DIR', str(us.STATE_DIR))
+    command = [venv_python(), '-m', 'uvicorn', 'main:app', '--host', bind_host]
+    command += ['--port', str(port or _DEFAULT_PORT)]
+    # No console flag on purpose: this server must live on after the updater exits.
+    subprocess.Popen(
+        command,
+        cwd=str(ROOT / 'server'),
+        stdout=output,
+        stderr=subprocess.STDOUT,
         start_new_session=True,
-        env={**os.environ, "NAOTA_STATE_DIR": os.getenv("NAOTA_STATE_DIR", str(us.STATE_DIR))})
+        env=child_env,
+    )
+
+
+# ----- local edits and the git tree -----
 
 
 def git_dirty():
-    r = run(["git", "status", "--porcelain", "--untracked-files=no"])
-    return bool((r.stdout or "").strip())
+    return bool((run(_PORCELAIN).stdout or '').strip())
 
 
-def _stash_head():
-    r = run(["git", "rev-parse", "--verify", "-q", "refs/stash"])
-    return (r.stdout or "").strip() if r.returncode == 0 else ""
+def _newest_stash():
+    top = run(['git', 'rev-parse', '--verify', '-q', 'refs/stash'])
+    if top.returncode != 0:
+        return ''
+    return (top.stdout or '').strip()
 
 
 def stash_local_changes():
-    """Return (stash commit, error), retaining a recoverable backup on failure."""
-    status = run(["git", "status", "--porcelain", "--untracked-files=no"])
+    """(stash commit, error). On failure a recoverable backup is left in place."""
+    status = run(_PORCELAIN)
     if status.returncode != 0:
-        return "", _chu("Không kiểm tra được các sửa đổi cục bộ; dừng cập nhật để tránh mất dữ liệu.",
-                         "Could not check local changes; update stopped to avoid losing data.")
-    if not (status.stdout or "").strip():
-        return "", ""
-    previous = _stash_head()
-    saved = run(["git", "stash", "push", "-m", "naota-auto-update"])
-    current = _stash_head()
-    if saved.returncode != 0 or not current or current == previous:
-        return "", _chu("Không cất được sửa đổi cục bộ; dừng cập nhật. Kiểm tra git stash list "
-                        "và update.log trước khi thử lại.",
-                        "Could not stash local changes; update stopped. Check git stash list "
-                        "and update.log before trying again.")
-    return current, ""
+        return '', _say(
+            'Không kiểm tra được các sửa đổi cục bộ; dừng cập nhật để tránh mất dữ liệu.',
+            'Could not check local changes; update stopped to avoid losing data.',
+        )
+    if not (status.stdout or '').strip():
+        return '', ''
+    before = _newest_stash()
+    pushed = run(['git', 'stash', 'push', '-m', 'naota-auto-update'])
+    after = _newest_stash()
+    if pushed.returncode == 0 and after and after != before:
+        return after, ''
+    return '', _say(
+        'Không cất được sửa đổi cục bộ; dừng cập nhật. '
+        'Kiểm tra git stash list và update.log trước khi thử lại.',
+        'Could not stash local changes; update stopped. '
+        'Check git stash list and update.log before trying again.',
+    )
 
 
 def restore_local_changes(stash_oid):
-    """Apply our exact backup. On conflict, clean the index but keep the backup."""
-    restored = run(["git", "stash", "apply", "--index", stash_oid])
-    if restored.returncode == 0:
-        return True, ""
-    cleaned = run(["git", "reset", "--hard", "HEAD"])
-    detail = (restored.stderr or restored.stdout
-              or _chu("Xung đột khi khôi phục.", "Conflict while restoring.")).strip()[:500]
-    if cleaned.returncode != 0:
-        detail += _chu(" Không dọn được xung đột; cần kiểm tra cây git bằng tay.",
-                       " Could not clean up the conflict; check the git tree by hand.")
+    """Re-apply exactly our backup. On a conflict the index is cleaned but the backup is kept."""
+    applied = run(['git', 'stash', 'apply', '--index', stash_oid])
+    if applied.returncode == 0:
+        return True, ''
+    reset = run(['git', 'reset', '--hard', 'HEAD'])
+    fallback = _say('Xung đột khi khôi phục.', 'Conflict while restoring.')
+    detail = (applied.stderr or applied.stdout or fallback).strip()[:500]
+    if reset.returncode != 0:
+        detail += _say(
+            ' Không dọn được xung đột; cần kiểm tra cây git bằng tay.',
+            ' Could not clean up the conflict; check the git tree by hand.',
+        )
     return False, detail
 
 
@@ -359,30 +506,6 @@ RUNTIME_STATE_FILES = (
 )
 
 
-def set_aside_runtime_state():
-    """Keep this machine's copy of each tracked runtime state file out of the stash and the merge.
-
-    Return {path: bytes} for each listed file that is tracked in HEAD and changed locally, after putting the HEAD copy
-    back on disk. put_back_runtime_state writes the saved bytes back once the merge or rollback is done."""
-    saved = {}
-    for rel in RUNTIME_STATE_FILES:
-        path = ROOT / rel
-        if path.is_symlink() or not path.is_file():
-            continue
-        if run(["git", "cat-file", "-e", f"HEAD:{rel}"]).returncode != 0:
-            continue   # not tracked: the stash and the merge leave it alone already
-        if run(["git", "diff", "--quiet", "HEAD", "--", rel]).returncode != 1:
-            continue   # same as HEAD (or git could not tell): nothing of this machine's to keep
-        try:
-            data = path.read_bytes()
-        except OSError:
-            continue
-        saved[rel] = data
-        if run(["git", "checkout", "HEAD", "--", rel]).returncode != 0:
-            log(f"Could not set {rel} aside; it goes into the stash as before.")
-            _write_runtime_file(rel, data)
-            saved.pop(rel)
-    return saved
 
 
 def _write_runtime_file(rel, data):
@@ -396,664 +519,859 @@ def _write_runtime_file(rel, data):
         return False
 
 
-def put_back_runtime_state(saved):
-    """Write the bytes set_aside_runtime_state kept back to disk, whether the file is still tracked or not."""
-    for rel, data in (saved or {}).items():
-        if (run(["git", "ls-files", "-u", "--", rel]).stdout or "").strip():
-            log(f"{rel} is in a git conflict; not overwritten.")
-            continue
-        _write_runtime_file(rel, data)
 
 
 def drop_update_stash(stash_oid, restored):
-    """Delete only a successfully applied backup, if it is still the top stash."""
-    if not restored or _stash_head() != stash_oid:
+    """Delete the backup only when it was applied and is still the newest stash entry."""
+    if restored and _newest_stash() == stash_oid:
+        return run(['git', 'stash', 'drop', 'stash@{0}']).returncode == 0
+    return False
+
+
+# Files the server writes at run time into STATE_DIR (server/ by default) that older releases kept
+# under git. Releases kept committing fresh copies, so a running install's stash clashed with the
+# release on every update. Only these exact paths get this treatment; any other conflicting file
+# goes through the normal stash path.
+RUNTIME_STATE_FILES = (
+    'server/engine_down_notified.json',
+    'server/mcp-stdio-pids.json',
+    'server/push_policy.json',
+)
+
+
+def set_aside_runtime_state():
+    """Keep this machine's copy of each tracked runtime file out of both the stash and the merge.
+
+    Returns {path: bytes} for every listed file that HEAD tracks and that was changed here, after
+    restoring HEAD's copy on disk. put_back_runtime_state writes the bytes back afterwards."""
+    kept = {}
+    for rel in RUNTIME_STATE_FILES:
+        local = ROOT / rel
+        if local.is_symlink() or not local.is_file():
+            continue
+        if run(['git', 'cat-file', '-e', f'HEAD:{rel}']).returncode != 0:
+            continue  # untracked: stash and merge already leave it alone
+        if run(['git', 'diff', '--quiet', 'HEAD', '--', rel]).returncode != 1:
+            continue  # equal to HEAD, or git could not say: nothing local to keep
+        try:
+            content = local.read_bytes()
+        except OSError:
+            continue
+        if run(['git', 'checkout', 'HEAD', '--', rel]).returncode == 0:
+            kept[rel] = content
+            continue
+        log(f'Could not set {rel} aside; it goes into the stash as before.')
+        _restore_file_bytes(rel, content)
+    return kept
+
+
+def _restore_file_bytes(rel, data):
+    target = ROOT / rel
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)  # git removes a folder the merge emptied
+        target.write_bytes(data)
+    except OSError as exc:
+        log(f'Could not write {rel} back: {exc}')
         return False
-    return run(["git", "stash", "drop", "stash@{0}"]).returncode == 0
+    return True
+
+
+def put_back_runtime_state(saved):
+    """Restore the bytes set_aside_runtime_state kept, tracked or not by now."""
+    for rel, content in (saved or {}).items():
+        unmerged = run(['git', 'ls-files', '-u', '--', rel]).stdout or ''
+        if unmerged.strip():
+            log(f'{rel} is in a git conflict; not overwritten.')
+        else:
+            _restore_file_bytes(rel, content)
+
+
+# ----- fetching and merging the release -----
 
 
 def release_source():
     """The same official release branch that /version checks in main.py."""
-    import release_repo
-    return f"https://github.com/{release_repo.REPO}.git", release_repo.BRANCH
+    return _RELEASE
 
 
-def _clean_tracked_tree():
-    status = run(["git", "status", "--porcelain", "--untracked-files=no"])
-    return status.returncode == 0 and not (status.stdout or "").strip()
-
-
-def _sync_to_release(before):
-    """Không có tổ tiên chung: lưu HEAD cũ vào nhánh backup/ rồi reset --hard về FETCH_HEAD."""
-    ten = "backup/truoc-cap-nhat-" + time.strftime("%Y%m%d-%H%M%S")
-    saved = run(["git", "branch", ten, before])
-    if saved.returncode != 0:
-        error = _chu("Không tạo được nhánh sao lưu; dừng cập nhật để không mất mã nguồn cũ.",
-                     "Could not create a backup branch; update stopped so the old code is not lost.")
-        return subprocess.CompletedProcess(["git", "branch"], 1, saved.stdout, error), True
-    reset = run(["git", "reset", "--hard", "FETCH_HEAD"])
-    if reset.returncode != 0:
-        return reset, False
-    return subprocess.CompletedProcess(["git", "reset"], 0,
-                                       f"Synced to the release (old code kept on branch {ten}).", ""), True
-
-
-def merge_release():
-    """Fetch and merge the release while preserving local commits.
-
-    Return (git result, safe worktree). A failed merge is aborted before the caller
-    reapplies its stash. If abort fails, leave the backup untouched for manual recovery.
-    """
-    remote, branch = release_source()
-    before = _head_hien_tai()
-    if not before or remote.startswith("-") or branch.startswith("-"):
-        error = _chu("Không xác định được HEAD hoặc nguồn phát hành hợp lệ.",
-                     "Could not determine HEAD or a valid release source.")
-        return subprocess.CompletedProcess(["git", "fetch"], 1, "", error), True
-    current_branch = run(["git", "symbolic-ref", "-q", "--short", "HEAD"])
-    if current_branch.returncode != 0:
-        error = _chu("detached HEAD: hãy chọn một nhánh trước khi cập nhật.",
-                     "detached HEAD: check out a branch before updating.")
-        return subprocess.CompletedProcess(["git", "merge"], 1, "", error), True
-    if not _clean_tracked_tree():
-        error = _chu("Cây git chưa sạch sau khi cất sửa đổi; dừng cập nhật để giữ dữ liệu.",
-                     "The git tree is not clean after stashing changes; update stopped to keep your data.")
-        return subprocess.CompletedProcess(["git", "merge"], 1, "", error), False
-    fetched = run(["git", "fetch", remote, branch])
-    if fetched.returncode != 0:
-        return fetched, True
-    if run(["git", "merge-base", "HEAD", "FETCH_HEAD"]).returncode != 0:
-        # Hai lịch sử không có tổ tiên chung (ví dụ bản cài tải từ kho khác rồi mới đổi nguồn): git không
-        # thể gộp, nút Cập nhật sẽ hỏng mãi. Cất nhánh sao lưu rồi đồng bộ thẳng về bản phát hành. Dữ
-        # liệu người dùng (brain, khóa, đăng nhập) nằm ngoài git nên giữ nguyên.
-        return _sync_to_release(before)
-    merged = run(["git", "merge", "--no-edit", "FETCH_HEAD"])
-    if merged.returncode == 0:
-        if _clean_tracked_tree():
-            return merged, True
-        error = _chu("Đã hợp nhất nhưng cây git còn sửa đổi ngoài dự kiến; dừng cập nhật.",
-                         "Merged, but the git tree has unexpected changes; update stopped.")
-        return subprocess.CompletedProcess(merged.args, 1, merged.stdout, error), False
-    in_merge = run(["git", "rev-parse", "--verify", "-q", "MERGE_HEAD"]).returncode == 0
-    if in_merge:
-        aborted = run(["git", "merge", "--abort"])
-        return merged, (aborted.returncode == 0 and _head_hien_tai() == before
-                        and _clean_tracked_tree())
-    return merged, _head_hien_tai() == before and _clean_tracked_tree()
-
-
-def chan_doan_pull(pull_out: str) -> str:
-    """Explain a healthy server whose VERSION did not advance after release merge."""
-    out = (pull_out or "").strip()
-    remote, branch = release_source()
-    if "up to date" in out.lower() or "up-to-date" in out.lower():
-        return _chu(f"Nguồn phát hành {remote}/{branch} chưa có phiên bản mới hơn. Nếu chạy bằng "
-                    "Docker hoặc bản đóng gói, hãy cập nhật image thay vì nút này.",
-                    f"The release source {remote}/{branch} has no newer version yet. If you run "
-                    "Docker or a packaged build, update the image instead of using this button.")
-    return _chu(f"Đã hợp nhất {remote}/{branch} nhưng VERSION không tăng như dự kiến. "
-                "Kiểm tra phiên bản trên nhánh phát hành và update.log.",
-                f"Merged {remote}/{branch} but VERSION did not go up as expected. "
-                "Check the version on the release branch and update.log.")
-
-
-def chan_doan_pull_hong(loi: str, nhanh: str = "", theo_doi: str = "",
-                        merge_aborted: bool = True) -> str:
-    """Translate fetch/merge failures without advising users to discard commits."""
-    out = (loi or "").strip()
-    thap = out.lower()
-    remote, branch = release_source()
-
-    if "conflict" in thap or "automatic merge failed" in thap:
-        files = list(dict.fromkeys(re.findall(r"Merge conflict in (\S+)", out, re.IGNORECASE)))
-        names = (": " + ", ".join(files[:5])
-                 + (_chu(f" và {len(files) - 5} file khác", f" and {len(files) - 5} other files")
-                    if len(files) > 5 else "")) if files else ""
-        if not merge_aborted:
-            return _chu("Bản phát hành xung đột với code sửa riêng" + names
-                        + ". Chưa hủy được lần hợp nhất; kiểm tra git status và giữ nguyên "
-                          "git stash trước khi sửa bằng tay.",
-                        "The release conflicts with your own code changes" + names
-                        + ". The merge could not be aborted; check git status and keep "
-                          "the git stash before fixing it by hand.")
-        return _chu("Bản phát hành xung đột với code sửa riêng" + names
-                    + f". Updater đã hủy lần hợp nhất; commit riêng giữ nguyên. Cần gộp tay: "
-                      f"git fetch {remote} {branch} && git merge FETCH_HEAD, sửa xung đột rồi commit.",
-                    "The release conflicts with your own code changes" + names
-                    + f". The updater aborted the merge; your commits are kept. Merge by hand: "
-                      f"git fetch {remote} {branch} && git merge FETCH_HEAD, fix the conflicts, then commit.")
-    if "not possible to fast-forward" in thap or "diverging" in thap or "diverged" in thap:
-        return _chu("Lịch sử nhánh phát hành và nhánh hiện tại khác nhau, Git chưa hợp nhất được. "
-                    "Các commit riêng vẫn ở nhánh hiện tại; xem update.log để xử lý bằng tay.",
-                    "The release branch history and the current branch have diverged, so Git could not "
-                    "merge. Your commits are still on the current branch; see update.log to fix it by hand.")
-    if "you are not currently on a branch" in thap or nhanh == "HEAD":
-        return _chu("Máy đang ở trạng thái detached HEAD; hãy chọn một nhánh trước khi cập nhật.",
-                    "This machine is on a detached HEAD; check out a branch before updating.")
-    if "authentication" in thap or "permission denied" in thap or "403" in thap:
-        return _chu("GitHub từ chối quyền truy cập. Kiểm tra lại thông tin đăng nhập git của máy.",
-                    "GitHub denied access. Check this machine's git credentials.")
-    if ("could not resolve host" in thap or "unable to access" in thap
-            or "connection" in thap or "timed out" in thap):
-        return _chu("Không nối được tới GitHub. Kiểm tra mạng rồi bấm cập nhật lại.",
-                    "Could not reach GitHub. Check the network, then press update again.")
-    if "local changes" in thap or "would be overwritten" in thap:
-        return _chu("Có file cục bộ chặn bản phát hành. Kiểm tra git status, cất hoặc đổi tên "
-                    "file đó rồi cập nhật lại; bản sao sửa đổi đã cất vẫn ở git stash.",
-                    "A local file is blocking the release. Check git status, stash or rename "
-                    "that file, then update again; the stashed copy of your changes is still in git stash.")
-    return ""
-
-
-def pip_install():
-    """Cài thư viện. Mã lỗi TRẢ VỀ CHO NƠI GỌI KIỂM - trước đây không ai kiểm.
-
-    pip hỏng (mất mạng giữa chừng, một gói bị gỡ khỏi PyPI, xung đột phiên bản giữa hai bản
-    NAOSO) là một trong hai đường dẫn thẳng tới cảnh "cập nhật xong máy chết hẳn": server mới
-    thiếu thư viện nên không lên, rồi đường lùi cũng chạy pip và cũng hỏng y hệt. Nuốt mã lỗi
-    thì cả hai lần đều im lặng, và người dùng chỉ nhận được một câu chung chung."""
-    # --prefer-binary: a package that drops its wheel for this machine (cryptography has none for 32-bit or ARM64
-    # Windows since 49 and 47) resolves to its newest release that still has one, instead of a source build that a
-    # PC without compilers cannot finish.
-    r = run([venv_python(), "-m", "pip", "install", "-r", "requirements.txt", "-q", "--prefer-binary"])
-    if r.returncode != 0:
-        log(f"pip LỖI (rc={r.returncode}). Server sắp tới nhiều khả năng KHÔNG lên được.")
-    return r
+def _tree_is_clean():
+    status = run(_PORCELAIN)
+    return status.returncode == 0 and not (status.stdout or '').strip()
 
 
 def _head_hien_tai() -> str:
-    return (run(["git", "rev-parse", "HEAD"]).stdout or "").strip()
+    return (run(['git', 'rev-parse', 'HEAD']).stdout or '').strip()
+
+
+def _refused(args, error, tree_safe):
+    """A failed git step that never ran, in the shape callers expect."""
+    return subprocess.CompletedProcess(args, 1, '', error), tree_safe
+
+
+def merge_release():
+    """Fetch and merge the release, keeping local commits.
+
+    Returns (git result, whether the work tree is safe). A failed merge is aborted before the caller
+    puts its stash back; if the abort itself fails, the backup is left untouched for a manual fix."""
+    remote, branch = release_source()
+    start_head = _head_hien_tai()
+    if not start_head or remote.startswith('-') or branch.startswith('-'):
+        problem = _say(
+            'Không xác định được HEAD hoặc nguồn phát hành hợp lệ.',
+            'Could not determine HEAD or a valid release source.',
+        )
+        return _refused(['git', 'fetch'], problem, True)
+    if run(['git', 'symbolic-ref', '-q', '--short', 'HEAD']).returncode != 0:
+        problem = _say(
+            'detached HEAD: hãy chọn một nhánh trước khi cập nhật.',
+            'detached HEAD: check out a branch before updating.',
+        )
+        return _refused(['git', 'merge'], problem, True)
+    if not _tree_is_clean():
+        problem = _say(
+            'Cây git chưa sạch sau khi cất sửa đổi; dừng cập nhật để giữ dữ liệu.',
+            'The git tree is not clean after stashing changes; update stopped to keep your data.',
+        )
+        return _refused(['git', 'merge'], problem, False)
+    fetched = run(['git', 'fetch', remote, branch])
+    if fetched.returncode != 0:
+        return fetched, True
+    merged = run(['git', 'merge', '--no-edit', 'FETCH_HEAD'])
+    if merged.returncode == 0:
+        if _tree_is_clean():
+            return merged, True
+        problem = _say(
+            'Đã hợp nhất nhưng cây git còn sửa đổi ngoài dự kiến; dừng cập nhật.',
+            'Merged, but the git tree has unexpected changes; update stopped.',
+        )
+        return subprocess.CompletedProcess(merged.args, 1, merged.stdout, problem), False
+    if run(['git', 'rev-parse', '--verify', '-q', 'MERGE_HEAD']).returncode == 0:
+        abort = run(['git', 'merge', '--abort'])
+        safe = abort.returncode == 0 and _head_hien_tai() == start_head and _tree_is_clean()
+        return merged, safe
+    return merged, _head_hien_tai() == start_head and _tree_is_clean()
+
+
+def chan_doan_pull(pull_out: str) -> str:
+    """Explain why a healthy server did not reach a higher VERSION after the release merge."""
+    lowered = (pull_out or '').strip().lower()
+    remote, branch = release_source()
+    source = f'{remote}/{branch}'
+    if 'up to date' in lowered or 'up-to-date' in lowered:
+        return _say(
+            f'Nguồn phát hành {source} chưa có phiên bản mới hơn. '
+            'Nếu chạy bằng Docker hoặc bản đóng gói, hãy cập nhật image thay vì nút này.',
+            f'The release source {source} has no newer version yet. '
+            'If you run Docker or a packaged build, update the image instead of using this button.',
+        )
+    return _say(
+        f'Đã hợp nhất {source} nhưng VERSION không tăng như dự kiến. '
+        'Kiểm tra phiên bản trên nhánh phát hành và update.log.',
+        f'Merged {source} but VERSION did not go up as expected. '
+        'Check the version on the release branch and update.log.',
+    )
+
+
+# Known fetch/merge failures after the conflict case: (fragments of git's output, vi, en).
+_GIT_FAILURES = (
+    (
+        ('not possible to fast-forward', 'diverging', 'diverged'),
+        'Lịch sử nhánh phát hành và nhánh hiện tại khác nhau, Git chưa hợp nhất được. '
+        'Các commit riêng vẫn ở nhánh hiện tại; xem update.log để xử lý bằng tay.',
+        'The release branch history and the current branch have diverged, so Git could not merge. '
+        'Your commits are still on the current branch; see update.log to fix it by hand.',
+    ),
+    (
+        ('you are not currently on a branch',),
+        'Máy đang ở trạng thái detached HEAD; hãy chọn một nhánh trước khi cập nhật.',
+        'This machine is on a detached HEAD; check out a branch before updating.',
+    ),
+    (
+        ('authentication', 'permission denied', '403'),
+        'GitHub từ chối quyền truy cập. Kiểm tra lại thông tin đăng nhập git của máy.',
+        "GitHub denied access. Check this machine's git credentials.",
+    ),
+    (
+        ('could not resolve host', 'unable to access', 'connection', 'timed out'),
+        'Không nối được tới GitHub. Kiểm tra mạng rồi bấm cập nhật lại.',
+        'Could not reach GitHub. Check the network, then press update again.',
+    ),
+    (
+        ('local changes', 'would be overwritten'),
+        'Có file cục bộ chặn bản phát hành. Kiểm tra git status, '
+        'cất hoặc đổi tên file đó rồi cập nhật lại; bản sao sửa đổi đã cất vẫn ở git stash.',
+        'A local file is blocking the release. Check git status, stash or rename that file, '
+        'then update again; the stashed copy of your changes is still in git stash.',
+    ),
+)
+
+
+def _conflict_text(output, merge_aborted):
+    remote, branch = release_source()
+    files = list(dict.fromkeys(re.findall(r'Merge conflict in (\S+)', output, re.IGNORECASE)))
+    listed = ''
+    if files:
+        listed = ': ' + ', '.join(files[:5])
+        extra = len(files) - 5
+        if extra > 0:
+            listed += _say(f' và {extra} file khác', f' and {extra} other files')
+    lead_vi = 'Bản phát hành xung đột với code sửa riêng' + listed
+    lead_en = 'The release conflicts with your own code changes' + listed
+    if not merge_aborted:
+        return _say(
+            lead_vi + '. Chưa hủy được lần hợp nhất; '
+            'kiểm tra git status và giữ nguyên git stash trước khi sửa bằng tay.',
+            lead_en + '. The merge could not be aborted; '
+            'check git status and keep the git stash before fixing it by hand.',
+        )
+    manual = f'git fetch {remote} {branch} && git merge FETCH_HEAD'
+    return _say(
+        lead_vi + '. Updater đã hủy lần hợp nhất; commit riêng giữ nguyên. '
+        f'Cần gộp tay: {manual}, sửa xung đột rồi commit.',
+        lead_en + '. The updater aborted the merge; your commits are kept. '
+        f'Merge by hand: {manual}, fix the conflicts, then commit.',
+    )
+
+
+def chan_doan_pull_hong(
+    loi: str, nhanh: str = '', theo_doi: str = '', merge_aborted: bool = True
+) -> str:
+    """Turn a fetch/merge failure into advice, never telling people to throw commits away."""
+    output = (loi or '').strip()
+    lowered = output.lower()
+    if 'conflict' in lowered or 'automatic merge failed' in lowered:
+        return _conflict_text(output, merge_aborted)
+    for fragments, vi, en in _GIT_FAILURES:
+        detached = fragments[0] == 'you are not currently on a branch' and nhanh == 'HEAD'
+        if detached or any(fragment in lowered for fragment in fragments):
+            return _say(vi, en)
+    return ''
+
+
+# ----- install, health, version -----
+
+
+def pip_install():
+    """Install the libraries and HAND THE RESULT BACK so the caller checks it (nobody used to).
+
+    A failing pip (network lost midway, a package pulled from PyPI, two NAOSO releases wanting
+    clashing versions) is one of the two roads to "updated, now nothing runs": the new server lacks
+    a library and does not start, then the rollback runs pip too and fails the same way. Ignoring
+    the code kept both failures silent and the user only saw a vague sentence."""
+    # --prefer-binary: when a package stops shipping a wheel for this machine (cryptography has none
+    # for 32-bit Windows since 49 nor ARM64 Windows since 47) pip picks its newest release that still
+    # has one, instead of a source build a PC without compilers cannot finish.
+    result = run([venv_python(), *_PIP_ARGS])
+    if result.returncode != 0:
+        log(f'pip LỖI (rc={result.returncode}). Server sắp tới nhiều khả năng KHÔNG lên được.')
+    return result
 
 
 def read_current_version():
     try:
-        return (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        return (ROOT / 'VERSION').read_text(encoding='utf-8').strip()
     except Exception:
-        return "0.0.0"
+        return '0.0.0'
 
 
 def poll_health(port, timeout_s=90):
-    url = f"http://127.0.0.1:{port}/health"
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
+    health_url = f'http://127.0.0.1:{port}/health'
+
+    def answered():
         try:
-            with urllib.request.urlopen(url, timeout=4) as r:
-                if r.status == 200:
-                    return True
+            with urllib.request.urlopen(health_url, timeout=4) as answer:
+                return answer.status == 200
         except Exception:
-            pass
-        time.sleep(3)
-    return False
+            return False
+
+    return _poll(answered, timeout_s, 3)
 
 
-# ─── Why the new version did not start ───
-# A new version once died at startup on Python 3.15 (a TypeError in accept_guard). The updater rolled back, the old
-# server's start rotated or appended its log over the failed one, and the screen said only "the new version failed".
-# Nobody could tell why until someone ran the new version by hand. Now the failed start's own output is read BEFORE
-# rolling back: its last lines go into update.log and its error line onto the screen.
+# ----- why the new version did not start -----
+# A release once crashed on start under Python 3.15 (a TypeError in accept_guard). The updater rolled
+# back, the old server's start rotated or appended to the same log, and the screen only said "the
+# new version failed": nobody knew why until it was run by hand. So the failed start's own output is
+# now read BEFORE the rollback; its last lines go to update.log and its error line to the screen.
 LOG_TAIL_LINES = 40
 _LOG_READ_MAX = 256 * 1024
-_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+_ERROR_PREFIX = re.compile(r'^(ERROR|CRITICAL):\s*')
+_EXCEPTION_LINE = re.compile(r'[A-Za-z_][\w.]*(:|$)')
+_ERROR_WORD = re.compile(r'\b(ERROR|CRITICAL|Error|Exception)\b')
 
 
 def _server_log_files():
-    """Where the server writes its output: start-naota.vbs, install.sh and naota-autostart.sh use server/naota.log,
-    a nohup restart from here uses the state folder's naota.log (often the same file)."""
-    out, seen = [], set()
-    for p in (ROOT / "server" / "naota.log", us.STATE_DIR / "naota.log"):
+    """Where the server writes: server/naota.log for start-naota.vbs, install.sh and
+    naota-autostart.sh; the state folder's naota.log for a nohup start from here (often the same
+    file, so it is listed once)."""
+    unique = {}
+    for candidate in (ROOT / 'server' / 'naota.log', us.STATE_DIR / 'naota.log'):
         try:
-            key = os.path.normcase(str(p.resolve()))
+            identity = os.path.normcase(str(candidate.resolve()))
         except OSError:
-            key = str(p)
-        if key not in seen:
-            seen.add(key)
-            out.append(p)
-    return out
+            identity = str(candidate)
+        unique.setdefault(identity, candidate)
+    return list(unique.values())
 
 
 def mark_server_logs():
-    """Remember where each server log ends right now, so the next start's lines can be told from older ones."""
-    files = {}
-    for p in _server_log_files():
+    """Note where each server log ends now, so the next start's lines can be told from older ones."""
+    ends = {}
+    for path in _server_log_files():
         try:
-            st = p.stat()
-            files[str(p)] = (st.st_size, st.st_ino)
+            info = path.stat()
         except OSError:
-            files[str(p)] = (0, None)
-    return {"files": files, "since": time.time()}
+            ends[str(path)] = (0, None)
+        else:
+            ends[str(path)] = (info.st_size, info.st_ino)
+    return {'files': ends, 'since': time.time()}
 
 
-def _read_new_log(mark):
-    """Text written to the server logs since `mark`. A file that was rotated or rewritten (start-naota.vbs moves
-    naota.log aside and starts a new one) is read from its beginning."""
-    parts = []
-    for path, (size, ino) in mark.get("files", {}).items():
+def _log_text_since(mark):
+    """What the server logs gained since `mark`. A file that was rotated or rewritten
+    (start-naota.vbs moves naota.log away and opens a new one) is read from its start."""
+    chunks = []
+    for path, (old_size, old_inode) in mark.get('files', {}).items():
         try:
-            st = os.stat(path)
-            start = size if (st.st_ino == ino and st.st_size >= size) else 0
-            start = max(start, st.st_size - _LOG_READ_MAX)
-            with open(path, "rb") as f:
-                f.seek(start)
-                text = f.read().decode("utf-8", "replace")
+            info = os.stat(path)
+            same_file = info.st_ino == old_inode and info.st_size >= old_size
+            offset = max(old_size if same_file else 0, info.st_size - _LOG_READ_MAX)
+            with open(path, 'rb') as handle:
+                handle.seek(offset)
+                fresh = handle.read().decode('utf-8', 'replace')
         except OSError:
             continue
-        if text.strip():
-            parts.append(text)
-    return "\n".join(parts)
+        if fresh.strip():
+            chunks.append(fresh)
+    return '\n'.join(chunks)
 
 
 def _read_journal(since):
-    """A systemd service logs to the journal, not to a file."""
-    name = systemd_service_name()
-    for scope in ([], ["--user"]):
-        try:
-            r = subprocess.run(["journalctl", *scope, "-u", name, "--since", f"@{int(since)}", "--no-pager",
-                                "-o", "cat", "-n", "400"], capture_output=True, text=True, timeout=20,
-                               creationflags=_CAM)
-        except Exception:  # noqa: BLE001 - no journalctl, no journal: nothing to show
-            continue
-        if r.returncode == 0 and (r.stdout or "").strip():
-            return r.stdout
-    return ""
+    """A systemd service logs to the journal rather than to a file."""
+    unit = systemd_service_name()
+    try:
+        since_arg = f'@{int(since)}'
+    except Exception:  # noqa: BLE001 - an unusable mark: nothing to ask the journal for
+        return ''
+    for scope in ([], ['--user']):
+        command = ['journalctl', *scope, '-u', unit, '--since', since_arg]
+        command += ['--no-pager', '-o', 'cat', '-n', '400']
+        read = _probe(command, 20)  # None: no journalctl, so no journal to report
+        if read is not None and read.returncode == 0 and (read.stdout or '').strip():
+            return read.stdout
+    return ''
 
 
 def startup_error(text):
-    """The one line that says why a start failed: the exception line of the last traceback, else the last line that
-    reports an error (uvicorn's "ERROR: [Errno 98] ..."). Empty when the output says nothing of the sort."""
-    lines = [_ANSI.sub("", x).rstrip() for x in (text or "").splitlines()]
-    last_tb = max((i for i, x in enumerate(lines) if "Traceback (most recent call last)" in x), default=-1)
-    if last_tb >= 0:
-        for x in lines[last_tb + 1:]:
-            body = re.sub(r"^(ERROR|CRITICAL):\s*", "", x)
-            if body and not body[0].isspace() and not body.startswith("Traceback"):
-                if re.match(r"[A-Za-z_][\w.]*(:|$)", body):
-                    return body.strip()[:300]
-    for x in reversed(lines):
-        if re.search(r"\b(ERROR|CRITICAL|Error|Exception)\b", x) and x.strip():
-            return x.strip()[:300]
-    return ""
+    """The single line saying why a start failed: the exception line of the last traceback, else
+    the last line reporting an error (uvicorn's "ERROR: [Errno 98] ..."). '' when there is none."""
+    lines = [_ANSI.sub('', raw).rstrip() for raw in (text or '').splitlines()]
+    traceback_at = -1
+    for index, line in enumerate(lines):
+        if 'Traceback (most recent call last)' in line:
+            traceback_at = index
+    if traceback_at >= 0:
+        for line in lines[traceback_at + 1 :]:
+            body = _ERROR_PREFIX.sub('', line)
+            if not body or body[0].isspace() or body.startswith('Traceback'):
+                continue
+            if _EXCEPTION_LINE.match(body):
+                return body.strip()[:300]
+    for line in reversed(lines):
+        if line.strip() and _ERROR_WORD.search(line):
+            return line.strip()[:300]
+    return ''
 
 
 def record_startup_failure(mode, mark):
-    """Save the failed start's output to update.log and return its error line (empty when nothing was found)."""
-    text = _read_new_log(mark)
-    if mode in ("systemd", "systemd-signal"):
-        text = "\n".join(t for t in (text, _read_journal(mark.get("since", time.time()))) if t.strip())
-    tail = [x.rstrip() for x in text.splitlines() if x.strip()][-LOG_TAIL_LINES:]
+    """Copy the failed start's output into update.log; return its error line ('' if none found)."""
+    text = _log_text_since(mark)
+    if mode in ('systemd', 'systemd-signal'):
+        journal = _read_journal(mark.get('since', time.time()))
+        text = '\n'.join(part for part in (text, journal) if part.strip())
+    tail = [line.rstrip() for line in text.splitlines() if line.strip()][-LOG_TAIL_LINES:]
     if not tail:
-        log(_chu("Bản mới không ghi gì ra log lúc khởi động.", "The new version wrote nothing to its log while starting."))
-        return ""
-    log(_chu(f"Log của bản mới lúc khởi động ({len(tail)} dòng cuối):",
-             f"The new version's log while starting (last {len(tail)} lines):"))
-    for x in tail:
-        log("  | " + _ANSI.sub("", x)[:500])
+        log(
+            _say(
+                'Bản mới không ghi gì ra log lúc khởi động.',
+                'The new version wrote nothing to its log while starting.',
+            )
+        )
+        return ''
+    count = len(tail)
+    log(
+        _say(
+            f'Log của bản mới lúc khởi động ({count} dòng cuối):',
+            f"The new version's log while starting (last {count} lines):",
+        )
+    )
+    for line in tail:
+        log('  | ' + _ANSI.sub('', line)[:500])
     cause = startup_error(text)
     if cause:
-        log(_chu("Lỗi khởi động: ", "Startup error: ") + cause)
+        log(_say('Lỗi khởi động: ', 'Startup error: ') + cause)
     return cause
 
 
+# ----- leaving NAOSO's cgroup under systemd -----
+
+
 def _systemd_worker_command(a, service_name, user=False):
-    """`user=True`: a unit of the user's own systemd manager, for a service running as a normal user, who may not
-    create system units ("Interactive authentication required"). It lives outside the service's cgroup all the same."""
-    unit = f"naota-update-{os.getpid()}"
-    command = ["systemd-run", "--user"] if user else ["systemd-run"]
-    command += ["--quiet", "--collect", f"--unit={unit}", "--property=Type=exec"]
-    if not user:
-        command += [f"--property=User={os.getuid()}", f"--property=Group={os.getgid()}"]
-    command += [
-        f"--working-directory={ROOT}",
-        f"--setenv=NAOTA_NAME={service_name}",
-        f"--setenv=NAOTA_PORT={a.port}",
-        f"--setenv=NAOTA_STATE_DIR={us.STATE_DIR}",
-        f"--setenv=NAOTA_HOST={os.getenv('NAOTA_HOST', '127.0.0.1')}",
-        f"--setenv=HOME={os.getenv('HOME', str(Path.home()))}",
-        f"--setenv=PATH={os.getenv('PATH', '')}",
-        sys.executable, str(Path(__file__).resolve()),
-        "--old-sha", a.old_sha, "--old-version", a.old_version,
-        "--target", a.target, "--port", str(a.port),
-        "--server-pid", str(a.server_pid), "--systemd-worker",
-    ]
+    """The systemd-run command that relaunches us as a separate unit. `user=True` asks the user's
+    own systemd manager, for a service running as a normal user, who may not create system units
+    ("Interactive authentication required"); that unit is outside the service's cgroup too."""
+    command = ['systemd-run']
     if user:
-        command.append("--restart-by-signal")
+        command.append('--user')
+    command += [
+        '--quiet',
+        '--collect',
+        f'--unit=naota-update-{os.getpid()}',
+        '--property=Type=exec',
+    ]
+    if not user:
+        command += [f'--property=User={os.getuid()}', f'--property=Group={os.getgid()}']
+    command.append(f'--working-directory={ROOT}')
+    environment = (
+        ('NAOTA_NAME', service_name),
+        ('NAOTA_PORT', a.port),
+        ('NAOTA_STATE_DIR', us.STATE_DIR),
+        ('NAOTA_HOST', os.getenv('NAOTA_HOST', '127.0.0.1')),
+        ('HOME', os.getenv('HOME', str(Path.home()))),
+        ('PATH', os.getenv('PATH', '')),
+    )
+    command += [f'--setenv={name}={value}' for name, value in environment]
+    command += [sys.executable, str(Path(__file__).resolve())]
+    command += ['--old-sha', a.old_sha, '--old-version', a.old_version, '--target', a.target]
+    command += ['--port', str(a.port), '--server-pid', str(a.server_pid), '--systemd-worker']
+    if user:
+        command.append('--restart-by-signal')
     return command
 
 
-def _user_bus_env():
-    """Environment for `systemd-run --user` from inside a system service, which has no session variables."""
+def _session_bus_environment():
+    """Environment for `systemd-run --user` started from a system service (no session variables)."""
     env = dict(os.environ)
-    runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    # Without linger /run/user may be root-only, so even the stat is refused. That used to crash the updater
-    # and leave the screen at "preparing" for good; no readable runtime dir just means no user bus.
+    runtime_dir = env.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    # Without linger /run/user may be readable by root only, so even a stat is refused. That once
+    # crashed the updater and left the screen on "preparing" for good; an unreadable runtime folder
+    # only means there is no user bus.
     try:
-        if Path(runtime).is_dir():
-            env["XDG_RUNTIME_DIR"] = runtime
-            if not env.get("DBUS_SESSION_BUS_ADDRESS") and Path(runtime, "bus").exists():
-                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime}/bus"
+        if Path(runtime_dir).is_dir():
+            env['XDG_RUNTIME_DIR'] = runtime_dir
+            if not env.get('DBUS_SESSION_BUS_ADDRESS') and Path(runtime_dir, 'bus').exists():
+                env['DBUS_SESSION_BUS_ADDRESS'] = f'unix:path={runtime_dir}/bus'
     except OSError:
         pass
     return env
 
 
-def _run_worker(command, env=None):
-    """(ok, error text) of one systemd-run attempt."""
+def _try_systemd_run(command, env=None):
+    """One systemd-run try: (succeeded, error text)."""
     try:
-        result = subprocess.run(command, cwd=str(ROOT), capture_output=True, text=True,
-                                creationflags=_CAM, timeout=30, env=env)
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
-    return result.returncode == 0, (result.stderr or result.stdout or "").strip()
+        launched = subprocess.run(
+            command,
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            creationflags=_NO_WINDOW,
+            timeout=30,
+            env=env,
+        )
+    except Exception as exc:
+        return False, f'{type(exc).__name__}: {exc}'
+    return launched.returncode == 0, (launched.stderr or launched.stdout or '').strip()
+
+
+def _manual_update_hint(service_name):
+    account = os.getenv('USER') or os.getenv('LOGNAME') or str(os.getuid())
+    steps = (
+        f'cd {ROOT} && git pull --ff-only && .venv/bin/python -m pip install -r requirements.txt '
+        f'&& sudo systemctl restart {service_name}'
+    )
+    linger = f'sudo loginctl enable-linger {account}'
+    return _say(
+        f' Cập nhật tay: {steps}. Để nút Cập nhật chạy được: {linger}.',
+        f' Update by hand: {steps}. To make the Update button work: {linger}.',
+    )
 
 
 def _launch_systemd_worker(a):
-    """Move the updater out of NAOSO's cgroup before stopping the systemd service."""
+    """Move the updater out of NAOSO's cgroup before the systemd service is stopped."""
     service_name = systemd_service_name()
-    command = _systemd_worker_command(a, service_name)
-    log(f"Tách updater khỏi {service_name}.service bằng systemd-run…")
-    ok, error = _run_worker(command)
+    system_command = _systemd_worker_command(a, service_name)
+    log(f'Tách updater khỏi {service_name}.service bằng systemd-run…')
+    ok, error = _try_systemd_run(system_command)
     if ok:
         return True
-    log(f"  systemd-run: {error[:400]}")
-    # A service running as a normal user (User= in the unit) may neither create system units nor stop its own
-    # service. Its own user manager can host the worker, which then restarts NAOSO by signal. Only Restart=always
-    # brings the unit back after a SIGTERM: on-failure and friends count SIGTERM as a clean exit and leave it down.
-    hint = ""
-    if hasattr(os, "geteuid") and os.geteuid() != 0:
-        if _unit_property(service_name, "Restart") == "always":
-            log("Thử systemd-run --user (service chạy dưới user thường)…")
-            user_ok, user_error = _run_worker(_systemd_worker_command(a, service_name, user=True), _user_bus_env())
+    log(f'  systemd-run: {error[:400]}')
+    # A service with User= set may neither create system units nor stop itself. The user's own
+    # manager can host the worker, which then restarts NAOSO by signal. Only Restart=always brings a
+    # unit back after SIGTERM: on-failure and the like treat SIGTERM as a clean exit.
+    hint = ''
+    if hasattr(os, 'geteuid') and os.geteuid() != 0:
+        if _unit_value(service_name, 'Restart') == 'always':
+            log('Thử systemd-run --user (service chạy dưới user thường)…')
+            user_command = _systemd_worker_command(a, service_name, user=True)
+            user_ok, user_error = _try_systemd_run(user_command, _session_bus_environment())
             if user_ok:
                 return True
-            log(f"  systemd-run --user: {user_error[:400]}")
-            error = f"{error[:300]} | --user: {user_error[:200]}"
-        user = os.getenv("USER") or os.getenv("LOGNAME") or str(os.getuid())
-        hint = _chu(
-            f" Cập nhật tay: cd {ROOT} && git pull --ff-only && .venv/bin/python -m pip install -r requirements.txt "
-            f"&& sudo systemctl restart {service_name}. Để nút Cập nhật chạy được: sudo loginctl enable-linger {user}.",
-            f" Update by hand: cd {ROOT} && git pull --ff-only && .venv/bin/python -m pip install -r requirements.txt "
-            f"&& sudo systemctl restart {service_name}. To make the Update button work: sudo loginctl enable-linger {user}.")
-    reason = _chu("Không chạy được updater độc lập; NAOSO vẫn được giữ nguyên. ",
-                  "Could not start an independent updater; NAOSO has been left running. ")
-    if error:
-        reason += error[:400]
-    reason += hint
+            log(f'  systemd-run --user: {user_error[:400]}')
+            error = f'{error[:300]} | --user: {user_error[:200]}'
+        hint = _manual_update_hint(service_name)
+    reason = _no_worker_text() + (error[:400] if error else '') + hint
     log(reason)
-    us.write_state({"phase": "error", "result": "error", "error": reason,
-                    "finished_at": _now()})
+    _fail('error', reason)
     return False
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--old-sha", default="")
-    ap.add_argument("--old-version", default="")
-    ap.add_argument("--target", default="")
-    ap.add_argument("--port", default=os.getenv("NAOTA_PORT", "7777"))
-    ap.add_argument("--server-pid", type=int, default=0,
-                    help="PID server đang chạy (để chế độ nohup kill đúng tiến trình)")
-    ap.add_argument("--systemd-worker", action="store_true",
-                    help="Updater đã được tách khỏi cgroup của NAOSO")
-    ap.add_argument("--restart-by-signal", action="store_true",
-                    help="Worker under the user's systemd: restart the service by signal, not systemctl")
-    ap.add_argument("--dry-run", action="store_true")
-    a = ap.parse_args()
+# ----- the update itself -----
 
-    if a.dry_run:
-        remote, branch = release_source()
-        print(f"PLAN: stop -> fetch({remote}/{branch}) + merge(stash nếu bẩn) "
-              f"-> pip -> start -> health({a.port}) "
-              f"-> rollback(reset {a.old_sha or '?'}) nếu không lên")
-        return 0
 
-    mode = service_mode()
-    if mode == "systemd" and not a.systemd_worker:
-        try:
-            return 0 if _launch_systemd_worker(a) else 1
-        except Exception as e:
-            # Any surprise here must still end the update on screen; a dead launcher left "preparing" forever.
-            reason = _chu("Không chạy được updater độc lập; NAOSO vẫn được giữ nguyên. ",
-                          "Could not start an independent updater; NAOSO has been left running. ")
-            reason += f"{type(e).__name__}: {e}"[:400]
-            log(reason)
-            us.write_state({"phase": "error", "result": "error", "error": reason, "finished_at": _now()})
-            return 1
-    if mode == "systemd" and a.restart_by_signal:
-        mode = "systemd-signal"
+def _parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--old-sha', default='')
+    parser.add_argument('--old-version', default='')
+    parser.add_argument('--target', default='')
+    parser.add_argument('--port', default=os.getenv('NAOTA_PORT', '7777'))
+    parser.add_argument(
+        '--server-pid',
+        type=int,
+        default=0,
+        help='PID server đang chạy (để chế độ nohup kill đúng tiến trình)',
+    )
+    parser.add_argument(
+        '--systemd-worker',
+        action='store_true',
+        help='Updater đã được tách khỏi cgroup của NAOSO',
+    )
+    parser.add_argument(
+        '--restart-by-signal',
+        action='store_true',
+        help="Worker under the user's systemd: restart the service by signal, not systemctl",
+    )
+    parser.add_argument('--dry-run', action='store_true')
+    return parser.parse_args()
 
-    target = a.target or None
-    us.write_state({"phase": "preparing", "started_at": _now(), "finished_at": None,
-                    "result": None, "error": None, "cause": None, "old_sha": a.old_sha,
-                    "old_version": a.old_version, "target_version": target, "stashed": False})
 
-    log(f"Chế độ restart: {mode}")
+def _settle_backup(stash_oid, restored, note):
+    """Once the server runs, drop the applied backup; if it cannot be dropped, say it remains."""
+    if not (stash_oid and restored):
+        return note
+    if drop_update_stash(stash_oid, restored):
+        us.write_state({'stashed': False})
+        return note
+    return _still_stashed(stash_oid)
 
-    log("Dừng server cũ…")
-    stop_server(mode, a.server_pid, a.port)
-    time.sleep(2)
 
-    us.write_state({"phase": "pulling"})
-    runtime_saved = set_aside_runtime_state()
-    stash_oid, stash_error = stash_local_changes()
-    if stash_error:
-        log(stash_error)
-        put_back_runtime_state(runtime_saved)
-        start_server(mode, a.port)
-        them = "" if poll_health(a.port, 60) else _chu(" Server cũ chưa lên lại.",
-                                                        " The old server has not come back up.")
-        us.write_state({"phase": "error", "result": "error", "error": stash_error + them,
-                        "finished_at": _now()})
-        return 1
-    if stash_oid:
-        us.write_state({"stashed": True})
-    pull, tree_safe = merge_release()
-    if pull.returncode != 0:
-        git_error = "\n".join(x for x in (pull.stdout, pull.stderr) if x)
-        log("Hợp nhất bản phát hành LỖI:\n" + git_error)
-        if not tree_safe:
-            note = (_chu(f"Không xác nhận được cây Git an toàn. Kiểm tra git status và update.log "
-                         f"trước khi khởi động lại; "
-                         f"bản sao sửa đổi {stash_oid[:12]} vẫn trong git stash.",
-                         f"Could not confirm the Git tree is safe. Check git status and update.log "
-                         f"before restarting; "
-                         f"the copy of your changes {stash_oid[:12]} is still in git stash.")
-                    if stash_oid else
-                    _chu("Không xác nhận được cây Git an toàn. Kiểm tra git status và update.log "
-                         "trước khi khởi động lại.",
-                         "Could not confirm the Git tree is safe. Check git status and update.log "
-                         "before restarting."))
-            put_back_runtime_state(runtime_saved)
-            us.write_state({"phase": "error", "result": "pull_failed", "error": note,
-                            "finished_at": _now()})
-            return 1
-        stash_note = ""
-        if stash_oid:
-            restored, restore_error = restore_local_changes(stash_oid)
-            if restored and drop_update_stash(stash_oid, restored):
-                us.write_state({"stashed": False})
-            elif restored:
-                stash_note = _chu(f" Đã áp lại sửa đổi, nhưng bản sao {stash_oid[:12]} vẫn trong git stash.",
-                                  f" Your changes were reapplied, but the copy {stash_oid[:12]} is still in git stash.")
-            else:
-                stash_note = _chu(f" Chưa khôi phục được sửa đổi; bản sao {stash_oid[:12]} vẫn "
-                                  f"trong git stash: {restore_error}",
-                                  f" Could not restore your changes; the copy {stash_oid[:12]} is still "
-                                  f"in git stash: {restore_error}")
-        put_back_runtime_state(runtime_saved)
-        # Merge đã hủy hoặc fetch thất bại; xác nhận server cũ thật sự lên lại.
-        start_server(mode, a.port)
-        them = "" if poll_health(a.port, 60) else _chu(
-            " Server cũ CŨNG chưa lên lại - mở NAOSO bằng tay để chạy tiếp.",
-            " The old server has NOT come back up either - start NAOSO by hand to continue.")
-        ly_do = chan_doan_pull_hong(git_error, merge_aborted=tree_safe)
-        log("Chẩn đoán: " + (ly_do or "(không nhận ra nguyên nhân quen thuộc)"))
-        tho = (git_error or _chu("Không hợp nhất được bản phát hành", "Could not merge the release")).strip()
-        us.write_state({"phase": "error", "result": "pull_failed",
-                        "error": ((ly_do + _chu(" (chi tiết trong update.log)", " (details in update.log)"))
-                                  if ly_do else tho[:400])
-                                 + stash_note + them,
-                        "finished_at": _now()})
-        return 1
-
-    stash_restored = False
-    stash_note = ""
-    if stash_oid:
-        stash_restored, restore_error = restore_local_changes(stash_oid)
-        if stash_restored:
-            log("Đã áp lại sửa đổi cục bộ; giữ bản sao tới khi bản mới chạy ổn.")
-        else:
-            stash_note = _chu(f"Sửa đổi cục bộ chưa khôi phục được trên bản mới; bản sao "
-                              f"{stash_oid[:12]} vẫn trong git stash: {restore_error}",
-                              f"Local changes could not be restored on the new version; the copy "
-                              f"{stash_oid[:12]} is still in git stash: {restore_error}")
-            log(stash_note)
+def _stash_refused(a, mode, stash_error, runtime_saved):
+    log(stash_error)
     put_back_runtime_state(runtime_saved)
-
-    us.write_state({"phase": "installing"})
-    log("Cài thư viện…")
-    pip_moi = pip_install()
-
-    us.write_state({"phase": "restarting"})
-    log("Khởi động bản mới…")
-    log_mark = mark_server_logs()
     start_server(mode, a.port)
+    suffix = ''
+    if not poll_health(a.port, 60):
+        suffix = _say(' Server cũ chưa lên lại.', ' The old server has not come back up.')
+    _fail('error', stash_error + suffix)
+    return 1
 
-    us.write_state({"phase": "health_check"})
-    log("Kiểm tra sức khoẻ…")
-    healthy = poll_health(a.port, 90)
-    current = read_current_version()
-    outcome = us.update_outcome(healthy, current, a.old_version, target)
-    log(f"health={healthy} current={current} → {outcome}")
 
-    if outcome == "success":
-        us.record_boot_version(current)
-        if stash_oid and stash_restored:
-            if drop_update_stash(stash_oid, stash_restored):
-                us.write_state({"stashed": False})
-            else:
-                stash_note = _chu(f"Bản sao sửa đổi {stash_oid[:12]} vẫn trong git stash.",
-                                  f"The copy of your changes {stash_oid[:12]} is still in git stash.")
-        if stash_note:
-            us.write_state({"phase": "done", "result": "error", "error": stash_note,
-                            "finished_at": _now()})
-            return 1
-        us.write_state({"phase": "done", "result": "success", "finished_at": _now()})
-        return 0
-    if outcome == "version_mismatch":
-        if stash_oid and stash_restored:
-            if drop_update_stash(stash_oid, stash_restored):
-                us.write_state({"stashed": False})
-            else:
-                stash_note = _chu(f"Bản sao sửa đổi {stash_oid[:12]} vẫn trong git stash.",
-                                  f"The copy of your changes {stash_oid[:12]} is still in git stash.")
-        ly_do = chan_doan_pull(pull.stdout or "")
-        log("Phiên bản không đổi. Chẩn đoán: " + ly_do)
-        us.write_state({"phase": "done", "result": "error",
-                        "error": _chu(f"Vẫn đang chạy {current}, chưa lên {target}. {ly_do} {stash_note}",
-                                      f"Still running {current}, not yet {target}. {ly_do} {stash_note}"),
-                        "finished_at": _now()})
+def _merge_failed(a, mode, pull, tree_safe, stash_oid, runtime_saved):
+    git_error = '\n'.join(part for part in (pull.stdout, pull.stderr) if part)
+    log('Hợp nhất bản phát hành LỖI:\n' + git_error)
+    if not tree_safe:
+        if stash_oid:
+            short = stash_oid[:12]
+            note = _say(
+                'Không xác nhận được cây Git an toàn. Kiểm tra git status và update.log trước khi '
+                f'khởi động lại; bản sao sửa đổi {short} vẫn trong git stash.',
+                'Could not confirm the Git tree is safe. Check git status and update.log before '
+                f'restarting; the copy of your changes {short} is still in git stash.',
+            )
+        else:
+            note = _say(
+                'Không xác nhận được cây Git an toàn. '
+                'Kiểm tra git status và update.log trước khi khởi động lại.',
+                'Could not confirm the Git tree is safe. '
+                'Check git status and update.log before restarting.',
+            )
+        put_back_runtime_state(runtime_saved)
+        _fail('pull_failed', note)
         return 1
+    backup_note = ''
+    if stash_oid:
+        short = stash_oid[:12]
+        restored, restore_error = restore_local_changes(stash_oid)
+        if restored and drop_update_stash(stash_oid, restored):
+            us.write_state({'stashed': False})
+        elif restored:
+            backup_note = _say(
+                f' Đã áp lại sửa đổi, nhưng bản sao {short} vẫn trong git stash.',
+                f' Your changes were reapplied, but the copy {short} is still in git stash.',
+            )
+        else:
+            backup_note = _say(
+                f' Chưa khôi phục được sửa đổi; bản sao {short} vẫn trong git stash: {restore_error}',
+                f' Could not restore your changes; the copy {short} is still in git stash: '
+                f'{restore_error}',
+            )
+    put_back_runtime_state(runtime_saved)
+    # The merge was aborted or the fetch failed: make sure the old server really is back.
+    start_server(mode, a.port)
+    down_note = ''
+    if not poll_health(a.port, 60):
+        down_note = _say(
+            ' Server cũ CŨNG chưa lên lại - mở NAOSO bằng tay để chạy tiếp.',
+            ' The old server has NOT come back up either - start NAOSO by hand to continue.',
+        )
+    diagnosis = chan_doan_pull_hong(git_error, merge_aborted=tree_safe)
+    log('Chẩn đoán: ' + (diagnosis or '(không nhận ra nguyên nhân quen thuộc)'))
+    if diagnosis:
+        summary = diagnosis + _say(' (chi tiết trong update.log)', ' (details in update.log)')
+    else:
+        raw = git_error or _say('Không hợp nhất được bản phát hành', 'Could not merge the release')
+        summary = raw.strip()[:400]
+    _fail('pull_failed', summary + backup_note + down_note)
+    return 1
 
-    # need_rollback
-    # Read the failed start's output now: the old version's start below rotates or appends to the same log.
-    cause = record_startup_failure(mode, log_mark)
-    log("Bản mới KHÔNG lên được → tự lùi về bản cũ…")
-    us.write_state({"phase": "rolling_back", "cause": cause or None})
+
+def _roll_back(a, mode, cause, backup, runtime_saved, new_pip):
+    """Return to the old commit and start it. `backup` is (stash oid, restored, note)."""
+    stash_oid, stash_restored, stash_note = backup
     if not a.old_sha:
-        us.write_state({"phase": "error", "result": "rollback_failed",
-                        "error": (_chu(f"Bản mới lỗi ({cause}). ", f"The new version failed ({cause}). ") if cause else "")
-                                 + _chu("Không có commit cũ để lùi. ", "There is no old commit to roll back to. ")
-                                 + (_chu(f"Bản sao sửa đổi {stash_oid[:12]} vẫn trong git stash.",
-                                         f"The copy of your changes {stash_oid[:12]} is still in git stash.")
-                                    if stash_oid else ""), "finished_at": _now()})
+        failed = (
+            _say(f'Bản mới lỗi ({cause}). ', f'The new version failed ({cause}). ') if cause else ''
+        )
+        nothing = _say('Không có commit cũ để lùi. ', 'There is no old commit to roll back to. ')
+        _fail(
+            'rollback_failed', failed + nothing + (_still_stashed(stash_oid) if stash_oid else '')
+        )
         return 1
-    # Từ đây trở xuống mọi bước đều KIỂM MÃ LỖI. Trước đây không bước nào kiểm, nên khi đường
-    # lùi hỏng người dùng nhận đúng một câu "Xem update.log" - vô dụng trên bản Windows và
-    # Docker, nơi họ không biết log nằm ở đâu. Tệ hơn: không ai biết mã nguồn lúc đó đang là
-    # bản CŨ hay vẫn là bản MỚI đang hỏng, mà hai tình huống ấy cần hai cách chữa khác hẳn.
-    hong = []
-
-    rs = run(["git", "reset", "--hard", a.old_sha])
+    # From here every step CHECKS its exit code. None did before, so a broken rollback only told the
+    # user "see update.log": useless on Windows and Docker, where nobody knows where that log is.
+    # Worse, nobody could tell whether the code was the OLD release or still the broken NEW one,
+    # and those two cases need completely different fixes.
+    problems = []
+    reset = run(['git', 'reset', '--hard', a.old_sha])
     head = _head_hien_tai()
-    if rs.returncode != 0 or not head.startswith(a.old_sha[:7]):
-        # Reset trượt là chuyện NẶNG NHẤT ở đây: mã nguồn vẫn là bản mới đang hỏng, nên bật
-        # lại bao nhiêu lần cũng hỏng y như vậy. Phải nói thẳng, kèm lệnh chữa.
-        hong.append(_chu(f"lùi mã nguồn KHÔNG thành (git reset rc={rs.returncode}, "
-                         f"HEAD={head[:7] or '?'}). Mã nguồn vẫn là bản mới đang lỗi. "
-                         f"Chạy tay: git reset --hard {a.old_sha[:12]}",
-                         f"rolling back the code FAILED (git reset rc={rs.returncode}, "
-                         f"HEAD={head[:7] or '?'}). The code is still the broken new version. "
-                         f"Run by hand: git reset --hard {a.old_sha[:12]}"))
-
-    # Reset xóa cả sửa đổi đã áp trên bản mới; áp lại từ bản sao nếu đã về commit cũ.
+    back_on_old = reset.returncode == 0 and head.startswith(a.old_sha[:7])
+    if not back_on_old:
+        # The worst case here: the code is still the broken new release, so every restart fails
+        # the same way. Say it plainly, with the command that fixes it.
+        shown = head[:7] or '?'
+        old = a.old_sha[:12]
+        problems.append(
+            _say(
+                f'lùi mã nguồn KHÔNG thành (git reset rc={reset.returncode}, HEAD={shown}). '
+                f'Mã nguồn vẫn là bản mới đang lỗi. Chạy tay: git reset --hard {old}',
+                f'rolling back the code FAILED (git reset rc={reset.returncode}, HEAD={shown}). '
+                f'The code is still the broken new version. Run by hand: git reset --hard {old}',
+            )
+        )
+    # The reset also wiped the edits re-applied on the new release: apply the backup again, but
+    # only once we really are on the old commit.
     if stash_oid:
         stash_restored = False
-        if rs.returncode == 0 and head.startswith(a.old_sha[:7]):
-            stash_restored, restore_error = restore_local_changes(stash_oid)
-            if stash_restored:
-                stash_note = ""
-            else:
-                stash_note = _chu(f"Chưa khôi phục được sửa đổi sau rollback; bản sao "
-                                  f"{stash_oid[:12]} vẫn trong git stash: {restore_error}",
-                                  f"Could not restore your changes after rollback; the copy "
-                                  f"{stash_oid[:12]} is still in git stash: {restore_error}")
+        if not back_on_old:
+            stash_note = _still_stashed(stash_oid)
         else:
-            stash_note = _chu(f"Bản sao sửa đổi {stash_oid[:12]} vẫn trong git stash.",
-                              f"The copy of your changes {stash_oid[:12]} is still in git stash.")
+            stash_restored, restore_error = restore_local_changes(stash_oid)
+            stash_note = ''
+            if not stash_restored:
+                short = stash_oid[:12]
+                stash_note = _say(
+                    f'Chưa khôi phục được sửa đổi sau rollback; bản sao {short} vẫn trong '
+                    f'git stash: {restore_error}',
+                    f'Could not restore your changes after rollback; the copy {short} is still '
+                    f'in git stash: {restore_error}',
+                )
     put_back_runtime_state(runtime_saved)
-
     if pip_install().returncode != 0:
-        hong.append(_chu("cài lại thư viện cho bản cũ thất bại - kiểm tra mạng rồi chạy lại: "
-                         "pip install -r requirements.txt",
-                         "reinstalling libraries for the old version failed - check the network, then run: "
-                         "pip install -r requirements.txt"))
-
-    # Bản mới có thể đang chạy dở (lên tiến trình nhưng /health đỏ) → dừng hẳn trước khi
-    # bật bản cũ, kẻo nohup bind trùng cổng. Windows/systemd dừng lại cũng vô hại.
+        problems.append(
+            _say(
+                'cài lại thư viện cho bản cũ thất bại - '
+                'kiểm tra mạng rồi chạy lại: pip install -r requirements.txt',
+                'reinstalling libraries for the old version failed - '
+                'check the network, then run: pip install -r requirements.txt',
+            )
+        )
+    # The new release may be half up (a process exists but /health fails): stop it for good before
+    # starting the old one, or nohup binds the port twice. Harmless on Windows and systemd.
     stop_server(mode, 0, a.port)
     time.sleep(2)
     start_server(mode, a.port)
     if poll_health(a.port, 90):
-        if stash_oid and stash_restored:
-            if drop_update_stash(stash_oid, stash_restored):
-                us.write_state({"stashed": False})
-            else:
-                stash_note = _chu(f"Bản sao sửa đổi {stash_oid[:12]} vẫn trong git stash.",
-                                  f"The copy of your changes {stash_oid[:12]} is still in git stash.")
+        stash_note = _settle_backup(stash_oid, stash_restored, stash_note)
         if stash_note:
-            us.write_state({"phase": "error", "result": "rollback_failed",
-                            "error": _chu("Bản cũ đã chạy lại nhưng ", "The old version is running again, but ") + stash_note,
-                            "finished_at": _now()})
+            prefix = _say('Bản cũ đã chạy lại nhưng ', 'The old version is running again, but ')
+            _fail('rollback_failed', prefix + stash_note)
             return 1
-        us.write_state({"phase": "done", "result": "rolled_back",
-                        "error": (_chu(f"Bản mới không khởi động được ({cause}), đã tự quay về bản cũ.",
-                                       f"The new version did not start ({cause}), so NAOSO rolled back to the old one.")
-                                  if cause else
-                                  _chu("Bản mới lỗi, đã tự quay về bản cũ.",
-                                       "The new version failed, so NAOSO rolled back to the old one.")),
-                        "finished_at": _now()})
+        if cause:
+            outcome = _say(
+                f'Bản mới không khởi động được ({cause}), đã tự quay về bản cũ.',
+                f'The new version did not start ({cause}), so NAOSO rolled back to the old one.',
+            )
+        else:
+            outcome = _say(
+                'Bản mới lỗi, đã tự quay về bản cũ.',
+                'The new version failed, so NAOSO rolled back to the old one.',
+            )
+        _fail('rolled_back', outcome, phase='done')
         return 0
-
-    if pip_moi.returncode != 0:
-        hong.append(_chu("bản mới cũng không cài nổi thư viện, nên nhiều khả năng lỗi nằm ở môi "
-                         "trường chứ không ở mã nguồn",
-                         "the new version could not install its libraries either, so the problem is "
-                         "most likely the environment rather than the code"))
+    if new_pip.returncode != 0:
+        problems.append(
+            _say(
+                'bản mới cũng không cài nổi thư viện, '
+                'nên nhiều khả năng lỗi nằm ở môi trường chứ không ở mã nguồn',
+                'the new version could not install its libraries either, '
+                'so the problem is most likely the environment rather than the code',
+            )
+        )
     if stash_note:
-        hong.append(stash_note)
-    us.write_state({"phase": "error", "result": "rollback_failed",
-                    "error": ((_chu(f"Bản mới lỗi ({cause}) và bản cũ cũng chưa lên. ",
-                                    f"The new version failed ({cause}) and the old one has not come up either. ")
-                               if cause else
-                               _chu("Bản mới lỗi và bản cũ cũng chưa lên. ",
-                                    "The new version failed and the old one has not come up either. "))
-                              + ("; ".join(hong) if hong else
-                                 _chu("Mã nguồn đã lùi đúng và thư viện cài xong, nhưng server vẫn "
-                                      "không lên - nhiều khả năng cổng đang bị tiến trình khác giữ.",
-                                      "The code rolled back correctly and the libraries installed, but the "
-                                      "server still does not start - most likely another process holds the port."))),
-                    "finished_at": _now()})
+        problems.append(stash_note)
+    if cause:
+        headline = _say(
+            f'Bản mới lỗi ({cause}) và bản cũ cũng chưa lên. ',
+            f'The new version failed ({cause}) and the old one has not come up either. ',
+        )
+    else:
+        headline = _say(
+            'Bản mới lỗi và bản cũ cũng chưa lên. ',
+            'The new version failed and the old one has not come up either. ',
+        )
+    if problems:
+        details = '; '.join(problems)
+    else:
+        details = _say(
+            'Mã nguồn đã lùi đúng và thư viện cài xong, '
+            'nhưng server vẫn không lên - nhiều khả năng cổng đang bị tiến trình khác giữ.',
+            'The code rolled back correctly and the libraries installed, '
+            'but the server still does not start - most likely another process holds the port.',
+        )
+    _fail('rollback_failed', headline + details)
     return 1
 
 
-if __name__ == "__main__":
+def _update(a, mode):
+    target = a.target or None
+    us.write_state(
+        {
+            'phase': 'preparing',
+            'started_at': _timestamp(),
+            'finished_at': None,
+            'result': None,
+            'error': None,
+            'cause': None,
+            'old_sha': a.old_sha,
+            'old_version': a.old_version,
+            'target_version': target,
+            'stashed': False,
+        }
+    )
+    log(f'Chế độ restart: {mode}')
+    log('Dừng server cũ…')
+    stop_server(mode, a.server_pid, a.port)
+    time.sleep(2)
+
+    us.write_state({'phase': 'pulling'})
+    runtime_saved = set_aside_runtime_state()
+    stash_oid, stash_error = stash_local_changes()
+    if stash_error:
+        return _stash_refused(a, mode, stash_error, runtime_saved)
+    if stash_oid:
+        us.write_state({'stashed': True})
+    pull, tree_safe = merge_release()
+    if pull.returncode != 0:
+        return _merge_failed(a, mode, pull, tree_safe, stash_oid, runtime_saved)
+
+    stash_restored, stash_note = False, ''
+    if stash_oid:
+        stash_restored, restore_error = restore_local_changes(stash_oid)
+        if stash_restored:
+            log('Đã áp lại sửa đổi cục bộ; giữ bản sao tới khi bản mới chạy ổn.')
+        else:
+            short = stash_oid[:12]
+            stash_note = _say(
+                f'Sửa đổi cục bộ chưa khôi phục được trên bản mới; bản sao {short} vẫn trong '
+                f'git stash: {restore_error}',
+                f'Local changes could not be restored on the new version; the copy {short} is '
+                f'still in git stash: {restore_error}',
+            )
+            log(stash_note)
+    put_back_runtime_state(runtime_saved)
+
+    us.write_state({'phase': 'installing'})
+    log('Cài thư viện…')
+    new_pip = pip_install()
+
+    us.write_state({'phase': 'restarting'})
+    log('Khởi động bản mới…')
+    log_mark = mark_server_logs()
+    start_server(mode, a.port)
+
+    us.write_state({'phase': 'health_check'})
+    log('Kiểm tra sức khoẻ…')
+    healthy = poll_health(a.port, 90)
+    current = read_current_version()
+    verdict = us.update_outcome(healthy, current, a.old_version, target)
+    log(f'health={healthy} current={current} → {verdict}')
+
+    if verdict == 'success':
+        us.record_boot_version(current)
+        stash_note = _settle_backup(stash_oid, stash_restored, stash_note)
+        if stash_note:
+            _fail('error', stash_note, phase='done')
+            return 1
+        us.write_state({'phase': 'done', 'result': 'success', 'finished_at': _timestamp()})
+        return 0
+    if verdict == 'version_mismatch':
+        stash_note = _settle_backup(stash_oid, stash_restored, stash_note)
+        diagnosis = chan_doan_pull(pull.stdout or '')
+        log('Phiên bản không đổi. Chẩn đoán: ' + diagnosis)
+        message = _say(
+            f'Vẫn đang chạy {current}, chưa lên {target}. {diagnosis} {stash_note}',
+            f'Still running {current}, not yet {target}. {diagnosis} {stash_note}',
+        )
+        _fail('error', message, phase='done')
+        return 1
+
+    # need_rollback. Read the failed start's output first: starting the old release below rotates
+    # or appends to the very same log.
+    cause = record_startup_failure(mode, log_mark)
+    log('Bản mới KHÔNG lên được → tự lùi về bản cũ…')
+    us.write_state({'phase': 'rolling_back', 'cause': cause or None})
+    backup = (stash_oid, stash_restored, stash_note)
+    return _roll_back(a, mode, cause, backup, runtime_saved, new_pip)
+
+
+def main():
+    a = _parse_args()
+    if a.dry_run:
+        remote, branch = release_source()
+        plan = [
+            'stop',
+            f'fetch({remote}/{branch}) + merge(stash nếu bẩn)',
+            'pip',
+            'start',
+            f'health({a.port})',
+            f"rollback(reset {a.old_sha or '?'}) nếu không lên",
+        ]
+        print('PLAN: ' + ' -> '.join(plan))
+        return 0
+    mode = service_mode()
+    if mode == 'systemd' and not a.systemd_worker:
+        try:
+            return 0 if _launch_systemd_worker(a) else 1
+        except Exception as exc:
+            # Whatever goes wrong, the update must end on screen; a dead launcher used to leave the
+            # screen on "preparing" for ever.
+            reason = _no_worker_text() + f'{type(exc).__name__}: {exc}'[:400]
+            log(reason)
+            _fail('error', reason)
+            return 1
+    if mode == 'systemd' and a.restart_by_signal:
+        mode = 'systemd-signal'
+    return _update(a, mode)
+
+
+if __name__ == '__main__':
     sys.exit(main())

@@ -1,199 +1,268 @@
-"""Real ASGI owner routes and cold metadata, with no live factory on GET/revoke."""
+"""Owner HTTP routes for the compose controls, served by a real ASGI app.
+
+Listings (GET) and revokes have to be answered from cold metadata alone, without ever building
+the live experiment service. `test_improvement_compose_outcomes` subclasses this suite and relies
+on `calls`, `client`, `base`, `request` and `live_service_allowed`.
+"""
+
 from _paths import ROOT, SERVER  # noqa: F401
+
 import asyncio
-import json
 import threading
 import unittest
-from contextlib import closing, aclosing
+from contextlib import closing
 from unittest.mock import patch
+
 import httpx
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+
 import improvement_store as IM
 from improvement_experiment_api import register, ExperimentApiDeps
 import test_improvement_compose_controls as controls
 
+OVERSIZED_BODY = b' ' * (2 * 1024 * 1024 + 1)
+COLD_LISTINGS = (('/compose-consents', 'consents'), ('/compositions', 'compositions'))
+OWNER_COOKIE = {'cookie': 'owner=yes'}
+
 
 class ComposeApiTests(controls.ComposeControlsTests):
-    # Only API tests are collected here; base tests run in their own module.
+    # Only the fixture is inherited: the parent's tests are switched off at the end of the file.
+
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        # Names of the dependencies each route asked for, in order, so tests can check reach.
         self.calls = []
         self.live_service_allowed = True
+        self.foreign_brain = self.scaffold.f.f.f.host_files.other.brain_id
         self.app = FastAPI()
-        def read():
-            self.calls.append('read')
-            return IM.read_existing(self.assets.store.path, self.assets.blobs)
-        def write():
-            self.calls.append('write')
-            return self.assets
-        def service():
-            self.calls.append('service')
-            if not self.live_service_allowed:
-                raise AssertionError('Cold replay cannot construct a live service')
-            return self.service
-        def resolve(brain):
-            self.calls.append('brain')
-            return self.owner.brain_id if brain == 'brain' else self.h.f.f.f.host_files.other.brain_id
-        def owner(request):
-            self.calls.append('owner')
-            if request.cookies.get('owner') != 'yes':
-                return JSONResponse({'reason': 'owner_session_required'}, status_code=403)
-        register(self.app, ExperimentApiDeps(read_store=read, resolve_brain=resolve, owner_session=owner, service=service, write_store=write))
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://test')
+        deps = ExperimentApiDeps(
+            read_store=self.provide_read_store,
+            resolve_brain=self.provide_brain,
+            owner_session=self.check_owner,
+            service=self.provide_live_service,
+            write_store=self.provide_write_store,
+        )
+        register(self.app, deps)
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app), base_url='http://test'
+        )
         self.addAsyncCleanup(self.client.aclose)
         self.base = '/improvement-experiments/' + self.experiment
 
+    # Dependencies handed to the routes
+
+    def provide_read_store(self):
+        self.calls.append('read')
+        return IM.read_existing(self.assets.store.path, self.assets.blobs)
+
+    def provide_write_store(self):
+        self.calls.append('write')
+        return self.assets
+
+    def provide_live_service(self):
+        self.calls.append('service')
+        if self.live_service_allowed:
+            return self.service
+        raise AssertionError('a cold replay built the live service')
+
+    def provide_brain(self, brain):
+        self.calls.append('brain')
+        if brain == 'brain':
+            return self.owner.brain_id
+        return self.foreign_brain
+
+    def check_owner(self, request):
+        self.calls.append('owner')
+        if request.cookies.get('owner') == 'yes':
+            return None
+        return JSONResponse({'reason': 'owner_session_required'}, status_code=403)
+
+    # Request helpers
+
     async def request(self, method, route, **kwargs):
-        return await self.client.request(method, self.base + route, headers={'cookie': 'owner=yes'}, **kwargs)
+        """Call `route` under this experiment with the owner cookie set."""
+        return await self.client.request(method, self.base + route, headers=OWNER_COOKIE, **kwargs)
 
-    async def test_api_closed_routes_owner_limits_and_path_scope(self):
-        for operation in ('compose-preview', 'compose-authorize', 'compose', 'compose-revoke'):
-            value = self.payload()
-            if operation in ('compose', 'compose-revoke'):
-                value['authorization_id'] = self.saved['authorization_id']
-            denied = await self.client.post(self.base + '/' + operation + '?brain=other', json=value)
-            self.assertEqual(denied.status_code, 403, denied.text)
-            self.calls.clear()
-            invalid = await self.request('POST', '/' + operation, json={**value, 'input_hash': 'a' * 64})
-            self.assertEqual(invalid.status_code, 400, invalid.text)
-            self.assertNotIn('service', self.calls)
-        too_large = await self.request('POST', '/compose-preview', content=b' ' * (2 * 1024 * 1024 + 1))
-        self.assertEqual(too_large.status_code, 413)
-        self.assertEqual((await self.request('POST', '/compose-arbitrary', json=self.payload())).status_code, 404)
-        self.assertEqual(self.h.rows('improvement_operations'), [])
+    async def post_compose(self):
+        body = self.payload(authorization_id=self.saved['authorization_id'])
+        return await self.request('POST', '/compose', json=body)
 
-    async def test_api_preview_authorize_revoke_and_separate_cold_policy_history(self):
-        preview = await self.request('POST', '/compose-preview', json=self.payload())
-        self.assertEqual(preview.status_code, 200, preview.text)
-        consent = await self.request('POST', '/compose-authorize', json=self.payload(event_key='http-explicit-compose-consent'))
-        self.assertEqual(consent.status_code, 200, consent.text)
-        saved = consent.json()['result']
-        before = self.service.records.get(self.owner, self.experiment)
+    def expect(self, reply, status=200):
+        self.assertEqual(reply.status_code, status, reply.text)
+        return reply
+
+    def go_cold(self):
+        """After this point any attempt to build the live service fails the test."""
         self.live_service_allowed = False
-        self.assets.set_policy(self.owner, 'off', expected_version=0, event_key='http-off-before-cold-metadata')
         self.calls.clear()
-        with patch.object(self.assets.blobs, 'read', side_effect=AssertionError('GET cannot decrypt')), \
-                patch('improvement_experiment_service.ExperimentService.__init__', side_effect=AssertionError('GET cannot construct service')), \
-                patch('improvement_store.ensure', side_effect=AssertionError('GET cannot migrate')):
-            for route, key in (('/compose-consents', 'consents'), ('/compositions', 'compositions'), ('/policy', 'policy')):
-                response = await self.request('GET', route)
-                self.assertEqual(response.status_code, 200, response.text)
-                self.assertIn(key, response.json())
-                self.assertNotIn(self.owner.brain_id, response.text)
-            revoked = await self.request('POST', '/compose-revoke', json=self.payload(
-                authorization_id=saved['authorization_id'], expected_generation=1, event_key='http-cold-revoke-compose'))
-            self.assertEqual(revoked.status_code, 200, revoked.text)
+
+    def no_cold_side_paths(self, message):
+        """Block decryption, live-service construction and migration for a cold read."""
+        return (
+            self.refuse_decrypt(message),
+            patch(
+                'improvement_experiment_service.ExperimentService.__init__',
+                side_effect=AssertionError('GET cannot construct service'),
+            ),
+            patch('improvement_store.ensure', side_effect=AssertionError('GET cannot migrate')),
+        )
+
+    async def test_routes_check_owner_shape_size_and_name_first(self):
+        grant = self.saved['authorization_id']
+        for operation in controls.ALL_CONTROLS:
+            body = self.payload()
+            if operation in controls.CONTROLS_NEEDING_GRANT:
+                body['authorization_id'] = grant
+            # Without the owner cookie and aimed at another brain: refused up front.
+            stranger = await self.client.post(f'{self.base}/{operation}?brain=other', json=body)
+            self.expect(stranger, 403)
+            self.calls.clear()
+            padded = {**body, 'input_hash': 'a' * 64}
+            self.expect(await self.request('POST', '/' + operation, json=padded), 400)
+            self.assertNotIn('service', self.calls)
+        too_big = await self.request('POST', '/compose-preview', content=OVERSIZED_BODY)
+        self.assertEqual(too_big.status_code, 413)
+        no_such_route = await self.request('POST', '/compose-arbitrary', json=self.payload())
+        self.assertEqual(no_such_route.status_code, 404)
+        self.assertEqual(self.operations(), [])
+
+    async def test_consent_history_and_revoke_stay_cold_and_respect_schema(self):
+        consent_body = self.payload(event_key='http-explicit-compose-consent')
+        self.expect(await self.request('POST', '/compose-preview', json=self.payload()))
+        consent = self.expect(await self.request('POST', '/compose-authorize', json=consent_body))
+        grant = consent.json()['result']['authorization_id']
+        record_before = self.service.records.get(self.owner, self.experiment)
+
+        self.go_cold()
+        self.assets.set_policy(
+            self.owner, 'off', expected_version=0, event_key='http-off-before-cold-metadata'
+        )
+        self.calls.clear()
+        decrypt_guard, service_guard, migrate_guard = self.no_cold_side_paths('GET cannot decrypt')
+        with decrypt_guard, service_guard, migrate_guard:
+            for route, key in (*COLD_LISTINGS, ('/policy', 'policy')):
+                listing = self.expect(await self.request('GET', route))
+                self.assertIn(key, listing.json())
+                self.assertNotIn(self.owner.brain_id, listing.text)
+            revoke_body = self.payload(
+                authorization_id=grant, expected_generation=1, event_key='http-cold-revoke-compose'
+            )
+            revoked = self.expect(await self.request('POST', '/compose-revoke', json=revoke_body))
             self.assertEqual(revoked.json()['result']['status'], 'revoked')
-            replay = await self.request('POST', '/compose-authorize', json=self.payload(event_key='http-explicit-compose-consent'))
-            self.assertEqual(replay.status_code, 200, replay.text)
-            self.assertEqual((replay.json()['result']['generation'], replay.json()['result']['status']), (2, 'revoked'))
+            # The first consent event, sent again, comes back as the grant it now is: revoked.
+            again = self.expect(await self.request('POST', '/compose-authorize', json=consent_body))
+            replayed = again.json()['result']
+            self.assertEqual((replayed['generation'], replayed['status']), (2, 'revoked'))
         self.assertNotIn('service', self.calls)
         self.assertEqual(self.calls.count('write'), 1)
-        self.assertEqual(self.service.records.get(self.owner, self.experiment), before)
-        with closing(self.h.store._conn()) as connection:
-            connection.execute('UPDATE improvement_schema SET version=7 WHERE id=1')
-            connection.commit()
-        for route, key in (('/compose-consents', 'consents'), ('/compositions', 'compositions')):
-            response = await self.request('GET', route)
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json()[key], [])
-        self.calls.clear()
-        response = await self.request('POST', '/compose-revoke', json=self.payload(
-            authorization_id=self.saved['authorization_id'], expected_generation=1, event_key='old-schema-cannot-revoke'))
-        self.assertEqual(response.status_code, 403)
-        self.assertNotIn('write', self.calls)
-        response = await self.request('GET', '/compose-consents?brain=other')
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.service.records.get(self.owner, self.experiment), record_before)
 
-    async def test_api_actual_publication_and_cold_composition_metadata(self):
+        # Rolled back to an older schema, the history reads as empty and revoking is refused.
+        with closing(self.scaffold.store._conn()) as db:
+            db.execute('UPDATE improvement_schema SET version=7 WHERE id=1')
+            db.commit()
+        for route, key in COLD_LISTINGS:
+            listing = self.expect(await self.request('GET', route))
+            self.assertEqual(listing.json()[key], [])
+        self.calls.clear()
+        old_schema_revoke = self.payload(
+            authorization_id=self.saved['authorization_id'],
+            expected_generation=1,
+            event_key='old-schema-cannot-revoke',
+        )
+        refused = await self.request('POST', '/compose-revoke', json=old_schema_revoke)
+        self.assertEqual(refused.status_code, 403)
+        self.assertNotIn('write', self.calls)
+        other_brain = await self.request('GET', '/compose-consents?brain=other')
+        self.assertEqual(other_brain.status_code, 403)
+
+    async def test_a_real_compose_is_listed_and_replayed_from_cold_metadata(self):
         self.synthetic_native()
-        response = await self.request('POST', '/compose', json=self.payload(authorization_id=self.saved['authorization_id']))
-        self.assertEqual(response.status_code, 200, response.text)
-        result = response.json()['result']
+        result = self.expect(await self.post_compose()).json()['result']
         self.assertEqual(result['status'], 'keep_base')
-        self.calls.clear()
-        self.live_service_allowed = False
-        with patch.object(self.assets.blobs, 'read', side_effect=AssertionError('History cannot decrypt')):
-            replay = await self.request('POST', '/compose', json=self.payload(authorization_id=self.saved['authorization_id']))
-            self.assertEqual(replay.status_code, 200, replay.text)
-            self.assertEqual(replay.json()['result'], result)
-            response = await self.request('GET', '/compositions')
-        self.assertEqual(response.status_code, 200, response.text)
-        row, = response.json()['compositions']
-        self.assertEqual(row['composition_id'], result['composition_id'])
-        self.assertEqual(row['outcome'], 'keep_base')
-        self.assertFalse(row['business_proof'])
+
+        self.go_cold()
+        with self.refuse_decrypt('History cannot decrypt'):
+            again = self.expect(await self.post_compose())
+            self.assertEqual(again.json()['result'], result)
+            listing = await self.request('GET', '/compositions')
+        self.expect(listing)
+        (entry,) = listing.json()['compositions']
+        self.assertEqual(entry['composition_id'], result['composition_id'])
+        self.assertEqual(entry['outcome'], 'keep_base')
+        self.assertFalse(entry['business_proof'])
         self.assertNotIn('service', self.calls)
-        self.assertEqual(self.h.queries, 1)
+        self.assertEqual(self.scaffold.queries, 1)
 
-
-    async def test_api_same_event_joins_live_owner_instead_of_returning_interrupted_start(self):
-        self.synthetic_native()
-        entered, release = asyncio.Event(), asyncio.Event()
-        start_replayed = threading.Event()
+    async def test_a_duplicate_request_waits_for_the_live_run_it_matches(self):
         from improvement_compose_permissions import ComposePermissions
-        original_adapter = self.service.operation_tasks.runner.adapter_factory
-        original_replay = ComposePermissions.replay_control
-        def replay(metadata, *args, **kwargs):
-            result = original_replay(metadata, *args, **kwargs)
-            if result[0] and result[1].get('status') == 'operation_recorded':
-                start_replayed.set()
-            return result
-        def blocking(pin, *, workspace, before_engine_start):
-            inner = original_adapter(pin, workspace=workspace, before_engine_start=before_engine_start)
-            class Adapter:
-                def verify(self):
-                    return inner.verify()
-                async def execute(self, request, receipt, *, on_closing_observations=None):
-                    async with aclosing(inner.execute(request, receipt, on_closing_observations=on_closing_observations)) as packets:
-                        async for packet in packets:
-                            yield packet
-                            if packet['body']['type'] == 'worker_ready':
-                                entered.set()
-                                await release.wait()
-            return Adapter()
-        self.service.operation_tasks.runner.adapter_factory = blocking
-        data = self.payload(authorization_id=self.saved['authorization_id'])
-        with patch.object(ComposePermissions, 'replay_control', replay):
-            first = asyncio.create_task(self.request('POST', '/compose', json=data))
-            await asyncio.wait_for(entered.wait(), 20)
-            second = asyncio.create_task(self.request('POST', '/compose', json=data))
-            try:
-                self.assertTrue(await asyncio.to_thread(start_replayed.wait, 5))
-                await asyncio.sleep(0.05)
-                finished_before_release = second.done()
-            finally:
-                release.set()
-            first_response, second_response = await asyncio.gather(first, second)
-        self.assertFalse(finished_before_release, 'An actual live owner must join the identical request')
-        self.assertEqual(first_response.status_code, 200, first_response.text)
-        self.assertEqual(second_response.json(), first_response.json())
-        self.assertEqual(first_response.json()['result']['status'], 'keep_base')
-        self.assertEqual(self.h.queries, 1)
 
-    async def test_api_interrupted_start_replay_never_constructs_live_service(self):
         self.synthetic_native()
-        payload = {'authorization_id': self.saved['authorization_id'], 'expected_generation': self.generation}
-        begun = await asyncio.to_thread(self.service.composer._begin, self.owner, payload, 'owner-compose-facade')
-        self.live_service_allowed = False
-        self.calls.clear()
-        with patch.object(self.assets.blobs, 'read', side_effect=AssertionError('Cold interrupted replay cannot decrypt')):
-            response = await self.request('POST', '/compose', json=self.payload(authorization_id=self.saved['authorization_id']))
-        self.assertEqual(response.status_code, 200, response.text)
-        result = response.json()['result']
-        self.assertEqual((result['status'], result['operation_status']), ('operation_recorded', 'pending'))
-        self.assertEqual(result['operation_id'], begun['operation_id'])
+        worker_waiting = asyncio.Event()
+        let_worker_go = asyncio.Event()
+        start_seen_again = threading.Event()
+        real_replay = ComposePermissions.replay_control
+
+        def note_replayed_start(metadata, *args, **kwargs):
+            outcome = real_replay(metadata, *args, **kwargs)
+            matched, record = outcome[0], outcome[1]
+            if matched and record.get('status') == 'operation_recorded':
+                start_seen_again.set()
+            return outcome
+
+        async def park_worker():
+            worker_waiting.set()
+            await let_worker_go.wait()
+
+        runner = self.service.operation_tasks.runner
+        runner.adapter_factory = controls.adapter_factory_pausing_at_worker_ready(
+            runner.adapter_factory, park_worker
+        )
+        with patch.object(ComposePermissions, 'replay_control', note_replayed_start):
+            original = asyncio.create_task(self.post_compose())
+            await asyncio.wait_for(worker_waiting.wait(), 20)
+            duplicate = asyncio.create_task(self.post_compose())
+            try:
+                self.assertTrue(await asyncio.to_thread(start_seen_again.wait, 5))
+                await asyncio.sleep(0.05)
+                returned_early = duplicate.done()
+            finally:
+                let_worker_go.set()
+            original_reply, duplicate_reply = await asyncio.gather(original, duplicate)
+        self.assertFalse(returned_early, 'the duplicate did not join the run still in progress')
+        self.expect(original_reply)
+        self.assertEqual(duplicate_reply.json(), original_reply.json())
+        self.assertEqual(original_reply.json()['result']['status'], 'keep_base')
+        self.assertEqual(self.scaffold.queries, 1)
+
+    async def test_an_interrupted_start_replays_without_the_live_service(self):
+        self.synthetic_native()
+        begin = {
+            'authorization_id': self.saved['authorization_id'],
+            'expected_generation': self.generation,
+        }
+        started = await asyncio.to_thread(
+            self.service.composer._begin, self.owner, begin, 'owner-compose-facade'
+        )
+        self.go_cold()
+        with self.refuse_decrypt('Cold interrupted replay cannot decrypt'):
+            reply = await self.post_compose()
+        result = self.expect(reply).json()['result']
+        self.assertEqual(
+            (result['status'], result['operation_status']), ('operation_recorded', 'pending')
+        )
+        self.assertEqual(result['operation_id'], started['operation_id'])
         self.assertNotIn('service', self.calls)
         self.assertNotIn('write', self.calls)
-        self.assertEqual(self.h.queries, 0)
-        self.assertEqual(len(self.h.rows('improvement_operations')), 1)
+        self.assertEqual(self.scaffold.queries, 0)
+        self.assertEqual(len(self.operations()), 1)
 
 
-# Avoid inherited service tests being collected for the second time.
-for _name in tuple(vars(controls.ComposeControlsTests)):
-    if _name.startswith('test_') and _name not in vars(ComposeApiTests):
-        setattr(ComposeApiTests, _name, None)
+# The parent's own tests run in their module already; switch them off here so they run once.
+for _inherited in tuple(vars(controls.ComposeControlsTests)):
+    if _inherited.startswith('test_') and _inherited not in vars(ComposeApiTests):
+        setattr(ComposeApiTests, _inherited, None)
 
 if __name__ == '__main__':
     unittest.main()

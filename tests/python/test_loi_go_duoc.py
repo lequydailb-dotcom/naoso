@@ -1,29 +1,27 @@
-"""Năng lực MẶC ĐỊNH của Naota phải gỡ được, và gỡ phải nghĩa là IM chứ không phải tự do.
+"""Built-in NAOSO capabilities can be removed, and a removed one goes quiet instead of loose.
 
-    python tests/run.py loi_go_duoc
+Run it with `python tests/run.py loi_go_duoc`. No pytest, no network, and the real
+`core-off.json` is never touched.
 
-Không cần pytest, không chạm mạng, không đụng `core-off.json` thật.
+Background: the agreed end state is a slim default set, with everything else installed on demand
+(plugins, skills, connections) once the store carries it. Until then the bundled items stay, but
+the code must already allow taking them out. So this is a REMOVAL LAYER and not a data migration:
+`system/mcp-catalog.json` keeps every byte, and the removed list lives in
+`STATE_DIR/core-off.json`.
 
-Bối cảnh: đích đến đã chốt là "bao giờ có kho thì xoá bớt, để lại đúng
-cấu trúc mặc định của Naota, còn lại người dùng tự chọn cài thêm plugin, skill hay kết nối", và
-bây giờ thì "tạm thời vẫn giữ những gì có trong kho nhưng code lại để đúng cấu trúc có thể gỡ
-được". Nên bản này làm LỚP GỠ, không di trú dữ liệu: `system/mcp-catalog.json` không bị sửa một
-byte nào, còn danh sách đã gỡ nằm ở `STATE_DIR/core-off.json`.
+The file watches the three places where this is easy to get wrong:
 
-Ba chỗ dễ làm sai, và test canh cả ba:
-
-1. LỌC ĐÚNG TẦNG. Lọc ở `public_catalog()` thì thẻ mất khỏi giao diện nhưng tool vẫn đi ra tới
-   engine qua `mcp_store.resolved` -> `mcp_hub.discover_all`, tức "đã gỡ" là lời hứa sai.
-   `mcp_catalog.load()` là nơi duy nhất mọi đường đi qua.
-
-2. GỠ PHẢI NGHĨA LÀ IM. Thiếu connector, `resolved()` cũ vẫn dựng dial spec nhưng bỏ header và
-   env, và `mcp_hub._guard` gọi `mcp_catalog.allowed(None, "full", ...)` - hàm đó trả True vô
-   điều kiện khi mức hiệu lực là full. Tức gỡ một connector lại làm MẤT cổng chặn tool ghi của
-   những kết nối theo nó.
-
-3. `custom` KHÔNG phải mồ côi. Connector do người dùng tự khai không bao giờ có trong catalog,
-   nên chốt mồ côi phải tha nó ra, nếu không thì mọi kết nối "Tự thêm (nâng cao)" chết sạch.
+1. The filter sits at the right layer. Filtering in `public_catalog()` hides the card while the
+   tools still reach the engine through `mcp_store.resolved` -> `mcp_hub.discover_all`. Only
+   `mcp_catalog.load()` is on every path.
+2. Removed means silent. With its connector gone, the old `resolved()` still built a dial spec
+   minus headers and env, and `mcp_hub._guard` then asked `mcp_catalog.allowed(None, "full",
+   ...)`, which says yes to everything at full level. Removing a connector used to drop the
+   write gate of every connection built on it.
+3. `custom` is never an orphan. A connector the user declared by hand is never in the catalog,
+   so the orphan rule has to let it through or every "Tự thêm (nâng cao)" connection dies.
 """
+
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
 import json
 import re
@@ -35,298 +33,448 @@ import core_off
 import mcp_catalog
 import mcp_store
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-CATALOG = ROOT / "system" / "mcp-catalog.json"
-truoc_khi_chay = CATALOG.read_bytes()
-
-with tempfile.TemporaryDirectory() as td:
-    goc_store = core_off.STORE
-    core_off.STORE = Path(td) / "core-off.json"
-    core_off._cache.update(sig=None, data={})
+def forget_cached_state(core_data=None):
+    """Drop what core_off and mcp_catalog remember, so the next call reads disk again."""
+    core_off._cache.update(sig=None, data={} if core_data is None else core_data)
     mcp_catalog._cache.update(sig=None, by_id={})
+
+
+def source_of(folder, *parts):
+    return folder.joinpath(*parts).read_text(encoding='utf-8')
+
+
+def resolved_ids():
+    return {connection['id'] for connection in mcp_store.resolved(enabled_only=False)}
+
+
+def orphans_by_id():
+    return {orphan['id']: orphan for orphan in mcp_store.orphans()}
+
+
+def fake_connection(conn_id, connector_id, slug, label, **extra):
+    return {
+        'id': conn_id,
+        'connector_id': connector_id,
+        'slug': slug,
+        'label': label,
+        'enabled': True,
+        'perm': 'full',
+        **extra,
+    }
+
+
+def fake_store_three_kinds():
+    """One connection on a real connector, one hand-declared, one on a connector that never existed."""
+    return {
+        'version': 2,
+        'connections': [
+            fake_connection('c-loi', 'composio', 'a', 'Composio A'),
+            fake_connection(
+                'c-custom',
+                'custom',
+                'tu-khai',
+                'Tự khai',
+                transport='http',
+                url='https://vi-du.dev/mcp',
+            ),
+            fake_connection('c-la', 'khong-he-ton-tai', 'b', 'Nguồn lạ'),
+        ],
+    }
+
+
+def check_removed_list():
+    check('nothing removed yet gives an empty set', core_off.da_go('connectors') == set())
+    check('with no file the signature is None', core_off.signature() is None)
+    core_off.dat('connectors', 'composio', True)
+    check('a removed id is on the list', core_off.la_da_go('connectors', 'composio'))
+    check('the list file now exists under STATE_DIR', core_off.STORE.is_file())
+    check('writing changes the signature', core_off.signature() is not None)
+    core_off.dat('connectors', 'gmail', True)
+    check(
+        'removing a second id keeps both on the list',
+        core_off.da_go('connectors') == {'composio', 'gmail'},
+    )
+    core_off.dat('connectors', 'composio', False)
+    check('reinstalling takes the id off the list', core_off.da_go('connectors') == {'gmail'})
+    check(
+        'reinstalling an id that was never removed is harmless',
+        core_off.dat('connectors', 'khong-ton-tai', False) is False,
+    )
     try:
-        # ─────────────── 1. Sổ đã gỡ: ghi, đọc, xoay vòng ───────────────
-        check("chưa gỡ gì thì tập rỗng", core_off.da_go("connectors") == set())
-        check("chưa có file thì chữ ký là None", core_off.signature() is None)
-        core_off.dat("connectors", "composio", True)
-        check("gỡ rồi thì có trong sổ", core_off.la_da_go("connectors", "composio"))
-        check("và file được tạo ra ở STATE_DIR", core_off.STORE.is_file())
-        check("chữ ký đổi sau khi ghi", core_off.signature() is not None)
-        core_off.dat("connectors", "gmail", True)
-        check("gỡ cái thứ hai thì cả hai cùng nằm trong sổ",
-              core_off.da_go("connectors") == {"composio", "gmail"})
-        core_off.dat("connectors", "composio", False)
-        check("cài lại thì rời khỏi sổ", core_off.da_go("connectors") == {"gmail"})
-        check("cài lại thứ chưa từng gỡ cũng không nổ",
-              core_off.dat("connectors", "khong-ton-tai", False) is False)
-        try:
-            core_off.dat("skills", "x", True)
-            check("loại lạ phải bị từ chối", False)
-        except ValueError:
-            check("loại lạ phải bị từ chối", True)
+        core_off.dat('skills', 'x', True)
+        check('an unknown kind is refused', False)
+    except ValueError:
+        check('an unknown kind is refused', True)
 
-        # File hỏng -> coi như CHƯA GỠ GÌ. Suy biến phải nghiêng về "thấy đủ năng lực" chứ
-        # không phải "Naota đột nhiên trống rỗng".
-        core_off.STORE.write_text("{ khong phai json", encoding="utf-8")
-        core_off._cache.update(sig=None, data={})
-        check("file hỏng thì coi như chưa gỡ gì, KHÔNG phải gỡ hết",
-              core_off.da_go("connectors") == set())
+    # A corrupt file must read as "nothing removed": failing open keeps NAOSO capable rather
+    # than suddenly empty.
+    core_off.STORE.write_text('{ khong phai json', encoding='utf-8')
+    core_off._cache.update(sig=None, data={})
+    check(
+        'a corrupt list reads as nothing removed, not everything removed',
+        core_off.da_go('connectors') == set(),
+    )
 
-        # ─────────────── 2. Catalog lọc đúng tầng ───────────────
-        core_off.STORE.unlink()
-        core_off._cache.update(sig=None, data={})
-        mcp_catalog._cache.update(sig=None, by_id={})
-        tong = len(mcp_catalog.tat_ca())
-        # KHÔNG chốt con số: việc dọn 16 khuôn sang kho còn tiếp tục. Cái
-        # đáng canh là catalog nạp được và không rỗng, không phải nó có mấy mục.
-        check(f"kho có {tong} connector", tong >= 8)
-        check("load() ban đầu thấy đủ", len(mcp_catalog.load()) == tong)
 
-        core_off.dat("connectors", "composio", True)
-        check("load() trừ cái đã gỡ", len(mcp_catalog.load()) == tong - 1)
-        check("get() cái đã gỡ trả None", mcp_catalog.get("composio") is None)
-        check("tat_ca() VẪN thấy nó (để vẽ khu Đã gỡ)", "composio" in mcp_catalog.tat_ca())
-        pub = {c["id"] for c in mcp_catalog.public_catalog()}
-        check("public_catalog cũng không còn nó (vì nó đọc qua load)", "composio" not in pub)
-        check("match_url không còn khớp connector đã gỡ",
-              (mcp_catalog.match_url("https://connect.composio.dev/mcp") or {}).get("id")
-              != "composio")
+def check_catalog_layer():
+    core_off.STORE.unlink()
+    forget_cached_state()
+    total = len(mcp_catalog.tat_ca())
+    # The exact count is not pinned: templates keep moving to the store. What matters is that the
+    # catalog loads and is not empty.
+    check(f'the catalog holds {total} connectors', total >= 8)
+    check('load() starts out with all of them', len(mcp_catalog.load()) == total)
 
-        # Cache phải đổi theo sổ, không chỉ theo mtime file catalog. Thiếu vế này thì gỡ một
-        # connector sẽ không có hiệu lực cho tới khi ai đó sửa file catalog, tức là không bao giờ.
-        core_off.dat("connectors", "composio", False)
-        check("cài lại có hiệu lực NGAY, không cần sửa file catalog",
-              mcp_catalog.get("composio") is not None)
+    core_off.dat('connectors', 'composio', True)
+    check('load() leaves out the removed one', len(mcp_catalog.load()) == total - 1)
+    check('get() of the removed one is None', mcp_catalog.get('composio') is None)
+    check(
+        'tat_ca() still lists it, for the Removed section',
+        'composio' in mcp_catalog.tat_ca(),
+    )
+    public_ids = {card['id'] for card in mcp_catalog.public_catalog()}
+    check(
+        'public_catalog drops it too, because it reads through load()',
+        'composio' not in public_ids,
+    )
+    matched = mcp_catalog.match_url('https://connect.composio.dev/mcp') or {}
+    check('match_url no longer lands on the removed connector', matched.get('id') != 'composio')
 
-        # ─────────────── 3. Chốt mồ côi ───────────────
-        goc_load = mcp_store._load
+    # The cache key must include the removed list and not just the catalog file mtime, or a
+    # removal would only apply once somebody edited the catalog, which is never.
+    core_off.dat('connectors', 'composio', False)
+    check(
+        'reinstalling applies at once, with no catalog edit',
+        mcp_catalog.get('composio') is not None,
+    )
 
-        def _gia():
-            return {"version": 2, "connections": [
-                {"id": "c-loi", "connector_id": "composio", "slug": "a", "label": "Composio A",
-                 "enabled": True, "perm": "full"},
-                {"id": "c-custom", "connector_id": "custom", "slug": "tu-khai",
-                 "label": "Tự khai", "enabled": True, "perm": "full",
-                 "transport": "http", "url": "https://vi-du.dev/mcp"},
-                {"id": "c-la", "connector_id": "khong-he-ton-tai", "slug": "b",
-                 "label": "Nguồn lạ", "enabled": True, "perm": "full"},
-            ]}
 
-        mcp_store._load = _gia
-        try:
-            ids = {c["id"] for c in mcp_store.resolved(enabled_only=False)}
-            check("kết nối theo connector CÒN trong kho thì vẫn chạy", "c-loi" in ids)
-            check("kết nối 'Tự thêm' KHÔNG bị coi là mồ côi (nếu sai thì mọi custom chết sạch)",
-                  "c-custom" in ids)
-            check("kết nối trỏ vào connector không tồn tại thì KHÔNG được dựng dial spec",
-                  "c-la" not in ids)
+def check_orphan_rule():
+    real_load = mcp_store._load
+    mcp_store._load = fake_store_three_kinds
+    try:
+        running = resolved_ids()
+        check('a connection on a connector still in the catalog keeps running', 'c-loi' in running)
+        check(
+            "a 'Tự thêm' connection is not an orphan (getting this wrong kills every custom one)",
+            'c-custom' in running,
+        )
+        check(
+            'a connection on a connector that does not exist gets no dial spec',
+            'c-la' not in running,
+        )
 
-            mc = {o["id"]: o for o in mcp_store.orphans()}
-            check("orphans() nêu đúng cái lạ", set(mc) == {"c-la"})
-            check("và nói rõ nó KHÔNG có trong kho (phải cài từ Naota Store, không phải cài lại)",
-                  mc["c-la"]["co_trong_kho"] is False)
+        orphans = orphans_by_id()
+        check('orphans() names exactly the unknown one', set(orphans) == {'c-la'})
+        check(
+            'and says it is NOT in the catalog (install from NAOSO Store, not reinstall)',
+            orphans['c-la']['co_trong_kho'] is False,
+        )
 
-            # Gỡ composio -> kết nối theo nó thành mồ côi và phải IM.
-            core_off.dat("connectors", "composio", True)
-            ids2 = {c["id"] for c in mcp_store.resolved(enabled_only=False)}
-            check("gỡ connector thì kết nối theo nó DỪNG chạy", "c-loi" not in ids2)
-            check("nhưng kết nối 'Tự thêm' không bị ảnh hưởng", "c-custom" in ids2)
-            mc2 = {o["id"]: o for o in mcp_store.orphans()}
-            check("orphans() nêu nó", "c-loi" in mc2)
-            check("và nói rõ CÓ trong kho, tức cài lại là chạy tiếp",
-                  mc2["c-loi"]["co_trong_kho"] is True)
-            core_off.dat("connectors", "composio", False)
-            check("cài lại thì kết nối chạy tiếp, không phải đấu lại",
-                  "c-loi" in {c["id"] for c in mcp_store.resolved(enabled_only=False)})
-        finally:
-            mcp_store._load = goc_load
+        # Taking composio out turns its connection into an orphan that must stop.
+        core_off.dat('connectors', 'composio', True)
+        running = resolved_ids()
+        check('removing a connector stops the connections built on it', 'c-loi' not in running)
+        check("while the 'Tự thêm' connection carries on", 'c-custom' in running)
+        orphans = orphans_by_id()
+        check('orphans() now lists it', 'c-loi' in orphans)
+        check(
+            'and says it IS in the catalog, so a reinstall brings it back',
+            orphans['c-loi']['co_trong_kho'] is True,
+        )
+        core_off.dat('connectors', 'composio', False)
+        check(
+            'after reinstalling the connection runs again without being reconnected',
+            'c-loi' in resolved_ids(),
+        )
     finally:
-        core_off.STORE = goc_store
-        core_off._cache.update(sig=None, data={})
-        mcp_catalog._cache.update(sig=None, by_id={})
+        mcp_store._load = real_load
 
-# ─────────────── 4. Không di trú dữ liệu: catalog gốc không bị sửa ───────────────
-check("system/mcp-catalog.json KHÔNG bị sửa một byte nào trong cả vòng gỡ và cài lại",
-      CATALOG.read_bytes() == truoc_khi_chay)
 
-# ─────────────── 5. Canary: lọc phải ở load(), và trạng thái ở STATE_DIR ───────────────
-src_cat = (SERVER / "mcp_catalog.py").read_text(encoding="utf-8")
-i_load = src_cat.index("def load()")
-i_sau = src_cat.index("def tat_ca()")
-check("việc lọc nằm trong load(), không phải ở chỗ hiển thị",
-      "_da_go()" in src_cat[i_load:i_sau])
-check("tat_ca() KHÔNG lọc (nó phục vụ khu Đã gỡ)",
-      "_da_go()" not in src_cat[i_sau:i_sau + 700])
+CATALOG_FILE = ROOT / 'system' / 'mcp-catalog.json'
+catalog_bytes_before = CATALOG_FILE.read_bytes()
 
-src_off = (SERVER / "core_off.py").read_text(encoding="utf-8")
-check("sổ đã gỡ nằm ở STATE_DIR, không sửa vào cây code",
-      'STORE = STATE_DIR / "core-off.json"' in src_off)
-check("ghi bằng tmp + replace (một lần ghi bị cắt không được làm hỏng file)",
-      ".json.tmp" in src_off and "tmp.replace(STORE)" in src_off)
+with tempfile.TemporaryDirectory() as scratch:
+    real_store_path = core_off.STORE
+    core_off.STORE = Path(scratch) / 'core-off.json'
+    forget_cached_state()
+    try:
+        check_removed_list()
+        check_catalog_layer()
+        check_orphan_rule()
+    finally:
+        core_off.STORE = real_store_path
+        forget_cached_state()
 
-src_store = (SERVER / "mcp_store.py").read_text(encoding="utf-8")
-i_res = src_store.index("def resolved(")
-than = src_store[i_res:i_res + 3000]
-check("chốt mồ côi tha 'custom' ra một cách tường minh",
-      'c["connector_id"] != "custom"' in than)
+# ---- no migration: the shipped catalog file is left alone ----
+check(
+    'system/mcp-catalog.json is byte for byte the same after removing and reinstalling',
+    CATALOG_FILE.read_bytes() == catalog_bytes_before,
+)
 
-src_main = (SERVER / "main.py").read_text(encoding="utf-8")
-check("có endpoint gỡ / cài lại", '@app.post("/connect/core-toggle")' in src_main)
-i_ep = src_main.index('@app.post("/connect/core-toggle")')
-than_ep = src_main[i_ep:i_ep + 2000]
-check("gỡ mà đang có kết nối thì phải hỏi lại, không làm âm thầm",
-      "need_confirm" in than_ep)
-# Nhánh XEM TRƯỚC (`plan`) phải TRẢ VỀ trước khi có bất kỳ lần ghi nào.
-#
-# Vì sao đây là thứ đáng canh: trước đây giao diện chỉ biết "cái gì sắp dừng" bằng cách
-# gọi thẳng lệnh gỡ rồi đọc lỗi 409. Với connector CHƯA có kết nối nào - tức ca thường - lần
-# gọi đó gỡ luôn, xong mới tới lượt hỏi. Một cú bấm nhầm vào dấu × ở góc thẻ là dịch vụ biến
-# mất, không ai hỏi câu nào. Thứ tự trong hàm chính là bất biến giữ điều đó.
-check("có nhánh xem trước không đụng gì", '"plan": True' in than_ep)
-check("CANARY: nhánh xem trước nằm TRƯỚC lệnh ghi sổ",
-      than_ep.index('"plan": True') < than_ep.index("core_off.dat("))
-check("và làm mới cache hub sau khi đổi", "mcp_hub.invalidate_cache()" in than_ep)
-check("/connect/catalog trả cả danh sách đã gỡ và mồ côi",
-      '"removed"' in src_main and '"orphans": mcp_store.orphans()' in src_main)
+# ---- source pins: where the filter lives and where the state is kept ----
+catalog_source = source_of(SERVER, 'mcp_catalog.py')
+load_at = catalog_source.index('def load()')
+everything_at = catalog_source.index('def tat_ca()')
+check(
+    'the filter runs inside load(), not at display time',
+    '_removed_core()' in catalog_source[load_at:everything_at],
+)
+check(
+    'tat_ca() does not filter, since it feeds the Removed section',
+    '_removed_core()' not in catalog_source[everything_at : everything_at + 700],
+)
 
-src_js = (DASHBOARD / "console.js").read_text(encoding="utf-8")
-check("giao diện có nút gỡ và nút cài lại",
-      "data-coreoff" in src_js and "data-coreon" in src_js)
-check("và có băng báo kết nối đang dừng vì thiếu dịch vụ", "banMoCoi" in src_js)
-# Kết nối mồ côi vì khuôn đã dọn sang kho (đã dọn 16 cái) phải được chỉ ĐÚNG đường về.
-# Câu cũ xui người dùng nâng cấp app hoặc bỏ kết nối đi. Từ nay câu đó vừa sai (nâng cấp
-# không mọc lại khuôn nữa) vừa nguy hiểm (bỏ kết nối là vứt luôn credential đã đấu).
-check("mồ côi vì khuôn ra kho thì chỉ sang Naota Store, không xui xoá kết nối",
-      "Naota Store" in src_js and "data-mocoi" in src_js)
-check("CANARY: không còn xui người dùng xoá kết nối để chữa mồ côi",
-      "cập nhật app, hoặc xoá kết nối" not in src_js)
-check("thẻ 'Tự thêm' không có nút gỡ", 'con.id === "custom" ? ""' in src_js)
+core_off_source = source_of(SERVER, 'core_off.py')
+check(
+    'the removed list lives in STATE_DIR, never inside the code tree',
+    'STORE = STATE_DIR / "core-off.json"' in core_off_source
+    or "STORE = STATE_DIR / 'core-off.json'" in core_off_source,
+)
+check(
+    'it is written through a temp file and replace, so a cut write cannot corrupt it',
+    '.json.tmp' in core_off_source and 'tmp.replace(STORE)' in core_off_source,
+)
 
-# Trang Kết nối tách hai tab. Nó vốn gộp "thứ đang chạy" và "thứ đấu thêm được" vào
-# một mạch cuộn, nên người đã đấu vài chục tài khoản phải cuộn hết đống đó mới tới chỗ đấu mới.
-check("trang Kết nối có hai khối tách rời",
-      'id="mcpTabDaNoi"' in src_js and 'id="mcpTabSanCo"' in src_js)
-# Ẩn chứ KHÔNG bỏ khỏi DOM: phần dây nối bên dưới tìm theo id và chạy MỘT lần cho cả hai khối.
-# Vẽ lẻ từng khối là mọi nút của khối kia mất handler mà không ai thấy cho tới lúc bấm.
-check("khối ẩn vẫn nằm trong DOM để dây nối chạy một lần cho cả hai",
-      '.hidden = v !== "danoi"' in src_js and '.hidden = v !== "sanco"' in src_js)
-# Trang tự vẽ lại sau mỗi lần đấu/ngắt/gỡ. Biến tab nằm trong renderConnect thì mỗi thao tác
-# lại quăng người dùng về tab đầu.
-check("tab đang mở sống ngoài renderConnect nên vẽ lại không mất chỗ đứng",
-      src_js.index("let _mcpTab") < src_js.index("async function renderConnect"))
-# Chữ của ô trống đã vào từ điển i18n, nên soi chuỗi tiếng Việt literal trong .js là
-# hết thấy. Bảo đảm không đổi, chỉ đổi chỗ chứng cứ, nên phải kiểm ĐỦ HAI VẾ: console.js ghép
-# đúng ba khoá theo đúng thứ tự (mở tab + <b>tên tab</b> + phần đuôi), và ba khoá đó trong
-# vi.json mang đúng câu cần có. Thiếu vế nào cũng hở: chỉ kiểm khoá thì đổi nội dung khoá thành
-# câu ngược nghĩa vẫn xanh, chỉ kiểm từ điển thì gỡ hẳn dòng chữ khỏi giao diện vẫn xanh.
-_vi = json.loads((DASHBOARD / "i18n" / "vi.json").read_text(encoding="utf-8"))
-_ghep_o_trong = re.search(
+store_source = source_of(SERVER, 'mcp_store.py')
+resolved_at = store_source.index('def resolved(')
+resolved_body = store_source[resolved_at : resolved_at + 3000]
+check(
+    "the orphan rule spares 'custom' by name",
+    'template is None and connector_id != _CUSTOM' in resolved_body
+    and "_CUSTOM = 'custom'" in store_source,
+)
+
+main_source = source_of(SERVER, 'main.py')
+check('there is a remove / reinstall endpoint', '@app.post("/connect/core-toggle")' in main_source)
+toggle_at = main_source.index('@app.post("/connect/core-toggle")')
+toggle_body = main_source[toggle_at : toggle_at + 2000]
+check(
+    'removing a connector that still has connections asks first instead of acting silently',
+    'need_confirm' in toggle_body,
+)
+# The preview branch (`plan`) has to return before anything is written. The page used to learn
+# what would stop by calling the real removal and reading the 409. For a connector with no
+# connections, the common case, that call simply removed it before any question was asked, so
+# one stray click on the corner x made a service vanish. The order inside the handler is what
+# keeps that from coming back.
+check('there is a preview branch that changes nothing', '"plan": True' in toggle_body)
+check(
+    'CANARY: the preview branch comes before the write to the removed list',
+    toggle_body.index('"plan": True') < toggle_body.index('core_off.dat('),
+)
+registry_change_body = main_source.split('def _after_mcp_registry_change(', 1)[1]
+registry_change_body = registry_change_body.split('\n\n\n', 1)[0]
+check(
+    'and the hub cache is refreshed after a change',
+    '_after_mcp_registry_change()' in toggle_body
+    and 'mcp_hub.invalidate_cache()' in registry_change_body,
+)
+check(
+    '/connect/catalog returns both the removed list and the orphans',
+    '"removed"' in main_source and '"orphans": mcp_store.orphans()' in main_source,
+)
+
+console_source = source_of(DASHBOARD, 'console.js')
+check(
+    'the page has a remove button and a reinstall button',
+    'data-coreoff' in console_source and 'data-coreon' in console_source,
+)
+check(
+    'and a banner for connections paused by a missing service',
+    'const orphanNote = orphans.length' in console_source and 'cs.cn_orphan_head' in console_source,
+)
+# Connections orphaned because their template moved to the store must be pointed the right way.
+# The old text told people to upgrade the app or delete the connection, which is now wrong
+# (an upgrade no longer brings the template back) and harmful (deleting throws away the
+# credentials already set up).
+check(
+    'an orphan whose template moved to the store points at NAOSO Store, not at deleting',
+    'NAOSO Store' in console_source and 'data-mocoi' in console_source,
+)
+check(
+    'CANARY: the page no longer suggests deleting the connection to fix an orphan',
+    'cập nhật app, hoặc xoá kết nối' not in console_source,
+)
+custom_card_pattern = (
+    r"connector\.id === 'custom'\s*\?\s*''\s*:\s*'<button class=\"cat-x\" data-coreoff="
+)
+check(
+    "the 'Tự thêm' card has no remove button",
+    re.search(custom_card_pattern, console_source) is not None,
+)
+
+# The Connections page is split into two tabs. It used to run what is connected and what could be
+# added in one long scroll, so someone with dozens of accounts scrolled past all of them first.
+check(
+    'the Connections page has two separate panes',
+    'id="mcpTabDaNoi"' in console_source and 'id="mcpTabSanCo"' in console_source,
+)
+# Hidden, not removed from the DOM: the wiring below looks elements up by id and runs once for
+# both panes. Rendering one pane at a time would leave every button of the other without a handler.
+check(
+    'the hidden pane stays in the DOM so the wiring runs once for both',
+    "connectedPane.hidden = value !== 'danoi'" in console_source
+    and "catalogPane.hidden = value !== 'sanco'" in console_source,
+)
+# The page redraws after every connect, disconnect or removal. A tab variable inside
+# renderConnect would throw the user back to the first tab each time.
+check(
+    'the open tab is kept outside renderConnect so a redraw keeps it',
+    console_source.index('let _mcpTab') < console_source.index('async function renderConnect'),
+)
+# The empty-state text moved into the i18n dictionary, so the Vietnamese literal is no longer in
+# the .js. The promise is unchanged; only the evidence moved. Both halves are checked: console.js
+# joins the three keys in order (lead text + <b>tab name</b> + tail), and those keys in vi.json
+# say the right thing. Checking only the keys would pass a reversed sentence; checking only the
+# dictionary would pass a page that dropped the text.
+vietnamese = json.loads(source_of(DASHBOARD, 'i18n', 'vi.json'))
+empty_state_joined = re.search(
     r'cs\.cn_empty_a[\s\S]{0,60}<b>[\s\S]{0,60}cs\.cn_tab_sanco[\s\S]{0,60}</b>'
-    r'[\s\S]{0,60}cs\.cn_empty_b', src_js)
-_cau_o_trong = _vi.get("cs.cn_empty_a", "") + _vi.get("cs.cn_tab_sanco", "") + _vi.get("cs.cn_empty_b", "")
-check("ô trống chỉ đúng tab cần mở, không chỉ xuống 'Kho bên dưới' nữa",
-      bool(_ghep_o_trong)
-      and "mở tab" in _vi.get("cs.cn_empty_a", "")
-      and "Kết nối sẵn có" in _vi.get("cs.cn_tab_sanco", "")
-      and "Kho bên dưới" not in _cau_o_trong
-      and "trong Kho bên dưới" not in src_js)
+    r'[\s\S]{0,60}cs\.cn_empty_b',
+    console_source,
+)
+empty_state_text = ''.join(
+    vietnamese.get(key, '') for key in ('cs.cn_empty_a', 'cs.cn_tab_sanco', 'cs.cn_empty_b')
+)
+check(
+    "the empty state names the tab to open instead of 'Kho bên dưới'",
+    bool(empty_state_joined)
+    and 'mở tab' in vietnamese.get('cs.cn_empty_a', '')
+    and 'Kết nối sẵn có' in vietnamese.get('cs.cn_tab_sanco', '')
+    and 'Kho bên dưới' not in empty_state_text
+    and 'trong Kho bên dưới' not in console_source,
+)
 
-# Hàng tab phải có LỚP RIÊNG. Trang này gán lại onclick cho MỌI `.cat-chip` trong trang để lọc
-# danh mục dịch vụ; dùng chung lớp là handler của tab bị đè mất sạch, và triệu chứng đánh lừa
-# hoàn toàn - viên thuốc vẫn sáng lên nên trông như tab chạy, chỉ có khối hiển thị là đứng im.
-check("hàng tab dùng lớp riêng, không đụng lớp của chip lọc danh mục",
-      'class="tab-kho' in src_js)
-_ham_tab = src_js[src_js.index("function hangTabKho"):src_js.index("function hangTabKho") + 1400]
-# Soi chỗ GÁN LỚP thật, không soi cả đoạn: chú thích trong hàm có nhắc tên `.cat-chip` để
-# giải thích vì sao tránh nó, và một canary đỏ vì đọc trúng lời giải thích thì vô dụng.
-check("và không nút nào trong hàm dựng tab mang lớp cat-chip",
-      'class="cat-chip' not in _ham_tab)
-check("lớp tab-kho có kiểu dáng riêng trong css",
-      ".tab-kho" in (DASHBOARD / "console.css").read_text(encoding="utf-8"))
+# The tab row needs a class of its own. This page reassigns onclick on every `.cat-chip` to filter
+# services; sharing that class wipes the tab handlers, and the symptom misleads: the pill still
+# lights up as if it worked while the panes never switch.
+check(
+    'the tab row uses its own class, apart from the category filter chips',
+    'class="tab-kho' in console_source,
+)
+tab_builder_at = console_source.index('function hangTabKho')
+tab_builder = console_source[tab_builder_at : tab_builder_at + 1400]
+# Look at real class assignments only: a comment in that function mentions `.cat-chip` to explain
+# why it is avoided, and a canary tripped by its own explanation is no use.
+check('no button built in that function carries cat-chip', 'class="cat-chip' not in tab_builder)
+check(
+    'the tab-kho class has its own css',
+    '.tab-kho' in source_of(DASHBOARD, 'console.css'),
+)
 
-# `zlAgo` là tên còn sót lại của một module Zalo đã gỡ, KHÔNG hề được định nghĩa. Nó ném
-# ReferenceError giữa vòng tô chấm sức khoẻ, mà forEach không bắt lỗi, nên mọi kết nối sau cái
-# đầu tiên có `checked_at` đều không được tô - và vòng làm mới 60 giây lại ném thêm một lần.
-check("không còn gọi hàm zlAgo đã biến mất", "+ zlAgo(" not in src_js)
-check("và có hàm thay thế được định nghĩa thật",
-      "function _lucNao" in src_js and "_lucNao(rec.checked_at)" in src_js)
+# `zlAgo` was left behind by a Zalo module that is gone, and it was never defined. The
+# ReferenceError hit inside the health-dot loop, forEach does not catch it, so every connection
+# after the first with `checked_at` stayed unpainted, and the 60 second refresh threw again.
+check('the vanished zlAgo helper is no longer called', '+ zlAgo(' not in console_source)
+check(
+    'and its replacement is really defined',
+    'function _lucNao' in console_source and '_lucNao(record.checked_at)' in console_source,
+)
 
-# ============================================================
-# Connector của app hiện TRONG kho, và gỡ rồi thì phải thấy là đã gỡ
-# ============================================================
-# Kho hiển thị gộp: connector đi kèm app nằm cùng lưới với gói tải từ kho, đánh dấu
-# sẵn "Đã cài trên máy". Nếu không thế thì tab Kết nối của kho trống trơn cho tới khi ai đó
-# phát hành gói connector, mà người dùng thì chỉ muốn một chỗ để nhìn Naota nối được với gì.
+# ---- bundled connectors appear in the store and show when they were removed ----
+# The store grid mixes connectors shipped with the app and packs downloaded from the store, the
+# bundled ones marked as already installed. Otherwise the Connections tab of the store would sit
+# empty until someone published a connector pack, while users want one place to see what NAOSO
+# can reach.
 #
-# Lỗi THẬT ở bản dựng đầu: khoá loại gõ "connector" số ít trong khi `core_off.LOAI` là
-# "connectors" số nhiều. `da_go` trả rỗng hoàn toàn im lặng, nên MỌI connector mãi mãi hiện là
-# "đã cài", kể cả cái vừa bấm gỡ xong. Chỉ thấy được bằng cách mở trình duyệt ra bấm thử.
-import routes.packs as _rp   # noqa: E402
+# The real bug in the first build: the kind key was typed as "connector" while `core_off.LOAI`
+# says "connectors". `da_go` quietly answered empty, so every connector showed as installed
+# forever, even right after removing it. Only clicking through the browser revealed it.
+import routes.packs as packs_routes  # noqa: E402
 
-# Thư mục tạm RIÊNG: khối `with tempfile...` ở trên đã đóng từ lâu, đường dẫn của nó không còn.
-_tmp_kho = tempfile.TemporaryDirectory()
-_goc_store = core_off.STORE
+
+def bundled_connectors():
+    return {item['id']: item for item in packs_routes._connector_cua_app()}
+
+
+# A fresh temp folder: the one from the `with` block above is long gone.
+store_scratch = tempfile.TemporaryDirectory()
+saved_store_path = core_off.STORE
 try:
-    core_off.STORE = Path(_tmp_kho.name) / "core-off-kho.json"
+    core_off.STORE = Path(store_scratch.name) / 'core-off-kho.json'
     core_off._cache.update(sig=None, data=None)
-    ds = {x["id"]: x for x in _rp._connector_cua_app()}
-    check("kho liệt kê connector đi kèm app", len(ds) > 10)
-    check("và chúng mang đúng loại để lọc theo tab",
-          all(x["kind"] == "connector" for x in ds.values()))
-    check("kèm nguồn 'app' để giao diện biết gỡ bằng core_off chứ không phải trình gỡ gói",
-          all(x["nguon"] == "app" for x in ds.values()))
-    check("chưa gỡ gì thì tất cả hiện là đã cài", all(x["installed"] for x in ds.values()))
+    listed = bundled_connectors()
+    check('the store lists the connectors bundled with the app', len(listed) > 10)
+    check(
+        'each carries the kind the tab filter uses',
+        all(item['kind'] == 'connector' for item in listed.values()),
+    )
+    check(
+        "each has source 'app', so the page removes it through core_off and not the pack remover",
+        all(item['nguon'] == 'app' for item in listed.values()),
+    )
+    check(
+        'with nothing removed every one shows as installed',
+        all(item['installed'] for item in listed.values()),
+    )
 
-    _mot = sorted(ds)[0]
-    core_off.dat("connectors", _mot, True)
-    ds2 = {x["id"]: x for x in _rp._connector_cua_app()}
-    check("gỡ một cái thì kho thấy ngay là CHƯA cài", ds2[_mot]["installed"] is False)
-    check("và những cái khác không bị ảnh hưởng",
-          all(v["installed"] for k, v in ds2.items() if k != _mot))
+    chosen = sorted(listed)[0]
+    core_off.dat('connectors', chosen, True)
+    after_removal = bundled_connectors()
+    check(
+        'removing one shows it as NOT installed right away',
+        after_removal[chosen]['installed'] is False,
+    )
+    check(
+        'and leaves the others as they were',
+        all(item['installed'] for key, item in after_removal.items() if key != chosen),
+    )
 
-    core_off.dat("connectors", _mot, False)
-    ds3 = {x["id"]: x for x in _rp._connector_cua_app()}
-    check("cài lại thì về đúng trạng thái cũ", ds3[_mot]["installed"] is True)
+    core_off.dat('connectors', chosen, False)
+    after_reinstall = bundled_connectors()
+    check('reinstalling restores the earlier state', after_reinstall[chosen]['installed'] is True)
 
-    # ── Đường DI TRÚ: app bỏ dần connector, kho nhận lại ──
-    # Kho có sẵn gói cho 26 connector đi kèm app. Chừng nào app còn cấp một id thì
-    # gói cấp đúng id đó KHÔNG cài được (luật chống bẻ hướng một kết nối đang đăng nhập thật),
-    # nên thẻ của kho phải bị giấu - hiện hai thẻ mà một cái bấm không được là tệ hơn hẳn.
-    check("app còn cấp thì id nằm trong danh sách đang chiếm", _mot in _rp._id_app_dang_cap())
-    core_off.dat("connectors", _mot, True)
-    # Gỡ rồi thì id thôi bị chiếm: thẻ của kho hiện ra VÀ cài được. Không trừ phần đã gỡ thì
-    # người dùng gỡ dịch vụ của app đi là mất luôn đường lấy bản của kho.
-    check("gỡ rồi thì id thôi bị chiếm, gói của kho vào được",
-          _mot not in _rp._id_app_dang_cap())
-    core_off.dat("connectors", _mot, False)
+    # Migration path: the app gives up bundled connectors one by one and the store takes them.
+    # The store already has packs for 26 bundled connectors. While the app still provides an id,
+    # a pack providing that same id cannot install (it would hijack a connection that is signed
+    # in), so the store card has to stay hidden: two cards where one cannot be clicked is worse.
+    check(
+        'an id the app still provides counts as taken',
+        chosen in packs_routes._id_app_dang_cap(),
+    )
+    core_off.dat('connectors', chosen, True)
+    # Once removed the id is free: the store card shows up and installs. Without subtracting
+    # removals, dropping the app's service would also lose the way to the store's version.
+    check(
+        'after removal the id is free and the store pack can go in',
+        chosen not in packs_routes._id_app_dang_cap(),
+    )
+    core_off.dat('connectors', chosen, False)
 
 finally:
-    core_off.STORE = _goc_store
+    core_off.STORE = saved_store_path
     core_off._cache.update(sig=None, data=None)
-    _tmp_kho.cleanup()
+    store_scratch.cleanup()
 
-# `packs.py` phải dùng CÙNG một luật, nếu không giao diện hiện thẻ cài được mà trình nạp vẫn
-# từ chối - hỏng theo kiểu khó hiểu nhất: bấm Cài xong không có gì xảy ra.
-_src_packs = (SERVER / "packs.py").read_text(encoding="utf-8")
-check("trình nạp gói cũng trừ phần đã gỡ khi tính id bị chiếm",
-      'set(mcp_catalog.tat_ca()) - core_off.da_go("connectors")' in _src_packs)
+# `packs.py` has to apply the same rule, or the page offers an installable card that the loader
+# then rejects: the most confusing failure there is, where pressing Install does nothing.
+check(
+    'the pack loader also subtracts removals when working out taken ids',
+    "set(catalog) - core_off.da_go('connectors')" in source_of(SERVER, 'packs.py'),
+)
 
-# Mỗi mục connector trong kho khai id nó cấp, để chỗ giấu thẻ trùng có cái mà so.
-_src_store = (SERVER / "packs_store.py").read_text(encoding="utf-8")
-check("bộ đọc danh mục giữ lại `provides.connectors`", '"provides"' in _src_store)
-_src_rt = (SERVER / "routes" / "packs.py").read_text(encoding="utf-8")
-check("kho giấu thẻ trùng với dịch vụ app đang cấp",
-      "app_dang_cap" in _src_rt and "_id_app_dang_cap" in _src_rt)
+# Each connector entry in the store declares the id it provides, which the duplicate hiding needs.
+check(
+    'the catalog reader keeps `provides.connectors`',
+    "'provides'" in source_of(SERVER, 'packs_store.py'),
+)
+packs_routes_source = source_of(SERVER, 'routes', 'packs.py')
+check(
+    'the store hides cards that duplicate a service the app provides',
+    'app_dang_cap' in packs_routes_source and '_id_app_dang_cap' in packs_routes_source,
+)
 
-if _fails:
-    print(f"\nFAIL - test_loi_go_duoc: {len(_fails)} lỗi: {_fails}")
+if failures:
+    print(f'\nFAIL - test_loi_go_duoc: {len(failures)} lỗi: {failures}')
     sys.exit(1)
-print("\nOK - test_loi_go_duoc: tất cả pass")
+print('\nOK - test_loi_go_duoc: tất cả pass')

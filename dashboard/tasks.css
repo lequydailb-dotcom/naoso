@@ -633,7 +633,7 @@ input.nv-subt:focus { box-shadow: 0 2px 0 var(--accent); }
    one left edge for title, meta and icons; icons flush right at the title's first line; bold only for what matters;
    each task a card; on the phone the card corner and the round tick are concentric (radius 10 + gap 6 = 16px). */
 
-/* the four tiles + Naota's line */
+/* the four tiles + NAOSO's line */
 .nv-pu { margin: 6px 0 4px; }
 .nv-pus { margin: 4px 0 12px; }
 button.nv-hs-t { width: 100%; min-width: 0; font: inherit; color: var(--text); text-align: left; cursor: pointer; transition: transform .12s, border-color .15s, background .15s; }

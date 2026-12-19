@@ -1,9 +1,10 @@
-"""Resonance M2: phần nối trong main.py. Phân nhánh sau lượt và dòng gợi ý trong system prompt.
+"""Resonance M2 wiring inside main.py: the branch taken after a turn and the hint in the system prompt.
 
     python tests/run.py resonance_mvp_main -v
 
-Brain chưa bật thì không có gì chạy, không tạo kho, prompt không dài thêm chữ nào.
+While the brain has Resonance off nothing runs, no store file appears and the prompt gains no text.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
 import sys
@@ -11,8 +12,8 @@ import tempfile
 import time
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix="naota-resonance-m2m-")
-os.environ["NAOTA_STATE_DIR"] = _STATE
+state_dir = tempfile.mkdtemp(prefix='naota-resonance-m2m-')
+os.environ['NAOTA_STATE_DIR'] = state_dir
 
 import main  # noqa: E402
 import luot_dang_chay  # noqa: E402
@@ -21,258 +22,500 @@ import resonance as R  # noqa: E402
 import resonance_store as RS  # noqa: E402
 import asyncio  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
+    print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-BRAIN = str(Path(tempfile.mkdtemp(prefix="brain-m-")).resolve())
-USER = "Theo dõi giúp anh thư mục Inbox, mỗi khi có ghi chú mới thì gom vào bản tổng hợp."
-SID, MID = "sess_m2", 7
+brain = str(Path(tempfile.mkdtemp(prefix='brain-m-')).resolve())
+inbox_request = 'Theo dõi giúp anh thư mục Inbox, mỗi khi có ghi chú mới thì gom vào bản tổng hợp.'
+session = 'sess_m2'
+first_mid = 7
+web_chat = f'{main.WEB_CHAT_PREFIX}{session}'
 
-# ───────────── brain chưa bật ─────────────
-check("tắt: _resonance_after_turn không làm gì", main._resonance_after_turn(SID, BRAIN, MID, time.time(), None) is None)
-check("tắt: không tạo kho resonance.sqlite3", not (Path(_STATE) / "resonance.sqlite3").exists())
-p_off = main.build_system_prompt(BRAIN)
-check("tắt: system prompt không nhắc naota_goal", "naota_goal" not in p_off)
 
-# ───────────── bật (A1: theo agent, trong lượt của agent đó) ─────────────
+def after_turn(mid, since, sid=session):
+    return main._resonance_after_turn(sid, brain, mid, since, None)
+
+
+def brain_key():
+    return main._brain_key(brain)
+
+
+def as_agent():
+    return RS.Principal('agent', 'naota', brain_key())
+
+
+# Phase one: Resonance switched off for this brain.
+check('off: _resonance_after_turn does nothing', after_turn(first_mid, time.time()) is None)
+check(
+    'off: the resonance.sqlite3 store is not created',
+    not (Path(state_dir) / 'resonance.sqlite3').exists(),
+)
+prompt_off = main.build_system_prompt(brain)
+check('off: the system prompt never mentions naota_goal', 'naota_goal' not in prompt_off)
+
+# Phase two: switched on per agent (A1), only inside that agent's own turn.
 import _resonance_agent as RA  # noqa: E402
-RA.preapprove()  # A4: chủ dự án cho phép phạm vi ngay sau khi lập (D1); xem _resonance_agent.preapprove
-(Path(BRAIN) / "Naota").mkdir(parents=True, exist_ok=True)
-(Path(BRAIN) / "Naota" / "resonance.json").write_text('{"enabled": true}', encoding="utf-8")
-check("công tắc brain cũ bật mà chưa có agent nào: prompt vẫn không nhắc naota_goal (không còn cấp quyền)",
-      "naota_goal" not in main.build_system_prompt(BRAIN))
-AG = RA.enable(main._resonance_store(), BRAIN)
+
+# A4 / D1: the owner approves the scope right after the goal is formed; see RA.preapprove.
+RA.preapprove()
+naota_dir = Path(brain) / 'Naota'
+naota_dir.mkdir(parents=True, exist_ok=True)
+(naota_dir / 'resonance.json').write_text('{"enabled": true}', encoding='utf-8')
+check(
+    'legacy brain switch on but no agent yet: the prompt still leaves naota_goal out',
+    'naota_goal' not in main.build_system_prompt(brain),
+)
+agent = RA.enable(main._resonance_store(), brain)
 
 
-def in_turn(mid, text, fn):
-    """Như run_turn: phần sau lượt chạy TRONG ngữ cảnh lượt của agent (bỏ ngữ cảnh ở finally)."""
-    with RA.turn(AG, SID, mid, text, BRAIN):
-        return fn()
+def in_turn(mid, text, action):
+    """Run `action` inside the agent's turn context, the way run_turn wraps its post-turn work."""
+    with RA.turn(agent, session, mid, text, brain):
+        return action()
 
 
-p_on = in_turn(MID, USER, lambda: main.build_system_prompt(BRAIN))
-check("bật: system prompt có dòng gợi ý naota_goal", "naota_goal op=create" in p_on)
-# Trần nâng từ 450 lên 650 khi dòng gợi ý thêm ranh giới bốn loại việc và đường tìm tool theo engine.
-# the "Plugins đang chạy" line lists the first 12 plugins by name, so turning the goal plugin on
-# pushes a different name off the end and the length swings with whatever plugin happens to sort last
-# (adding naota-login took it to 655). That line is not the hint this check bounds, so it is left out.
-def _no_plugin_line(p):
-    return "\n".join(l for l in p.splitlines() if not l.startswith("Plugins running:"))
-check("bật: dòng gợi ý ngắn (dưới 650 ký tự)",
-      0 < len(_no_plugin_line(p_on)) - len(_no_plugin_line(p_off)) < 650)
-check("ngoài lượt của agent: prompt không có dòng gợi ý lập mục tiêu",
-      "naota_goal op=create" not in main.build_system_prompt(BRAIN))
+prompt_on = in_turn(first_mid, inbox_request, lambda: main.build_system_prompt(brain))
+check('on: the system prompt carries the naota_goal hint', 'naota_goal op=create' in prompt_on)
 
-t0 = time.time() - 1
-d = in_turn(MID, USER, lambda: main._resonance_after_turn(SID, BRAIN, MID, t0, None))
-check("bật, lượt không gọi tool: answer_now", d is not None and d.kind == "answer_now")
-check("không có id tin nhắn thì không phân nhánh",
-      in_turn(MID, USER, lambda: main._resonance_after_turn(SID, BRAIN, 0, t0, None)) is None)
-check("lượt không thuộc agent (chat thường): không phân nhánh",
-      main._resonance_after_turn(SID, BRAIN, MID, t0, None) is None)
 
-# Bộ não gọi naota_goal trong lượt (như engine sẽ gọi qua hub), rồi main phân nhánh sau lượt
-tools, route = plugins_host.plugin_tools("full", BRAIN, scope_vault=False)
-out = in_turn(MID, USER, lambda: asyncio.run(route["naota_goal"]["call"]({
-    "op": "create", "understanding": "Bản tổng hợp ghi chú mới trong Inbox",
-    "criteria": [{"description": "Bản tổng hợp có mặt", "evaluator": "artifact_contract",
-                  "params": {"path": "Inbox/tong-hop.md"}}],
-    "relevant_quote": "mỗi khi có ghi chú mới thì gom vào bản tổng hợp",
-    "horizon": {"kind": "event", "event": "có ghi chú mới trong Inbox"}, "mode": "maintain"})))
-check("tool trong lượt: lập được mục tiêu", "Đã lập mục tiêu" in out)
-d = in_turn(MID, USER, lambda: main._resonance_after_turn(SID, BRAIN, MID, t0, None))
-check("sau lượt có lập mục tiêu: create_goal", d is not None and d.kind == "create_goal" and d.goal_id)
-_wk = [w for w in main._resonance_store().wakes(RS.Principal("agent", "naota", main._brain_key(BRAIN)), d.goal_id)
-       if w["kind"] == "work"]
-check("bàn giao cuối lượt: nhả lịch việc nền đã giữ khi lập trong lượt chat (đánh giá ngay)",
-      bool(_wk) and _wk[0]["due_at"] <= time.time() + 1)
-g = main._resonance_store().get(RS.Principal("owner", "owner", main._brain_key(BRAIN)), d.goal_id)
-check("mục tiêu thuộc đúng brain theo _brain_key", g is not None and g.request_ref == R.message_ref(SID, MID))
-check("A1: mục tiêu gắn đúng agent của lượt", g is not None and g.agent_key == AG["agent_key"])
-check("vùng đầu ra nằm trong brain", Path(g.output_root).resolve().is_relative_to(Path(BRAIN)))
+# The ceiling went from 450 to 650 once the hint spelled out the four kinds of work and how each
+# engine finds the tool. The "Plugins running:" line names only the first 12 plugins, so enabling
+# the goal plugin pushes some other name off the end and its length depends on sort order (adding
+# naota-login made it 655). That line is not part of the hint being bounded, so it is dropped.
+def without_plugin_line(prompt):
+    kept = [row for row in prompt.splitlines() if not row.startswith('Plugins running:')]
+    return '\n'.join(kept)
 
-# Việc Kanban giao trong lượt cho đúng khung chat
-tid = main.tasks_feature.store.enqueue(BRAIN, "Gom ghi chú", "gom", chat_id=f"{main.WEB_CHAT_PREFIX}{SID}")
-check("tạo được việc Kanban thử", bool(tid))
-d2 = in_turn(MID + 1, "x", lambda: main._resonance_after_turn(SID, BRAIN, MID + 1, t0, None))
-check("lượt giao việc Kanban cho đúng khung chat: task_now", d2 is not None and d2.kind == "task_now")
-d3 = in_turn(MID + 2, "x", lambda: main._resonance_after_turn(SID, BRAIN, MID + 2, time.time() + 5, None))
-check("việc Kanban tạo trước lượt không tính", d3 is not None and d3.kind == "answer_now")
 
-# Lỗi trong khâu phân nhánh không được làm hỏng lượt chat
-_old = main._resonance_store
-main._resonance_store = lambda: (_ for _ in ()).throw(RuntimeError("kho hỏng"))
+hint_growth = len(without_plugin_line(prompt_on)) - len(without_plugin_line(prompt_off))
+check('on: the hint stays short (under 650 characters)', 0 < hint_growth < 650)
+check(
+    'outside the agent turn: no goal hint in the prompt',
+    'naota_goal op=create' not in main.build_system_prompt(brain),
+)
+
+turn_start = time.time() - 1
+decision = in_turn(first_mid, inbox_request, lambda: after_turn(first_mid, turn_start))
+check('on, turn without tools: answer_now', decision is not None and decision.kind == 'answer_now')
+check(
+    'no message id means no branch',
+    in_turn(first_mid, inbox_request, lambda: after_turn(0, turn_start)) is None,
+)
+check(
+    'a plain chat turn that belongs to no agent: no branch',
+    after_turn(first_mid, turn_start) is None,
+)
+
+# The brain calls naota_goal mid-turn (as an engine would through the hub); main branches afterwards.
+tools, route = plugins_host.plugin_tools('full', brain, scope_vault=False)
+
+
+def call_goal_tool(payload):
+    return asyncio.run(route['naota_goal']['call'](payload))
+
+
+def artifact_goal(understanding, description, params, quote, horizon, mode):
+    return {
+        'op': 'create',
+        'understanding': understanding,
+        'criteria': [
+            {'description': description, 'evaluator': 'artifact_contract', 'params': params}
+        ],
+        'relevant_quote': quote,
+        'horizon': horizon,
+        'mode': mode,
+    }
+
+
+summary_goal = artifact_goal(
+    'Bản tổng hợp ghi chú mới trong Inbox',
+    'Bản tổng hợp có mặt',
+    {'path': 'Inbox/tong-hop.md'},
+    'mỗi khi có ghi chú mới thì gom vào bản tổng hợp',
+    {'kind': 'event', 'event': 'có ghi chú mới trong Inbox'},
+    'maintain',
+)
+tool_reply = in_turn(first_mid, inbox_request, lambda: call_goal_tool(summary_goal))
+check('tool inside the turn: the goal is formed', 'Đã lập mục tiêu' in tool_reply)
+decision = in_turn(first_mid, inbox_request, lambda: after_turn(first_mid, turn_start))
+check(
+    'after a goal-forming turn: create_goal',
+    decision is not None and decision.kind == 'create_goal' and decision.goal_id,
+)
+work_wakes = [
+    wake
+    for wake in main._resonance_store().wakes(as_agent(), decision.goal_id)
+    if wake['kind'] == 'work'
+]
+check(
+    'end-of-turn handoff releases the background wake held during the chat turn (judged at once)',
+    bool(work_wakes) and work_wakes[0]['due_at'] <= time.time() + 1,
+)
+owner_view = RS.Principal('owner', 'owner', brain_key())
+goal = main._resonance_store().get(owner_view, decision.goal_id)
+check(
+    'the goal belongs to the brain named by _brain_key',
+    goal is not None and goal.request_ref == R.message_ref(session, first_mid),
+)
+check(
+    'A1: the goal is tied to the agent of the turn',
+    goal is not None and goal.agent_key == agent['agent_key'],
+)
+check(
+    'the output area sits inside the brain',
+    Path(goal.output_root).resolve().is_relative_to(Path(brain)),
+)
+
+# A Kanban job handed to this very chat during the turn.
+task_id = main.tasks_feature.store.enqueue(brain, 'Gom ghi chú', 'gom', chat_id=web_chat)
+check('a sample Kanban job is queued', bool(task_id))
+task_mid = first_mid + 1
+decision = in_turn(task_mid, 'x', lambda: after_turn(task_mid, turn_start))
+check(
+    'turn that queued Kanban work for this chat: task_now',
+    decision is not None and decision.kind == 'task_now',
+)
+late_mid = first_mid + 2
+decision = in_turn(late_mid, 'x', lambda: after_turn(late_mid, time.time() + 5))
+check(
+    'Kanban jobs created before the turn do not count',
+    decision is not None and decision.kind == 'answer_now',
+)
+
+
+# A broken store inside the branching step must not break the chat turn.
+def broken_store():
+    raise RuntimeError('kho hỏng')
+
+
+real_store = main._resonance_store
+main._resonance_store = broken_store
 try:
-    check("kho lỗi: _resonance_after_turn nuốt lỗi, trả None",
-          in_turn(99, "x", lambda: main._resonance_after_turn(SID, BRAIN, 99, t0, None)) is None)
+    check(
+        'store failure: _resonance_after_turn swallows it and returns None',
+        in_turn(99, 'x', lambda: after_turn(99, turn_start)) is None,
+    )
 finally:
-    main._resonance_store = _old
+    main._resonance_store = real_store
 
-# ───────────── M3: cổng bằng chứng thật và nhịp scheduler ─────────────
-_g_ev = R.GoalRecord(id="g_evtest", brain_id=BRAIN, owner="naota", revision=1, output_root=BRAIN, session_id=SID)
+# Phase three (M3): the real evidence gate and the scheduler tick.
+evidence_text = 'Nội dung bằng chứng thử'
+probe_goal = R.GoalRecord(
+    id='g_evtest', brain_id=brain, owner='naota', revision=1, output_root=brain, session_id=session
+)
 try:
-    _eid = main._RESONANCE_EVIDENCE.put(_g_ev, "act_evtest01", "Nội dung bằng chứng thử", {"kind": "test"})
-    _back = main._RESONANCE_EVIDENCE.valid(_eid)
-    check("M3 cổng bằng chứng: ghi vào EvidenceStore thật rồi đọc lại đúng nội dung và hash",
-          _back is not None and _back["text"] == "Nội dung bằng chứng thử"
-          and _back["content_hash"] == __import__("hashlib").sha256("Nội dung bằng chứng thử".encode()).hexdigest())
-except RuntimeError as _e:
-    # Máy không có khoá mã hoá hoặc runtime tắt: put phải ném lỗi rõ, Resonance coi như chưa có bằng chứng.
-    check(f"M3 cổng bằng chứng: không có mã hoá/runtime thì ném lỗi rõ ({_e})", "unavailable" in str(_e)
-          or "disabled" in str(_e))
-check("M3 cổng bằng chứng: id lạ thì không có gì", main._RESONANCE_EVIDENCE.valid("ev_khong_co") is None)
-_dp = main._resonance_deps(main._brain_key(BRAIN))
-check("M3 _resonance_deps: principal là agent của đúng brain, engine là engine Resonance chỉ chữ",
-      _dp is not None and _dp.principal.brain_id == main._brain_key(BRAIN) and _dp.principal.kind == "agent"
-      and _dp.engine_factory is main._resonance_engine and _dp.brain_root == main._brain_key(BRAIN))
-check("M3 _resonance_deps: brain không tồn tại thì không dựng", main._resonance_deps(str(Path(BRAIN) / "khong-co")) is None)
+    stored_id = main._RESONANCE_EVIDENCE.put(
+        probe_goal, 'act_evtest01', evidence_text, {'kind': 'test'}
+    )
+    read_back = main._RESONANCE_EVIDENCE.valid(stored_id)
+    expected_hash = __import__('hashlib').sha256(evidence_text.encode()).hexdigest()
+    check(
+        'M3 evidence gate: a real EvidenceStore write reads back with the same text and hash',
+        read_back is not None
+        and read_back['text'] == evidence_text
+        and read_back['content_hash'] == expected_hash,
+    )
+except RuntimeError as err:
+    # No encryption key, or the runtime is off: put must fail loudly and Resonance sees no evidence.
+    check(
+        f'M3 evidence gate: without encryption/runtime put raises a clear error ({err})',
+        'unavailable' in str(err) or 'disabled' in str(err),
+    )
+check(
+    'M3 evidence gate: an unknown id yields nothing',
+    main._RESONANCE_EVIDENCE.valid('ev_khong_co') is None,
+)
+deps = main._resonance_deps(brain_key())
+check(
+    'M3 _resonance_deps: agent principal of this brain, text-only Resonance engine',
+    deps is not None
+    and deps.principal.brain_id == brain_key()
+    and deps.principal.kind == 'agent'
+    and deps.engine_factory is main._resonance_engine
+    and deps.brain_root == brain_key(),
+)
+check(
+    'M3 _resonance_deps: a missing brain builds nothing',
+    main._resonance_deps(str(Path(brain) / 'khong-co')) is None,
+)
 
-# Một mục tiêu đi trọn vòng trên host: tool tạo -> tick nền làm -> sản phẩm vào brain -> báo đúng khung chat.
-_USER3 = "Viết giúp anh ghi chú Inbox/tom-tat.md tóm tắt ba việc: gọi thợ máy lạnh, nộp báo cáo quý, mua quà cho mẹ."
-_out3 = in_turn(301, _USER3, lambda: asyncio.run(route["naota_goal"]["call"]({
-    "op": "create", "understanding": "Ghi chú tóm tắt ba việc trong Inbox",
-    "criteria": [{"description": "Ghi chú có đủ ba việc", "evaluator": "artifact_contract",
-                  "params": {"path": "Inbox/tom-tat.md", "must_contain": ["máy lạnh", "báo cáo quý", "quà"]}}],
-    "relevant_quote": "Viết giúp anh ghi chú Inbox/tom-tat.md",
-    "horizon": {"kind": "review", "at_iso": "2027-01-01T09:00:00+07:00"}, "mode": "achieve"})))
-check("M3 lời dặn của tool: nói rõ làm tiếp ở nền và kết quả tự về khung chat", "làm tiếp ở NỀN" in _out3)
-_g3 = main._resonance_store().find_by_key(RS.Principal("agent", "naota", main._brain_key(BRAIN)),
-                                         R.message_ref(SID, 301))
-# Như run_turn: hết lượt thì bàn giao (lịch việc nền được giữ từ lúc tool lập mục tiêu tới đây).
-_d3 = in_turn(301, _USER3, lambda: main._resonance_after_turn(SID, BRAIN, 301, time.time() - 1, None))
-check("bàn giao lượt 301: không có Write nên không tiếp nhận, mục tiêu vẫn chờ việc nền làm",
-      _d3 is not None and _d3.kind == "create_goal"
-      and not [e for e in main._resonance_store().events(RS.Principal("agent", "naota", main._brain_key(BRAIN)),
-                                                         _g3.id) if e["kind"] == "artifact_adopted"])
-
-# Bộ não Write bản đạt ngay trong lượt rồi lập mục tiêu (pilot lần 3): sự kiện Write đi qua đúng helper các nhánh
-# engine trong main gọi, bàn giao tiếp nhận, nhịp nền KHÔNG gọi engine cho mục tiêu này.
-_USER4 = "Viết giúp anh ghi chú Inbox/ban-chat.md liệt kê hai việc: gọi thợ máy lạnh, nộp báo cáo quý."
-_TXT4 = "# Việc\n\n- Gọi thợ máy lạnh\n- Nộp báo cáo quý\n"
-_t4 = RA.turn(AG, SID, 302, _USER4, BRAIN)
-_t4.__enter__()
-main._resonance_note_write(SID, 302, BRAIN, {"type": "tool_call", "name": "Write", "id": "toolu_302",
-                                             "input": {"file_path": str(Path(BRAIN) / "Inbox" / "ban-chat.md"),
-                                                       "content": _TXT4}})
-# Biên nhận chỉ thành khi có kết quả THÀNH CÔNG gắn đúng id lời gọi (review mã bàn giao, P1-1).
-main._resonance_note_write(SID, 302, BRAIN, {"type": "tool_result", "tool_use_id": "toolu_302", "is_error": False,
-                                             "content": "File created"})
-(Path(BRAIN) / "Inbox").mkdir(parents=True, exist_ok=True)
-(Path(BRAIN) / "Inbox" / "ban-chat.md").write_text(_TXT4, encoding="utf-8")
-asyncio.run(route["naota_goal"]["call"]({
-    "op": "create", "understanding": "Ghi chú hai việc trong Inbox",
-    "criteria": [{"description": "Ghi chú có đủ hai việc", "evaluator": "artifact_contract",
-                  "params": {"path": "Inbox/ban-chat.md", "must_contain": ["máy lạnh", "báo cáo quý"]}}],
-    "relevant_quote": "Viết giúp anh ghi chú Inbox/ban-chat.md",
-    "horizon": {"kind": "review", "at_iso": "2027-01-01T09:00:00+07:00"}, "mode": "achieve"}))
-_P4 = RS.Principal("agent", "naota", main._brain_key(BRAIN))
-_g4 = main._resonance_store().find_by_key(_P4, R.message_ref(SID, 302))
-main._resonance_after_turn(SID, BRAIN, 302, time.time() - 1, None)
-_t4.__exit__(None, None, None)
-# A4 (D1): lượt 302 LẬP mục tiêu nên chưa có phạm vi lúc lượt bắt đầu; Write trong lượt không được tiếp nhận (bytes lạ
-# ở đích, như A2), không có bằng chứng chat_output. Bàn giao vẫn chạy (niêm liên kết, nhả lịch).
-check("bàn giao lượt 302 (lượt lập, A4): Write trong lượt KHÔNG được tiếp nhận, không có bằng chứng chat_output",
-      _g4 is not None and [e["kind"] for e in main._resonance_store().events(_P4, _g4.id)].count("artifact_adopted") == 0
-      and [x["kind"] for x in main._resonance_store().evidence_for(_P4, _g4.id, _g4.revision)] == []
-      and (main._resonance_store().handoff(_P4, _g4.id, _g4.revision) or {}).get("status") == "done")
-_calls, _sent = {"n": 0}, []
+# One goal around the full host loop: tool forms it, background tick works it, the file lands in the
+# brain, and the report goes to the right chat.
+three_tasks_request = (
+    'Viết giúp anh ghi chú Inbox/tom-tat.md tóm tắt ba việc: '
+    'gọi thợ máy lạnh, nộp báo cáo quý, mua quà cho mẹ.'
+)
+review_horizon = {'kind': 'review', 'at_iso': '2027-01-01T09:00:00+07:00'}
+three_tasks_goal = artifact_goal(
+    'Ghi chú tóm tắt ba việc trong Inbox',
+    'Ghi chú có đủ ba việc',
+    {'path': 'Inbox/tom-tat.md', 'must_contain': ['máy lạnh', 'báo cáo quý', 'quà']},
+    'Viết giúp anh ghi chú Inbox/tom-tat.md',
+    review_horizon,
+    'achieve',
+)
+tool_reply = in_turn(301, three_tasks_request, lambda: call_goal_tool(three_tasks_goal))
+check(
+    'M3 tool reply: says the work continues in the background and the result comes back to chat',
+    'làm tiếp ở NỀN' in tool_reply,
+)
+background_goal = main._resonance_store().find_by_key(as_agent(), R.message_ref(session, 301))
+# Like run_turn: the handoff happens when the turn ends (the wake was held since the tool call).
+handoff = in_turn(301, three_tasks_request, lambda: after_turn(301, time.time() - 1))
 
 
-class _Eng:
+def adopted_events(goal_id):
+    events = main._resonance_store().events(as_agent(), goal_id)
+    return [event for event in events if event['kind'] == 'artifact_adopted']
+
+
+check(
+    'handoff of turn 301: no Write, so nothing adopted and the goal waits for background work',
+    handoff is not None
+    and handoff.kind == 'create_goal'
+    and not adopted_events(background_goal.id),
+)
+
+# Third pilot: the brain Writes a passing file during the turn and then forms the goal. The Write
+# goes through the same helper main's engine branches call; the handoff adopts it and the tick
+# must not call the engine for this goal.
+two_tasks_request = (
+    'Viết giúp anh ghi chú Inbox/ban-chat.md liệt kê hai việc: gọi thợ máy lạnh, nộp báo cáo quý.'
+)
+two_tasks_text = '# Việc\n\n- Gọi thợ máy lạnh\n- Nộp báo cáo quý\n'
+written_path = Path(brain) / 'Inbox' / 'ban-chat.md'
+turn_302 = RA.turn(agent, session, 302, two_tasks_request, brain)
+turn_302.__enter__()
+write_call = {
+    'type': 'tool_call',
+    'name': 'Write',
+    'id': 'toolu_302',
+    'input': {'file_path': str(written_path), 'content': two_tasks_text},
+}
+main._resonance_note_write(session, 302, brain, write_call)
+# A receipt only counts with a SUCCESSFUL result bound to the same call id (handoff review P1-1).
+write_result = {
+    'type': 'tool_result',
+    'tool_use_id': 'toolu_302',
+    'is_error': False,
+    'content': 'File created',
+}
+main._resonance_note_write(session, 302, brain, write_result)
+written_path.parent.mkdir(parents=True, exist_ok=True)
+written_path.write_text(two_tasks_text, encoding='utf-8')
+call_goal_tool(
+    artifact_goal(
+        'Ghi chú hai việc trong Inbox',
+        'Ghi chú có đủ hai việc',
+        {'path': 'Inbox/ban-chat.md', 'must_contain': ['máy lạnh', 'báo cáo quý']},
+        'Viết giúp anh ghi chú Inbox/ban-chat.md',
+        review_horizon,
+        'achieve',
+    )
+)
+chat_goal = main._resonance_store().find_by_key(as_agent(), R.message_ref(session, 302))
+main._resonance_after_turn(session, brain, 302, time.time() - 1, None)
+turn_302.__exit__(None, None, None)
+# A4 / D1: turn 302 FORMED the goal, so no scope existed when it began. Its Write is not adopted
+# (foreign bytes at the target, as in A2) and leaves no chat_output evidence. The handoff still
+# runs: the link is sealed and the wake released.
+store = main._resonance_store()
+check(
+    'handoff of turn 302 (forming turn, A4): the Write is NOT adopted and no chat_output evidence',
+    chat_goal is not None
+    and [e['kind'] for e in store.events(as_agent(), chat_goal.id)].count('artifact_adopted') == 0
+    and [item['kind'] for item in store.evidence_for(as_agent(), chat_goal.id, chat_goal.revision)]
+    == []
+    and (store.handoff(as_agent(), chat_goal.id, chat_goal.revision) or {}).get('status') == 'done',
+)
+
+engine_calls = {'n': 0}
+notified = []
+
+
+class ScriptedEngine:
     max_wall_s = None
 
     def is_available(self):
         return True
 
     async def query(self, prompt):
-        _calls["n"] += 1
-        yield {"type": "final", "content": "# Tóm tắt\n\n- Nộp báo cáo quý\n- Gọi thợ máy lạnh\n- Mua quà cho mẹ\n"}
+        engine_calls['n'] += 1
+        summary = '# Tóm tắt\n\n- Nộp báo cáo quý\n- Gọi thợ máy lạnh\n- Mua quà cho mẹ\n'
+        yield {'type': 'final', 'content': summary}
 
 
-async def _fake_notify(owner_chat, text, **kw):
-    _sent.append((owner_chat, text))
-    return True, ""
+async def record_notify(owner_chat, text, **kw):
+    notified.append((owner_chat, text))
+    return True, ''
 
-_old_eng, _old_notify = main._resonance_engine, main._notify_owner
-main._resonance_engine = lambda s, t="resonance": (_Eng(), {"provider": "fake", "text_only": True})
-main._notify_owner = _fake_notify
+
+def scripted_engine(s, t='resonance'):
+    return ScriptedEngine(), {'provider': 'fake', 'text_only': True}
+
+
+real_engine = main._resonance_engine
+real_notify = main._notify_owner
+main._resonance_engine = scripted_engine
+main._notify_owner = record_notify
 try:
     asyncio.run(main._resonance_tick())
 finally:
-    main._resonance_engine, main._notify_owner = _old_eng, _old_notify
-_g3b = main._resonance_store().get(RS.Principal("agent", "naota", main._brain_key(BRAIN)), _g3.id)
-_P3 = RS.Principal("agent", "naota", main._brain_key(BRAIN))
-check("M3 trọn vòng: mục tiêu này được làm đúng một lượt engine (tick cũng làm mục tiêu khác đang tới hạn)",
-      len([x for x in main._resonance_store().actions(_P3, _g3.id) if x["kind"] == "work"]) == 1)
-check("M3 trọn vòng: sản phẩm nằm đúng chỗ trong brain", (Path(BRAIN) / "Inbox" / "tom-tat.md").is_file())
-check("M3 trọn vòng: mục tiêu thành công sau khi host kiểm bằng chứng", _g3b.status == "succeeded")
-check("bản chat đã tiếp nhận: mục tiêu 302 đạt mà KHÔNG có lượt việc nền nào",
-      main._resonance_store().get(_P4, _g4.id).status == "succeeded"
-      and not [x for x in main._resonance_store().actions(_P4, _g4.id) if x["kind"] == "work"])
-check("M3 trọn vòng: báo về ĐÚNG khung chat web của phiên đã giao, có link sản phẩm",
-      any(c == f"{main.WEB_CHAT_PREFIX}{SID}" and "Inbox/tom-tat.md" in t for c, t in _sent))
-_calls["n"] = 0
-main._resonance_engine = lambda s, t="resonance": (_Eng(), {"provider": "fake", "text_only": True})
+    main._resonance_engine = real_engine
+    main._notify_owner = real_notify
+
+
+def work_actions(goal_id):
+    return [a for a in main._resonance_store().actions(as_agent(), goal_id) if a['kind'] == 'work']
+
+
+finished = main._resonance_store().get(as_agent(), background_goal.id)
+check(
+    'M3 full loop: this goal got exactly one engine pass (the tick also serves other due goals)',
+    len(work_actions(background_goal.id)) == 1,
+)
+check(
+    'M3 full loop: the file sits at the right place in the brain',
+    (Path(brain) / 'Inbox' / 'tom-tat.md').is_file(),
+)
+check(
+    'M3 full loop: the goal succeeds after the host checks the evidence',
+    finished.status == 'succeeded',
+)
+check(
+    'adopted chat file: goal 302 succeeds WITHOUT any background work pass',
+    main._resonance_store().get(as_agent(), chat_goal.id).status == 'succeeded'
+    and not work_actions(chat_goal.id),
+)
+check(
+    'M3 full loop: reported to the SAME web chat of the session, with a link to the file',
+    any(chat == web_chat and 'Inbox/tom-tat.md' in text for chat, text in notified),
+)
+engine_calls['n'] = 0
+main._resonance_engine = scripted_engine
 try:
     asyncio.run(main._resonance_tick())
 finally:
-    main._resonance_engine = _old_eng
-check("M3 trọn vòng: nhịp sau không có gì tới hạn thì không gọi engine", _calls["n"] == 0)
+    main._resonance_engine = real_engine
+check('M3 full loop: a later tick with nothing due never calls the engine', engine_calls['n'] == 0)
 
-# ───────────── mọi nhánh web mang id tin gốc tới run_turn (review, P2-1) ─────────────
-# run_turn nằm trong closure của websocket nên không gọi thẳng được; kiểm bằng AST các chỗ gọi nó.
+# Phase four: every web path hands the original message id to run_turn (review P2-1). run_turn
+# lives inside the websocket closure and cannot be called directly, so its call sites are read
+# from the AST instead.
 import ast  # noqa: E402
 
-_tree = ast.parse(Path(main.__file__).read_text(encoding="utf-8"))
-_fns = {n.name: n for n in ast.walk(_tree) if isinstance(n, (ast.AsyncFunctionDef, ast.FunctionDef))}
+main_tree = ast.parse(Path(main.__file__).read_text(encoding='utf-8'))
+functions = {
+    node.name: node
+    for node in ast.walk(main_tree)
+    if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+}
 
 
-def _calls(node, name):
-    return [n for n in ast.walk(node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-            and n.func.id == name]
+def calls_named(node, name):
+    found = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == name:
+            found.append(sub)
+    return found
 
 
-def _kw(call, name):
-    return next((k.value for k in call.keywords if k.arg == name), None)
+def keyword(call, name):
+    for kw in call.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
 
 
-_voice = _calls(_fns["run_voice_turn"], "run_turn")
-check("giọng nói chuyển bộ não chính: mọi lời gọi run_turn đều truyền user_mid",
-      len(_voice) >= 2 and all(_kw(c, "user_mid") is not None for c in _voice))
-_goc = [c for c in _voice if any(isinstance(a, ast.BinOp) for a in c.args)]
-check("đường giữ câu gốc: user_text là lời người dùng, không kèm ghi chú câu nghe của host",
-      len(_goc) == 1 and _kw(_goc[0], "user_text") is not None
-      and "GHI_CHU_CAU_NGHE" not in ast.unparse(_kw(_goc[0], "user_text")))
-_resume = _calls(_fns["_start_resumed_turn"], "run_turn")
-check("chạy lại sau hạn mức: truyền đúng user_mid và user_text của lượt gốc",
-      len(_resume) == 1 and ast.unparse(_kw(_resume[0], "user_mid")) == "user_mid"
-      and ast.unparse(_kw(_resume[0], "user_text")) == "user_text")
-_sched = _calls(_fns["_do_turn"], "_start_resumed_turn")
-# two schedules, the out-of-quota card and the half-answer "Run again" card; both carry the original turn.
-check("hẹn chạy lại mang theo id và lời người dùng của lượt gốc",
-      len(_sched) == 2 and all(_kw(c, "user_mid") is not None and _kw(c, "user_text") is not None for c in _sched))
-_ws = _fns["_start_resumed_turn"]
-_handler = next(n for n in ast.walk(_tree) if isinstance(n, ast.AsyncFunctionDef)
-                and any(f is _ws for f in ast.walk(n)) and n is not _ws)
-_direct = [c for c in _calls(_handler, "run_turn")
-           if not any(c in list(ast.walk(f)) for f in ast.walk(_handler)
-                      if isinstance(f, ast.AsyncFunctionDef) and f is not _handler)]
-check("khung chat web (thường và trả lời trong phiên quy trình): run_turn nhận user_mid=_user_mid",
-      len(_direct) >= 2 and all(ast.unparse(_kw(c, "user_mid") or ast.Constant(0)) == "_user_mid" for c in _direct))
-_vt = _calls(_handler, "run_voice_turn")
-check("khung chat web: làn nhanh giọng nói nhận user_mid=_user_mid",
-      len(_vt) == 1 and ast.unparse(_kw(_vt[0], "user_mid") or ast.Constant(0)) == "_user_mid")
-_follow = _calls(_fns["_start_followup_turn"], "run_turn")
-check("lượt nối tiếp do host tự mở (chữ của host) KHÔNG mang id tin người dùng",
-      len(_follow) == 1 and _kw(_follow[0], "user_mid") is None)
+def keyword_source(call, name):
+    return ast.unparse(keyword(call, name) or ast.Constant(0))
 
-if _fails:
-    print(f"\n{len(_fails)} FAIL:", _fails)
+
+voice_calls = calls_named(functions['run_voice_turn'], 'run_turn')
+check(
+    'voice handing over to the main brain: every run_turn call passes user_mid',
+    len(voice_calls) >= 2 and all(keyword(c, 'user_mid') is not None for c in voice_calls),
+)
+original_text_calls = [c for c in voice_calls if any(isinstance(a, ast.BinOp) for a in c.args)]
+check(
+    'path that keeps the original words: user_text is the user, without the host heard-note',
+    len(original_text_calls) == 1
+    and keyword(original_text_calls[0], 'user_text') is not None
+    and 'GHI_CHU_CAU_NGHE' not in ast.unparse(keyword(original_text_calls[0], 'user_text')),
+)
+resume_calls = calls_named(functions['_start_resumed_turn'], 'run_turn')
+check(
+    'rerun after a quota stop: passes the original user_mid and user_text',
+    len(resume_calls) == 1
+    and ast.unparse(keyword(resume_calls[0], 'user_mid')) == 'user_mid'
+    and ast.unparse(keyword(resume_calls[0], 'user_text')) == 'user_text',
+)
+# The turn engine (_run_chat_turn and helpers) schedules via `t.start_resumed`, which _do_turn
+# points at _start_resumed_turn.
+chat_turn_build = calls_named(functions['_do_turn'], '_ChatTurn')[0]
+check(
+    '_do_turn wires the resume scheduler into the turn',
+    keyword(chat_turn_build, 'start_resumed').id == '_start_resumed_turn',
+)
+resume_schedules = [
+    node
+    for node in ast.walk(main_tree)
+    if isinstance(node, ast.Call)
+    and isinstance(node.func, ast.Attribute)
+    and node.func.attr == 'start_resumed'
+    and isinstance(node.func.value, ast.Name)
+    and node.func.value.id == 't'
+]
+# Two schedules: the out-of-quota card and the half-answer "Run again" card. Both keep the turn.
+check(
+    'scheduled reruns carry the id and words of the original turn',
+    len(resume_schedules) == 2
+    and all(
+        keyword(c, 'user_mid') is not None and keyword(c, 'user_text') is not None
+        for c in resume_schedules
+    ),
+)
+resume_fn = functions['_start_resumed_turn']
+socket_handler = next(
+    node
+    for node in ast.walk(main_tree)
+    if isinstance(node, ast.AsyncFunctionDef)
+    and node is not resume_fn
+    and any(sub is resume_fn for sub in ast.walk(node))
+)
+nested_fns = [
+    sub
+    for sub in ast.walk(socket_handler)
+    if isinstance(sub, ast.AsyncFunctionDef) and sub is not socket_handler
+]
+handler_level_calls = [
+    c
+    for c in calls_named(socket_handler, 'run_turn')
+    if not any(c in list(ast.walk(inner)) for inner in nested_fns)
+]
+check(
+    'web chat (plain and replies inside a workflow session): run_turn gets user_mid=stored_mid',
+    len(handler_level_calls) >= 2
+    and all(keyword_source(c, 'user_mid') == 'stored_mid' for c in handler_level_calls),
+)
+voice_lane = calls_named(socket_handler, 'run_voice_turn')
+check(
+    'web chat: the fast voice lane gets user_mid=stored_mid',
+    len(voice_lane) == 1 and keyword_source(voice_lane[0], 'user_mid') == 'stored_mid',
+)
+followups = calls_named(functions['_start_followup_turn'], 'run_turn')
+check(
+    'a follow-up turn the host opens itself (host words) carries NO user message id',
+    len(followups) == 1 and keyword(followups[0], 'user_mid') is None,
+)
+
+if failures:
+    print(f'\n{len(failures)} FAIL:', failures)
     sys.exit(1)
-print("\nOK")
+print('\nOK')

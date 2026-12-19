@@ -1,25 +1,27 @@
-"""WebSocket compression off for every launch path.
+"""Tắt nén WebSocket ở mọi đường khởi động.
 
-Why. Safari drops the dashboard's live socket for minutes while Chrome, open on the same server at the same moment,
-stays connected. uvicorn negotiates permessage-deflate by default, and Safari's
-implementation of it fails on some compressed messages: the browser closes the socket with a protocol error (Apple
-developer forums threads 744018 and 706961). The message that trips it is sent again on every reconnect (the `hello`
-snapshot, the next streamed chunk), so the page reconnects into the same failure over and over. Without compression
-the frames are plain and every browser reads them.
+Vì sao. Safari làm rớt socket trực tiếp của dashboard hàng phút liền trong khi Chrome, mở cùng máy chủ
+cùng lúc, vẫn nối. uvicorn mặc định thương lượng permessage-deflate, mà cách Safari làm phần đó hỏng
+với vài tin đã nén: trình duyệt đóng socket với lỗi giao thức (diễn đàn nhà phát triển của Apple, chủ
+đề 744018 và 706961). Tin gây lỗi được gửi lại ở mỗi lần nối lại (ảnh chụp `hello`, đoạn stream kế
+tiếp), nên trang cứ nối lại vào đúng chỗ hỏng đó mãi. Không nén thì khung tin là chữ trơn và trình
+duyệt nào cũng đọc được.
 
-How. uvicorn is started in several ways: the Docker image (`python -m uvicorn` CLI), install.sh's systemd unit and
-nohup line, update.sh, launchd, and `python main.py`. Units already written on users' machines are not rewritten by an
-update, so a launch flag alone would miss them. uvicorn reads `config.ws_per_message_deflate` each time a WebSocket
-connection is built, and main.py is imported before the first connection, so `disable_deflate()` (called at main.py
-import) turns the setting into a read-only False on the Config class: a data descriptor on the class wins over the
-value uvicorn's __init__ stored on the instance. The cost is bandwidth only: chat frames are small text deltas.
+Làm thế nào. uvicorn được khởi động theo nhiều cách: image Docker (CLI `python -m uvicorn`), unit
+systemd và dòng nohup của install.sh, update.sh, launchd, và `python main.py`. Bản cập nhật không viết
+lại các unit đã nằm trên máy người dùng, nên chỉ thêm cờ lúc chạy là sót. uvicorn đọc
+`config.ws_per_message_deflate` mỗi lần dựng một kết nối WebSocket, và main.py được import trước kết
+nối đầu tiên, nên `disable_deflate()` (gọi lúc import main.py) biến thiết lập đó thành False chỉ đọc
+trên lớp Config: một data descriptor trên lớp thắng giá trị mà __init__ của uvicorn đã cất vào
+instance. Cái giá chỉ là băng thông: khung chat là các đoạn chữ nhỏ.
 
-`NAOTA_WS_DEFLATE=1` keeps uvicorn's compression (for a setup that needs it and has no Safari users).
+`NAOTA_WS_DEFLATE=1` giữ việc nén của uvicorn (cho cài đặt cần nó và không có người dùng Safari).
 
-`import main` no longer loads uvicorn for this (about 40 ms of every start, on a check that sits at its
-ceiling). Every launch path but `python main.py` has loaded uvicorn before main, so the patch applies at once; otherwise
-a one-shot import hook applies it the moment `uvicorn.config` loads, before any Config exists.
-"""
+`import main` không còn nạp uvicorn cho việc này (khoảng 40 ms mỗi lần khởi động, trên một phép đo
+đang chạm trần). Mọi đường khởi động trừ `python main.py` đã nạp uvicorn trước main, nên bản vá có
+hiệu lực ngay; còn không thì một import hook dùng một lần sẽ vá đúng lúc `uvicorn.config` được nạp,
+trước khi có Config nào."""
+
 from __future__ import annotations
 
 import importlib.abc
@@ -27,43 +29,50 @@ import importlib.machinery
 import os
 import sys
 
+_TARGET = 'uvicorn.config'
+_YES = ('1', 'true', 'yes', 'on')
+
 
 def wanted() -> bool:
-    """True when the operator asked to keep WebSocket compression on."""
-    return str(os.environ.get("NAOTA_WS_DEFLATE", "")).strip().lower() in ("1", "true", "yes", "on")
-
-
-def disable_deflate() -> bool:
-    """Make every uvicorn Config report ws_per_message_deflate=False. Returns True when applied."""
-    if wanted():
-        return False
-    mod = sys.modules.get("uvicorn.config")
-    if mod is not None:
-        _patch(mod)
-    elif not any(isinstance(f, _PatchOnLoad) for f in sys.meta_path):
-        sys.meta_path.insert(0, _PatchOnLoad())
-    return True
+    """True khi người vận hành muốn giữ nén WebSocket."""
+    return str(os.environ.get('NAOTA_WS_DEFLATE', '')).strip().lower() in _YES
 
 
 def _patch(uv_config) -> None:
-    uv_config.Config.ws_per_message_deflate = property(lambda self: False, lambda self, value: None)
+    always_off = property(lambda self: False, lambda self, value: None)
+    uv_config.Config.ws_per_message_deflate = always_off
 
 
 class _PatchOnLoad(importlib.abc.MetaPathFinder):
-    """Patches `uvicorn.config` right after it is executed, then removes itself."""
+    """Vá `uvicorn.config` ngay sau khi nó chạy xong, rồi tự gỡ mình ra."""
 
     def find_spec(self, name, path=None, target=None):
-        if name != "uvicorn.config":
+        if name != _TARGET:
             return None
         spec = importlib.machinery.PathFinder.find_spec(name, path)
         if spec is None or spec.loader is None:
             return None
-        run = spec.loader.exec_module
+        original_exec = spec.loader.exec_module
+        finder = self
 
         def exec_module(module):
-            run(module)
+            original_exec(module)
             _patch(module)
-            if self in sys.meta_path:
-                sys.meta_path.remove(self)
+            if finder in sys.meta_path:
+                sys.meta_path.remove(finder)
+
         spec.loader.exec_module = exec_module
         return spec
+
+
+def disable_deflate() -> bool:
+    """Làm mọi Config của uvicorn báo ws_per_message_deflate=False. True khi đã áp dụng."""
+    if wanted():
+        return False
+    loaded = sys.modules.get(_TARGET)
+    if loaded is not None:
+        _patch(loaded)
+        return True
+    if not any(isinstance(finder, _PatchOnLoad) for finder in sys.meta_path):
+        sys.meta_path.insert(0, _PatchOnLoad())
+    return True

@@ -1,4 +1,6 @@
-"""Actual lazy/hub consumers share an owned baseline, never a mutable fallback."""
+"""The lazy skill loader and the hub's naota_use_skill tool both read the task's pinned
+skill baseline, and neither quietly falls back to the live, editable file."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
@@ -14,8 +16,29 @@ from lazy_skill_runtime import LazySkillSource
 import mcp_hub
 import skill_router
 
+SCOPE_GONE = 'ERROR: task_skill_scope_unavailable'
+NO_SCOPE_DECISION = ('none', 'task_scope_unavailable')
+REPORT_REQUEST = {'name': 'report'}
+
+
+def tool_description(tools, fn_name='naota_use_skill'):
+    return next(tool['description'] for tool in tools if tool['fn'] == fn_name)
+
+
+def load_function_from_main(name):
+    """Compile one top-level function of server/main.py on its own, without importing main."""
+    main_source = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+    node = next(
+        copy.deepcopy(item)
+        for item in ast.walk(ast.parse(main_source))
+        if isinstance(item, ast.FunctionDef) and item.name == name
+    )
+    module = ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[]))
+    return compile(module, '<actual-shadow-scheduler>', 'exec')
+
 
 class TaskSkillConsumerTests(unittest.TestCase):
+    # Borrow the real fixture so both files exercise the same stores and turn plumbing.
     setUp = fixture.TaskSkillScopeTests.setUp
     new_turn = fixture.TaskSkillScopeTests.new_turn
     reset_turns = fixture.TaskSkillScopeTests.reset_turns
@@ -24,151 +47,223 @@ class TaskSkillConsumerTests(unittest.TestCase):
     events = fixture.TaskSkillScopeTests.events
 
     def bound(self):
-        scope = self.open()
-        token = self.m.bind(scope)
-        self.addCleanup(self.m.reset, token)
-        return scope
+        """Open a scope and keep it bound until the test ends."""
+        task_scope = self.open()
+        self.addCleanup(self.m.reset, self.m.bind(task_scope))
+        return task_scope
 
     def handler(self):
-        _, routes = mcp_hub._builtin_tools('full', self.brain)
-        return routes['naota_use_skill']['call']
+        _, builtin_routes = mcp_hub._builtin_tools('full', self.brain)
+        return builtin_routes['naota_use_skill']['call']
 
     @contextmanager
     def bound_here(self):
-        scope = self.open(); token = self.m.bind(scope)
-        try: yield scope
-        finally: self.m.reset(token)
+        task_scope = self.open()
+        binding = self.m.bind(task_scope)
+        try:
+            yield task_scope
+        finally:
+            self.m.reset(binding)
 
-    def test_lazy_and_warmed_hub_share_raw_hash_without_global_registry_write(self):
-        handler = self.handler()
-        before = self.registry.revision(self.brain)
-        scope = self.bound()
-        source = LazySkillSource(self.registry)
-        with patch.object(self.registry, 'refresh_skills', side_effect=AssertionError('private source')):
-            selected = source.resolve(self.brain, 'report')
-            self.assertEqual(selected.action, 'load')
-            self.path.write_bytes(self.header + b'New mutable body.')
-            with patch('skill_usage.bump') as bump:
-                actual = asyncio.run(handler({'name': 'report'}))
-            bump.assert_called_once_with(self.brain, 'report')
-        self.assertEqual(actual, self.original.decode().replace('\r\n', '\n'))
-        digest = hashlib.sha256(self.original).hexdigest()
-        self.assertTrue(selected.context_item.source_ref.endswith(digest))
-        self.assertEqual(selected.context_item.metadata['task_scope_hash'], scope.scope_hash)
-        self.assertEqual(len(self.events('ordinary_task_skill_asset')), 1)
-        self.assertEqual(self.registry.revision(self.brain), before)
+    def write_body(self, body):
+        """Keep the skill header and replace only the body."""
+        self.path.write_bytes(self.header + body)
 
-    def test_router_metadata_is_frozen_and_header_only_in_bound_task(self):
+    def edit_original(self, old, new):
+        self.path.write_bytes(self.original.replace(old, new))
+
+    def pin_events(self):
+        return self.events('ordinary_task_skill_asset')
+
+    def scope_events(self):
+        return self.events('ordinary_task_skill_scope')
+
+    def resolve_report(self):
+        return LazySkillSource(self.registry).resolve(self.brain, 'report')
+
+    def call_tool(self, use_skill, request=REPORT_REQUEST):
+        return asyncio.run(use_skill(request))
+
+    def test_lazy_loader_and_hub_return_the_same_pinned_bytes(self):
+        use_skill = self.handler()
+        registry_before = self.registry.revision(self.brain)
+        task_scope = self.bound()
+        loader = LazySkillSource(self.registry)
+        refresh_guard = AssertionError('private source')
+        with patch.object(self.registry, 'refresh_skills', side_effect=refresh_guard):
+            decision = loader.resolve(self.brain, 'report')
+            self.assertEqual(decision.action, 'load')
+            # Change the file after the pin; the hub must still answer with the pinned text.
+            self.write_body(b'New mutable body.')
+            with patch('skill_usage.bump') as usage_bump:
+                answer = self.call_tool(use_skill)
+            usage_bump.assert_called_once_with(self.brain, 'report')
+        self.assertEqual(answer, self.original.decode().replace('\r\n', '\n'))
+        pinned_hash = hashlib.sha256(self.original).hexdigest()
+        self.assertTrue(decision.context_item.source_ref.endswith(pinned_hash))
+        self.assertEqual(decision.context_item.metadata['task_scope_hash'], task_scope.scope_hash)
+        self.assertEqual(len(self.pin_events()), 1)
+        self.assertEqual(self.registry.revision(self.brain), registry_before)
+
+    def test_router_list_inside_a_task_uses_the_frozen_header_only(self):
         self.bound()
-        self.path.write_bytes(self.original.replace(b'English report', b'Changed English title'))
-        with patch.object(skill_router, 'list_skills', side_effect=AssertionError('mutable full reader')):
-            rows = skill_router.list_enabled_meta(self.brain, 'en')
-        self.assertEqual(rows[0]['name'], 'English report')
-        self.assertTrue(rows[0]['enabled'])
-        self.assertNotIn('Private original body', str(rows))
-        self.assertEqual(self.events('ordinary_task_skill_asset'), [])
+        self.edit_original(b'English report', b'Changed English title')
+        full_reader_guard = AssertionError('mutable full reader')
+        with patch.object(skill_router, 'list_skills', side_effect=full_reader_guard):
+            listed = skill_router.list_enabled_meta(self.brain, 'en')
+        self.assertEqual(listed[0]['name'], 'English report')
+        self.assertTrue(listed[0]['enabled'])
+        self.assertNotIn('Private original body', str(listed))
+        self.assertEqual(self.pin_events(), [])
 
-    def test_closed_bound_lazy_scope_never_falls_back_and_hub_never_counts(self):
-        handler = self.handler(); scope = self.bound(); scope.close()
-        with patch.object(skill_router, 'read_skill_asset', side_effect=AssertionError('mutable read')):
-            selected = LazySkillSource(self.registry).resolve(self.brain, 'report')
-            with patch('skill_usage.bump') as bump:
-                actual = asyncio.run(handler({'name': 'report'}))
-        self.assertEqual((selected.action, selected.reason), ('none', 'task_scope_unavailable'))
-        self.assertEqual(actual, 'ERROR: task_skill_scope_unavailable'); bump.assert_not_called()
+    def test_closed_scope_gives_no_fallback_and_no_usage_count(self):
+        use_skill = self.handler()
+        self.bound().close()
+        live_read_guard = AssertionError('mutable read')
+        with patch.object(skill_router, 'read_skill_asset', side_effect=live_read_guard):
+            decision = self.resolve_report()
+            with patch('skill_usage.bump') as usage_bump:
+                answer = self.call_tool(use_skill)
+        self.assertEqual((decision.action, decision.reason), NO_SCOPE_DECISION)
+        self.assertEqual(answer, SCOPE_GONE)
+        usage_bump.assert_not_called()
 
-    def test_missing_encrypted_pin_cannot_restore_legacy_loader(self):
-        handler = self.handler(); scope = self.bound(); asset = scope.read('report')
-        self.assets.blobs._path(self.owner.brain_id, asset.content_hash).unlink()
-        with patch('skill_usage.bump') as bump:
-            selected = LazySkillSource(self.registry).resolve(self.brain, 'report')
-            actual = asyncio.run(handler({'name': 'report'}))
-        self.assertEqual((selected.action, selected.reason), ('none', 'task_scope_unavailable'))
-        self.assertEqual(actual, 'ERROR: task_skill_scope_unavailable'); bump.assert_not_called()
+    def test_deleted_sealed_pin_does_not_bring_back_the_old_loader(self):
+        use_skill = self.handler()
+        pinned = self.bound().read('report')
+        self.assets.blobs._path(self.owner.brain_id, pinned.content_hash).unlink()
+        with patch('skill_usage.bump') as usage_bump:
+            decision = self.resolve_report()
+            answer = self.call_tool(use_skill)
+        self.assertEqual((decision.action, decision.reason), NO_SCOPE_DECISION)
+        self.assertEqual(answer, SCOPE_GONE)
+        usage_bump.assert_not_called()
 
-    def test_bound_empty_body_is_explicit_none_not_legacy_fallback(self):
-        self.path.write_bytes(self.header)
+    def test_skill_with_no_body_resolves_to_an_explicit_empty_answer(self):
+        self.write_body(b'')
         self.bound()
-        selected = LazySkillSource(self.registry).resolve(self.brain, 'report')
-        self.assertEqual((selected.action, selected.reason), ('none', 'body_empty'))
+        decision = self.resolve_report()
+        self.assertEqual((decision.action, decision.reason), ('none', 'body_empty'))
 
-    def test_ambiguous_bound_selection_keeps_frozen_router_metadata(self):
+    def test_unclear_request_preloads_nothing_and_keeps_frozen_metadata(self):
         self.bound()
-        selected = LazySkillSource(self.registry).resolve(self.brain, 'use skill unknown', min_score=1)
-        # An unclear request no longer falls back to the old router: nothing is preloaded, the router
-        # (names) and the turn's suggestions stay in charge.
-        self.assertEqual(selected.action, 'none')
-        self.path.write_bytes(self.original.replace(b'Bao cao du lieu', b'Changed description'))
-        self.assertEqual(skill_router.list_enabled_meta(self.brain)[0]['description'], 'Bao cao du lieu')
+        decision = LazySkillSource(self.registry).resolve(
+            self.brain, 'use skill unknown', min_score=1
+        )
+        # A vague request is left to the router's names and the turn's hints; nothing loads.
+        self.assertEqual(decision.action, 'none')
+        self.edit_original(b'Bao cao du lieu', b'Changed description')
+        self.assertEqual(
+            skill_router.list_enabled_meta(self.brain)[0]['description'], 'Bao cao du lieu'
+        )
 
-    def test_unbound_warmed_hub_still_reads_new_ordinary_bytes(self):
-        handler = self.handler()
-        self.path.write_bytes(self.header + b'Latest ordinary body.')
+    def test_without_a_bound_task_the_hub_reads_the_current_file(self):
+        use_skill = self.handler()
+        self.write_body(b'Latest ordinary body.')
         with patch('skill_usage.bump'):
-            actual = asyncio.run(handler({'name': 'report'}))
-        self.assertIn('Latest ordinary body.', actual)
-        self.assertEqual(self.events('ordinary_task_skill_scope'), [])
+            answer = self.call_tool(use_skill)
+        self.assertIn('Latest ordinary body.', answer)
+        self.assertEqual(self.scope_events(), [])
 
-    def test_hub_rechecks_scope_after_async_usage_before_returning_body(self):
-        handler = self.handler(); scope = self.bound()
-        def revoke(*args): scope.close()
-        with patch('skill_usage.bump', side_effect=revoke):
-            actual = asyncio.run(handler({'name': 'report'}))
-        self.assertEqual(actual, 'ERROR: task_skill_scope_unavailable')
+    def test_hub_checks_the_scope_again_after_the_usage_update(self):
+        use_skill = self.handler()
+        task_scope = self.bound()
 
-    def test_actual_discovery_uses_private_task_cache_and_inventory_not_global_warm_metadata(self):
-        async def exercise():
-            options = {'vault_root': self.brain, 'include_plugins': False}
+        def close_during_bump(*args):
+            task_scope.close()
+
+        with patch('skill_usage.bump', side_effect=close_during_bump):
+            answer = self.call_tool(use_skill)
+        self.assertEqual(answer, SCOPE_GONE)
+
+    def test_task_discovery_uses_its_own_cache_and_never_the_global_one(self):
+        options = {'vault_root': self.brain, 'include_plugins': False}
+
+        async def scenario():
             await mcp_hub.discover_all(**options)
-            global_cache = dict(mcp_hub._cache)
-            self.path.write_bytes(self.original.replace(b'Bao cao du lieu', b'Frozen task description'))
-            with self.bound_here() as scope:
+            shared_cache = dict(mcp_hub._cache)
+            self.edit_original(b'Bao cao du lieu', b'Frozen task description')
+            with self.bound_here() as task_scope:
                 tools, routes = await mcp_hub.discover_all(**options)
-                description = next(tool['description'] for tool in tools if tool['fn'] == 'naota_use_skill')
-                # The tool names skills, descriptions come through find=; both read the frozen scope.
-                self.assertIn('report', description)
+                # The tool lists skill names; find= supplies descriptions. Both come from the pin.
+                self.assertIn('report', tool_description(tools))
                 found = await routes['naota_use_skill']['call']({'find': 'report du lieu'})
                 self.assertIn('Frozen task description', found)
-                self.assertEqual(mcp_hub._cache, global_cache, 'private descriptor must never update global cache')
-                second_tools, second_routes = await mcp_hub.discover_all(**options)
-                self.assertIs(second_tools, tools); self.assertIs(second_routes, routes)
+                self.assertEqual(
+                    mcp_hub._cache,
+                    shared_cache,
+                    'private descriptor must never update global cache',
+                )
+                tools_again, routes_again = await mcp_hub.discover_all(**options)
+                self.assertIs(tools_again, tools)
+                self.assertIs(routes_again, routes)
                 inventory, _ = mcp_hub.registry_inventory(**options)
-                self.assertIn('report', next(t['description'] for t in inventory if t['fn'] == 'naota_use_skill'))
-                scope.close()
-                with self.assertRaises(self.m.ScopeUnavailable): await mcp_hub.discover_all(**options)
-        with patch.object(mcp_hub, '_cache', {}), \
-                patch('mcp_store.resolved', return_value=[]), \
-                patch('mcp_client.discover_resolved', new=AsyncMock(return_value=([], {}))), \
-                patch('plugins_host.has_tool_hooks', return_value=False), \
-                patch.object(mcp_hub, '_apply_lazy', side_effect=lambda tools, route, *a, **kw: (tools, route)):
-            asyncio.run(exercise())
+                self.assertIn('report', tool_description(inventory))
+                task_scope.close()
+                with self.assertRaises(self.m.ScopeUnavailable):
+                    await mcp_hub.discover_all(**options)
 
-    def test_discovery_revoked_during_async_connector_read_cannot_publish_or_return_task_tools(self):
-        async def exercise():
-            with self.bound_here() as scope:
-                async def revoke(*args, **kwargs): scope.close(); return [], {}
-                with patch('mcp_client.discover_resolved', new=revoke):
-                    with self.assertRaises(self.m.ScopeUnavailable):
-                        await mcp_hub.discover_all(vault_root=self.brain, include_plugins=False)
+        def keep_lazy_input(tools, route, *args, **kwargs):
+            return tools, route
+
+        with (
+            patch.object(mcp_hub, '_cache', {}),
+            patch('mcp_store.resolved', return_value=[]),
+            patch('mcp_client.discover_resolved', new=AsyncMock(return_value=([], {}))),
+            patch('plugins_host.has_tool_hooks', return_value=False),
+            patch.object(mcp_hub, '_apply_lazy', side_effect=keep_lazy_input),
+        ):
+            asyncio.run(scenario())
+
+    def test_scope_closed_during_connector_discovery_publishes_nothing(
+        self,
+    ):
+        async def scenario():
+            with self.bound_here() as task_scope:
+
+                async def close_mid_discovery(*args, **kwargs):
+                    task_scope.close()
+                    return [], {}
+
+                with (
+                    patch('mcp_client.discover_resolved', new=close_mid_discovery),
+                    self.assertRaises(self.m.ScopeUnavailable),
+                ):
+                    await mcp_hub.discover_all(vault_root=self.brain, include_plugins=False)
                 self.assertEqual(mcp_hub._cache, {})
-        with patch.object(mcp_hub, '_cache', {}), patch('mcp_store.resolved', return_value=[]), \
-                patch('plugins_host.has_tool_hooks', return_value=False):
-            asyncio.run(exercise())
 
-    def test_actual_shadow_scheduler_suppresses_live_and_dead_task_projection_publication(self):
-        tree = ast.parse((ROOT / 'server' / 'main.py').read_text(encoding='utf-8'))
-        function = next(copy.deepcopy(node) for node in ast.walk(tree)
-                        if isinstance(node, ast.FunctionDef) and node.name == '_schedule_registry_shadow')
+        with (
+            patch.object(mcp_hub, '_cache', {}),
+            patch('mcp_store.resolved', return_value=[]),
+            patch('plugins_host.has_tool_hooks', return_value=False),
+        ):
+            asyncio.run(scenario())
+
+    def test_shadow_scheduler_skips_live_and_closed_task_data(self):
         scheduled = []
-        def track(coroutine): scheduled.append(True); coroutine.close()
-        env = {'_track_shadow_task': track}
-        exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])),
-                     '<actual-shadow-scheduler>', 'exec'), env)
-        def invoke(): env['_schedule_registry_shadow'](self.trace, str(self.brain), [], {}, 'query', 'openai', 'inert')
-        invoke(); self.assertEqual(scheduled, [True])
-        with self.bound_here() as scope:
-            invoke(); scope.close(); invoke()
-        self.assertEqual(scheduled, [True], 'neither live nor dead task data may enter global derived source')
+
+        def record_and_drop(coroutine):
+            scheduled.append(True)
+            coroutine.close()
+
+        namespace = {'_track_shadow_task': record_and_drop}
+        exec(load_function_from_main('_schedule_registry_shadow'), namespace)
+
+        def schedule_once():
+            namespace['_schedule_registry_shadow'](
+                self.trace, str(self.brain), [], {}, 'query', 'openai', 'inert'
+            )
+
+        schedule_once()
+        self.assertEqual(scheduled, [True])
+        with self.bound_here() as task_scope:
+            schedule_once()
+            task_scope.close()
+            schedule_once()
+        self.assertEqual(
+            scheduled, [True], 'neither live nor dead task data may enter global derived source'
+        )
 
 
-if __name__ == '__main__': unittest.main()
+if __name__ == '__main__':
+    unittest.main()

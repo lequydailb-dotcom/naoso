@@ -1,699 +1,1361 @@
-/* Facebook Messenger card on the Connections page.
- *
- * The Messenger channel already answered a Page inbox; what owners got stuck on was the setup on Meta's side (user token
- * instead of Page token, short-lived token, webhook without the `messages` field, missing permissions). This card takes the
- * four things an owner can copy from developers.facebook.com and lets the server (server/messenger_setup.py) do the rest:
- * Page token, app webhook, Page subscription. It then shows a checklist, and each saved Page has Check and Repair buttons.
- *
- * Messenger used to be its own section under the connected list, with the form
- * opening inside the page. It now follows the page's own frame like every other service: a card in the "Available" grid
- * (`catCard`), the form in the shared connection dialog (`window.NaotaConnModal`, from console.js), and the connected
- * Pages as one card in the "Connected" list (`mount`), drawn only once a Page is connected.
- *
- * Log in with Facebook. The form now asks for the App ID and App secret only; the button opens Facebook's login in
- * a new tab, the card polls /messenger/oauth/result until the Pages arrive, the owner ticks Pages and picks how comments
- * are handled, and /messenger/oauth/finish connects them (server/messenger_oauth.py). Facebook's COOP header cuts the
- * opener link, so the card polls instead of waiting for a postMessage. Pasting a token is still there, folded away.
- * Each connected Page has a comment mode: off, inbox (the owner answers) or reply (the bot answers publicly).
- *
- * The server never sends a token back; the form fields are cleared after a submit. Render helpers are pure (tested with node). */
+/* The Meta card (Facebook Page, Messenger, Instagram, Threads) on the Connections page.
+
+   Main path: the owner gives App ID and secret, Facebook login opens in a new tab, and the card
+   polls /messenger/oauth/result (COOP blocks postMessage), then /messenger/oauth/finish connects
+   the ticked Pages. Pasting a token by hand is folded under it. The server never returns a token;
+   secret fields are cleared after submit. HTML builders are pure so node can test them. */
 (function () {
-  "use strict";
-  // Key boxes: masked text, not type=password (style.css [data-secret]).
-  var SECRET = 'type="text" data-secret autocomplete="off" autocapitalize="off" spellcheck="false"';
+	'use strict';
 
-  function tw(key, vars) {
-    var s = (typeof window !== "undefined" && window.t) ? window.t(key, vars) : key;
-    if (vars) {
-      s = String(s).replace(/\{(\w+)\}/g, function (m, name) {
-        return Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : m;
-      });
-    }
-    return s;
-  }
-  // The "Connected" heading counts MCP accounts (data-n, drawn by console.js) plus what the built-in cards add,
-  // each under its own data-* key (github-connect.js: data-gh, messenger-connect.js: data-fb), so neither card
-  // overwrites the other's share. Returns the new total.
-  function addToConnCount(key, n) {
-    var cnt = document.getElementById("connCount");
-    if (!cnt) return 0;
-    cnt.setAttribute("data-" + key, String(n));
-    var total = 0;
-    for (var i = 0; i < cnt.attributes.length; i++) {
-      if (cnt.attributes[i].name.indexOf("data-") === 0) total += parseInt(cnt.attributes[i].value, 10) || 0;
-    }
-    cnt.textContent = tw("cs.cn_account_n", { so: total });
-    return total;
-  }
-  function esc(t) {
-    return String(t == null ? "" : t).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
-  var ic = function (n) { return (typeof window !== "undefined" && window.ic) ? window.ic(n) : ""; };
-  function infoBtn() { var J = typeof window !== "undefined" && window.NaotaInfo; return J ? J.btn(tw("info.more")) : ""; }
-  function infoBody(html) {
-    var J = typeof window !== "undefined" && window.NaotaInfo;
-    return J ? J.body(html) : '<div class="info-body">' + html + "</div>";
-  }
-  function icon(name) {
-    return typeof window !== "undefined" && typeof window.ic === "function" ? window.ic(name) : "";
-  }
-  // Guides on GitHub: the Vietnamese interface opens docs/, every other language docs/en/.
-  var GUIDE = { full: ["31-messenger.md", "31-messenger.md"], steps: ["31-messenger-tung-buoc.md", "31-messenger-step-by-step.md"] };
-  function guideUrl(which) {
-    var vi = typeof window !== "undefined" && window.NaotaI18n && window.NaotaI18n.lang() === "vi";
-    var g = GUIDE[which];
-    return "https://github.com/vuongtex/naota/blob/main/docs/" + (vi ? g[0] : "en/" + g[1]);
-  }
-  function guideLink(which, key) {
-    return '<a class="msc-guide" href="' + esc(guideUrl(which)) + '" target="_blank" rel="noopener">' + esc(tw(key)) + " ↗</a>";
-  }
-  function brain() {
-    try { return (window.currentBrainPath && window.currentBrainPath()) || ""; } catch (e) { return ""; }
-  }
+	// Secret boxes are masked text rather than type=password (see [data-secret] in style.css).
+	var MASKED_INPUT =
+		'type="text" data-secret autocomplete="off" autocapitalize="off" spellcheck="false"';
+	var PLAIN_INPUT_TAIL = ' autocomplete="off" spellcheck="false"';
 
-  // One checklist row: ok true = green, false = red, null = warning that does not stop the bot.
-  function checklistHtml(chk) {
-    var items = (chk && chk.items) || [];
-    if (!items.length) return "";
-    return '<div class="msc-checks">' + items.map(function (i) {
-      var cls = i.ok === true ? "ok" : (i.ok === false ? "bad" : "warn");
-      var mark = icon(i.ok === true ? "check" : (i.ok === false ? "x" : "triangle-alert"));
-      return '<div class="msc-row ' + cls + '"><span class="msc-mark">' + mark + "</span>"
-        + '<div class="msc-row-main"><div class="msc-row-label">' + esc(i.label)
-        + (i.detail ? ' <span class="msc-row-detail">' + esc(i.detail) + "</span>" : "") + "</div>"
-        + (i.ok !== true && i.fix ? '<div class="msc-row-fix">' + esc(i.fix) + "</div>" : "")
-        + "</div></div>";
-    }).join("") + "</div>";
-  }
+	function hasWindow() {
+		return typeof window !== 'undefined';
+	}
 
-  function summaryHtml(chk) {
-    if (!chk || !chk.items) return "";
-    var bad = chk.items.filter(function (i) { return i.ok === false; }).length;
-    return '<div class="msc-sum ' + (bad ? "bad" : "ok") + '">'
-      + esc(bad ? tw("msc.sum_bad", { n: bad }) : tw("msc.sum_ok")) + "</div>";
-  }
+	function say(key, vars) {
+		var text = hasWindow() && window.t ? window.t(key, vars) : key;
+		if (!vars) return text;
+		return String(text).replace(/\{(\w+)\}/g, function (whole, name) {
+			return Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : whole;
+		});
+	}
 
-  // The apps one Meta connection covers (the card is "Meta", not just Messenger, with the
-  // apps beside it). WhatsApp is not one of them: it has its own number, token and webhook, so it
-  // stays its own channel. Facebook, Messenger and Instagram (through the Page) work; Threads is drawn faded
-  // with a "coming" tooltip.
-  var META_APPS = [["facebook", true], ["messenger", true], ["instagram", true], ["threads", true]];
-  function appsHtml(size) {
-    var I = typeof window !== "undefined" && window.Icons;
-    if (!I || !I.kenh) return "";
-    return '<span class="msc-apps">' + META_APPS.map(function (x) {
-      var name = I.kenhNhan ? I.kenhNhan(x[0]) : x[0];
-      return '<span class="msc-app' + (x[1] ? "" : " soon") + '" title="' + esc(x[1] ? name : tw("msc.app_soon", { app: name })) + '">'
-        + I.kenh(x[0], { size: size || "18px" }) + "</span>";
-    }).join("") + "</span>";
-  }
+	var ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	function escapeHtml(t) {
+		return String(t == null ? '' : t).replace(/[&<>"']/g, function (ch) {
+			return ESCAPES[ch];
+		});
+	}
 
-  function pageLogo(size) {
-    var I = typeof window !== "undefined" && window.Icons;
-    return I && I.kenh ? I.kenh("facebook", { size: size }) : ic("message-circle");
-  }
+	// glyph() needs window.ic set, icon() needs it callable.
+	function glyph(name) {
+		return hasWindow() && window.ic ? window.ic(name) : '';
+	}
+	function icon(name) {
+		return hasWindow() && typeof window.ic === 'function' ? window.ic(name) : '';
+	}
 
-  function accountHtml(a) {
-    var bots = (a.bots || []);
-    var botTxt = bots.length
-      ? bots.map(function (b) { return esc(b.name) + (b.enabled ? "" : " (" + esc(tw("msc.bot_off")) + ")"); }).join(", ")
-      : esc(tw("msc.no_bot"));
-    return '<div class="lv-card msc-acc" data-id="' + esc(a.id) + '">'
-      + '<div class="lv-top"><div class="lv-name"><span class="lv-ic">' + pageLogo("20px") + "</span><b>"
-      + esc(a.page_name || a.label || a.page_id) + "</b></div></div>"
-      + '<div class="lv-meta">Page ID ' + esc(a.page_id) + (a.app_id ? " · App ID " + esc(a.app_id) : "")
-      + " · " + esc(tw("msc.bots")) + ": " + botTxt + "</div>"
-      + '<div class="si-field msc-field msc-cmt-row"><label>' + esc(tw("msc.cmt_label")) + infoBtn() + "</label>"
-      + infoBody(esc(tw("msc.cmt_how")))
-      + commentSelect(a.comments || "inbox", "data-act-mode") + "</div>"
-      + privateReplyHtml(a)
-      + igRowHtml(a.instagram || {})
-      + '<div class="lv-actions"><button class="s-btn-ghost" type="button" data-act="check">' + esc(tw("msc.check")) + "</button>"
-      + '<button class="s-btn-ghost" type="button" data-act="repair">' + esc(tw("msc.repair")) + "</button>"
-      + '<button class="s-btn-ghost" type="button" data-act="renew">' + esc(tw("msc.renew")) + "</button>"
-      + '<button class="s-btn-ghost msc-del" type="button" data-act="remove">' + esc(tw("msc.remove")) + "</button></div>"
-      + '<div class="msc-slot"></div></div>';
-  }
+	function channelIcons() {
+		return hasWindow() && window.Icons;
+	}
 
-  // Whether the Page's bot may send a commenter one private message (bot_private_reply on the server).
-  // Shown only while the bot answers comments: in the other modes there is no bot turn to send it.
-  function privateReplyHtml(a) {
-    if ((a.comments || "inbox") !== "reply") return "";
-    var on = !!a.private_reply;
-    return '<div class="si-field msc-field msc-pr-row"><label>' + esc(tw("msc.pr_label")) + infoBtn() + "</label>"
-      + infoBody(esc(tw("msc.pr_how")))
-      + '<select class="js-input msc-pr" data-act-pr="1">'
-      + '<option value="1"' + (on ? " selected" : "") + ">" + esc(tw("msc.pr_on")) + "</option>"
-      + '<option value="0"' + (on ? "" : " selected") + ">" + esc(tw("msc.pr_off")) + "</option></select></div>";
-  }
+	// A channel logo from window.Icons, or `fallback` when the icon set is not there.
+	function channelLogo(channel, size, fallback) {
+		var icons = channelIcons();
+		return icons && icons.kenh ? icons.kenh(channel, { size: size }) : fallback;
+	}
 
-  // The Page's Instagram: on / off when one is connected, else how to connect it.
-  function igRowHtml(ig) {
-    var I = typeof window !== "undefined" && window.Icons;
-    var logoIg = I && I.kenh ? I.kenh("instagram", { size: "18px" }) : "";
-    if (!ig.id) {
-      return '<div class="lv-meta msc-ig-none">' + logoIg + " " + esc(tw("msc.ig_none")) + infoBtn() + "</div>"
-        + infoBody(esc(tw("msc.ig_none_how")));
-    }
-    return '<div class="si-field msc-field msc-ig-row"><label>' + logoIg + " Instagram "
-      + (ig.username ? "@" + esc(ig.username) : esc(ig.id)) + "</label>"
-      + '<select class="js-input msc-ig" data-act-ig="1">'
-      + '<option value="1"' + (ig.on ? " selected" : "") + ">" + esc(tw("msc.ig_on")) + "</option>"
-      + '<option value="0"' + (ig.on ? "" : " selected") + ">" + esc(tw("msc.ig_off")) + "</option></select></div>";
-  }
+	function infoBtn() {
+		var info = hasWindow() && window.NaotaInfo;
+		return info ? info.btn(say('info.more')) : '';
+	}
+	function infoPanel(html) {
+		var info = hasWindow() && window.NaotaInfo;
+		return info ? info.body(html) : '<div class="info-body">' + html + '</div>';
+	}
 
-  // Literal keys so the i18n test can see every one of them.
-  var FIELD_TEXT = {
-    page_id: ["msc.f_page_id", "msc.f_page_id_how"],
-    app_id: ["msc.f_app_id", "msc.f_app_id_how"],
-    app_secret: ["msc.f_app_secret", "msc.f_app_secret_how"],
-    token: ["msc.f_token", "msc.f_token_how"],
-  };
-  function field(key, type, ph) {
-    var txt = FIELD_TEXT[key];
-    return '<div class="si-field msc-field"><label>' + esc(tw(txt[0])) + infoBtn() + "</label>"
-      + infoBody(esc(tw(txt[1])))
-      + '<input class="js-input" data-f="' + key + '" ' + (type === "password" ? SECRET : 'type="' + type + '" autocomplete="off" spellcheck="false"')
-      + (ph ? ' placeholder="' + esc(ph) + '"' : "") + "></div>";
-  }
+	function currentBrain() {
+		try {
+			return (window.currentBrainPath && window.currentBrainPath()) || '';
+		} catch (e) {
+			return '';
+		}
+	}
 
-  // How the Page's comments are handled. Literal keys so the i18n test can see every one of them.
-  var CMT_TEXT = { off: "msc.cmt_off", inbox: "msc.cmt_inbox", reply: "msc.cmt_reply" };
-  function commentSelect(value, attr) {
-    return '<select class="js-input msc-cmt" ' + attr + '="1">' + ["inbox", "reply", "off"].map(function (k) {
-      return '<option value="' + k + '"' + (k === value ? " selected" : "") + ">" + esc(tw(CMT_TEXT[k])) + "</option>";
-    }).join("") + "</select>";
-  }
+	// Each built-in card writes its own data-* count on #connCount; the heading sums them.
+	function addToConnCount(key, n) {
+		var counter = document.getElementById('connCount');
+		if (!counter) return 0;
+		counter.setAttribute('data-' + key, String(n));
+		var sum = Array.prototype.reduce.call(
+			counter.attributes,
+			function (acc, attr) {
+				return attr.name.indexOf('data-') === 0 ? acc + (parseInt(attr.value, 10) || 0) : acc;
+			},
+			0,
+		);
+		counter.textContent = say('cs.cn_account_n', { so: sum });
+		return sum;
+	}
 
-  // An address the owner pastes into the Meta app, with a Copy button.
-  function copyRow(labelKey, howKey, value) {
-    return '<div class="si-field msc-field msc-copy"><label>' + esc(tw(labelKey)) + infoBtn() + "</label>"
-      + infoBody(esc(tw(howKey)))
-      + '<div class="msc-copy-row"><input class="js-input" type="text" readonly value="' + esc(value || "") + '">'
-      + '<button class="s-btn-ghost" type="button" data-copy="' + esc(value || "") + '">' + esc(tw("msc.copy")) + "</button></div></div>";
-  }
+	// Guides live on GitHub: docs/ for the Vietnamese interface, docs/en/ for every other language.
+	var GUIDE_FILES = {
+		full: ['31-messenger.md', '31-messenger.md'],
+		steps: ['31-messenger-tung-buoc.md', '31-messenger-step-by-step.md'],
+	};
+	function guideUrl(which) {
+		var vietnamese = hasWindow() && window.NaotaI18n && window.NaotaI18n.lang() === 'vi';
+		var files = GUIDE_FILES[which];
+		var page = vietnamese ? files[0] : 'en/' + files[1];
+		return 'https://github.com/vuongtex/naota/blob/main/docs/' + page;
+	}
+	function setupGuideLink(which, key) {
+		return (
+			'<a class="msc-guide" href="' +
+			escapeHtml(guideUrl(which)) +
+			'" target="_blank" rel="noopener">' +
+			escapeHtml(say(key)) +
+			' ↗</a>'
+		);
+	}
 
-  // Apps a connected Page already uses, whose App secret the server kept. One chip per app fills the App ID; the secret stays on the
-  // server, so adding a Page is just signing in again.
-  function savedAppsHtml(apps) {
-    if (!apps || !apps.length) return "";
-    return '<div class="msc-saved"><div class="lv-meta">' + esc(tw("msc.saved_apps")) + infoBtn() + "</div>"
-      + infoBody(esc(tw("msc.saved_apps_how")))
-      + '<div class="conn-accounts">' + apps.map(function (a) {
-        var pages = (a.pages || []).filter(Boolean).join(", ");
-        return '<button class="conn-chip" type="button" data-f-app="' + esc(a.app_id) + '" title="' + esc(pages) + '">'
-          + "App " + esc(a.app_id) + (pages ? " · " + esc(pages) : "") + "</button>";
-      }).join("") + "</div></div>";
-  }
-  function savedApp(apps, appId) {
-    return !!appId && (apps || []).some(function (a) { return a.app_id === appId; });
-  }
+	// Small HTML pieces shared by the builders below
 
-  function formHtml(setup, preset) {
-    var https = setup && setup.https;
-    return '<div class="msc-form">'
-      + '<div class="msc-form-head"><b>' + esc(tw("msc.form_head")) + "</b>" + infoBtn() + guideLink("full", "msc.guide") + "</div>"
-      + infoBody(esc(tw("msc.form_how_login")))
-      + (https ? "" : '<div class="msc-warn">' + esc(tw("msc.need_https")) + infoBtn() + "</div>"
-        + infoBody(esc(tw("msc.need_https_how"))))
-      + copyRow("msc.redirect", "msc.redirect_how", setup && setup.oauth_redirect)
-      + copyRow("msc.privacy", "msc.privacy_how", setup && setup.privacy_url)
-      // the same webhook address and verify token the Chatbot form shows. Connect registers the webhook by
-      // itself; these are for setting it by hand in the Meta app when that fails, without leaving this card.
-      + copyRow("msc.webhook", "msc.webhook_how", setup && setup.webhook_url)
-      + copyRow("msc.verify", "msc.verify_how", setup && setup.verify_token)
-      + savedAppsHtml(setup && setup.apps)
-      + '<div class="msc-grid">'
-      + field("app_id", "text", "987654321098765")
-      + field("app_secret", "password", "")
-      + "</div>"
-      + '<div class="si-field msc-field"><label>' + esc(tw("msc.cmt_label")) + infoBtn() + "</label>"
-      + infoBody(esc(tw("msc.cmt_how")))
-      + commentSelect("inbox", "data-f-cmt") + "</div>"
-      // Instagram rides on the same login, only when ticked (a Meta app without the Instagram use case
-      // refuses the whole login over its permissions).
-      + '<label class="msc-ig-tick"><input type="checkbox" data-f-ig="1"> ' + esc(tw("msc.ig_tick")) + "</label>"
-      + infoBtn() + infoBody(esc(tw("msc.ig_tick_how")))
-      // Post and Page insights: read_insights only when ticked, for the same reason as Instagram. Its own
-      // line; it reuses the Instagram tick's look.
-      + '<div><label class="msc-ig-tick"><input type="checkbox" data-f-insights="1"> ' + esc(tw("msc.insights_tick")) + "</label>"
-      + infoBtn() + infoBody(esc(tw("msc.insights_tick_how"))) + "</div>"
-      + '<div class="lv-form-act"><button class="s-btn" type="button" data-f="login"' + (https ? "" : " disabled") + ">"
-      + esc(tw("msc.login")) + "</button>"
-      + '<button class="s-btn-ghost" type="button" data-f="cancel">' + esc(tw("msc.cancel")) + "</button>"
-      + '<span class="lv-msg" role="status" data-f="login-msg"></span></div>'
-      + '<div class="msc-pick"></div>'
-      // The older paste flow, kept for anyone who already has a token. Folded so the login is the obvious path.
-      + '<button class="s-btn-ghost msc-manual-toggle" type="button" data-f="manual">' + esc(tw("msc.manual")) + "</button>"
-      + '<div class="msc-manual" hidden>'
-      + '<div class="msc-form-head"><b>' + esc(tw("msc.manual_head")) + "</b>" + infoBtn() + guideLink("steps", "msc.guide_steps") + "</div>"
-      + infoBody(esc(tw("msc.form_how")))
-      + '<div class="msc-grid">'
-      + field("page_id", "text", "123456789012345")
-      + field("token", "password", "EAA...")
-      + "</div>"
-      + '<div class="si-field msc-field"><label>' + esc(tw("msc.f_label")) + "</label>"
-      + '<input class="js-input" data-f="label" type="text" autocomplete="off" value="' + esc(preset && preset.label || "") + '"></div>'
-      + '<div class="lv-form-act"><button class="s-btn" type="button" data-f="go"' + (https ? "" : " disabled") + ">"
-      + esc(tw("msc.connect")) + "</button>"
-      + '<span class="lv-msg" role="status" data-f="go-msg"></span></div></div>'
-      + '<div class="msc-slot"></div></div>';
-  }
+	function note(text) {
+		return '<div class="lv-note">' + escapeHtml(text) + '</div>';
+	}
+	function metaLine(text) {
+		return '<div class="lv-meta">' + escapeHtml(text) + '</div>';
+	}
+	function chip(text) {
+		return '<span class="cb-st-chip">' + escapeHtml(text) + '</span>';
+	}
+	function slot() {
+		return '<div class="msc-slot"></div>';
+	}
+	// A bold heading row, with whatever goes after the title (info button, guide link).
+	function headRow(text, after) {
+		return '<div class="msc-form-head"><b>' + escapeHtml(text) + '</b>' + (after || '') + '</div>';
+	}
+	function plainLabel(key) {
+		return '<label>' + escapeHtml(say(key)) + '</label>';
+	}
+	// A label with its (i) button, then the folded explanation under it.
+	function explainedLabel(key, howKey) {
+		return (
+			'<label>' + escapeHtml(say(key)) + infoBtn() + '</label>' + infoPanel(escapeHtml(say(howKey)))
+		);
+	}
+	function fieldBox(extraClass, inner) {
+		return (
+			'<div class="si-field msc-field' +
+			(extraClass ? ' ' + extraClass : '') +
+			'">' +
+			inner +
+			'</div>'
+		);
+	}
+	function option(value, selected, text) {
+		return (
+			'<option value="' + value + '"' + (selected ? ' selected' : '') + '>' + text + '</option>'
+		);
+	}
+	// A yes / no picker whose value is "1" or "0".
+	function onOffSelect(cls, attr, on, onKey, offKey) {
+		return (
+			'<select class="js-input ' +
+			cls +
+			'" ' +
+			attr +
+			'="1">' +
+			option('1', on, escapeHtml(say(onKey))) +
+			option('0', !on, escapeHtml(say(offKey))) +
+			'</select>'
+		);
+	}
+	function textInput(attr, name, type, placeholder) {
+		var kind = type === 'password' ? MASKED_INPUT : 'type="' + type + '"' + PLAIN_INPUT_TAIL;
+		return (
+			'<input class="js-input" ' +
+			attr +
+			'="' +
+			name +
+			'" ' +
+			kind +
+			(placeholder ? ' placeholder="' + escapeHtml(placeholder) + '"' : '') +
+			'>'
+		);
+	}
+	// The row under a form: main button, anything between, then the status line.
+	function submitRow(attr, name, disabled, label, between, statusName) {
+		return (
+			'<div class="lv-form-act"><button class="s-btn" type="button" ' +
+			attr +
+			'="' +
+			name +
+			'"' +
+			(disabled ? ' disabled' : '') +
+			'>' +
+			escapeHtml(label) +
+			'</button>' +
+			(between || '') +
+			'<span class="lv-msg" role="status" ' +
+			attr +
+			'="' +
+			statusName +
+			'"></span></div>'
+		);
+	}
+	function tickBox(attr, key, howKey) {
+		return (
+			'<label class="msc-ig-tick"><input type="checkbox" ' +
+			attr +
+			'="1"> ' +
+			escapeHtml(say(key)) +
+			'</label>' +
+			infoBtn() +
+			infoPanel(escapeHtml(say(howKey)))
+		);
+	}
 
-  // The Pages Facebook returned, to tick. Every Page starts ticked: most owners connect all of them.
-  function pickHtml(pages) {
-    if (!pages || !pages.length) return "";
-    return '<div class="msc-pick-list"><div class="msc-form-head"><b>' + esc(tw("msc.pick_head", { n: pages.length })) + "</b></div>"
-      // A Page this NAOSO already has comes back unticked and tagged, so signing in again to add one Page does not
-      // redo the others; ticking it anyway refreshes its token. When every Page is already connected, Facebook
-      // reused the earlier choice: say how to pick more.
-      + (pages.every(function (pg) { return pg.connected; }) ? '<div class="lv-note">' + esc(tw("msc.pick_all_old")) + "</div>" : "")
-      + pages.map(function (pg) {
-        return '<label class="msc-pick-row"><input type="checkbox" data-page="' + esc(pg.id) + '"' + (pg.connected ? "" : " checked") + ">"
-          + (pg.picture ? '<img class="msc-pick-pic" alt="" src="' + esc(pg.picture) + '">' : '<span class="msc-pick-pic">' + logo("20px") + "</span>")
-          + '<span class="msc-pick-name"><b>' + esc(pg.name || pg.id) + "</b>"
-          + (pg.connected ? ' <span class="cb-st-chip">' + esc(tw("msc.pick_connected")) + "</span>" : "")
-          + '<span class="lv-meta">Page ID ' + esc(pg.id)
-          + (pg.ig_username ? " · Instagram @" + esc(pg.ig_username) : "") + "</span></span></label>";
-      }).join("")
-      + '<div class="lv-form-act"><button class="s-btn" type="button" data-f="finish">' + esc(tw("msc.finish")) + "</button>"
-      + '<span class="lv-msg" role="status" data-f="finish-msg"></span></div></div>';
-  }
+	// Server checklist: ok true green, false red, null a non-blocking warning.
+	function rowState(ok) {
+		if (ok === true) return { cls: 'ok', mark: 'check' };
+		if (ok === false) return { cls: 'bad', mark: 'x' };
+		return { cls: 'warn', mark: 'triangle-alert' };
+	}
+	function checklistRow(item) {
+		var state = rowState(item.ok);
+		var detail = item.detail
+			? ' <span class="msc-row-detail">' + escapeHtml(item.detail) + '</span>'
+			: '';
+		var fix =
+			item.ok !== true && item.fix
+				? '<div class="msc-row-fix">' + escapeHtml(item.fix) + '</div>'
+				: '';
+		return (
+			'<div class="msc-row ' +
+			state.cls +
+			'"><span class="msc-mark">' +
+			icon(state.mark) +
+			'</span>' +
+			'<div class="msc-row-main"><div class="msc-row-label">' +
+			escapeHtml(item.label) +
+			detail +
+			'</div>' +
+			fix +
+			'</div></div>'
+		);
+	}
+	function checklistHtml(chk) {
+		var rows = chk && chk.items;
+		if (!rows || !rows.length) return '';
+		return '<div class="msc-checks">' + rows.map(checklistRow).join('') + '</div>';
+	}
 
-  // One block per Page after finish: its checklist, or why it failed.
-  function resultsHtml(results) {
-    return (results || []).map(function (r) {
-      return '<div class="msc-result"><div class="msc-form-head"><b>' + esc(r.page_name || r.page_id) + "</b></div>"
-        + (r.ok ? summaryHtml(r.check) + checklistHtml(r.check)
-          + (r.repair_errors && r.repair_errors.length ? '<div class="lv-note">' + r.repair_errors.map(esc).join("<br>") + "</div>" : "")
-          : '<div class="lv-note">' + esc(r.error || tw("msc.err_net")) + "</div>") + "</div>";
-    }).join("");
-  }
+	function summaryHtml(chk) {
+		if (!chk || !chk.items) return '';
+		var failing = chk.items.filter(function (item) {
+			return item.ok === false;
+		}).length;
+		var text = failing ? say('msc.sum_bad', { n: failing }) : say('msc.sum_ok');
+		return '<div class="msc-sum ' + (failing ? 'bad' : 'ok') + '">' + escapeHtml(text) + '</div>';
+	}
 
-  async function api(url, body) {
-    try {
-      var r = await fetch(url, body === undefined ? undefined : {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      return await r.json();
-    } catch (e) { return { ok: false, error: tw("msc.err_net") }; }
-  }
+	function repairErrorsHtml(r) {
+		var errors = r.repair_errors;
+		if (!errors || !errors.length) return '';
+		return '<div class="lv-note">' + errors.map(escapeHtml).join('<br>') + '</div>';
+	}
+	function checkReport(chk) {
+		return summaryHtml(chk) + checklistHtml(chk);
+	}
 
-  function logo(size) {
-    var I = typeof window !== "undefined" && window.Icons;
-    // The Meta mark, not the Messenger bubble: this card covers messages, comments and posting.
-    return I && I.kenh ? I.kenh("meta", { size: size }) : ic("message-circle");
-  }
+	// Apps covered by one Meta connection (WhatsApp has its own channel). false = faded.
+	var META_APPS = [
+		{ app: 'facebook', live: true },
+		{ app: 'messenger', live: true },
+		{ app: 'instagram', live: true },
+		{ app: 'threads', live: true },
+	];
+	function appsHtml(size) {
+		var icons = channelIcons();
+		if (!icons || !icons.kenh) return '';
+		var badges = META_APPS.map(function (entry) {
+			var name = icons.kenhNhan ? icons.kenhNhan(entry.app) : entry.app;
+			var title = entry.live ? name : say('msc.app_soon', { app: name });
+			return (
+				'<span class="msc-app' +
+				(entry.live ? '' : ' soon') +
+				'" title="' +
+				escapeHtml(title) +
+				'">' +
+				icons.kenh(entry.app, { size: size || '18px' }) +
+				'</span>'
+			);
+		});
+		return '<span class="msc-apps">' + badges.join('') + '</span>';
+	}
 
-  // The card in the "Available" grid, same frame as the catalog cards. `category` is the catalog's own key for
-  // messaging services (console.js passes the one Zalo carries), so the category filter keeps working.
-  function catCard(category) {
-    return '<div class="cat-card msc-cat" data-cat="' + esc(category || "") + '">'
-      + '<div class="cat-ico">' + logo("28px") + "</div>"
-      + '<div class="cat-name">' + esc(tw("msc.head")) + ' <span class="prov-kind">' + esc(tw("msc.badge")) + "</span>"
-      + infoBtn() + "</div>"
-      + appsHtml("18px")
-      + '<div class="cat-desc j-clamp2">' + esc(tw("msc.card_desc")) + "</div>"
-      + infoBody(esc(tw("msc.intro")))
-      + '<div class="msc-cat-act"><button class="gcard-btn" type="button" data-msc-open="1">' + esc(tw("msc.add")) + "</button>"
-      + '<button class="gcard-btn ghost" type="button" data-th-open="1">' + esc(tw("th.add")) + "</button></div></div>";
-  }
+	// The Meta mark rather than the Messenger bubble: the card covers messages, comments and posts.
+	function facebookMark(size) {
+		return channelLogo('meta', size, glyph('message-circle'));
+	}
+	function facebookPageMark(size) {
+		return channelLogo('facebook', size, glyph('message-circle'));
+	}
 
-  // ---- Threads: its own login on threads.net, its own app id and secret, replies by webhook ----
-  var TH_COPY = [["th.redirect", "th.redirect_how", "redirect_url"], ["th.uninstall", "th.uninstall_how", "uninstall_url"],
-                 ["th.delete", "th.delete_how", "delete_url"], ["th.webhook", "th.webhook_how", "webhook_url"],
-                 ["th.verify", "th.verify_how", "verify_token"]];
+	function botsText(a) {
+		var bots = a.bots || [];
+		if (!bots.length) return escapeHtml(say('msc.no_bot'));
+		return bots
+			.map(function (bot) {
+				return (
+					escapeHtml(bot.name) + (bot.enabled ? '' : ' (' + escapeHtml(say('msc.bot_off')) + ')')
+				);
+			})
+			.join(', ');
+	}
 
-  function thFormHtml(ts) {
-    var https = ts && ts.https;
-    return '<div class="msc-form th-form">'
-      + '<div class="msc-form-head"><b>' + esc(tw("th.form_head")) + "</b>" + infoBtn() + "</div>"
-      + infoBody(esc(tw("th.form_how")))
-      + (https ? "" : '<div class="msc-warn">' + esc(tw("msc.need_https")) + "</div>")
-      + TH_COPY.map(function (x) { return copyRow(x[0], x[1], ts && ts[x[2]]); }).join("")
-      + '<div class="msc-grid">'
-      + '<div class="si-field msc-field"><label>' + esc(tw("th.f_app_id")) + infoBtn() + "</label>" + infoBody(esc(tw("th.f_app_id_how")))
-      + '<input class="js-input" data-th="app_id" type="text" autocomplete="off" spellcheck="false"></div>'
-      + '<div class="si-field msc-field"><label>' + esc(tw("th.f_app_secret")) + "</label>"
-      + '<input class="js-input" data-th="app_secret" type="text" data-secret autocomplete="off" autocapitalize="off" spellcheck="false"></div>'
-      + "</div>"
-      + '<div class="si-field msc-field"><label>' + esc(tw("th.cmt_label")) + infoBtn() + "</label>" + infoBody(esc(tw("th.cmt_how")))
-      + commentSelect("inbox", "data-th-cmt") + "</div>"
-      + '<div class="lv-form-act"><button class="s-btn" type="button" data-th="login"' + (https ? "" : " disabled") + ">"
-      + esc(tw("th.login")) + "</button>"
-      + '<span class="lv-msg" role="status" data-th="msg"></span></div>'
-      + '<div class="msc-slot"></div></div>';
-  }
+	// A card action as an icon button; its name stays in title and aria-label.
+	function cardActionButton(act, key, iconName, cls) {
+		var label = escapeHtml(say(key));
+		return (
+			'<button class="s-btn-ghost msc-ib' +
+			(cls ? ' ' + cls : '') +
+			'" type="button" data-act="' +
+			act +
+			'" title="' +
+			label +
+			'" aria-label="' +
+			label +
+			'">' +
+			icon(iconName) +
+			'</button>'
+		);
+	}
+	function actionsRow(buttons) {
+		return '<div class="lv-actions msc-acts">' + buttons.join('') + '</div>';
+	}
 
-  function thAccHtml(a) {
-    var bots = (a.bots || []);
-    var botTxt = bots.length
-      ? bots.map(function (b) { return esc(b.name) + (b.enabled ? "" : " (" + esc(tw("msc.bot_off")) + ")"); }).join(", ")
-      : esc(tw("msc.no_bot"));
-    var I = typeof window !== "undefined" && window.Icons;
-    return '<div class="lv-card msc-acc th-acc" data-id="' + esc(a.id) + '">'
-      + '<div class="lv-top"><div class="lv-name"><span class="lv-ic">' + (I && I.kenh ? I.kenh("threads", { size: "20px" }) : "")
-      + "</span><b>" + esc(a.username ? "@" + a.username : (a.label || a.user_id)) + "</b></div></div>"
-      + '<div class="lv-meta">Threads · ' + esc(tw("msc.bots")) + ": " + botTxt + "</div>"
-      + '<div class="si-field msc-field"><label>' + esc(tw("th.cmt_label")) + "</label>"
-      + commentSelect(a.comments || "inbox", "data-th-mode") + "</div>"
-      + '<div class="lv-actions"><button class="s-btn-ghost" type="button" data-act="th_check">' + esc(tw("msc.check")) + "</button>"
-      + '<button class="s-btn-ghost" type="button" data-act="th_renew">' + esc(tw("th.relogin")) + "</button>"
-      + '<button class="s-btn-ghost msc-del" type="button" data-act="remove">' + esc(tw("msc.remove")) + "</button></div>"
-      + '<div class="msc-slot"></div></div>';
-  }
+	function accountCard(cls, id, logoHtml, name, body) {
+		return (
+			'<div class="lv-card ' +
+			cls +
+			'" data-id="' +
+			escapeHtml(id) +
+			'">' +
+			'<div class="lv-top"><div class="lv-name"><span class="lv-ic">' +
+			logoHtml +
+			'</span><b>' +
+			escapeHtml(name) +
+			'</b></div></div>' +
+			body +
+			slot() +
+			'</div>'
+		);
+	}
 
-  async function openThreadsForm() {
-    var M = typeof window !== "undefined" && window.NaotaConnModal;
-    if (!M) return;
-    if (!thSetup) await load();
-    var m = M.open(M.head(esc(tw("th.dialog_head"))) + '<div class="conn-form">' + thFormHtml(thSetup || {}) + "</div>", 640);
-    var form = m.querySelector(".th-form");
-    wireCopy(form);
-    form.querySelector('[data-th="login"]').onclick = function () { thLogin(form); };
-  }
+	function accountHtml(a) {
+		var ids =
+			'Page ID ' + escapeHtml(a.page_id) + (a.app_id ? ' · App ID ' + escapeHtml(a.app_id) : '');
+		var body =
+			'<div class="lv-meta">' +
+			ids +
+			' · ' +
+			escapeHtml(say('msc.bots')) +
+			': ' +
+			botsText(a) +
+			'</div>' +
+			fieldBox(
+				'msc-cmt-row',
+				explainedLabel('msc.cmt_label', 'msc.cmt_how') +
+					commentSelect(a.comments || 'inbox', 'data-act-mode'),
+			) +
+			privateReplyRow(a) +
+			igRowHtml(a.instagram || {}) +
+			actionsRow([
+				cardActionButton('check', 'msc.check', 'circle-check'),
+				cardActionButton('repair', 'msc.repair', 'wrench'),
+				cardActionButton('renew', 'msc.renew', 'key-round'),
+				cardActionButton('remove', 'msc.remove', 'unplug', 'msc-del'),
+			]);
+		return accountCard(
+			'msc-acc',
+			a.id,
+			facebookPageMark('20px'),
+			a.page_name || a.label || a.page_id,
+			body,
+		);
+	}
 
-  // Same tab trick as Log in with Facebook: open the tab inside the click, point it at threads.net once the server
-  // accepted the app id and secret, then poll until the account is saved.
-  async function thLogin(form) {
-    var msg = form.querySelector('[data-th="msg"]');
-    var btn = form.querySelector('[data-th="login"]');
-    var appId = (form.querySelector('[data-th="app_id"]').value || "").trim();
-    var secret = (form.querySelector('[data-th="app_secret"]').value || "").trim();
-    if (!appId || !secret) { msg.textContent = tw("th.need_app"); return; }
-    var win = null;
-    try { win = window.open("about:blank", "_blank"); } catch (e) { win = null; }
-    btn.disabled = true;
-    msg.textContent = tw("msc.working");
-    var r = await api("/threads/oauth/start", { app_id: appId, app_secret: secret, brain: brain(),
-      comments: form.querySelector("[data-th-cmt]").value });
-    if (!r.ok) {
-      btn.disabled = false;
-      msg.textContent = r.error || tw("msc.err_net");
-      if (win) try { win.close(); } catch (e) {}
-      return;
-    }
-    form.querySelector('[data-th="app_secret"]').value = "";
-    if (win) { try { win.location.href = r.url; } catch (e) { win = null; } }
-    msg.innerHTML = esc(tw("th.waiting")) + (win ? "" : ' <a href="' + esc(r.url) + '" target="_blank" rel="noopener">'
-      + esc(tw("th.open")) + "</a>");
-    var until = Date.now() + 15 * 60 * 1000;
-    while (Date.now() < until && form.isConnected) {
-      await sleep(2000);
-      var st = await api("/threads/oauth/result?state=" + encodeURIComponent(r.state));
-      if (!st || st.status === "pending" || st.status === "ready") continue;
-      btn.disabled = false;
-      if (st.status !== "saved") { msg.textContent = st.error || tw("msc.err_net"); return; }
-      msg.textContent = tw("th.done", { user: (st.account && st.account.username) || "" });
-      await load();
-      return;
-    }
-    btn.disabled = false;
-    if (form.isConnected) msg.textContent = tw("msc.expired");
-  }
+	// One private message to a commenter; shown only while the bot answers comments.
+	function privateReplyRow(a) {
+		if ((a.comments || 'inbox') !== 'reply') return '';
+		var select = onOffSelect('msc-pr', 'data-act-pr', !!a.private_reply, 'msc.pr_on', 'msc.pr_off');
+		return fieldBox('msc-pr-row', explainedLabel('msc.pr_label', 'msc.pr_how') + select);
+	}
 
-  // The connected Pages, as one card in the "Connected" list. Empty string when nothing is connected yet.
-  function groupHtml(accounts, threads) {
-    accounts = accounts || [];
-    threads = threads || [];
-    if (!accounts.length && !threads.length) return "";
-    var chips = (accounts.length ? '<span class="cb-st-chip">' + esc(tw("msc.pages_n", { n: accounts.length })) + "</span>" : "")
-      + (threads.length ? '<span class="cb-st-chip">' + esc(tw("th.n", { n: threads.length })) + "</span>" : "");
-    return '<div class="prov-card conn-card msc-group">'
-      + '<div class="prov-head"><span class="conn-ico">' + logo("24px") + "</span>"
-      + '<div class="prov-info"><div class="prov-name">' + esc(tw("msc.head")) + infoBtn() + "</div>"
-      + appsHtml("16px")
-      + '<div class="prov-status j-clamp2">' + esc(tw("msc.card_desc")) + "</div>"
-      + infoBody(esc(tw("msc.intro"))) + "</div></div>"
-      // The Pages open in a popup: a shop can connect many
-      // Pages, and one full card each stretched the Connections page. The card keeps one compact row with the count.
-      + '<button type="button" class="cb-st msc-more" data-msc-pages aria-haspopup="dialog"><span class="cb-st-chips">'
-      + chips + "</span>"
-      + '<span class="cb-st-more">' + esc(tw("msc.view")) + " " + icon("chevron-right") + "</span></button>"
-      + '<div class="conn-accounts"><button class="conn-chip add" type="button" data-msc-open="1">＋ '
-      + esc(tw("msc.add_more")) + "</button>"
-      + '<button class="conn-chip add" type="button" data-th-open="1">＋ Threads</button></div></div>';
-  }
+	// The Page's Instagram: an on / off picker when one is linked, otherwise how to link it.
+	function igRowHtml(ig) {
+		var linked = ig.id;
+		var igLogo = channelLogo('instagram', '18px', '');
+		if (!linked) {
+			return (
+				'<div class="lv-meta msc-ig-none">' +
+				igLogo +
+				' ' +
+				escapeHtml(say('msc.ig_none')) +
+				infoBtn() +
+				'</div>' +
+				infoPanel(escapeHtml(say('msc.ig_none_how')))
+			);
+		}
+		var handle = ig.username ? '@' + escapeHtml(ig.username) : escapeHtml(linked);
+		var label = '<label>' + igLogo + ' Instagram ' + handle + '</label>';
+		return fieldBox(
+			'msc-ig-row',
+			label + onOffSelect('msc-ig', 'data-act-ig', ig.on, 'msc.ig_on', 'msc.ig_off'),
+		);
+	}
 
-  var setup = null, host = null, thSetup = null;
+	// Keys written out in full so the i18n test can find each one.
+	var FORM_FIELD_LABELS = {
+		page_id: ['msc.f_page_id', 'msc.f_page_id_how'],
+		app_id: ['msc.f_app_id', 'msc.f_app_id_how'],
+		app_secret: ['msc.f_app_secret', 'msc.f_app_secret_how'],
+		token: ['msc.f_token', 'msc.f_token_how'],
+	};
+	function field(key, type, placeholder) {
+		var keys = FORM_FIELD_LABELS[key];
+		return fieldBox(
+			'',
+			explainedLabel(keys[0], keys[1]) + textInput('data-f', key, type, placeholder),
+		);
+	}
 
-  async function load() {
-    var b = brain(), q = b ? "?brain=" + encodeURIComponent(b) : "";
-    var both = await Promise.all([api("/messenger/setup" + q), api("/threads/setup" + q)]);
-    setup = both[0];
-    thSetup = both[1] && both[1].ok ? both[1] : { accounts: [] };
-    if (!host) return setup;
-    if (!setup || !setup.ok) {
-      host.innerHTML = '<div class="lv-note">' + esc((setup && setup.error) || tw("msc.err_net")) + "</div>";
-      return setup;
-    }
-    var accounts = setup.accounts || [];
-    var threads = thSetup.accounts || [];
-    host.innerHTML = groupHtml(accounts, threads);
-    // A Page counts as a connection: in the heading, and the "nothing connected yet" line must not sit on top of it.
-    var total = addToConnCount("fb", accounts.length + threads.length);
-    var empty = document.querySelector("#connList > .mp-empty");
-    if (empty) empty.hidden = total > 0;
-    host.querySelectorAll("[data-msc-open]").forEach(function (b) { b.onclick = function () { openForm(null); }; });
-    host.querySelectorAll("[data-th-open]").forEach(function (b) { b.onclick = function () { openThreadsForm(); }; });
-    var more = host.querySelector("[data-msc-pages]");
-    if (more) more.onclick = function () { openPages(); };
-    return setup;
-  }
+	// How a Page's comments are handled; keys written out in full for the i18n test.
+	var CMT_TEXT = { off: 'msc.cmt_off', inbox: 'msc.cmt_inbox', reply: 'msc.cmt_reply' };
+	var CMT_ORDER = ['inbox', 'reply', 'off'];
+	function commentSelect(value, attr) {
+		var options = CMT_ORDER.map(function (mode) {
+			return option(mode, mode === value, escapeHtml(say(CMT_TEXT[mode])));
+		});
+		return '<select class="js-input msc-cmt" ' + attr + '="1">' + options.join('') + '</select>';
+	}
 
-  // Every connected Page with its Check / Repair / Renew buttons, in the dialog this page opens for every service.
-  function openPages() {
-    var M = typeof window !== "undefined" && window.NaotaConnModal;
-    var accounts = (setup && setup.accounts) || [];
-    var threads = (thSetup && thSetup.accounts) || [];
-    if (!M || (!accounts.length && !threads.length)) return;
-    var m = M.open(M.head(esc(tw("msc.pages_head", { n: accounts.length + threads.length })))
-      + '<div class="conn-form msc-list">' + accounts.map(accountHtml).join("") + threads.map(thAccHtml).join("") + "</div>", 680);
-    m.querySelectorAll(".msc-acc").forEach(function (card) {
-      card.querySelectorAll("[data-act]").forEach(function (btn) {
-        btn.onclick = function () { act(card, card.dataset.id, btn.dataset.act); };
-      });
-      var igSel = card.querySelector("[data-act-ig]");
-      if (igSel) igSel.onchange = async function () {
-        var slot = card.querySelector(".msc-slot");
-        var r = await api("/messenger/instagram", { account_id: card.dataset.id, on: igSel.value === "1" });
-        slot.innerHTML = '<div class="lv-meta">' + esc(r.ok ? tw("msc.ig_saved") : (r.error || tw("msc.err_net"))) + "</div>";
-        if (r.ok) load();
-      };
-      var prSel = card.querySelector("[data-act-pr]");
-      if (prSel) prSel.onchange = async function () {
-        var slot = card.querySelector(".msc-slot");
-        var r = await api("/messenger/private-reply", { account_id: card.dataset.id, on: prSel.value === "1" });
-        slot.innerHTML = '<div class="lv-meta">' + esc(r.ok ? tw("msc.pr_saved") : (r.error || tw("msc.err_net"))) + "</div>";
-        if (r.ok) load();
-      };
-      var thSel = card.querySelector("[data-th-mode]");
-      if (thSel) thSel.onchange = async function () {
-        var slot = card.querySelector(".msc-slot");
-        var r = await api("/threads/comments", { account_id: card.dataset.id, mode: thSel.value });
-        slot.innerHTML = '<div class="lv-meta">' + esc(r.ok ? tw("msc.cmt_saved") : (r.error || tw("msc.err_net"))) + "</div>";
-        if (r.ok) load();
-      };
-      var sel = card.querySelector("[data-act-mode]");
-      if (sel) sel.onchange = async function () {
-        var slot = card.querySelector(".msc-slot");
-        var r = await api("/messenger/comments", { account_id: card.dataset.id, mode: sel.value });
-        slot.innerHTML = '<div class="lv-meta">' + esc(r.ok ? tw("msc.cmt_saved") : (r.error || tw("msc.err_net"))) + "</div>";
-        if (r.ok) load();
-      };
-    });
-  }
+	// A value the owner pastes into the Meta app, with a Copy button beside it.
+	function copyableRow(labelKey, howKey, value) {
+		var shown = escapeHtml(value || '');
+		return fieldBox(
+			'msc-copy',
+			explainedLabel(labelKey, howKey) +
+				'<div class="msc-copy-row"><input class="js-input" type="text" readonly value="' +
+				shown +
+				'">' +
+				'<button class="s-btn-ghost" type="button" data-copy="' +
+				shown +
+				'">' +
+				escapeHtml(say('msc.copy')) +
+				'</button></div>',
+		);
+	}
 
-  function sleep(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+	// Apps whose secret the server kept: a chip fills the App ID, no secret needed again.
+	function savedAppChip(app) {
+		var pages = (app.pages || []).filter(Boolean).join(', ');
+		return (
+			'<button class="conn-chip" type="button" data-f-app="' +
+			escapeHtml(app.app_id) +
+			'" title="' +
+			escapeHtml(pages) +
+			'">' +
+			'App ' +
+			escapeHtml(app.app_id) +
+			(pages ? ' · ' + escapeHtml(pages) : '') +
+			'</button>'
+		);
+	}
+	function rememberedAppsHtml(apps) {
+		if (!apps || !apps.length) return '';
+		return (
+			'<div class="msc-saved"><div class="lv-meta">' +
+			escapeHtml(say('msc.saved_apps')) +
+			infoBtn() +
+			'</div>' +
+			infoPanel(escapeHtml(say('msc.saved_apps_how'))) +
+			'<div class="conn-accounts">' +
+			apps.map(savedAppChip).join('') +
+			'</div></div>'
+		);
+	}
+	function findSavedApp(apps, appId) {
+		if (!appId) return false;
+		return (apps || []).some(function (app) {
+			return app.app_id === appId;
+		});
+	}
 
-  function wireCopy(root) {
-    root.querySelectorAll("[data-copy]").forEach(function (b) {
-      b.onclick = function () {
-        var v = b.getAttribute("data-copy") || "";
-        try { navigator.clipboard.writeText(v); b.textContent = tw("msc.copied"); } catch (e) {}
-        setTimeout(function () { b.textContent = tw("msc.copy"); }, 1500);
-      };
-    });
-  }
+	// Login half of the form.
+	function loginPartHtml(setup, noHttps) {
+		var warning = noHttps
+			? '<div class="msc-warn">' +
+				escapeHtml(say('msc.need_https')) +
+				infoBtn() +
+				'</div>' +
+				infoPanel(escapeHtml(say('msc.need_https_how')))
+			: '';
+		var cancel =
+			'<button class="s-btn-ghost" type="button" data-f="cancel">' +
+			escapeHtml(say('msc.cancel')) +
+			'</button>';
+		return (
+			headRow(say('msc.form_head'), infoBtn() + setupGuideLink('full', 'msc.guide')) +
+			infoPanel(escapeHtml(say('msc.form_how_login'))) +
+			warning +
+			copyableRow('msc.redirect', 'msc.redirect_how', setup && setup.oauth_redirect) +
+			copyableRow('msc.privacy', 'msc.privacy_how', setup && setup.privacy_url) +
+			// Webhook address and verify token, for setting it by hand when auto-registration fails.
+			copyableRow('msc.webhook', 'msc.webhook_how', setup && setup.webhook_url) +
+			copyableRow('msc.verify', 'msc.verify_how', setup && setup.verify_token) +
+			rememberedAppsHtml(setup && setup.apps) +
+			'<div class="msc-grid">' +
+			field('app_id', 'text', '987654321098765') +
+			field('app_secret', 'password', '') +
+			'</div>' +
+			fieldBox(
+				'',
+				explainedLabel('msc.cmt_label', 'msc.cmt_how') + commentSelect('inbox', 'data-f-cmt'),
+			) +
+			// Opt-in only: a Meta app without that use case refuses the whole login.
+			tickBox('data-f-ig', 'msc.ig_tick', 'msc.ig_tick_how') +
+			'<div>' +
+			tickBox('data-f-insights', 'msc.insights_tick', 'msc.insights_tick_how') +
+			'</div>' +
+			submitRow('data-f', 'login', noHttps, say('msc.login'), cancel, 'login-msg') +
+			'<div class="msc-pick"></div>'
+		);
+	}
 
-  // Log in with Facebook: open the tab first (a tab opened after an await is blocked as a popup), then point it at
-  // Facebook once the server has checked the app credentials, then poll until the Pages come back.
-  async function login(form) {
-    var msg = form.querySelector('[data-f="login-msg"]');
-    var btn = form.querySelector('[data-f="login"]');
-    var appId = (form.querySelector('[data-f="app_id"]').value || "").trim();
-    var secret = (form.querySelector('[data-f="app_secret"]').value || "").trim();
-    if (!appId || (!secret && !savedApp(setup && setup.apps, appId))) { msg.textContent = tw("msc.need_app"); return; }
-    var win = null;
-    try { win = window.open("about:blank", "_blank"); } catch (e) { win = null; }
-    btn.disabled = true;
-    msg.textContent = tw("msc.working");
-    var igBox = form.querySelector("[data-f-ig]");
-    var insBox = form.querySelector("[data-f-insights]");
-    var r = await api("/messenger/oauth/start", { app_id: appId, app_secret: secret, brain: brain(),
-      instagram: !!(igBox && igBox.checked), insights: !!(insBox && insBox.checked) });
-    if (!r.ok) {
-      btn.disabled = false;
-      msg.textContent = r.error || tw("msc.err_net");
-      if (win) try { win.close(); } catch (e) {}
-      return;
-    }
-    form.querySelector('[data-f="app_secret"]').value = "";
-    if (win) {
-      try { win.location.href = r.url; } catch (e) { win = null; }
-    }
-    // A ticked Instagram or insights box asks for a permission the Meta app may lack, and Facebook then shows
-    // "Invalid Scopes" in its own tab, which never reaches us. Say what that means right here.
-    var extra = (igBox && igBox.checked) || (insBox && insBox.checked);
-    msg.innerHTML = esc(tw("msc.waiting")) + (win ? "" : ' <a href="' + esc(r.url) + '" target="_blank" rel="noopener">'
-      + esc(tw("msc.open_fb")) + "</a>") + (extra ? "<br>" + esc(tw("msc.waiting_scopes")) : "");
-    var until = Date.now() + 15 * 60 * 1000;
-    while (Date.now() < until && form.isConnected) {
-      await sleep(2000);
-      var st = await api("/messenger/oauth/result?state=" + encodeURIComponent(r.state));
-      if (!st || st.status === "pending") continue;
-      btn.disabled = false;
-      if (st.status !== "ready") { msg.textContent = st.error || tw("msc.err_net"); return; }
-      msg.textContent = tw("msc.signed_in");
-      var pick = form.querySelector(".msc-pick");
-      pick.innerHTML = pickHtml(st.pages);
-      var fin = pick.querySelector('[data-f="finish"]');
-      if (fin) fin.onclick = function () { finish(form, r.state); };
-      return;
-    }
-    btn.disabled = false;
-    if (form.isConnected) msg.textContent = tw("msc.expired");
-  }
+	// The older paste-a-token flow, folded so the login reads as the obvious path.
+	function manualPartHtml(preset, noHttps) {
+		var labelValue = escapeHtml((preset && preset.label) || '');
+		return (
+			'<button class="s-btn-ghost msc-manual-toggle" type="button" data-f="manual">' +
+			escapeHtml(say('msc.manual')) +
+			'</button>' +
+			'<div class="msc-manual" hidden>' +
+			headRow(say('msc.manual_head'), infoBtn() + setupGuideLink('steps', 'msc.guide_steps')) +
+			infoPanel(escapeHtml(say('msc.form_how'))) +
+			'<div class="msc-grid">' +
+			field('page_id', 'text', '123456789012345') +
+			field('token', 'password', 'EAA...') +
+			'</div>' +
+			fieldBox(
+				'',
+				plainLabel('msc.f_label') +
+					'<input class="js-input" data-f="label" type="text" autocomplete="off" value="' +
+					labelValue +
+					'">',
+			) +
+			submitRow('data-f', 'go', noHttps, say('msc.connect'), '', 'go-msg') +
+			'</div>'
+		);
+	}
 
-  async function finish(form, state) {
-    var pick = form.querySelector(".msc-pick");
-    var fmsg = pick.querySelector('[data-f="finish-msg"]');
-    var ids = [];
-    pick.querySelectorAll("[data-page]").forEach(function (c) { if (c.checked) ids.push(c.getAttribute("data-page")); });
-    if (!ids.length) { fmsg.textContent = tw("msc.pick_none"); return; }
-    var fin = pick.querySelector('[data-f="finish"]');
-    fin.disabled = true;
-    fmsg.textContent = tw("msc.working");
-    var r = await api("/messenger/oauth/finish", { state: state, page_ids: ids,
-      comments: form.querySelector("[data-f-cmt]").value });
-    fin.disabled = false;
-    if (!r.results) { fmsg.textContent = r.error || tw("msc.err_net"); return; }
-    var good = r.results.filter(function (x) { return x.ok; }).length;
-    fmsg.textContent = tw("msc.finished", { n: good, total: r.results.length });
-    form.querySelector(".msc-slot").innerHTML = resultsHtml(r.results);
-    load();
-  }
+	function formHtml(setup, preset) {
+		var noHttps = !(setup && setup.https);
+		return (
+			'<div class="msc-form">' +
+			loginPartHtml(setup, noHttps) +
+			manualPartHtml(preset, noHttps) +
+			slot() +
+			'</div>'
+		);
+	}
 
-  // The form, in the same dialog every other service opens from this page.
-  async function openForm(preset) {
-    var M = typeof window !== "undefined" && window.NaotaConnModal;
-    if (!M) return;
-    if (!setup) await load();
-    var m = M.open(M.head(esc(tw("msc.dialog_head"))) + '<div class="conn-form">' + formHtml(setup || {}, preset) + "</div>", 640);
-    var form = m.querySelector(".msc-form");
-    wireCopy(form);
-    if (preset && preset.page_id) form.querySelector('[data-f="page_id"]').value = preset.page_id;
-    var apps = (setup && setup.apps) || [];
-    var idBox = form.querySelector('[data-f="app_id"]');
-    var secBox = form.querySelector('[data-f="app_secret"]');
-    // An empty App secret means "the one already saved" when the App ID is a saved app; the placeholder says so.
-    function syncSecret() {
-      secBox.placeholder = savedApp(apps, (idBox.value || "").trim()) ? tw("msc.secret_saved") : "";
-    }
-    idBox.value = (preset && preset.app_id) || (apps[0] && apps[0].app_id) || "";
-    idBox.oninput = syncSecret;
-    form.querySelectorAll("[data-f-app]").forEach(function (b) {
-      b.onclick = function () { idBox.value = b.getAttribute("data-f-app"); syncSecret(); };
-    });
-    syncSecret();
-    form.querySelector('[data-f="cancel"]').onclick = function () { M.close(); };
-    form.querySelector('[data-f="login"]').onclick = function () { login(form); };
-    form.querySelector('[data-f="manual"]').onclick = function () {
-      var box = form.querySelector(".msc-manual");
-      box.hidden = !box.hidden;
-    };
-    form.querySelector('[data-f="go"]').onclick = async function () {
-      var v = {};
-      ["page_id", "app_id", "app_secret", "token", "label"].forEach(function (k) {
-        v[k] = (form.querySelector('[data-f="' + k + '"]').value || "").trim();
-      });
-      v.brain = brain();
-      var msg = form.querySelector('[data-f="go-msg"]');
-      var go = form.querySelector('[data-f="go"]');
-      go.disabled = true;
-      msg.textContent = tw("msc.working");
-      var r = await api("/messenger/connect", v);
-      go.disabled = false;
-      if (!r.ok) { msg.textContent = r.error || tw("msc.err_net"); return; }
-      // The secrets have done their job; do not leave them sitting in the page.
-      form.querySelector('[data-f="app_secret"]').value = "";
-      form.querySelector('[data-f="token"]').value = "";
-      msg.textContent = tw(r.updated ? "msc.updated" : "msc.saved");
-      form.querySelector(".msc-slot").innerHTML = summaryHtml(r.check) + checklistHtml(r.check)
-        + (r.repair_errors && r.repair_errors.length ? '<div class="lv-note">' + r.repair_errors.map(esc).join("<br>") + "</div>" : "");
-      load();
-    };
-    setTimeout(function () { try { form.querySelector('[data-f="app_id"]').focus(); } catch (e) {} }, 30);
-  }
+	// Pages Facebook returned. Ones already here come back unticked and tagged; if all are,
+	// say how to pick more.
+	function pickRow(page) {
+		var picture = page.picture
+			? '<img class="msc-pick-pic" alt="" src="' + escapeHtml(page.picture) + '">'
+			: '<span class="msc-pick-pic">' + facebookMark('20px') + '</span>';
+		return (
+			'<label class="msc-pick-row"><input type="checkbox" data-page="' +
+			escapeHtml(page.id) +
+			'"' +
+			(page.connected ? '' : ' checked') +
+			'>' +
+			picture +
+			'<span class="msc-pick-name"><b>' +
+			escapeHtml(page.name || page.id) +
+			'</b>' +
+			(page.connected ? ' ' + chip(say('msc.pick_connected')) : '') +
+			'<span class="lv-meta">Page ID ' +
+			escapeHtml(page.id) +
+			(page.ig_username ? ' · Instagram @' + escapeHtml(page.ig_username) : '') +
+			'</span></span></label>'
+		);
+	}
+	function pickHtml(pages) {
+		if (!pages || !pages.length) return '';
+		var allKnown = pages.every(function (page) {
+			return page.connected;
+		});
+		return (
+			'<div class="msc-pick-list">' +
+			headRow(say('msc.pick_head', { n: pages.length })) +
+			(allKnown ? note(say('msc.pick_all_old')) : '') +
+			pages.map(pickRow).join('') +
+			submitRow('data-f', 'finish', false, say('msc.finish'), '', 'finish-msg') +
+			'</div>'
+		);
+	}
 
-  // Disconnect a Page: the shared channel-account delete takes it off any bot, tells Meta to stop sending
-  // its events, and removes it. Past conversations stay in the inbox.
-  async function removePage(card, id) {
-    var all = ((setup && setup.accounts) || []).concat((thSetup && thSetup.accounts) || []);
-    var a = all.filter(function (x) { return x.id === id; })[0] || {};
-    var name = a.page_name || (a.username ? "@" + a.username : "") || a.label || a.page_id || "";
-    var bots = (a.bots || []).map(function (b) { return b.name; }).filter(Boolean);
-    if (!window.confirm(tw(bots.length ? "msc.remove_q_bot" : "msc.remove_q", { page: name, bot: bots.join(", ") }))) return;
-    var slot = card.querySelector(".msc-slot");
-    slot.innerHTML = '<div class="lv-meta">' + esc(tw("msc.working")) + "</div>";
-    var r;
-    try {
-      var f = new FormData();
-      f.append("go_khoi_bot", "1");
-      var res = await fetch("/channels/accounts/" + encodeURIComponent(id) + "/delete", { method: "POST", body: f });
-      r = await res.json();
-    } catch (e) { r = { ok: false, error: tw("msc.err_net") }; }
-    if (!r || !r.ok) { slot.innerHTML = '<div class="lv-note">' + esc((r && r.error) || tw("msc.err_net")) + "</div>"; return; }
-    if (r.bot_tat) window.alert(tw("msc.removed_bot_off", { bot: r.bot_tat }));
-    await load();
-    var M = typeof window !== "undefined" && window.NaotaConnModal;
-    if (M) M.close();
-    if (((setup && setup.accounts) || []).length || ((thSetup && thSetup.accounts) || []).length) openPages();
-  }
+	// After finishing: one block per Page with its checklist, or the reason it failed.
+	function resultsHtml(results) {
+		return (results || [])
+			.map(function (r) {
+				var body = r.ok
+					? checkReport(r.check) + repairErrorsHtml(r)
+					: note(r.error || say('msc.err_net'));
+				return '<div class="msc-result">' + headRow(r.page_name || r.page_id) + body + '</div>';
+			})
+			.join('');
+	}
 
-  async function act(card, id, what) {
-    if (what === "remove") { removePage(card, id); return; }
-    if (what === "th_renew") { openThreadsForm(); return; }
-    if (what === "th_check") {
-      var sl = card.querySelector(".msc-slot");
-      sl.innerHTML = '<div class="lv-meta">' + esc(tw("msc.working")) + "</div>";
-      var rc = await api("/threads/check", { account_id: id });
-      sl.innerHTML = rc.ok ? summaryHtml(rc.check) + checklistHtml(rc.check) : '<div class="lv-note">' + esc(rc.error || tw("msc.err_net")) + "</div>";
-      return;
-    }
-    if (what === "renew") {
-      var a = ((setup && setup.accounts) || []).filter(function (x) { return x.id === id; })[0] || {};
-      openForm(a);
-      return;
-    }
-    var slot = card.querySelector(".msc-slot");
-    slot.innerHTML = '<div class="lv-meta">' + esc(tw("msc.working")) + "</div>";
-    var r = await api("/messenger/check", { account_id: id, repair: what === "repair" });
-    if (!r.ok) { slot.innerHTML = '<div class="lv-note">' + esc(r.error || tw("msc.err_net")) + "</div>"; return; }
-    slot.innerHTML = summaryHtml(r.check) + checklistHtml(r.check)
-      + (r.repair_errors && r.repair_errors.length ? '<div class="lv-note">' + r.repair_errors.map(esc).join("<br>") + "</div>" : "");
-  }
+	async function request(url, body) {
+		var init =
+			body === undefined
+				? undefined
+				: {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify(body),
+					};
+		try {
+			var response = await fetch(url, init);
+			return await response.json();
+		} catch (e) {
+			return { ok: false, error: say('msc.err_net') };
+		}
+	}
 
-  // `el` is the slot under the connected list. Draws the connected Pages there (nothing when there are none).
-  function mount(el) {
-    host = el || null;
-    if (host) load();
-  }
+	// Card in the "Available" grid; `category` keeps the catalog filter working.
+	function catCard(category) {
+		return (
+			'<div class="cat-card msc-cat" data-cat="' +
+			escapeHtml(category || '') +
+			'">' +
+			'<div class="cat-ico">' +
+			facebookMark('28px') +
+			'</div>' +
+			'<div class="cat-name">' +
+			escapeHtml(say('msc.head')) +
+			' <span class="prov-kind">' +
+			escapeHtml(say('msc.badge')) +
+			'</span>' +
+			infoBtn() +
+			'</div>' +
+			appsHtml('18px') +
+			'<div class="cat-desc j-clamp2">' +
+			escapeHtml(say('msc.card_desc')) +
+			'</div>' +
+			infoPanel(escapeHtml(say('msc.intro'))) +
+			'<div class="msc-cat-act"><button class="gcard-btn" type="button" data-msc-open="1">' +
+			escapeHtml(say('msc.add')) +
+			'</button>' +
+			'<button class="gcard-btn ghost" type="button" data-th-open="1">' +
+			escapeHtml(say('th.add')) +
+			'</button></div></div>'
+		);
+	}
 
-  var api_ = { mount: mount, openForm: openForm, catCard: catCard, groupHtml: groupHtml, checklistHtml: checklistHtml,
-    summaryHtml: summaryHtml, accountHtml: accountHtml, formHtml: formHtml, addToConnCount: addToConnCount,
-    openPages: openPages, pickHtml: pickHtml, appsHtml: appsHtml, thFormHtml: thFormHtml, thAccHtml: thAccHtml, openThreadsForm: openThreadsForm, resultsHtml: resultsHtml, commentSelect: commentSelect, guideUrl: guideUrl, igRowHtml: igRowHtml };
-  if (typeof window !== "undefined") window.NaotaMessenger = api_;
-  if (typeof module !== "undefined" && module.exports) module.exports = api_;
+	// Threads: its own login on threads.net with its own app; replies arrive by webhook.
+	var THREADS_COPY_ROWS = [
+		{ label: 'th.redirect', how: 'th.redirect_how', from: 'redirect_url' },
+		{ label: 'th.uninstall', how: 'th.uninstall_how', from: 'uninstall_url' },
+		{ label: 'th.delete', how: 'th.delete_how', from: 'delete_url' },
+		{ label: 'th.webhook', how: 'th.webhook_how', from: 'webhook_url' },
+		{ label: 'th.verify', how: 'th.verify_how', from: 'verify_token' },
+	];
+
+	function thFormHtml(ts) {
+		var noHttps = !(ts && ts.https);
+		var copies = THREADS_COPY_ROWS.map(function (row) {
+			return copyableRow(row.label, row.how, ts && ts[row.from]);
+		});
+		return (
+			'<div class="msc-form th-form">' +
+			headRow(say('th.form_head'), infoBtn()) +
+			infoPanel(escapeHtml(say('th.form_how'))) +
+			(noHttps ? '<div class="msc-warn">' + escapeHtml(say('msc.need_https')) + '</div>' : '') +
+			copies.join('') +
+			'<div class="msc-grid">' +
+			fieldBox(
+				'',
+				explainedLabel('th.f_app_id', 'th.f_app_id_how') + textInput('data-th', 'app_id', 'text'),
+			) +
+			fieldBox('', plainLabel('th.f_app_secret') + textInput('data-th', 'app_secret', 'password')) +
+			'</div>' +
+			fieldBox(
+				'',
+				explainedLabel('th.cmt_label', 'th.cmt_how') + commentSelect('inbox', 'data-th-cmt'),
+			) +
+			submitRow('data-th', 'login', noHttps, say('th.login'), '', 'msg') +
+			slot() +
+			'</div>'
+		);
+	}
+
+	function thAccHtml(a) {
+		var body =
+			'<div class="lv-meta">Threads · ' +
+			escapeHtml(say('msc.bots')) +
+			': ' +
+			botsText(a) +
+			'</div>' +
+			fieldBox(
+				'',
+				plainLabel('th.cmt_label') + commentSelect(a.comments || 'inbox', 'data-th-mode'),
+			) +
+			actionsRow([
+				cardActionButton('th_check', 'msc.check', 'circle-check'),
+				cardActionButton('th_renew', 'th.relogin', 'refresh-cw'),
+				cardActionButton('remove', 'msc.remove', 'unplug', 'msc-del'),
+			]);
+		var name = a.username ? '@' + a.username : a.label || a.user_id;
+		return accountCard('msc-acc th-acc', a.id, channelLogo('threads', '20px', ''), name, body);
+	}
+
+	// Connected Pages and Threads accounts as one card; empty while nothing is connected.
+	function groupHtml(accounts, threads) {
+		var pageCount = (accounts || []).length;
+		var threadsCount = (threads || []).length;
+		if (!pageCount && !threadsCount) return '';
+		var chips =
+			(pageCount ? chip(say('msc.pages_n', { n: pageCount })) : '') +
+			(threadsCount ? chip(say('th.n', { n: threadsCount })) : '');
+		return (
+			'<div class="prov-card conn-card msc-group">' +
+			'<div class="prov-head"><span class="conn-ico">' +
+			facebookMark('24px') +
+			'</span>' +
+			'<div class="prov-info"><div class="prov-name">' +
+			escapeHtml(say('msc.head')) +
+			infoBtn() +
+			'</div>' +
+			appsHtml('16px') +
+			'<div class="prov-status j-clamp2">' +
+			escapeHtml(say('msc.card_desc')) +
+			'</div>' +
+			infoPanel(escapeHtml(say('msc.intro'))) +
+			'</div></div>' +
+			'<button type="button" class="cb-st msc-more" data-msc-pages aria-haspopup="dialog"><span class="cb-st-chips">' +
+			chips +
+			'</span>' +
+			'<span class="cb-st-more">' +
+			escapeHtml(say('msc.view')) +
+			' ' +
+			icon('chevron-right') +
+			'</span></button>' +
+			'<div class="conn-accounts"><button class="conn-chip add" type="button" data-msc-open="1">＋ ' +
+			escapeHtml(say('msc.add_more')) +
+			'</button>' +
+			'<button class="conn-chip add" type="button" data-th-open="1">＋ Threads</button></div></div>'
+		);
+	}
+
+	// Last setup answers and the element the connected card lives in.
+	var fbSetup = null;
+	var threadsSetup = null;
+	var mountEl = null;
+
+	function connModal() {
+		return hasWindow() && window.NaotaConnModal;
+	}
+	function fbAccounts() {
+		return (fbSetup && fbSetup.accounts) || [];
+	}
+	function threadsAccounts() {
+		return (threadsSetup && threadsSetup.accounts) || [];
+	}
+
+	function wait(ms) {
+		return new Promise(function (resolve) {
+			setTimeout(resolve, ms);
+		});
+	}
+
+	function bindCopyButtons(root) {
+		root.querySelectorAll('[data-copy]').forEach(function (button) {
+			button.onclick = function () {
+				var value = button.getAttribute('data-copy') || '';
+				try {
+					navigator.clipboard.writeText(value);
+					button.textContent = say('msc.copied');
+				} catch (e) {}
+				setTimeout(function () {
+					button.textContent = say('msc.copy');
+				}, 1500);
+			};
+		});
+	}
+
+	// The login tab must open inside the click (popup blocking), blank until aimed.
+	function openBlankTab() {
+		try {
+			return window.open('about:blank', '_blank');
+		} catch (e) {
+			return null;
+		}
+	}
+	function closeTab(tab) {
+		if (!tab) return;
+		try {
+			tab.close();
+		} catch (e) {}
+	}
+	// Returns the tab, or null when it could not be pointed at the url.
+	function sendTab(tab, url) {
+		if (!tab) return null;
+		try {
+			tab.location.href = url;
+			return tab;
+		} catch (e) {
+			return null;
+		}
+	}
+	function waitingText(key, tab, url, linkKey) {
+		var link = tab
+			? ''
+			: ' <a href="' +
+				escapeHtml(url) +
+				'" target="_blank" rel="noopener">' +
+				escapeHtml(say(linkKey)) +
+				'</a>';
+		return escapeHtml(say(key)) + link;
+	}
+
+	var LOGIN_WINDOW_MS = 15 * 60 * 1000;
+	// Poll `url` every 2 s while the form is open; null on timeout or when the form closed.
+	async function pollLogin(form, url, stillWaiting) {
+		var deadline = Date.now() + LOGIN_WINDOW_MS;
+		while (Date.now() < deadline && form.isConnected) {
+			await wait(2000);
+			var answer = await request(url);
+			if (!stillWaiting(answer)) return answer;
+		}
+		return null;
+	}
+
+	function inputValue(root, selector) {
+		return (root.querySelector(selector).value || '').trim();
+	}
+
+	async function refreshCard() {
+		var brainPath = currentBrain();
+		var query = brainPath ? '?brain=' + encodeURIComponent(brainPath) : '';
+		var answers = await Promise.all([
+			request('/messenger/setup' + query),
+			request('/threads/setup' + query),
+		]);
+		fbSetup = answers[0];
+		threadsSetup = answers[1] && answers[1].ok ? answers[1] : { accounts: [] };
+		if (!mountEl) return fbSetup;
+		if (!fbSetup || !fbSetup.ok) {
+			mountEl.innerHTML = note((fbSetup && fbSetup.error) || say('msc.err_net'));
+			return fbSetup;
+		}
+		var pages = fbSetup.accounts || [];
+		var threads = threadsSetup.accounts || [];
+		mountEl.innerHTML = groupHtml(pages, threads);
+		// Each account counts in the heading and hides the "nothing connected" line.
+		var total = addToConnCount('fb', pages.length + threads.length);
+		var emptyLine = document.querySelector('#connList > .mp-empty');
+		if (emptyLine) emptyLine.hidden = total > 0;
+		mountEl.querySelectorAll('[data-msc-open]').forEach(function (button) {
+			button.onclick = function () {
+				openForm(null);
+			};
+		});
+		mountEl.querySelectorAll('[data-th-open]').forEach(function (button) {
+			button.onclick = function () {
+				openThreadsForm();
+			};
+		});
+		var viewAll = mountEl.querySelector('[data-msc-pages]');
+		if (viewAll) {
+			viewAll.onclick = function () {
+				openPages();
+			};
+		}
+		return fbSetup;
+	}
+
+	async function openThreadsForm() {
+		var modal = connModal();
+		if (!modal) return;
+		if (!threadsSetup) await refreshCard();
+		var box = modal.open(
+			modal.head(escapeHtml(say('th.dialog_head'))) +
+				'<div class="conn-form">' +
+				thFormHtml(threadsSetup || {}) +
+				'</div>',
+			640,
+		);
+		var form = box.querySelector('.th-form');
+		bindCopyButtons(form);
+		form.querySelector('[data-th="login"]').onclick = function () {
+			startThreadsLogin(form);
+		};
+	}
+
+	// Threads login, same blank-tab trick as Facebook, polled until the account is saved.
+	async function startThreadsLogin(form) {
+		var status = form.querySelector('[data-th="msg"]');
+		var button = form.querySelector('[data-th="login"]');
+		var appId = inputValue(form, '[data-th="app_id"]');
+		var secret = inputValue(form, '[data-th="app_secret"]');
+		if (!appId || !secret) {
+			status.textContent = say('th.need_app');
+			return;
+		}
+		var tab = openBlankTab();
+		button.disabled = true;
+		status.textContent = say('msc.working');
+		var started = await request('/threads/oauth/start', {
+			app_id: appId,
+			app_secret: secret,
+			brain: currentBrain(),
+			comments: form.querySelector('[data-th-cmt]').value,
+		});
+		if (!started.ok) {
+			button.disabled = false;
+			status.textContent = started.error || say('msc.err_net');
+			closeTab(tab);
+			return;
+		}
+		form.querySelector('[data-th="app_secret"]').value = '';
+		tab = sendTab(tab, started.url);
+		status.innerHTML = waitingText('th.waiting', tab, started.url, 'th.open');
+		var outcome = await pollLogin(
+			form,
+			'/threads/oauth/result?state=' + encodeURIComponent(started.state),
+			function (st) {
+				return !st || st.status === 'pending' || st.status === 'ready';
+			},
+		);
+		button.disabled = false;
+		if (!outcome) {
+			if (form.isConnected) status.textContent = say('msc.expired');
+			return;
+		}
+		if (outcome.status !== 'saved') {
+			status.textContent = outcome.error || say('msc.err_net');
+			return;
+		}
+		status.textContent = say('th.done', {
+			user: (outcome.account && outcome.account.username) || '',
+		});
+		await refreshCard();
+	}
+
+	// A picker on an account card that saves itself on change and says how it went in the slot.
+	function wireSetting(card, selector, url, bodyFor, savedKey) {
+		var select = card.querySelector(selector);
+		if (!select) return;
+		select.onchange = async function () {
+			var out = card.querySelector('.msc-slot');
+			var r = await request(url, bodyFor(card.dataset.id, select.value));
+			out.innerHTML = metaLine(r.ok ? say(savedKey) : r.error || say('msc.err_net'));
+			if (r.ok) refreshCard();
+		};
+	}
+	function switchBody(id, value) {
+		return { account_id: id, on: value === '1' };
+	}
+	function modeBody(id, value) {
+		return { account_id: id, mode: value };
+	}
+
+	function wireAccountCard(card) {
+		card.querySelectorAll('[data-act]').forEach(function (button) {
+			button.onclick = function () {
+				runCardAction(card, card.dataset.id, button.dataset.act);
+			};
+		});
+		wireSetting(card, '[data-act-ig]', '/messenger/instagram', switchBody, 'msc.ig_saved');
+		wireSetting(card, '[data-act-pr]', '/messenger/private-reply', switchBody, 'msc.pr_saved');
+		wireSetting(card, '[data-th-mode]', '/threads/comments', modeBody, 'msc.cmt_saved');
+		wireSetting(card, '[data-act-mode]', '/messenger/comments', modeBody, 'msc.cmt_saved');
+	}
+
+	// Every connected account with Check / Repair / Renew, in the shared dialog.
+	function openPages() {
+		var modal = connModal();
+		var pages = fbAccounts();
+		var threads = threadsAccounts();
+		if (!modal || (!pages.length && !threads.length)) return;
+		var total = pages.length + threads.length;
+		// Many Pages: a search box past four, kept outside the scrolling list.
+		var placeholder = escapeHtml(say('msc.search_ph'));
+		var search =
+			total > 4
+				? '<input type="search" class="mp-filter msc-q" autocomplete="off" spellcheck="false" placeholder="' +
+					placeholder +
+					'" aria-label="' +
+					placeholder +
+					'">'
+				: '';
+		var box = modal.open(
+			modal.head(escapeHtml(say('msc.pages_head', { n: total }))) +
+				search +
+				'<div class="conn-form msc-list">' +
+				pages.map(accountHtml).join('') +
+				threads.map(thAccHtml).join('') +
+				'<div class="lv-meta msc-none" hidden>' +
+				escapeHtml(say('msc.search_none')) +
+				'</div></div>',
+			680,
+		);
+		wireSearch(box, pages.concat(threads));
+		box.querySelectorAll('.msc-acc').forEach(wireAccountCard);
+	}
+
+	// Lowercase with the Vietnamese marks taken off, so "do choi" finds "Đồ Chơi".
+	function fold(v) {
+		var text = String(v == null ? '' : v);
+		if (text.normalize) text = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+		return text.replace(/[\u0110\u0111]/g, 'd').toLowerCase();
+	}
+
+	// Searchable text of a card: names, ids, linked Instagram and bots (not the whole card).
+	function searchText(a) {
+		var linkedIg = a.instagram || {};
+		var botNames = (a.bots || [])
+			.map(function (bot) {
+				return bot.name;
+			})
+			.join(' ');
+		var parts = [
+			a.page_name,
+			a.label,
+			a.page_id,
+			a.app_id,
+			a.username,
+			a.user_id,
+			linkedIg.username,
+			linkedIg.name,
+			botNames,
+		];
+		return fold(parts.join(' '));
+	}
+
+	function wireSearch(m, list) {
+		var box = m.querySelector('.msc-q');
+		if (!box) return;
+		var textById = {};
+		list.forEach(function (a) {
+			textById[a.id] = searchText(a);
+		});
+		var noMatch = m.querySelector('.msc-none');
+		box.oninput = function () {
+			var words = fold(box.value).split(/\s+/).filter(Boolean);
+			var visible = 0;
+			m.querySelectorAll('.msc-acc').forEach(function (card) {
+				var text = textById[card.dataset.id] || '';
+				var matches = words.every(function (word) {
+					return text.indexOf(word) >= 0;
+				});
+				card.hidden = !matches;
+				if (matches) visible++;
+			});
+			if (noMatch) noMatch.hidden = visible > 0;
+		};
+		// Mouse users get focus at once; on a phone the keyboard would cover the list.
+		if (hasWindow() && window.matchMedia && window.matchMedia('(pointer: fine)').matches)
+			box.focus();
+	}
+
+	// Facebook login: open the tab, aim it once the server checked the app, poll for Pages.
+	async function login(form) {
+		var status = form.querySelector('[data-f="login-msg"]');
+		var button = form.querySelector('[data-f="login"]');
+		var appId = inputValue(form, '[data-f="app_id"]');
+		var secret = inputValue(form, '[data-f="app_secret"]');
+		var canReuseSecret = findSavedApp(fbSetup && fbSetup.apps, appId);
+		if (!appId || (!secret && !canReuseSecret)) {
+			status.textContent = say('msc.need_app');
+			return;
+		}
+		var tab = openBlankTab();
+		button.disabled = true;
+		status.textContent = say('msc.working');
+		var igTick = form.querySelector('[data-f-ig]');
+		var insightsTick = form.querySelector('[data-f-insights]');
+		var started = await request('/messenger/oauth/start', {
+			app_id: appId,
+			app_secret: secret,
+			brain: currentBrain(),
+			instagram: !!(igTick && igTick.checked),
+			insights: !!(insightsTick && insightsTick.checked),
+		});
+		if (!started.ok) {
+			button.disabled = false;
+			status.textContent = started.error || say('msc.err_net');
+			closeTab(tab);
+			return;
+		}
+		form.querySelector('[data-f="app_secret"]').value = '';
+		tab = sendTab(tab, started.url);
+		// An extra permission the Meta app lacks fails in Facebook's tab; explain it here too.
+		var askedExtra = (igTick && igTick.checked) || (insightsTick && insightsTick.checked);
+		status.innerHTML =
+			waitingText('msc.waiting', tab, started.url, 'msc.open_fb') +
+			(askedExtra ? '<br>' + escapeHtml(say('msc.waiting_scopes')) : '');
+		var outcome = await pollLogin(
+			form,
+			'/messenger/oauth/result?state=' + encodeURIComponent(started.state),
+			function (st) {
+				return !st || st.status === 'pending';
+			},
+		);
+		button.disabled = false;
+		if (!outcome) {
+			if (form.isConnected) status.textContent = say('msc.expired');
+			return;
+		}
+		if (outcome.status !== 'ready') {
+			status.textContent = outcome.error || say('msc.err_net');
+			return;
+		}
+		status.textContent = say('msc.signed_in');
+		var pickBox = form.querySelector('.msc-pick');
+		pickBox.innerHTML = pickHtml(outcome.pages);
+		var finishBtn = pickBox.querySelector('[data-f="finish"]');
+		if (finishBtn) {
+			finishBtn.onclick = function () {
+				completeLogin(form, started.state);
+			};
+		}
+	}
+
+	async function completeLogin(form, state) {
+		var pickBox = form.querySelector('.msc-pick');
+		var status = pickBox.querySelector('[data-f="finish-msg"]');
+		var chosen = [];
+		pickBox.querySelectorAll('[data-page]').forEach(function (box) {
+			if (box.checked) chosen.push(box.getAttribute('data-page'));
+		});
+		if (!chosen.length) {
+			status.textContent = say('msc.pick_none');
+			return;
+		}
+		var finishBtn = pickBox.querySelector('[data-f="finish"]');
+		finishBtn.disabled = true;
+		status.textContent = say('msc.working');
+		var r = await request('/messenger/oauth/finish', {
+			state: state,
+			page_ids: chosen,
+			comments: form.querySelector('[data-f-cmt]').value,
+		});
+		finishBtn.disabled = false;
+		if (!r.results) {
+			status.textContent = r.error || say('msc.err_net');
+			return;
+		}
+		var connected = r.results.filter(function (x) {
+			return x.ok;
+		}).length;
+		status.textContent = say('msc.finished', { n: connected, total: r.results.length });
+		form.querySelector('.msc-slot').innerHTML = resultsHtml(r.results);
+		refreshCard();
+	}
+
+	var MANUAL_FIELDS = ['page_id', 'app_id', 'app_secret', 'token', 'label'];
+
+	// The paste-a-token connect, under the folded part of the form.
+	async function connectByHand(form) {
+		var values = {};
+		MANUAL_FIELDS.forEach(function (name) {
+			values[name] = inputValue(form, '[data-f="' + name + '"]');
+		});
+		values.brain = currentBrain();
+		var status = form.querySelector('[data-f="go-msg"]');
+		var button = form.querySelector('[data-f="go"]');
+		button.disabled = true;
+		status.textContent = say('msc.working');
+		var r = await request('/messenger/connect', values);
+		button.disabled = false;
+		if (!r.ok) {
+			status.textContent = r.error || say('msc.err_net');
+			return;
+		}
+		// The secrets did their job; do not leave them sitting in the page.
+		form.querySelector('[data-f="app_secret"]').value = '';
+		form.querySelector('[data-f="token"]').value = '';
+		status.textContent = say(r.updated ? 'msc.updated' : 'msc.saved');
+		form.querySelector('.msc-slot').innerHTML = checkReport(r.check) + repairErrorsHtml(r);
+		refreshCard();
+	}
+
+	// The form, in the same dialog every other service on this page opens.
+	async function openForm(preset) {
+		var modal = connModal();
+		if (!modal) return;
+		if (!fbSetup) await refreshCard();
+		var box = modal.open(
+			modal.head(escapeHtml(say('msc.dialog_head'))) +
+				'<div class="conn-form">' +
+				formHtml(fbSetup || {}, preset) +
+				'</div>',
+			640,
+		);
+		var form = box.querySelector('.msc-form');
+		bindCopyButtons(form);
+		var presetPage = preset && preset.page_id;
+		if (presetPage) form.querySelector('[data-f="page_id"]').value = presetPage;
+		var apps = (fbSetup && fbSetup.apps) || [];
+		var appIdBox = form.querySelector('[data-f="app_id"]');
+		var secretBox = form.querySelector('[data-f="app_secret"]');
+		// For a saved app an empty App secret means "the one already kept"; the placeholder says so.
+		function showSecretHint() {
+			var reusable = findSavedApp(apps, (appIdBox.value || '').trim());
+			secretBox.placeholder = reusable ? say('msc.secret_saved') : '';
+		}
+		appIdBox.value = (preset && preset.app_id) || (apps[0] && apps[0].app_id) || '';
+		appIdBox.oninput = showSecretHint;
+		form.querySelectorAll('[data-f-app]').forEach(function (chipBtn) {
+			chipBtn.onclick = function () {
+				appIdBox.value = chipBtn.getAttribute('data-f-app');
+				showSecretHint();
+			};
+		});
+		showSecretHint();
+		var handlers = {
+			cancel: function () {
+				modal.close();
+			},
+			login: function () {
+				login(form);
+			},
+			manual: function () {
+				var folded = form.querySelector('.msc-manual');
+				folded.hidden = !folded.hidden;
+			},
+			go: function () {
+				return connectByHand(form);
+			},
+		};
+		Object.keys(handlers).forEach(function (field) {
+			form.querySelector('[data-f="' + field + '"]').onclick = handlers[field];
+		});
+		setTimeout(function () {
+			try {
+				form.querySelector('[data-f="app_id"]').focus();
+			} catch (e) {}
+		}, 30);
+	}
+
+	function displayName(a) {
+		return a.page_name || (a.username ? '@' + a.username : '') || a.label || a.page_id || '';
+	}
+
+	// Disconnect through the shared channel-account delete (also takes it off any bot).
+	async function disconnectPage(card, id) {
+		var account =
+			fbAccounts()
+				.concat(threadsAccounts())
+				.filter(function (x) {
+					return x.id === id;
+				})[0] || {};
+		var botNames = (account.bots || [])
+			.map(function (bot) {
+				return bot.name;
+			})
+			.filter(Boolean);
+		var question = say(botNames.length ? 'msc.remove_q_bot' : 'msc.remove_q', {
+			page: displayName(account),
+			bot: botNames.join(', '),
+		});
+		if (!window.confirm(question)) return;
+		var out = card.querySelector('.msc-slot');
+		out.innerHTML = metaLine(say('msc.working'));
+		var r;
+		try {
+			var form = new FormData();
+			form.append('go_khoi_bot', '1');
+			var res = await fetch('/channels/accounts/' + encodeURIComponent(id) + '/delete', {
+				method: 'POST',
+				body: form,
+			});
+			r = await res.json();
+		} catch (e) {
+			r = { ok: false, error: say('msc.err_net') };
+		}
+		if (!r || !r.ok) {
+			out.innerHTML = note((r && r.error) || say('msc.err_net'));
+			return;
+		}
+		if (r.bot_tat) window.alert(say('msc.removed_bot_off', { bot: r.bot_tat }));
+		await refreshCard();
+		var modal = connModal();
+		if (modal) modal.close();
+		if (fbAccounts().length || threadsAccounts().length) openPages();
+	}
+
+	async function runCardAction(card, id, what) {
+		if (what === 'remove') {
+			disconnectPage(card, id);
+			return;
+		}
+		if (what === 'th_renew') {
+			openThreadsForm();
+			return;
+		}
+		var out;
+		if (what === 'th_check') {
+			out = card.querySelector('.msc-slot');
+			out.innerHTML = metaLine(say('msc.working'));
+			var threadCheck = await request('/threads/check', { account_id: id });
+			out.innerHTML = threadCheck.ok
+				? checkReport(threadCheck.check)
+				: note(threadCheck.error || say('msc.err_net'));
+			return;
+		}
+		if (what === 'renew') {
+			var account =
+				fbAccounts().filter(function (x) {
+					return x.id === id;
+				})[0] || {};
+			openForm(account);
+			return;
+		}
+		out = card.querySelector('.msc-slot');
+		out.innerHTML = metaLine(say('msc.working'));
+		var r = await request('/messenger/check', { account_id: id, repair: what === 'repair' });
+		if (!r.ok) {
+			out.innerHTML = note(r.error || say('msc.err_net'));
+			return;
+		}
+		out.innerHTML = checkReport(r.check) + repairErrorsHtml(r);
+	}
+
+	// `el` is the slot under the connected list.
+	function mount(el) {
+		mountEl = el || null;
+		if (mountEl) refreshCard();
+	}
+
+	var exported = {
+		mount: mount,
+		openForm: openForm,
+		catCard: catCard,
+		groupHtml: groupHtml,
+		checklistHtml: checklistHtml,
+		summaryHtml: summaryHtml,
+		accountHtml: accountHtml,
+		formHtml: formHtml,
+		addToConnCount: addToConnCount,
+		openPages: openPages,
+		pickHtml: pickHtml,
+		appsHtml: appsHtml,
+		thFormHtml: thFormHtml,
+		thAccHtml: thAccHtml,
+		openThreadsForm: openThreadsForm,
+		resultsHtml: resultsHtml,
+		commentSelect: commentSelect,
+		guideUrl: guideUrl,
+		igRowHtml: igRowHtml,
+		fold: fold,
+		searchText: searchText,
+		wireSearch: wireSearch,
+	};
+	if (hasWindow()) window.NaotaMessenger = exported;
+	if (typeof module !== 'undefined' && module.exports) module.exports = exported;
 })();

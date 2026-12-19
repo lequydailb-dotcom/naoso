@@ -1,74 +1,102 @@
-"""A background Codex job reaches the hub at ITS OWN permission level.
+"""A Codex job in the background reaches the hub with the permission level of that job.
 
-    python tests/run.py codex_hub_mode      (no network, no codex binary needed)
+    python tests/run.py codex_hub_mode      (offline, works without a codex binary)
 
-The shared Codex profile is written with `X-Naota-Mode: full` (the chat path). Before the change a
-reminder, loop or Kanban job at suggest or auto that ran on Codex reached hub tools at full through
-that profile, while Grok and Antigravity already got the job's level. Now `aux_engine._build_codex`
-adds a per-process `-c` override, the same way the brain header is pinned.
+Chat is meant to use the shared Codex profile, and that profile sends `X-Naota-Mode: full`.
+Before this fix a reminder, loop or Kanban job configured as suggest or auto still got hub
+tools at full when it ran on Codex, although Grok and Antigravity already passed the job level.
+`aux_engine._build_codex` now adds a `-c` override for that one process, pinned the same way
+as the brain header.
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401
+
+import _paths  # noqa: F401
 import os
 import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
-_TMP = Path(tempfile.mkdtemp(prefix="naota-codex-mode-"))
-os.environ["NAOTA_STATE_DIR"] = str(_TMP / "state")
-(_TMP / "state").mkdir(parents=True, exist_ok=True)
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-except Exception:
-    pass
+SCRATCH = Path(tempfile.mkdtemp(prefix='naota-codex-mode-'))
+(SCRATCH / 'state').mkdir(parents=True, exist_ok=True)
+os.environ['NAOTA_STATE_DIR'] = str(SCRATCH / 'state')
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
 
 import aux_engine  # noqa: E402
 import config as cfgmod  # noqa: E402
 import mcp_hub  # noqa: E402
 
-# The overrides only exist when the profile's `naota` entry is the hub (hub on, profile written): without it they
-# would be a half entry Codex refuses to load (see aux_engine._build_codex).
-cfgmod.read_settings = lambda: {"mcp": {"hub": True}}
-HUB_PROFILE = lambda: "naota-test"  # noqa: E731
+# Overrides are only added when the `naota` entry of the profile is the hub, meaning the hub is
+# on and the profile exists; anything else would leave Codex a half entry it will not load.
+cfgmod.read_settings = lambda: {'mcp': {'hub': True}}
 
-_fails = []
-
-
-def check(name, cond, them=""):
-    print(("ok   " if cond else "FAIL ") + name + (("  [" + str(them) + "]") if them and not cond else ""))
-    if not cond:
-        _fails.append(name)
+LEVELS = ('suggest', 'auto', 'full')
+failures = []
 
 
-def _mode_overrides(cfg):
-    return [x for x in cfg if str(x).startswith(mcp_hub.CODEX_MODE_KEY + "=")]
+def check(label, passed, shown=''):
+    tail = f'  [{shown}]' if shown and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{tail}')
+    if not passed:
+        failures.append(label)
 
 
-base = SimpleNamespace(cwd=str(_TMP), tag="dispatch:t1", system_prompt="", naota_vault=str(_TMP),
-                       naota_mode="full")
-for mode, want in (("suggest", '"suggest"'), ("auto", '"auto"'), ("full", '"full"')):
-    cc = aux_engine._build_codex({"provider": "codex", "model": ""}, base, mode, "dispatch:t1", HUB_PROFILE)
-    ov = _mode_overrides(cc.extra_config)
-    check(f"CANARY: a {mode} job pins X-Naota-Mode={mode}", ov == [f"{mcp_hub.CODEX_MODE_KEY}={want}"], ov)
+def profile_name():
+    return 'naota-test'
 
-cc = aux_engine._build_codex({"provider": "codex"}, SimpleNamespace(**{**vars(base), "naota_mode": "auto"}),
-                             None, "reminder", HUB_PROFILE)
-check("no explicit mode: the engine's own naota_mode is used",
-      _mode_overrides(cc.extra_config) == [f'{mcp_hub.CODEX_MODE_KEY}="auto"'], cc.extra_config)
 
-cfg = []
-mcp_hub.dat_codex_mode(cfg, "auto")
-mcp_hub.dat_codex_mode(cfg, "suggest")
-check("a second call replaces the first (one value in argv)", _mode_overrides(cfg) == [f'{mcp_hub.CODEX_MODE_KEY}="suggest"'], cfg)
-cfg = []
-mcp_hub.dat_codex_mode(cfg, "weird")
-check("an unknown level falls back to the strictest", cfg == [f'{mcp_hub.CODEX_MODE_KEY}="suggest"'], cfg)
+def expected(level):
+    return f'{mcp_hub.CODEX_MODE_KEY}="{level}"'
 
-key, _ = cfg[0].split("=", 1)
-check("the header name has no quotes (Codex keeps quotes in split keys)", '"' not in key.split(".")[-1])
+
+def level_flags(config_items):
+    return [item for item in config_items if str(item).startswith(f'{mcp_hub.CODEX_MODE_KEY}=')]
+
+
+def background_engine(naota_mode='full'):
+    return SimpleNamespace(
+        cwd=str(SCRATCH),
+        naota_vault=str(SCRATCH),
+        naota_mode=naota_mode,
+        tag='dispatch:t1',
+        system_prompt='',
+    )
+
+
+def build(spec, engine, level, tag):
+    return aux_engine._build_codex(spec, engine, level, tag, profile_name).extra_config
+
+
+for level in LEVELS:
+    flags = level_flags(
+        build({'provider': 'codex', 'model': ''}, background_engine(), level, 'dispatch:t1')
+    )
+    check(f'CANARY: a job at {level} sends X-Naota-Mode={level}', flags == [expected(level)], flags)
+
+config_items = build({'provider': 'codex'}, background_engine(naota_mode='auto'), None, 'reminder')
+check(
+    'with no level given, the naota_mode of the engine decides',
+    level_flags(config_items) == [expected('auto')],
+    config_items,
+)
+
+argv = []
+for level in ('auto', 'suggest'):
+    mcp_hub.dat_codex_mode(argv, level)
+check('calling twice keeps only the latest value', level_flags(argv) == [expected('suggest')], argv)
+
+argv = []
+mcp_hub.dat_codex_mode(argv, 'weird')
+check('a level nobody knows becomes the strictest one', argv == [expected('suggest')], argv)
+
+dotted_key = argv[0].split('=', 1)[0]
+check(
+    'no quotes around the header name (Codex would keep them in a split key)',
+    '"' not in dotted_key.split('.')[-1],
+)
 
 print()
-if _fails:
-    print(f"{len(_fails)} FAIL")
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
-print("ALL PASS")
+print('ALL PASS')

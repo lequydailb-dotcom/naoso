@@ -1,56 +1,86 @@
-// Long paste in the main chat and the team chat (dashboard/chat-paste.js). No browser needed.
-"use strict";
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const Paste = require("../../dashboard/chat-paste.js");
-const read = (f) => fs.readFileSync(path.resolve(__dirname, "../../dashboard", f), "utf8");
+// A long paste in the main chat or the Team chat (dashboard/chat-paste.js), tested without a browser.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const paste = require('../../dashboard/chat-paste.js');
 
-function check(name, fn) {
-  try { fn(); console.log("ok   " + name); }
-  catch (e) { console.error("FAIL " + name + ": " + e.message); process.exitCode = 1; }
+const DASHBOARD = path.resolve(__dirname, '../../dashboard');
+const dashboardFile = (name) => fs.readFileSync(path.join(DASHBOARD, name), 'utf8');
+
+// N copies of "x", one per line, joined with the given line ending.
+const linesOfX = (count, eol = '\n') => new Array(count).fill('x').join(eol);
+
+function runCase(label, body) {
+  try {
+    body();
+    console.log(`ok   ${label}`);
+  } catch (err) {
+    console.error(`FAIL ${label}: ${err.message}`);
+    process.exitCode = 1;
+  }
 }
-check("a short or moderate paste stays plain text", () => {
-  assert.equal(Paste.isLong("Xin chào, đây là ghi chú ngắn.\nBảng giá 2026"), false);
-  assert.equal(Paste.isLong("a".repeat(1501)), false);   // the old limit no longer makes a file
-  assert.equal(Paste.isLong(Array(26).fill("x").join("\n")), false);
-  assert.equal(Paste.isLong("a".repeat(12000)), false);
+
+runCase('short and medium pastes stay plain text', () => {
+  assert.equal(paste.isLong('Xin chào, đây là ghi chú ngắn.\nBảng giá 2026'), false);
+  // 1501 characters used to become a file under the old limit; not any more.
+  assert.equal(paste.isLong('a'.repeat(1501)), false);
+  assert.equal(paste.isLong(linesOfX(26)), false);
+  assert.equal(paste.isLong('a'.repeat(12000)), false);
 });
-check("only past one of the two limits does the dialog open", () => {
-  assert.equal(Paste.isLong("a".repeat(12001)), true);
-  assert.equal(Paste.isLong(Array(150).fill("x").join("\n")), false);
-  assert.equal(Paste.isLong(Array(151).fill("x").join("\n")), true);
+
+runCase('the dialog opens only past one of the two limits', () => {
+  assert.equal(paste.isLong('a'.repeat(12001)), true);
+  assert.equal(paste.isLong(linesOfX(150)), false);
+  assert.equal(paste.isLong(linesOfX(151)), true);
 });
-check("Windows line endings count the same", () => {
-  assert.equal(Paste.isLong(Array(150).fill("x").join("\r\n")), false);
-  assert.equal(Paste.isLong(Array(151).fill("x").join("\r\n")), true);
-  assert.equal(Paste.lineCount("a\r\nb\rc"), 3);
+
+runCase('Windows line endings are counted the same way', () => {
+  assert.equal(paste.isLong(linesOfX(150, '\r\n')), false);
+  assert.equal(paste.isLong(linesOfX(151, '\r\n')), true);
+  assert.equal(paste.lineCount('a\r\nb\rc'), 3);
 });
-check("the main chat asks instead of turning text into a file", () => {
-  const app = read("app.js");
-  assert.ok(!app.includes("PASTE_TXT_CHARS"), "old 1500-char limit is gone");
-  assert.match(app, /if \(e\.defaultPrevented \|\| e\.target !== chatInput\) return;/);
-  assert.match(app, /if \(!paste \|\| !paste\.isLong\(txt\)\) return;/);
-  assert.match(app, /paste\.offer\(txt, \(value\) => paste\.insertAt\(chatInput, range, value\), pasteAsTxt\)/);
+
+runCase('the main chat asks rather than silently making a file', () => {
+  const appSource = dashboardFile('app.js');
+  assert.ok(!appSource.includes('PASTE_TXT_CHARS'), 'the old 1500-character limit is gone');
+  assert.match(appSource, /if \(ev\.defaultPrevented \|\| ev\.target !== chatInput\) return;/);
+  assert.match(appSource, /if \(!pasteApi \|\| !pasteApi\.isLong\(pastedText\)\) return;/);
+  assert.match(
+    appSource,
+    /pasteApi\.offer\(pastedText, \(val\) => pasteApi\.insertAt\(chatInput, selRange, val\), pasteAsTextFile\)/,
+  );
 });
-check("the team chat uses the same dialog", () => {
-  const tj = read("teams.js");
-  assert.ok(!tj.includes("PASTE_TXT_CHARS"));
-  assert.ok(tj.includes("paste.isLong(txt)") && tj.includes("paste.offer(txt,"));
-  assert.ok(tj.includes("attachFiles([paste.textFile(value)])"));
+
+runCase('the Team chat opens the same dialog', () => {
+  const teamsSource = dashboardFile('teams.js');
+  assert.ok(!teamsSource.includes('PASTE_TXT_CHARS'));
+  assert.ok(teamsSource.includes('pasteText.isLong(txtVal)') && /pasteText\.offer\(\s*txtVal,/.test(teamsSource));
+  assert.ok(teamsSource.includes('addAttachments([pasteText.textFile(valueText)])'));
 });
-check("chat-paste.js loads before app.js", () => {
-  const html = read("index.html");
-  const at = html.indexOf("/static/chat-paste.js?v=");
-  assert.ok(at > 0 && at < html.indexOf("/static/app.js?v="));
+
+runCase('chat-paste.js is loaded before app.js', () => {
+  const page = dashboardFile('index.html');
+  const pasteTag = page.indexOf('/static/chat-paste.js?v=');
+  assert.ok(pasteTag > 0 && pasteTag < page.indexOf('/static/app.js?v='));
 });
-check("the preview shows raw text and can be closed", () => {
-  const src = read("chat-paste.js");
-  assert.ok(src.includes("preview.value = text") && src.includes("preview.readOnly = true"));
-  assert.ok(!/innerHTML/.test(src), "the pasted text is never read as HTML");
-  assert.ok(src.includes('setAttribute("aria-modal", "true")') && src.includes('e.key === "Escape"'));
-  for (const k of ["paste.title", "paste.note", "paste.preview", "paste.inline", "paste.attach", "paste.cancel"]) {
-    assert.ok(src.includes('"' + k + '"'), k);
+
+runCase('the preview shows raw text and can be dismissed', () => {
+  const pasteSource = dashboardFile('chat-paste.js');
+  assert.ok(
+    pasteSource.includes('preview.value = text') && pasteSource.includes('preview.readOnly = true'),
+  );
+  assert.ok(!/innerHTML/.test(pasteSource), 'pasted text is never parsed as HTML');
+  assert.ok(
+    /setAttribute\((["'])aria-modal\1, (["'])true\2\)/.test(pasteSource) &&
+      /e\.key === (["'])Escape\1/.test(pasteSource),
+  );
+  const dialogKeys = ['title', 'note', 'preview', 'inline', 'attach', 'cancel'].map(
+    (part) => `paste.${part}`,
+  );
+  for (const key of dialogKeys) {
+    assert.ok(pasteSource.includes(`"${key}"`) || pasteSource.includes(`'${key}'`), key);
   }
 });
+
 if (process.exitCode) process.exit(process.exitCode);

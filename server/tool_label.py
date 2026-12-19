@@ -1,107 +1,163 @@
-"""Mô tả NGẮN một lệnh gọi công cụ, để khối tiến trình trong khung chat ghi rõ đang làm gì.
+"""A SHORT description of one tool call, so the chat's progress block says what is happening.
 
-Lỗi đã gặp: khối "Đang chạy công cụ" chỉ có một cột "Đang gọi: Bash", "Đang gọi:
-Read" lặp hai chục lần, nhìn không biết lệnh nào chạy, file nào được đọc. Engine CÓ gửi tham
-số của lệnh gọi lên (Claude/Grok/Antigravity: `input`, Codex: `item` thô), chỉ là main.py
-vứt đi, gửi mỗi cái tên xuống dashboard.
+The bug behind it: the "Đang chạy công cụ" block showed nothing but "Đang gọi: Bash", "Đang gọi:
+Read" twenty times in a row, with no way to tell which command ran or which file was read. The
+engines DO send the call's parameters (Claude/Grok/Antigravity as `input`, Codex as a raw `item`);
+main.py simply threw them away and passed only the name down to the dashboard.
 
-`chi_tiet` rút từ tham số đó ra MỘT dòng người đọc được: lệnh shell, đường dẫn file, mẫu tìm,
-URL, câu tìm kiếm. Không đoán được thì trả "" và dashboard giữ nhãn cũ, không bịa.
+`chi_tiet` pulls ONE readable line out of those parameters: a shell command, a file path, a search
+pattern, a URL, a search query. When nothing fits it returns "" and the dashboard keeps its old
+label rather than making one up. It only reads and never raises: an odd payload just yields "".
 
-Chỉ đọc, không ném lỗi: payload lạ kiểu gì cũng chỉ ra chuỗi rỗng.
+Keys match regardless of case. Antigravity names its parameters in PascalCase (`CommandLine`,
+`Path`, `AbsolutePath`, `TargetFile`, measured on agy 1.5.15), and a lowercase-only lookup left
+every agy step without a label, so the chat read "Run command", "Read file" twenty times over."""
 
-Keys are matched without regard to case: Antigravity names its parameters in
-PascalCase (`CommandLine`, `Path`, `AbsolutePath`, `TargetFile`, measured on agy 1.5.15), so a
-lowercase-only lookup gave every agy step an empty label and the chat showed a bare "Run command",
-"Read file" twenty times over.
-"""
 import json
 
-TRAN = 160   # một dòng trong khung chat; dài hơn thì cắt, bản đầy đủ không cần cho mắt người
+# One line in the chat; longer text is cut, a human eye does not need the full version.
+TRAN = 160
+_PATH_KEEP = 3  # trailing segments kept of a long absolute path
+_LONG_PATH = 40
+_MAX_DEPTH = 3
+_ELLIPSIS = '…'
 
-# Order of preference, all lowercase: the key that says WHAT is being done (Bash's description,
-# Antigravity's toolSummary, both written by the model for a human) comes before the technical
-# detail (command). Paths, URLs and search text come after.
-_KEYS = ("description", "toolsummary", "command", "cmd", "commandline",
-         "file_path", "notebook_path", "absolutepath", "targetfile", "path",
-         "directorypath", "url", "uri",
-         "pattern", "query", "q", "searchpath", "searchdirectory", "prompt", "skill", "name", "title", "text")
+# Lowercase, in order of preference. The key saying WHAT is being done (Bash's description,
+# Antigravity's toolSummary, both written by the model for a person) beats the technical detail
+# (the command); paths, URLs and search text come after that.
+_KEYS = (
+    'description',
+    'toolsummary',
+    'command',
+    'cmd',
+    'commandline',
+    'file_path',
+    'notebook_path',
+    'absolutepath',
+    'targetfile',
+    'path',
+    'directorypath',
+    'url',
+    'uri',
+    'pattern',
+    'query',
+    'q',
+    'searchpath',
+    'searchdirectory',
+    'prompt',
+    'skill',
+    'name',
+    'title',
+    'text',
+)
+_COMMAND_KEYS = frozenset({'command', 'cmd', 'commandline'})
+_NESTED_KEYS = ('arguments', 'input', 'parameters', 'args')
 
-# A shell wrapper around the real command: what the reader needs is the command inside.
-_SHELL_PREFIXES = ("bash -lc ", "sh -c ", "/bin/bash -lc ", "/bin/sh -c ",
-                   "cmd.exe /c ", "cmd /c ")
+# Shell wrappers around the real command: the reader wants what is inside.
+_SHELL_PREFIXES = (
+    'bash -lc ',
+    'sh -c ',
+    '/bin/bash -lc ',
+    '/bin/sh -c ',
+    'cmd.exe /c ',
+    'cmd /c ',
+)
 
 
-def _one_line(s: str) -> str:
-    s = " ".join(str(s).split())
-    return s if len(s) <= TRAN else s[:TRAN - 1].rstrip() + "…"
+def _single_line(text) -> str:
+    flat = ' '.join(str(text).split())
+    if len(flat) > TRAN:
+        flat = flat[: TRAN - 1].rstrip() + _ELLIPSIS
+    return flat
 
 
-def _shorten_path(s: str) -> str:
-    """Đường dẫn tuyệt đối dài (/root/.naota/brains/x/wiki/a.md) chỉ giữ 3 đoạn cuối."""
-    if len(s) > 40 and (s.startswith("/") or (len(s) > 2 and s[1] == ":")) and " " not in s:
-        parts = s.replace("\\", "/").rstrip("/").split("/")
-        if len(parts) > 3:
-            return "…/" + "/".join(parts[-3:])
-    return s
+def _looks_absolute(text: str) -> bool:
+    return text.startswith('/') or (len(text) > 2 and text[1] == ':')
 
 
-def _unwrap_shell(v: str) -> str:
-    low = v.lower()
-    for prefix in _SHELL_PREFIXES:
-        if low.startswith(prefix):
-            return v[len(prefix):].strip().strip("'\"")
-    return v
+def _short_path(text: str) -> str:
+    """A long absolute path (/root/.naota/brains/x/wiki/a.md) keeps only its last 3 segments."""
+    if len(text) <= _LONG_PATH or ' ' in text or not _looks_absolute(text):
+        return text
+    segments = text.replace('\\', '/').rstrip('/').split('/')
+    if len(segments) <= _PATH_KEEP:
+        return text
+    return _ELLIPSIS + '/' + '/'.join(segments[-_PATH_KEEP:])
 
 
-def _from_dict(d: dict, depth: int = 0) -> str:
-    if depth > 3 or not isinstance(d, dict):
-        return ""
-    lowered = {}
-    for k, v in d.items():
-        lowered.setdefault(str(k).lower(), v)
-    for k in _KEYS:
-        v = lowered.get(k)
-        if isinstance(v, list) and v and all(isinstance(x, str) for x in v):
-            v = " ".join(v)            # Codex: command là mảng ["bash", "-lc", "..."]
-        if isinstance(v, str) and v.strip():
-            v = v.strip()
-            if k in ("command", "cmd", "commandline"):
-                v = _unwrap_shell(v)
-            return _shorten_path(v)
-    # Codex apply_patch: changes = [{path: ...}, ...] hoặc {path: {...}}
-    ch = lowered.get("changes")
-    if isinstance(ch, list):
-        paths = [c.get("path") for c in ch if isinstance(c, dict) and c.get("path")]
-        if paths:
-            return ", ".join(_shorten_path(p) for p in paths[:3]) + (" …" if len(paths) > 3 else "")
-    if isinstance(ch, dict) and ch:
-        paths = list(ch.keys())
-        return ", ".join(_shorten_path(p) for p in paths[:3]) + (" …" if len(paths) > 3 else "")
-    # `arguments` là chuỗi JSON (function_call của Codex, MCP) hoặc dict lồng.
-    for k in ("arguments", "input", "parameters", "args"):
-        v = lowered.get(k)
-        if isinstance(v, str) and v.strip()[:1] == "{":
-            try:
-                v = json.loads(v)
-            except Exception:
-                v = None
-        if isinstance(v, dict):
-            r = _from_dict(v, depth + 1)
-            if r:
-                return r
-    return ""
+def _strip_shell(command: str) -> str:
+    lowered = command.lower()
+    prefix = next((p for p in _SHELL_PREFIXES if lowered.startswith(p)), '')
+    if not prefix:
+        return command
+    return command[len(prefix) :].strip().strip('\'"')
+
+
+def _path_list(paths: list) -> str:
+    shown = ', '.join(_short_path(path) for path in paths[:_PATH_KEEP])
+    return shown + (' ' + _ELLIPSIS if len(paths) > _PATH_KEEP else '')
+
+
+def _first_named_value(fields: dict) -> str:
+    for key in _KEYS:
+        value = fields.get(key)
+        # Codex sends a command as a list: ["bash", "-lc", "..."].
+        if isinstance(value, list) and value and all(isinstance(part, str) for part in value):
+            value = ' '.join(value)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        value = value.strip()
+        if key in _COMMAND_KEYS:
+            value = _strip_shell(value)
+        return _short_path(value)
+    return ''
+
+
+def _patched_paths(changes) -> str:
+    """Codex apply_patch: `changes` is [{path: ...}, ...] or {path: {...}}."""
+    if isinstance(changes, dict):
+        return _path_list(list(changes)) if changes else ''
+    if not isinstance(changes, list):
+        return ''
+    paths = [
+        entry.get('path') for entry in changes if isinstance(entry, dict) and entry.get('path')
+    ]
+    return _path_list(paths) if paths else ''
+
+
+def _as_mapping(value):
+    """`arguments` may be a JSON string (Codex function_call, MCP) as well as a nested dict."""
+    if isinstance(value, str) and value.strip().startswith('{'):
+        try:
+            return json.loads(value)
+        except Exception:
+            return None
+    return value
+
+
+def _describe(fields, depth: int = 0) -> str:
+    if depth > _MAX_DEPTH or not isinstance(fields, dict):
+        return ''
+    folded: dict = {}
+    for key, value in fields.items():
+        folded.setdefault(str(key).lower(), value)
+    found = _first_named_value(folded) or _patched_paths(folded.get('changes'))
+    if found:
+        return found
+    for key in _NESTED_KEYS:
+        nested = _as_mapping(folded.get(key))
+        found = _describe(nested, depth + 1) if isinstance(nested, dict) else ''
+        if found:
+            return found
+    return ''
 
 
 def chi_tiet(ev) -> str:
-    """Một dòng mô tả lệnh gọi từ sự kiện `tool_call` của engine. "" khi không rút được."""
+    """One line describing the call in an engine's `tool_call` event; "" when nothing comes out."""
+    if not isinstance(ev, dict):
+        return ''
     try:
-        if not isinstance(ev, dict):
-            return ""
-        for k in ("input", "item"):
-            r = _from_dict(ev.get(k))
-            if r:
-                return _one_line(r)
+        found = _describe(ev.get('input')) or _describe(ev.get('item'))
     except Exception:
-        pass
-    return ""
+        found = ''
+    return _single_line(found) if found else ''

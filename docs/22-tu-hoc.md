@@ -122,6 +122,8 @@ Naota **chỉ học khi bạn đang chat**, không có đồng hồ nào tự m�
 
 Lượt Naota tự mở (làm tiếp sau một việc nền, chạy lại khi gói mở lượt) được học cùng cuộc trò chuyện nhưng không tự mở mẻ học. Một mẻ chưa chạy được vì mẻ khác đang chạy thì chạy ngay khi mẻ kia xong. Bấm Dừng hay mẻ học bị lỗi thì không mẻ nào tự chạy tiếp; phần còn lại chờ tới lần bạn nhắn sau. Hàng chờ được lưu xuống đĩa, nên bấm Cập nhật hay khởi động lại cũng không mất phần chưa học.
 
+Lượt Naota tự mở (làm tiếp sau một việc nền, chạy lại khi gói mở lượt) được học cùng cuộc trò chuyện nhưng không tự mở mẻ học. Một mẻ chưa chạy được vì mẻ khác đang chạy thì chạy ngay khi mẻ kia xong. Bấm Dừng hay mẻ học bị lỗi thì không mẻ nào tự chạy tiếp; phần còn lại chờ tới lần bạn nhắn sau. Hàng chờ được lưu xuống đĩa, nên bấm Cập nhật hay khởi động lại cũng không mất phần chưa học.
+
 **NAOSO tự chỉnh ngưỡng mở mẻ.** Nếu phần lớn các mẻ gần đây không rút ra được gì (thường gặp khi bạn hay hỏi nhanh một hai câu), NAOSO Core tự nâng số lượt cần có trước khi mở một mẻ, tối đa 4; các mẻ có ích trở lại thì tự hạ xuống. Lượt chưa đủ ngưỡng vẫn nằm trong hàng chờ và được học cùng các lượt sau. Mỗi lần chỉnh có một thông báo ở chuông kèm lý do.
 
 **Dặn NAOSO nên học thế nào.** Nói thẳng trong chat, ví dụ "đừng ghi doanh thu từng ngày thành ghi nhớ" hay "chỉ ghi nhớ những quyết định đã chốt". NAOSO Core giữ điều đó thành một bài học, và mọi mẻ tự học đọc nó trước khi quyết định ghi gì. Xem lại hay thu hồi bằng cách hỏi NAOSO "bài học của NAOSO Core". Ghi nhớ NAOSO tự học mà bạn bảo xoá thì được tính là một lần học sai, mẻ học sau tự dùng model mạnh hơn một bậc.

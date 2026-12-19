@@ -18,7 +18,7 @@ if [ -d "${NAOTA_HOME}/.git" ] && [ -x "${NAOTA_HOME}/.venv/bin/python" ] && [ -
   exec "${NAOTA_HOME}/bin/naota-start.sh"
 fi
 
-# macOS asks once whether "NAOTA" may control Terminal. If the person clicks Don't Allow
+# macOS asks once whether "NAOSO" may control Terminal. If the person clicks Don't Allow
 # (or the prompt never shows), osascript fails and nothing would happen at all: fall back to
 # putting the command on the clipboard, opening Terminal, and saying "paste it".
 # Not `open -a Terminal bootstrap.sh`: a script copied off the downloaded .dmg carries the
@@ -35,5 +35,5 @@ then
   # %q escapes spaces and quotes in a form both bash and zsh (the Terminal default) accept.
   printf 'NAOTA_HOME=%q bash %q\n' "${NAOTA_HOME}" "${RES}/bootstrap.sh" | pbcopy
   open -a Terminal
-  osascript -e 'display alert "NAOTA" message "Terminal is open. Paste (Cmd+V) and press Enter to install NAOSO.\n\nTerminal da mo. Dan (Cmd+V) roi bam Enter de cai NAOSO."' >/dev/null 2>&1 || true
+  osascript -e 'display alert "NAOSO" message "Terminal is open. Paste (Cmd+V) and press Enter to install NAOSO.\n\nTerminal da mo. Dan (Cmd+V) roi bam Enter de cai NAOSO."' >/dev/null 2>&1 || true
 fi

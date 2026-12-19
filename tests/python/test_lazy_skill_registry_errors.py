@@ -1,10 +1,12 @@
-"""An unbound lazy skill lookup must let registry errors reach the caller.
+"""A storage error in the skill registry must reach the caller of an unscoped lazy lookup.
 
-AdaptiveContext reads an exception as "restore the legacy skill router". Swallowing a transient
-`database is locked` into SkillSelection('none') would drop the whole skill index for that turn.
-Only a bound task scope may answer 'none' on storage errors (it must not fall back to live disk).
+The adaptive context treats an exception as the signal to fall back to the older skill router.
+If a brief `database is locked` were swallowed and turned into an empty pick, that turn would
+lose its entire skill index. Only lookups tied to a task scope may answer empty on a storage
+error, and those never read the disk in the first place.
 """
-from _paths import ROOT, SERVER  # noqa: F401
+
+import _paths  # noqa: F401
 
 import sqlite3
 import tempfile
@@ -13,27 +15,34 @@ from pathlib import Path
 
 from lazy_skill_runtime import LazySkillSource
 
-
-class _LockedRegistry:
-    def refresh_skills(self, *args, **kwargs):
-        raise sqlite3.OperationalError("database is locked")
-
-    def revision(self, *args, **kwargs):
-        raise sqlite3.OperationalError("database is locked")
-
-    def search(self, *args, **kwargs):
-        raise sqlite3.OperationalError("database is locked")
+SKILL_MARKDOWN = '---\nname: report\ndescription: Monthly report\n---\nBody.\n'
 
 
-class LazyRegistryErrorTests(unittest.TestCase):
-    def test_unbound_registry_error_propagates_for_legacy_fallback(self):
-        with tempfile.TemporaryDirectory() as brain:
-            (Path(brain) / "skills" / "report").mkdir(parents=True)
-            (Path(brain) / "skills" / "report" / "SKILL.md").write_text(
-                "---\nname: report\ndescription: Monthly report\n---\nBody.\n", encoding="utf-8")
-            with self.assertRaises(sqlite3.Error):
-                LazySkillSource(_LockedRegistry()).resolve(brain, "use the report skill")
+class LockedRegistry:
+    """Stands in for a registry whose SQLite file is held by another writer."""
+
+    def _locked(self, *args, **kwargs) -> None:
+        raise sqlite3.OperationalError('database is locked')
+
+    refresh_skills = _locked
+    revision = _locked
+    search = _locked
 
 
-if __name__ == "__main__":
+class UnscopedLookupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.brain = scratch.name
+        skill_dir = Path(self.brain, 'skills', 'report')
+        skill_dir.mkdir(parents=True)
+        (skill_dir / 'SKILL.md').write_text(SKILL_MARKDOWN, encoding='utf-8')
+
+    def test_locked_registry_raises_so_the_caller_can_use_the_old_router(self) -> None:
+        source = LazySkillSource(LockedRegistry())
+        with self.assertRaises(sqlite3.Error):
+            source.resolve(self.brain, 'use the report skill')
+
+
+if __name__ == '__main__':
     unittest.main()

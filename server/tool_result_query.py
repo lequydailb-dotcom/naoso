@@ -1,25 +1,28 @@
-"""Read and compute over a stored tool result, so the data never has to pass through the model.
+"""Look inside a stored tool result and do the arithmetic here, not in the model's head.
 
-Three ways to look at one stored result (`tool_result_store`), all bounded and all whole-record:
+A result kept by `tool_result_store` can be read three ways. Every answer is size-capped and never
+cuts a record in half:
 
-  slice   chosen fields of records `offset .. offset+limit`
-  sql     a read-only SQL query over ALL records, loaded into an in-memory SQLite database
-  search  for text results: the lines that contain the words, or a line range
+  slice   picked fields from records `offset` up to `offset + limit`
+  sql     a read-only SELECT over EVERY record, held in a throwaway in-memory SQLite database
+  search  for plain text: the lines holding the words, or a numbered line range
 
-Why SQL: a month of shop orders cannot pass through any model's context (ten orders are already
-99,000 characters), and a model adding numbers by eye on a truncated list is how a report goes
-wrong. Here the code adds, and a small or a large model reads the same total.
+The reason for SQL: one month of shop orders is far too big for any context window (ten orders
+already run to about 99,000 characters), and a model summing a cut-off list by eye produces a wrong
+report. Letting the database add up means a small model and a large one quote the same total.
 
-Table layout for `sql`:
-  records              one row per record. `_row` is its 1-based position. Nested objects become
-                       `parent_child` columns; a list becomes a JSON text column (use json_each /
-                       json_extract) plus `<name>_count`.
-  records_<name>       one row per item of a list-of-objects field, `_record` = records._row.
-Rows of plain lists (a spreadsheet range) become columns c1, c2, ... or the header row's names.
+What `sql` sees:
+  records              a row per record, `_row` = its position counted from 1. Nested objects are
+                       spread into `parent_child` columns; a list is kept as JSON text (query it with
+                       json_each / json_extract) next to a `<name>_count` column.
+  records_<name>       a row per element of a list-of-objects field, `_record` pointing at records._row.
+When every record is itself a list (a spreadsheet range) the columns are c1, c2, ... or the names
+from the header row.
 
-The database is in memory, built per call, and locked down with an authorizer: SELECT only, no
-ATTACH, no PRAGMA, no extension loading, and a hard time limit.
+Each call builds its own in-memory database and guards it with an authorizer: reading only, no
+ATTACH, no PRAGMA, no extensions, and a wall-clock limit.
 """
+
 from __future__ import annotations
 
 import json
@@ -39,561 +42,754 @@ MAX_CHILD_TABLES = 8
 MAX_ROWS_OUT = 500
 SQL_TIMEOUT_S = 8.0
 MAX_SQL_CHARS = 8000
-DATASET_KEY = "naota_dataset"
-_NAME_RE = re.compile(r"[^A-Za-z0-9_]+")
-_SQL_STRING_RE = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
-_SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
-_UNQUOTED_DATE_RE = re.compile(r"(?<![\w.])20\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\w.])")
+DATASET_KEY = 'naota_dataset'
+
+_NOT_IDENTIFIER = re.compile(r'[^A-Za-z0-9_]+')
+_QUOTED_LITERAL = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
+_SQL_REMARK = re.compile(r'--[^\n]*|/\*.*?\*/', re.S)
+_NAKED_ISO_DATE = re.compile(r'(?<![\w.])20\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\w.])')
+_STARTS_AS_SELECT = re.compile(r'(?is)^\s*(select|with)\b')
+_HAS_FILTER = re.compile(r'(?i)\bwhere\b|\bhaving\b|\bjoin\b')
 
 
 class QueryError(Exception):
-    """A problem the model can fix by changing its call. The message is shown to it as is."""
+    """The call itself was wrong in a way the model can correct; its text goes back verbatim."""
 
 
-def _dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+def _to_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), default=str)
 
 
 def clamp_chars(value, default: int = OUTPUT_CHARS_DEFAULT) -> int:
     try:
-        return max(1000, min(OUTPUT_CHARS_MAX, int(value or default)))
+        wanted = int(value or default)
     except (TypeError, ValueError):
         return default
+    return min(OUTPUT_CHARS_MAX, max(1000, wanted))
 
 
-# ---------------------------------------------------------------- loading
+def _whole_number_window(offset, limit, default_limit: int, ceiling: int) -> tuple:
+    """Parse paging arguments; a value that is not a number is the caller's mistake."""
+    try:
+        start = int(offset or 0)
+        count = int(limit or default_limit)
+    except (TypeError, ValueError):
+        raise QueryError('offset and limit must be whole numbers.')
+    return max(0, start), min(ceiling, max(1, count))
+
+
+# ================================================================ reading a stored body
+
+
+def _records_view(records, pointer, data, meta) -> dict:
+    return {'kind': 'records', 'records': records, 'pointer': pointer, 'data': data, 'meta': meta}
+
+
+def _is_root(pointer) -> bool:
+    return pointer in (None, '', '/')
+
 
 def load(text: str, pointer: Optional[str] = None) -> dict:
-    """{'kind': 'records'|'document'|'text', 'records', 'pointer', 'data', 'meta'} for a stored body."""
+    """Classify a stored body as 'records', 'document' or 'text' and return the pieces to read."""
     parsed = shaper.parse_document(text)
     if parsed is None:
-        return {"kind": "text", "text": text}
+        return {'kind': 'text', 'text': text}
     data = parsed.data
     meta = {}
-    if isinstance(data, dict) and isinstance(data.get(DATASET_KEY), dict) and isinstance(data.get("records"), list):
+    is_dataset = (
+        isinstance(data, dict)
+        and isinstance(data.get(DATASET_KEY), dict)
+        and isinstance(data.get('records'), list)
+    )
+    if is_dataset:
         meta = data[DATASET_KEY]
-        if pointer in (None, "", "/", "/records"):
-            return {"kind": "records", "records": data["records"], "pointer": "/records", "data": data, "meta": meta}
-    if pointer not in (None, "", "/"):
-        try:
-            node = shaper.resolve_pointer(data, str(pointer))
-        except (KeyError, IndexError, ValueError, TypeError):
-            raise QueryError(f"path '{pointer}' does not exist in this result. Call without `path` to see where "
-                             "the records are.")
-        # A path may also lead to one long text (a NotebookLM answer inside a status object)
-        # or to an object; they are read like a stored text or document instead of refused as "not a list".
-        if isinstance(node, str):
-            return {"kind": "text", "text": node}
-        if isinstance(node, dict):
-            return {"kind": "document", "data": node, "meta": meta}
-        if not isinstance(node, list):
-            raise QueryError(f"path '{pointer}' holds a single {type(node).__name__} value: {str(node)[:200]}")
-        return {"kind": "records", "records": node, "pointer": str(pointer), "data": data, "meta": meta}
-    found = shaper.find_records(data)
-    if found is None:
-        return {"kind": "document", "data": data, "meta": meta}
-    return {"kind": "records", "records": found[1], "pointer": found[0] or "/", "data": data, "meta": meta}
-
-
-# ---------------------------------------------------------------- slice
-
-def _pick(record: Any, fields: Optional[list]) -> Any:
-    if not fields or not isinstance(record, dict):
-        return record
-    out = {}
-    for f in fields:
-        if f in record:
-            out[f] = record[f]
-            continue
-        # dotted path into nested objects: "customer.name"
-        node, ok = record, True
-        for part in str(f).split("."):
-            if isinstance(node, dict) and part in node:
-                node = node[part]
-            else:
-                ok = False
-                break
-        if ok:
-            out[f] = node
-    return out
-
-
-def slice_records(loaded: dict, ref: str, fields=None, offset=0, limit=50, max_chars=OUTPUT_CHARS_DEFAULT,
-                  keep_empty: bool = False) -> str:
-    """Whole records only: the page ends where the next record would not fit, and says where to resume."""
-    records = loaded["records"]
-    total = len(records)
+        if _is_root(pointer) or pointer == '/records':
+            return _records_view(data['records'], '/records', data, meta)
+    if _is_root(pointer):
+        located = shaper.find_records(data)
+        if located is None:
+            return {'kind': 'document', 'data': data, 'meta': meta}
+        where, rows = located
+        return _records_view(rows, where or '/', data, meta)
     try:
-        offset = max(0, int(offset or 0))
-        limit = max(1, min(1000, int(limit or 50)))
-    except (TypeError, ValueError):
-        raise QueryError("offset and limit must be whole numbers.")
-    if fields is not None and (not isinstance(fields, list) or not all(isinstance(f, str) for f in fields)):
-        raise QueryError("fields must be a list of field names.")
-    names, more = shaper.field_names(records)
-    head = {"ref": ref, "records_at": loaded["pointer"], "total_records": total, "offset": offset}
-    out, room = [], max_chars - 400
-    unknown = [f for f in (fields or []) if names and f not in names and "." not in f]
-    if unknown:
-        head["unknown_fields"] = unknown
-        head["fields"] = names
-    for rec in records[offset:offset + limit]:
-        item = _pick(rec, fields)
+        target = shaper.resolve_pointer(data, str(pointer))
+    except (KeyError, IndexError, ValueError, TypeError):
+        raise QueryError(
+            f"path '{pointer}' does not exist in this result. Call without `path` to see where "
+            'the records are.'
+        )
+    # The path can end at one long string (say a NotebookLM answer wrapped in a status object) or
+    # at an object. Those are served like stored text or a stored document, not rejected.
+    if isinstance(target, str):
+        return {'kind': 'text', 'text': target}
+    if isinstance(target, dict):
+        return {'kind': 'document', 'data': target, 'meta': meta}
+    if isinstance(target, list):
+        return _records_view(target, str(pointer), data, meta)
+    raise QueryError(
+        f"path '{pointer}' holds a single {type(target).__name__} value: {str(target)[:200]}"
+    )
+
+
+# ================================================================ slice
+
+
+_MISSING = object()
+
+
+def _dig(record: dict, dotted: str):
+    """Follow `a.b.c` through nested objects; _MISSING when any step is absent."""
+    current = record
+    for step in dotted.split('.'):
+        if not isinstance(current, dict) or step not in current:
+            return _MISSING
+        current = current[step]
+    return current
+
+
+def _select_fields(record: Any, wanted: Optional[list]) -> Any:
+    if not wanted or not isinstance(record, dict):
+        return record
+    picked = {}
+    for field in wanted:
+        value = record[field] if field in record else _dig(record, str(field))
+        if value is not _MISSING:
+            picked[field] = value
+    return picked
+
+
+def _shrink_oversized(item: Any, room: int) -> Any:
+    """A single record bigger than the page: its outline, tightened once more if still too big."""
+    sketch = shaper.outline(item)
+    if len(_to_json(sketch)) + 1 > room:
+        sketch = shaper.outline(sketch, 0, 0, 80)
+    return sketch
+
+
+def slice_records(
+    loaded: dict,
+    ref: str,
+    fields=None,
+    offset=0,
+    limit=50,
+    max_chars=OUTPUT_CHARS_DEFAULT,
+    keep_empty: bool = False,
+) -> str:
+    """Return whole records only; the page stops before the first one that would not fit and
+    tells the caller where to continue."""
+    records = loaded['records']
+    start, count = _whole_number_window(offset, limit, 50, 1000)
+    if fields is not None:
+        if not isinstance(fields, list) or any(not isinstance(name, str) for name in fields):
+            raise QueryError('fields must be a list of field names.')
+    known, unlisted = shaper.field_names(records)
+    header = {
+        'ref': ref,
+        'records_at': loaded['pointer'],
+        'total_records': len(records),
+        'offset': start,
+    }
+    strangers = [name for name in fields or [] if known and name not in known and '.' not in name]
+    if strangers:
+        header['unknown_fields'] = strangers
+        header['fields'] = known
+    page = []
+    budget = max_chars - 400
+    for record in records[start : start + count]:
+        item = _select_fields(record, fields)
         if not keep_empty:
             item = shaper.lean_copy(item, True)
-        size = len(_dumps(item)) + 1
-        if size > room:
-            if not out:
-                # one record is larger than the whole page: show its outline rather than nothing
-                item = shaper.outline(item)
-                if len(_dumps(item)) + 1 > room:
-                    item = shaper.outline(item, 0, 0, 80)
-                head["shown_as"] = "outline"
-                head["hint"] = "This record is too large to show whole. Pass `fields` to read the parts you need."
-                out.append(item)
+        cost = len(_to_json(item)) + 1
+        if cost <= budget:
+            page.append(item)
+            budget -= cost
+            continue
+        if not page:
+            # Even the first record overflows the page: better an outline than an empty answer.
+            page.append(_shrink_oversized(item, budget))
+            header['shown_as'] = 'outline'
+            header['hint'] = (
+                'This record is too large to show whole. Pass `fields` to read the parts you need.'
+            )
+        break
+    resume_at = start + len(page)
+    header['returned'] = len(page)
+    header['next_offset'] = resume_at if resume_at < len(records) else None
+    if known and not fields:
+        header['fields'] = known
+        if unlisted:
+            header['fields_not_listed'] = unlisted
+    return _to_json({'naota_query': header, 'records': page})
+
+
+# ================================================================ text
+
+
+def _search_lines(lines: list, ref: str, search, budget: int) -> str:
+    needle = str(search).lower()
+    terms = [word for word in re.findall(r'\w+', needle) if len(word) > 1] or [needle]
+    lowered = [line.lower() for line in lines]
+    matches = [n for n, low in enumerate(lowered) if all(t in low for t in terms)]
+    how = 'all words'
+    if not matches:
+        matches = [n for n, low in enumerate(lowered) if any(t in low for t in terms)]
+        how = 'any word'
+
+    def numbered(n):
+        return n, f'{n + 1}: {lines[n]}'
+
+    collected = []
+    printed = 0
+    end_of_last = -1
+    for hit in matches:
+        # The hit with one line of context on each side, minus lines already printed.
+        window = [
+            numbered(n) for n in (hit - 1, hit, hit + 1) if 0 <= n < len(lines) and n > end_of_last
+        ]
+        if sum(len(text) + 1 for _n, text in window) > budget:
+            window = [numbered(hit)] if hit > end_of_last else []
+        cost = sum(len(text) + 1 for _n, text in window)
+        if window and cost <= budget:
+            collected.extend(text for _n, text in window)
+            end_of_last = window[-1][0]
+            budget -= cost
+            printed += 1
+        elif hit > end_of_last:
             break
-        out.append(item)
-        room -= size
-    nxt = offset + len(out)
-    head["returned"] = len(out)
-    head["next_offset"] = nxt if nxt < total else None
-    if not fields and names:
-        head["fields"] = names
-        if more:
-            head["fields_not_listed"] = more
-    return _dumps({"naota_query": head, "records": out})
+    banner = (
+        f'[naota_query ref={ref} search={search!r} matched_lines={len(matches)} ({how}) '
+        f'shown={printed} total_lines={len(lines)}]'
+    )
+    return banner + '\n' + '\n'.join(collected)
 
 
-# ---------------------------------------------------------------- text
-
-def text_view(text: str, ref: str, search: str = "", offset=0, limit=80, max_chars=OUTPUT_CHARS_DEFAULT) -> str:
-    """Lines of a text result, by search or by range. A line longer than `shaper.SOFT_LINE_CHARS` (minified HTML, a
-    one-line document) counts as several lines, so every character stays reachable by line number."""
+def text_view(
+    text: str, ref: str, search: str = '', offset=0, limit=80, max_chars=OUTPUT_CHARS_DEFAULT
+) -> str:
+    """A text result by search or by line range. Lines longer than `shaper.SOFT_LINE_CHARS`
+    (minified HTML, a document on one line) are split into several numbered lines so every
+    character can still be reached."""
     lines = shaper.soft_lines(text)
-    room = max_chars - 300
-    out = []
+    budget = max_chars - 300
     if search:
-        words = [w for w in re.findall(r"\w+", str(search).lower()) if len(w) > 1] or [str(search).lower()]
-        hits = [i for i, ln in enumerate(lines) if all(w in ln.lower() for w in words)]
-        mode = "all words"
-        if not hits:
-            hits = [i for i, ln in enumerate(lines) if any(w in ln.lower() for w in words)]
-            mode = "any word"
-        shown, last = 0, -1
-        for i in hits:
-            block = [(j, f"{j + 1}: {lines[j]}") for j in (i - 1, i, i + 1) if last < j < len(lines) and j >= 0]
-            if sum(len(t) + 1 for _j, t in block) > room:
-                block = [(i, f"{i + 1}: {lines[i]}")] if i > last else []     # the matching line alone
-            size = sum(len(t) + 1 for _j, t in block)
-            if not block or size > room:
-                if i > last:
-                    break
-                continue
-            out += [t for _j, t in block]
-            last = block[-1][0]
-            room -= size
-            shown += 1
-        header = (f"[naota_query ref={ref} search={search!r} matched_lines={len(hits)} ({mode}) shown={shown} "
-                  f"total_lines={len(lines)}]")
-        return header + "\n" + "\n".join(out)
-    try:
-        offset = max(0, int(offset or 0))
-        limit = max(1, min(5000, int(limit or 80)))
-    except (TypeError, ValueError):
-        raise QueryError("offset and limit must be whole numbers.")
-    i = offset
-    while i < min(len(lines), offset + limit):
-        ln = lines[i]
-        if len(ln) + 1 > room:
-            break
-        out.append(ln)
-        room -= len(ln) + 1
-        i += 1
-    nxt = i if i < len(lines) else None
-    header = f"[naota_query ref={ref} lines {offset + 1}-{i} of {len(lines)} next_offset={nxt}]"
-    return header + "\n" + "\n".join(out)
+        return _search_lines(lines, ref, search, budget)
+    start, count = _whole_number_window(offset, limit, 80, 5000)
+    stop = min(len(lines), start + count)
+    taken = []
+    cursor = start
+    while cursor < stop and len(lines[cursor]) + 1 <= budget:
+        taken.append(lines[cursor])
+        budget -= len(lines[cursor]) + 1
+        cursor += 1
+    following = cursor if cursor < len(lines) else None
+    banner = f'[naota_query ref={ref} lines {start + 1}-{cursor} of {len(lines)} next_offset={following}]'
+    return banner + '\n' + '\n'.join(taken)
 
 
-# ---------------------------------------------------------------- sql
+# ================================================================ building the database
+
 
 def _col(name: str, taken: set) -> str:
-    base = _NAME_RE.sub("_", str(name)).strip("_") or "col"
-    if base[0].isdigit():
-        base = "c_" + base
-    base = base[:60]
-    out, n = base, 2
-    while out.lower() in taken:
-        out = f"{base}_{n}"
-        n += 1
-    taken.add(out.lower())
-    return out
+    """A safe SQL column name for `name`, unique (case-insensitively) within `taken`."""
+    stem = _NOT_IDENTIFIER.sub('_', str(name)).strip('_') or 'col'
+    if stem[0].isdigit():
+        stem = f'c_{stem}'
+    stem = stem[:60]
+    candidate = stem
+    suffix = 2
+    while candidate.lower() in taken:
+        candidate = f'{stem}_{suffix}'
+        suffix += 1
+    taken.add(candidate.lower())
+    return candidate
 
 
-_LEAD = "\x00lead"            # the row's own position / its parent's, never a data key
-_COUNT = "\x00count"          # marks the generated "<list field>_count" column
+# Marker parts of a flattened key; they cannot clash with a real field name.
+_ROW_LINK = '\x00lead'  # this row's own number, or for a child row its parent's number
+_LIST_SIZE = '\x00count'  # the synthetic `<list>_count` column
 
 
-def _flatten(record: dict, path: tuple, depth: int, out: dict, children: dict) -> None:
-    """Flatten one record into {path tuple: value}. Paths, not joined names: `customer.name` and a real
-    `customer_name` field, or a list `comments` next to a real `comments_count`, must stay two columns."""
-    for k, v in record.items():
-        key = path + (str(k),)
-        if isinstance(v, dict) and depth < 3:
-            _flatten(v, key, depth + 1, out, children)
-        elif isinstance(v, list):
-            out[key] = _dumps(v) if v else None
-            out[key + (_COUNT,)] = len(v)
-            if depth == 0 and v and all(isinstance(x, dict) for x in v):
-                children.setdefault(str(k), []).append(v)
-        elif isinstance(v, dict):
-            out[key] = _dumps(v)
-        elif isinstance(v, bool):
-            out[key] = int(v)
+def _flatten(record: dict, prefix: tuple, depth: int, flat: dict, child_lists: dict) -> None:
+    """Spread one record into `flat` keyed by tuples of path parts. Tuples keep `customer.name`
+    apart from a genuine `customer_name` field, and a list `comments` apart from a genuine
+    `comments_count`, until the column names are chosen."""
+    for field, value in record.items():
+        path = (*prefix, str(field))
+        if isinstance(value, dict):
+            if depth < 3:
+                _flatten(value, path, depth + 1, flat, child_lists)
+            else:
+                flat[path] = _to_json(value)
+        elif isinstance(value, list):
+            flat[path] = _to_json(value) if value else None
+            flat[(*path, _LIST_SIZE)] = len(value)
+            if depth == 0 and value and all(isinstance(entry, dict) for entry in value):
+                child_lists.setdefault(str(field), []).append(value)
+        elif isinstance(value, bool):
+            flat[path] = int(value)
         else:
-            out[key] = v
+            flat[path] = value
 
 
-def _is_number(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _first_row_is_header(rows: list, first: list, width: int) -> bool:
+    """Treat the first row as a header only with evidence: every cell is short distinct text and
+    some column beneath it is mostly numeric. Swallowing a real data row would quietly break every
+    count and sum, so an all-text range keeps all its rows."""
+    if len(rows) < 2 or len(first) < 2 or len(first) < width * 0.6:
+        return False
+    for cell in first:
+        if not (isinstance(cell, str) and cell.strip() and len(cell) <= 60):
+            return False
+    if len({str(cell).strip().lower() for cell in first}) != len(first):
+        return False
+    sample = [row for row in rows[1:200] if isinstance(row, list)]
+    for column in range(len(first)):
+        filled = [
+            row[column] for row in sample if column < len(row) and row[column] not in ('', None)
+        ]
+        numeric = sum(1 for cell in filled if _is_number(cell))
+        if filled and numeric >= len(filled) * 0.6:
+            return True
+    return False
 
 
 def _row_records(records: list) -> tuple:
-    """Rows that are plain lists (a spreadsheet range) as objects. Returns (records, header row used or None).
+    """Turn list-shaped rows (a spreadsheet range) into dicts.
 
-    The first row names the columns ONLY when the data proves it is a header: it is all text while some column
-    below it is mostly numbers. A range of text-only rows keeps every row as data under c1..cN, because eating a
-    real first row would make every count and total silently wrong."""
-    width = max((len(r) for r in records if isinstance(r, list)), default=0)
-    first = records[0] if records and isinstance(records[0], list) else []
-    looks = (len(records) > 1 and len(first) >= 2 and len(first) >= width * 0.6
-             and all(isinstance(x, str) and x.strip() and len(x) <= 60 for x in first)
-             and len({str(x).strip().lower() for x in first}) == len(first))
-    header_ok = False
-    if looks:
-        below = [r for r in records[1:200] if isinstance(r, list)]
-        for j in range(len(first)):
-            values = [r[j] for r in below if j < len(r) and r[j] not in ("", None)]
-            if values and sum(1 for v in values if _is_number(v)) >= len(values) * 0.6:
-                header_ok = True
-                break
-    names = [str(x).strip() for x in first] if header_ok else []
-    names += [f"c{i + 1}" for i in range(len(names), width)]
-    out = []
-    for r in (records[1:] if header_ok else records):
-        if isinstance(r, list):
-            out.append({names[i]: (None if v == "" else v) for i, v in enumerate(r[:width])})
-        elif isinstance(r, dict):
-            out.append(r)
-    return out, (list(first) if header_ok else None)
+    Returns (dict rows, the header row that named the columns, or None)."""
+    width = max((len(row) for row in records if isinstance(row, list)), default=0)
+    first = []
+    if records and isinstance(records[0], list):
+        first = records[0]
+    has_header = _first_row_is_header(records, first, width)
+    labels = [str(cell).strip() for cell in first] if has_header else []
+    labels.extend(f'c{n + 1}' for n in range(len(labels), width))
+    converted = []
+    for row in records[1:] if has_header else records:
+        if isinstance(row, dict):
+            converted.append(row)
+        elif isinstance(row, list):
+            converted.append(
+                {labels[n]: (None if cell == '' else cell) for n, cell in enumerate(row[:width])}
+            )
+    return converted, (list(first) if has_header else None)
 
 
 def _display(key) -> str:
-    return "_".join("count" if part == _COUNT else part for part in key)
+    return '_'.join('count' if part == _LIST_SIZE else part for part in key)
 
 
-def _sql_value(v):
-    if isinstance(v, bool):
-        return int(v)
-    if isinstance(v, int):
-        return v if -(2 ** 63) <= v < 2 ** 63 else str(v)      # SQLite integers are 64-bit
-    if isinstance(v, (float, str)) or v is None:
-        return v
-    return _dumps(v)
+def _sql_value(value):
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        # SQLite stores 64-bit integers; anything wider goes in as text.
+        return value if -(2**63) <= value < 2**63 else str(value)
+    if value is None or isinstance(value, (float, str)):
+        return value
+    return _to_json(value)
 
 
 def _create(db, table: str, rows: list, lead: str) -> list:
-    """Create `table` from flattened rows. Returns [(column, key)]."""
-    keys, seen = [], set()
-    for r in rows:
-        for k in r:
-            if k != _LEAD and k not in seen:
-                seen.add(k)
-                keys.append(k)
-    extra = keys[MAX_COLUMNS:]
-    keys = keys[:MAX_COLUMNS]
-    taken = {lead.lower(), "_extra"}
-    # A real field keeps its own name; a generated or flattened column that would collide gets the suffix.
-    names = {}
-    for k in sorted(keys, key=lambda k: (_COUNT in k, len(k))):
-        names[k] = _col(_display(k), taken)
-    cols = [(names[k], k) for k in keys]
-    ddl = ", ".join([f'"{lead}" INTEGER'] + [f'"{c}"' for c, _ in cols] + (['"_extra"'] if extra else []))
-    db.execute(f'CREATE TABLE "{table}" ({ddl})')
-    marks = ",".join("?" * (1 + len(cols) + (1 if extra else 0)))
+    """CREATE and fill `table` from flattened rows; returns [(column name, flat key)]."""
+    ordered = list(dict.fromkeys(key for row in rows for key in row if key != _ROW_LINK))
+    overflow = ordered[MAX_COLUMNS:]
+    kept = ordered[:MAX_COLUMNS]
+    used = {lead.lower(), '_extra'}
+    # Real fields pick names first (shortest paths first); a generated `_count` or a flattened
+    # path that collides with one is the one that gets a numeric suffix.
+    chosen = {}
+    for key in sorted(kept, key=lambda k: (_LIST_SIZE in k, len(k))):
+        chosen[key] = _col(_display(key), used)
+    columns = [(chosen[key], key) for key in kept]
+    definitions = [f'"{lead}" INTEGER', *(f'"{name}"' for name, _key in columns)]
+    if overflow:
+        definitions.append('"_extra"')
+    db.execute(f'CREATE TABLE "{table}" ({", ".join(definitions)})')
 
-    def gen():
-        for r in rows:
-            vals = [r.get(_LEAD)]
-            for _c, k in cols:
-                vals.append(_sql_value(r.get(k)))
-            if extra:
-                rest = {_display(k): r[k] for k in extra if r.get(k) is not None}
-                vals.append(_dumps(rest) if rest else None)
-            yield vals
-    db.executemany(f'INSERT INTO "{table}" VALUES ({marks})', gen())
-    return cols
+    def values_of(row):
+        values = [row.get(_ROW_LINK)]
+        values.extend(_sql_value(row.get(key)) for _name, key in columns)
+        if overflow:
+            leftover = {_display(key): row[key] for key in overflow if row.get(key) is not None}
+            values.append(_to_json(leftover) if leftover else None)
+        return values
+
+    placeholders = ','.join('?' for _ in definitions)
+    db.executemany(
+        f'INSERT INTO "{table}" VALUES ({placeholders})', (values_of(row) for row in rows)
+    )
+    return columns
+
+
+def _mostly_lists(records: list) -> bool:
+    head = records[:50]
+    return bool(records) and sum(1 for row in head if isinstance(row, list)) > len(head) / 2
 
 
 def build_database(records: list) -> tuple:
-    """(connection, schema, notes) with the records loaded. schema = {table: [column names]}."""
-    db = sqlite3.connect(":memory:", check_same_thread=False)
+    """Load records into a new in-memory database: (connection, {table: [columns]}, notes)."""
+    db = sqlite3.connect(':memory:', check_same_thread=False)
     notes = {}
-    if records and sum(1 for r in records[:50] if isinstance(r, list)) > len(records[:50]) / 2:
+    if _mostly_lists(records):
         records, header = _row_records(records)
-        if header is not None:
-            notes["header_row_used"] = [str(x)[:40] for x in header[:60]]
+        if header is None:
+            notes['columns'] = 'c1..cN by position; no row was taken as a header'
         else:
-            notes["columns"] = "c1..cN by position; no row was taken as a header"
-    main, children = [], {}
-    for i, rec in enumerate(records, 1):
-        flat = {_LEAD: i}
-        kids = {}
-        if isinstance(rec, dict):
-            _flatten(rec, (), 0, flat, kids)
+            notes['header_row_used'] = [str(cell)[:40] for cell in header[:60]]
+    top_rows = []
+    nested = {}
+    for number, record in enumerate(records, 1):
+        flat = {_ROW_LINK: number}
+        lists_here = {}
+        if isinstance(record, dict):
+            _flatten(record, (), 0, flat, lists_here)
         else:
-            flat[("value",)] = rec
-        for k, lists in kids.items():
-            children.setdefault(k, []).extend((i, item) for item in lists[0])
-        main.append(flat)
-    schema = {}
-    cols = _create(db, "records", main, "_row")
-    schema["records"] = ["_row"] + [c for c, _ in cols]
-    taken = {"records"}
-    for name, items in sorted(children.items(), key=lambda kv: -len(kv[1]))[:MAX_CHILD_TABLES]:
-        rows = []
-        for parent, item in items:
-            flat = {_LEAD: parent}
-            _flatten(item, (), 1, flat, {})
-            rows.append(flat)
-        table = "records_" + _col(name, taken)
-        ccols = _create(db, table, rows, "_record")
-        schema[table] = ["_record"] + [c for c, _ in ccols]
+            flat[('value',)] = record
+        for field, found in lists_here.items():
+            nested.setdefault(field, []).extend((number, entry) for entry in found[0])
+        top_rows.append(flat)
+    schema = {
+        'records': ['_row', *(name for name, _key in _create(db, 'records', top_rows, '_row'))]
+    }
+    reserved = {'records'}
+    biggest_first = sorted(nested.items(), key=lambda pair: -len(pair[1]))
+    for field, owned in biggest_first[:MAX_CHILD_TABLES]:
+        child_rows = []
+        for parent_number, entry in owned:
+            flat = {_ROW_LINK: parent_number}
+            _flatten(entry, (), 1, flat, {})
+            child_rows.append(flat)
+        table = 'records_' + _col(field, reserved)
+        made = _create(db, table, child_rows, '_record')
+        schema[table] = ['_record', *(name for name, _key in made)]
     db.commit()
     return db, schema, notes
 
 
-_ALLOWED = None
-# Functions that reach outside the database, or that build one huge value in a single step (the time limit only
-# stops work that takes many steps).
-_DENIED_FUNCTIONS = frozenset({"load_extension", "readfile", "writefile", "edit", "fts3_tokenizer",
-                               "zeroblob", "randomblob"})
-_VALUE_BYTES_MAX = 1_000_000     # one string or blob built by a query
-# The time limit is checked every this many VM steps. One step can be a costly function call on a large value, so
-# the gap must be small: at 20,000 a crafted query ran 133 s against an 8 s limit (review, 2026-11-10).
+# ================================================================ locking the database down
+
+# Functions that touch the world outside the database, or that make one enormous value in a
+# single VM step (the time limit only catches work spread over many steps).
+_DENIED_FUNCTIONS = frozenset(
+    {'load_extension', 'readfile', 'writefile', 'edit', 'fts3_tokenizer', 'zeroblob', 'randomblob'}
+)
+_PERMITTED_ACTIONS = frozenset(
+    {
+        sqlite3.SQLITE_SELECT,
+        sqlite3.SQLITE_READ,
+        sqlite3.SQLITE_FUNCTION,
+        getattr(sqlite3, 'SQLITE_RECURSIVE', 33),
+    }
+)
+_VALUE_BYTES_MAX = 1_000_000  # the largest string or blob a query may build
+# How many VM steps pass between deadline checks. A single step may be one expensive function on a
+# big value, so keep it small: with 20,000 a crafted query ran 133 s past an 8 s limit
+# (review, 2026-11-10).
 _PROGRESS_STEPS = 200
 
 
 def _limit(db) -> None:
-    """Bound what one query can build. Missing on an old Python or SQLite: the time limit still applies."""
+    """Cap what a query can construct. An old Python or SQLite lacks this; the deadline remains."""
+    caps = (
+        ('SQLITE_LIMIT_LENGTH', _VALUE_BYTES_MAX),
+        ('SQLITE_LIMIT_SQL_LENGTH', MAX_SQL_CHARS * 4),
+        ('SQLITE_LIMIT_EXPR_DEPTH', 200),
+        ('SQLITE_LIMIT_COMPOUND_SELECT', 50),
+        ('SQLITE_LIMIT_ATTACHED', 0),
+    )
     try:
-        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _VALUE_BYTES_MAX)
-        db.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_CHARS * 4)
-        db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 200)
-        db.setlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 50)
-        db.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+        for constant, ceiling in caps:
+            db.setlimit(getattr(sqlite3, constant), ceiling)
     except (AttributeError, sqlite3.Error):
         pass
 
 
 def _authorizer(action, arg1, arg2, dbname, source):
-    global _ALLOWED
-    if _ALLOWED is None:
-        _ALLOWED = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
-                    getattr(sqlite3, "SQLITE_RECURSIVE", 33)}
-    if action == sqlite3.SQLITE_FUNCTION and str(arg2 or "").lower() in _DENIED_FUNCTIONS:
+    if action == sqlite3.SQLITE_FUNCTION and str(arg2 or '').lower() in _DENIED_FUNCTIONS:
         return sqlite3.SQLITE_DENY
-    return sqlite3.SQLITE_OK if action in _ALLOWED else sqlite3.SQLITE_DENY
+    if action in _PERMITTED_ACTIONS:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
 
 
 def describe(schema: dict, db, max_chars: int = 2500) -> dict:
-    """Tables and columns with one example value each, bounded."""
-    out, room = {}, max_chars
-    for table, cols in schema.items():
-        n = db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
-        entry = {"rows": n, "columns": []}
-        for c in cols:
-            if room <= 0:
-                entry["columns_not_listed"] = len(cols) - len(entry["columns"])
+    """Row count and column names per table, listing columns until the character budget runs out."""
+    summary = {}
+    budget = max_chars
+    for table, columns in schema.items():
+        (row_count,) = db.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()
+        listed = []
+        info = {'rows': row_count, 'columns': listed}
+        for column in columns:
+            if budget <= 0:
+                info['columns_not_listed'] = len(columns) - len(listed)
                 break
-            entry["columns"].append(c)
-            room -= len(c) + 3
-        out[table] = entry
-    return out
+            listed.append(column)
+            budget -= len(column) + 3
+        summary[table] = info
+    return summary
 
 
-# A follow-up question on the same stored result reuses its database instead of loading 40,000 records again
-# (measured: about 1.1 s to build, 15 ms to query). Small and short-lived on purpose: this is a convenience for the
-# next question, not a second store.
+# ================================================================ reusing a database between calls
+
+# A second question about the same stored result reuses the database rather than loading, say,
+# 40,000 records again (about 1.1 s to build against 15 ms to query). Kept tiny and short-lived on
+# purpose: it speeds up the next question, it is not another store.
 DB_CACHE_ITEMS = 2
 DB_CACHE_TTL_S = 180
-DB_CACHE_MIN_RECORDS = 1000          # below this, building is quicker than it is worth remembering
-DB_CACHE_MAX_RECORDS = 80_000        # all cached databases together
-_db_cache: "OrderedDict[str, dict]" = OrderedDict()
+DB_CACHE_MIN_RECORDS = 1000  # smaller sets build faster than they are worth keeping
+DB_CACHE_MAX_RECORDS = 80_000  # summed over every cached database
+_db_cache: 'OrderedDict[str, dict]' = OrderedDict()
 _db_cache_lock = threading.Lock()
 
 
-def _open_database(records: list, cache_key: str = "") -> dict:
-    """{'db', 'schema', 'notes', 'lock', 'cached'} for these records, locked down for reading only."""
-    now = time.time()
+def _discard_if_idle(key: str) -> bool:
+    """Close and drop a cached database unless a query holds it. Caller holds the cache lock."""
+    entry = _db_cache[key]
+    if not entry['lock'].acquire(False):
+        return False
+    del _db_cache[key]
+    entry['db'].close()
+    entry['lock'].release()
+    return True
+
+
+def _cache_too_big() -> bool:
+    total = sum(entry['n'] for entry in _db_cache.values())
+    return len(_db_cache) > DB_CACHE_ITEMS or total > DB_CACHE_MAX_RECORDS
+
+
+def _cached_database(cache_key: str, record_count: int, now: float):
+    with _db_cache_lock:
+        stale = [key for key, entry in _db_cache.items() if now - entry['ts'] > DB_CACHE_TTL_S]
+        for key in stale:
+            _discard_if_idle(key)
+        entry = _db_cache.get(cache_key)
+        if entry is None or entry['n'] != record_count:
+            return None
+        entry['ts'] = now
+        _db_cache.move_to_end(cache_key)
+        return entry
+
+
+def _remember_database(cache_key: str, entry: dict) -> None:
+    with _db_cache_lock:
+        _db_cache[cache_key] = entry
+        entry['cached'] = True
+        # Oldest first, while a limit is exceeded; never the new one, never one mid-query.
+        for key in list(_db_cache):
+            if key != cache_key and _cache_too_big():
+                _discard_if_idle(key)
+
+
+def _open_database(records: list, cache_key: str = '') -> dict:
+    """A read-only locked-down database for these records, from the cache when possible.
+
+    The entry carries 'db', 'schema', 'notes', 'lock' and 'cached'."""
+    opened_at = time.time()
     if cache_key:
-        with _db_cache_lock:
-            for key in [k for k, e in _db_cache.items() if now - e["ts"] > DB_CACHE_TTL_S and e["lock"].acquire(False)]:
-                ent = _db_cache.pop(key)
-                ent["db"].close()
-                ent["lock"].release()
-            hit = _db_cache.get(cache_key)
-            if hit is not None and hit["n"] == len(records):
-                hit["ts"] = now
-                _db_cache.move_to_end(cache_key)
-                return hit
+        reused = _cached_database(cache_key, len(records), opened_at)
+        if reused is not None:
+            return reused
     db, schema, notes = build_database(records)
     _limit(db)
     db.set_authorizer(_authorizer)
-    ent = {"db": db, "schema": schema, "notes": notes, "lock": threading.Lock(), "ts": now, "n": len(records),
-           "cached": False}
+    entry = {
+        'db': db,
+        'schema': schema,
+        'notes': notes,
+        'lock': threading.Lock(),
+        'ts': opened_at,
+        'n': len(records),
+        'cached': False,
+    }
     if cache_key and DB_CACHE_MIN_RECORDS <= len(records) <= DB_CACHE_MAX_RECORDS:
-        with _db_cache_lock:
-            _db_cache[cache_key] = ent
-            ent["cached"] = True
-            # evict the oldest while over either limit, never one that is answering a query right now
-            for key in list(_db_cache):
-                over = len(_db_cache) > DB_CACHE_ITEMS or sum(e["n"] for e in _db_cache.values()) > DB_CACHE_MAX_RECORDS
-                if not over or key == cache_key:
-                    continue
-                old = _db_cache[key]
-                if old["lock"].acquire(False):
-                    del _db_cache[key]
-                    old["db"].close()
-                    old["lock"].release()
-    return ent
+        _remember_database(cache_key, entry)
+    return entry
 
 
 def clear_database_cache() -> None:
     with _db_cache_lock:
-        for ent in _db_cache.values():
+        for entry in _db_cache.values():
             try:
-                ent["db"].close()
+                entry['db'].close()
             except sqlite3.Error:
                 pass
         _db_cache.clear()
 
 
-def run_sql(loaded: dict, ref: str, sql: str, max_chars: int = OUTPUT_CHARS_DEFAULT, cache_key: str = "") -> str:
-    sql = str(sql or "").strip().rstrip(";").strip()
-    if not sql:
-        raise QueryError("sql is empty.")
-    if len(sql) > MAX_SQL_CHARS:
-        raise QueryError("sql is too long.")
-    if ";" in sql:
+# ================================================================ sql
+
+
+def _checked_sql(sql) -> str:
+    statement = str(sql or '').strip().rstrip(';').strip()
+    if not statement:
+        raise QueryError('sql is empty.')
+    if len(statement) > MAX_SQL_CHARS:
+        raise QueryError('sql is too long.')
+    if ';' in statement:
         raise QueryError("one statement only (no ';').")
-    if not re.match(r"(?is)^\s*(select|with)\b", sql):
-        raise QueryError("only SELECT (or WITH ... SELECT) is allowed.")
-    bare = _UNQUOTED_DATE_RE.search(_SQL_COMMENT_RE.sub(" ", _SQL_STRING_RE.sub("''", sql)))
-    if bare:
-        # Seen with a real model: `WHERE day = 2026-10-15` is arithmetic (2026 minus 10 minus 15 = 2001), matches
-        # nothing, and the model then reported "no orders that day" for a day that had ten.
-        raise QueryError(f"the date {bare.group(0)} is not in quotes, so SQL reads it as a subtraction. "
-                         f"Write it as a text value: '{bare.group(0)}'.")
-    ent = _open_database(loaded["records"], cache_key)
-    db, schema, notes = ent["db"], ent["schema"], ent["notes"]
-    with ent["lock"]:                      # one query at a time on one database
+    if not _STARTS_AS_SELECT.match(statement):
+        raise QueryError('only SELECT (or WITH ... SELECT) is allowed.')
+    code_only = _SQL_REMARK.sub(' ', _QUOTED_LITERAL.sub("''", statement))
+    naked = _NAKED_ISO_DATE.search(code_only)
+    if naked:
+        # A real model wrote `WHERE day = 2026-10-15`. SQL computes 2026 - 10 - 15 = 2001, nothing
+        # matches, and the model told the owner there were no orders on a day that had ten.
+        day = naked.group(0)
+        raise QueryError(
+            f'the date {day} is not in quotes, so SQL reads it as a subtraction. '
+            f"Write it as a text value: '{day}'."
+        )
+    return statement
+
+
+def _explain_failure(error: sqlite3.Error, schema: dict, db) -> QueryError:
+    reason = str(error)
+    low = reason.lower()
+    if 'interrupted' in low:
+        return QueryError(
+            f'the query ran longer than {int(SQL_TIMEOUT_S)} seconds; make it simpler.'
+        )
+    if 'too big' in low or 'too large' in low:
+        return QueryError(
+            'the query builds a value that is too large; select fewer or shorter columns.'
+        )
+    tables = _to_json({'tables': describe(schema, db)})
+    if 'not authorized' in low or 'prohibited' in low:
+        return QueryError('only reading is allowed here (SELECT over the tables below). ' + tables)
+    return QueryError(f'SQL error: {reason}. ' + tables)
+
+
+def _collect_rows(cursor, labels: list, max_chars: int) -> tuple:
+    budget = max_chars - 500 - sum(len(label) + 3 for label in labels)
+    gathered = []
+    cut_short = False
+    for row in cursor:
+        values = list(row)
+        cost = len(_to_json(values)) + 1
+        if cost > budget or len(gathered) >= MAX_ROWS_OUT:
+            cut_short = True
+            break
+        gathered.append(values)
+        budget -= cost
+    return gathered, cut_short
+
+
+def run_sql(
+    loaded: dict, ref: str, sql: str, max_chars: int = OUTPUT_CHARS_DEFAULT, cache_key: str = ''
+) -> str:
+    statement = _checked_sql(sql)
+    entry = _open_database(loaded['records'], cache_key)
+    db = entry['db']
+    with entry['lock']:  # a database answers one query at a time
         try:
-            deadline = time.time() + SQL_TIMEOUT_S
-            db.set_progress_handler(lambda: 1 if time.time() > deadline else 0, _PROGRESS_STEPS)
+            give_up_at = time.time() + SQL_TIMEOUT_S
+            db.set_progress_handler(lambda: 1 if time.time() > give_up_at else 0, _PROGRESS_STEPS)
             try:
-                cur = db.execute(sql)
-                names = [d[0] for d in (cur.description or [])]
-                rows, room, truncated = [], max_chars - 500 - sum(len(n) + 3 for n in names), False
-                for row in cur:
-                    item = list(row)
-                    size = len(_dumps(item)) + 1
-                    if size > room or len(rows) >= MAX_ROWS_OUT:
-                        truncated = True
-                        break
-                    rows.append(item)
-                    room -= size
-                cur.close()
-            except sqlite3.Error as e:
-                msg = str(e)
-                db.set_progress_handler(None, 0)       # the listing below must not be stopped by the spent deadline
-                if "interrupted" in msg.lower():
-                    raise QueryError(f"the query ran longer than {int(SQL_TIMEOUT_S)} seconds; make it simpler.")
-                if "too big" in msg.lower() or "too large" in msg.lower():
-                    raise QueryError("the query builds a value that is too large; select fewer or shorter columns.")
-                if "not authorized" in msg.lower() or "prohibited" in msg.lower():
-                    raise QueryError("only reading is allowed here (SELECT over the tables below). "
-                                     + _dumps({"tables": describe(schema, db)}))
-                raise QueryError(f"SQL error: {msg}. " + _dumps({"tables": describe(schema, db)}))
-            head = {"ref": ref, "total_records": len(loaded["records"]), "row_count": len(rows)}
-            head.update(notes)
-            if not rows and re.search(r"(?i)\bwhere\b|\bhaving\b|\bjoin\b", sql):
-                head["warning"] = ("No row matched the filter. That is not yet proof that nothing exists: check the "
-                                   "filter's values and their format against the data first, e.g. SELECT DISTINCT "
-                                   "<column> FROM records LIMIT 20, before reporting zero.")
-            if truncated:
-                head["truncated"] = True
-                head["hint"] = "More rows exist than fit. Aggregate (GROUP BY), select fewer columns, or add LIMIT/OFFSET."
-            return _dumps({"naota_query": head, "columns": names, "rows": rows})
+                cursor = db.execute(statement)
+                labels = [column[0] for column in cursor.description or []]
+                rows, cut_short = _collect_rows(cursor, labels, max_chars)
+                cursor.close()
+            except sqlite3.Error as error:
+                # The deadline may be spent; the table listing in the message must still run.
+                db.set_progress_handler(None, 0)
+                raise _explain_failure(error, entry['schema'], db)
+            header = {'ref': ref, 'total_records': len(loaded['records']), 'row_count': len(rows)}
+            header.update(entry['notes'])
+            if not rows and _HAS_FILTER.search(statement):
+                header['warning'] = (
+                    'No row matched the filter. That is not yet proof that nothing exists: check the '
+                    "filter's values and their format against the data first, e.g. SELECT DISTINCT "
+                    '<column> FROM records LIMIT 20, before reporting zero.'
+                )
+            if cut_short:
+                header['truncated'] = True
+                header['hint'] = (
+                    'More rows exist than fit. Aggregate (GROUP BY), select fewer columns, '
+                    'or add LIMIT/OFFSET.'
+                )
+            return _to_json({'naota_query': header, 'columns': labels, 'rows': rows})
         finally:
             db.set_progress_handler(None, 0)
-            if not ent["cached"]:
+            if not entry['cached']:
                 db.close()
 
 
-def schema_view(loaded: dict, ref: str, max_chars: int = OUTPUT_CHARS_DEFAULT, cache_key: str = "") -> str:
-    ent = _open_database(loaded["records"], cache_key)
-    with ent["lock"]:
+def schema_view(
+    loaded: dict, ref: str, max_chars: int = OUTPUT_CHARS_DEFAULT, cache_key: str = ''
+) -> str:
+    entry = _open_database(loaded['records'], cache_key)
+    with entry['lock']:
         try:
-            return _dumps({"naota_query": {"ref": ref, "total_records": len(loaded["records"]),
-                                           "records_at": loaded["pointer"], **ent["notes"]},
-                           "tables": describe(ent["schema"], ent["db"], max_chars - 400)})
+            header = {
+                'ref': ref,
+                'total_records': len(loaded['records']),
+                'records_at': loaded['pointer'],
+            }
+            header.update(entry['notes'])
+            tables = describe(entry['schema'], entry['db'], max_chars - 400)
+            return _to_json({'naota_query': header, 'tables': tables})
         finally:
-            if not ent["cached"]:
-                ent["db"].close()
+            if not entry['cached']:
+                entry['db'].close()
 
 
-# ---------------------------------------------------------------- datasets (several pages as one result)
+# ================================================================ datasets (many pages kept as one)
+
 
 def records_of_page(text: str, pointer: Optional[str] = None) -> tuple:
-    """(records, envelope, pointer) of one raw page; ([], None, pointer) when it holds no record list."""
+    """One raw page as (records, envelope, pointer); records is [] when the page has no list."""
     parsed = shaper.parse_document(text)
     if parsed is None:
         return [], None, pointer
-    data = parsed.data
-    if pointer not in (None, "", "/"):
-        try:
-            node = shaper.resolve_pointer(data, pointer)
-        except (KeyError, IndexError, ValueError, TypeError):
-            return [], data, pointer
-        return (node if isinstance(node, list) else []), data, pointer
-    found = shaper.find_records(data)
-    if found is None:
-        return [], data, pointer
-    return found[1], data, (found[0] or "/")
+    envelope = parsed.data
+    if _is_root(pointer):
+        located = shaper.find_records(envelope)
+        if located is None:
+            return [], envelope, pointer
+        return located[1], envelope, located[0] or '/'
+    try:
+        target = shaper.resolve_pointer(envelope, pointer)
+    except (KeyError, IndexError, ValueError, TypeError):
+        return [], envelope, pointer
+    return (target if isinstance(target, list) else []), envelope, pointer
+
+
+# Spellings an API may use for each paging marker, compared lower-case with '-' read as '_'.
+_PAGING_SPELLINGS = {
+    'total_pages': ('total_pages', 'totalpages', 'pages'),
+    'page': ('page_number', 'page', 'current_page', 'pagenumber'),
+    'total': ('total_entries', 'total', 'total_count', 'totalcount'),
+    'next_cursor': ('next_cursor', 'nextcursor', 'next_page_token', 'nextpagetoken'),
+    'has_more': ('has_more', 'hasmore', 'has_next'),
+}
+_PAGING_MARKER = {
+    spelling: marker for marker, spellings in _PAGING_SPELLINGS.items() for spelling in spellings
+}
 
 
 def page_info(envelope: Any) -> dict:
-    """Paging markers found in a page's envelope: {'total_pages', 'page', 'total', 'next_cursor', 'has_more'}."""
-    out = {}
+    """Paging hints in a page envelope: any of total_pages, page, total, next_cursor, has_more."""
+    markers = {}
     if not isinstance(envelope, dict):
-        return out
-    stack = [(envelope, 0)]
-    alias = {"total_pages": "total_pages", "totalpages": "total_pages", "pages": "total_pages",
-             "page_number": "page", "page": "page", "current_page": "page", "pagenumber": "page",
-             "total_entries": "total", "total": "total", "total_count": "total", "totalcount": "total",
-             "next_cursor": "next_cursor", "nextcursor": "next_cursor",
-             "next_page_token": "next_cursor", "nextpagetoken": "next_cursor",
-             "has_more": "has_more", "hasmore": "has_more", "has_next": "has_more"}
-    while stack:
-        node, depth = stack.pop()
-        for k, v in node.items():
-            name = alias.get(str(k).lower().replace("-", "_"))
-            if name and name not in out and isinstance(v, (int, str, bool)) and not isinstance(v, float):
-                out[name] = v
-            if isinstance(v, dict) and depth < 2:
-                stack.append((v, depth + 1))
-    return out
+        return markers
+    pending = [(envelope, 0)]
+    while pending:
+        node, level = pending.pop()
+        for field, value in node.items():
+            marker = _PAGING_MARKER.get(str(field).lower().replace('-', '_'))
+            if marker and marker not in markers and isinstance(value, (int, str)):
+                markers[marker] = value
+            if isinstance(value, dict) and level < 2:
+                pending.append((value, level + 1))
+    return markers
 
 
 def make_dataset(records: list, meta: dict) -> str:
-    return _dumps({DATASET_KEY: meta, "records": records})
+    return _to_json({DATASET_KEY: meta, 'records': records})

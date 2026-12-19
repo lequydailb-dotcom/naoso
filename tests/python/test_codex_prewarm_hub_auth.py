@@ -1,112 +1,125 @@
-"""A prewarmed Codex app-server keeps the hub Bearer and swaps only the turn header.
+"""A prewarmed Codex app-server swaps only the turn header and leaves the hub Bearer alone.
 
     python tests/run.py codex_prewarm_hub_auth
 
-The bug: `codex_steer._recipe` looked for the lane argument with the bare prefix `mcp_servers.naota.http_headers.`.
-The flattened hub profile puts `...http_headers.Authorization="Bearer <hub token>"` in argv ahead of the turn key, so
-the prewarm replaced the hub Bearer with the lane key. Every prewarmed process then got 401 from /hub/mcp and the next
-chat turn ran without a single Naota tool.
+The fault: `codex_steer._recipe` found the lane argument in argv by the bare prefix
+`mcp_servers.naota.http_headers.`. In the flattened hub profile the
+`...http_headers.Authorization="Bearer <hub token>"` entry sits ahead of the turn key, so the
+Bearer was the item replaced by the lane key. /hub/mcp then answered 401 to every prewarmed
+process, and the next chat turn had no NAOSO tools.
 
-Pinned here, with no Codex binary and no network:
-  1. argv built from a real hub profile + vault override + turn key: the prewarm keeps `Authorization`,
-     `X-Naota-Mode` and `X-Naota-Vault` as they were, and only the `X-Naota-Turn` argument carries the lane key
-  2. argv without a turn key (hub turn off): no lane, argv unchanged
+Checked with no Codex binary and no network:
+  1. argv built from a real hub profile, a vault override and a turn key keeps
+     `Authorization`, `X-Naota-Mode` and `X-Naota-Vault` as they were after the prewarm, and
+     only the `X-Naota-Turn` item carries the new lane key;
+  2. argv with no turn key (hub turn off) gets no lane and comes out exactly as it went in.
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401
+
+import _paths  # noqa: F401
 import asyncio
+import contextlib
 import os
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-codex-prewarm-"))
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-codex-prewarm-'))
 
 import codex_steer  # noqa: E402
 import turn_context  # noqa: E402
 
-fails = []
+failures = []
+
+PROFILE_LINES = (
+    '[mcp_servers.naota]',
+    'url = "http://127.0.0.1:7777/hub/mcp"',
+    'startup_timeout_sec = 20',
+    '[mcp_servers.naota.http_headers]',
+    '"Authorization" = "Bearer HUB-TOKEN"',
+    '"X-Naota-Mode" = "full"',
+)
+VAULT_HEADER = 'mcp_servers.naota.http_headers.X-Naota-Vault="/brains/Test"'
+TURN_PREFIX = f'{turn_context.CODEX_HEADER_KEY}='
+PREVIOUS_TURN = f'{TURN_PREFIX}"turn-key-of-the-last-turn"'
 
 
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (f"  {str(extra)[:400]}" if extra and not cond else ""))
-    if not cond:
-        fails.append(name)
+def check(label, passed, shown='') -> None:
+    tail = f'  {str(shown)[:400]}' if shown and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{tail}')
+    if not passed:
+        failures.append(label)
 
 
-class _Cli:
-    cwd = tempfile.mkdtemp(prefix="naota-codex-prewarm-cwd-")
-    tag = "chat-test"
-    sandbox = "workspace-write"
-    model = ""
-    instructions = ""
+class _ChatCli:
+    """The CodexCLI fields `_recipe` reads."""
+
+    cwd = tempfile.mkdtemp(prefix='naota-codex-prewarm-cwd-')
+    tag = 'chat-test'
+    sandbox = 'workspace-write'
+    model = ''
+    instructions = ''
 
 
-class _Stop(Exception):
-    pass
+class _NoSpawn(Exception):
+    """Raised in place of starting a process, once the argv has been recorded."""
 
 
-def _argv_of_prewarm(args):
-    """Run the recipe's opener with `_spawn` stubbed out: returns the argv it would start, or None."""
-    seen = {}
+def prewarm_argv(argv):
+    """Run the prewarm opener with process start blocked; the argv it tried, or None."""
+    attempted = []
 
-    def fake_spawn(argv, cwd, acct_home, tag=""):
-        seen["argv"] = list(argv)
-        raise _Stop()
+    def record_and_stop(spawn_argv, cwd, acct_home, tag='') -> None:
+        attempted.append(list(spawn_argv))
+        raise _NoSpawn()
 
-    real = codex_steer._spawn
-    codex_steer._spawn = fake_spawn
-    try:
-        opener = codex_steer._recipe(_Cli(), args, None, "thread-1")
-        try:
+    with patch.object(codex_steer, '_spawn', record_and_stop):
+        opener = codex_steer._recipe(_ChatCli(), argv, None, 'thread-1')
+        with contextlib.suppress(_NoSpawn):
             asyncio.run(opener())
-        except _Stop:
-            pass
-    finally:
-        codex_steer._spawn = real
-    return seen.get("argv")
+    return attempted[0] if attempted else None
 
 
-home = Path(tempfile.mkdtemp(prefix="naota-codex-prewarm-home-"))
-(home / "naota.config.toml").write_text(
-    '[mcp_servers.naota]\n'
-    'url = "http://127.0.0.1:7777/hub/mcp"\n'
-    'startup_timeout_sec = 20\n'
-    '[mcp_servers.naota.http_headers]\n'
-    '"Authorization" = "Bearer HUB-TOKEN"\n'
-    '"X-Naota-Mode" = "full"\n', encoding="utf-8")
-profile = codex_steer.profile_overrides("naota", home)
-auth_arg = next((a for a in profile if ".http_headers.Authorization=" in a), None)
-check("the flattened profile carries the hub Bearer", auth_arg is not None, profile)
-
-vault_arg = 'mcp_servers.naota.http_headers.X-Naota-Vault="/brains/Test"'
-turn_arg = f'{turn_context.CODEX_HEADER_KEY}="turn-key-of-the-last-turn"'
+def app_server_command(overrides):
+    pairs = [part for item in overrides for part in ('-c', item)]
+    return ['codex', *pairs, 'app-server']
 
 
-def _app_server_argv(overrides):
-    out = ["codex"]
-    for c in overrides:
-        out += ["-c", c]
-    return out + ["app-server"]
+home = Path(tempfile.mkdtemp(prefix='naota-codex-prewarm-home-'))
+(home / 'naota.config.toml').write_text('\n'.join(PROFILE_LINES) + '\n', encoding='utf-8')
+profile = codex_steer.profile_overrides('naota', home)
+bearer = next((item for item in profile if '.http_headers.Authorization=' in item), None)
+check('the flattened profile includes the hub Bearer', bearer is not None, profile)
 
+# 1. Hub profile, a vault header and the key left by the previous turn.
+before = app_server_command(profile + [VAULT_HEADER, PREVIOUS_TURN])
+after = prewarm_argv(before)
+check('1. prewarm does try to start a process', after is not None)
+after = after or []
+turn_items = [item for item in after if item.startswith(TURN_PREFIX)]
+check('1. the hub Bearer is still there after prewarm', bearer in after, after)
+check(
+    '1. the hub mode header is still there',
+    any(item.endswith('X-Naota-Mode="full"') for item in after),
+    after,
+)
+check('1. the vault header is still there', VAULT_HEADER in after, after)
+check('1. one turn header, no more', len(turn_items) == 1, turn_items)
+check(
+    '1. that turn header holds a new lane key',
+    turn_items and turn_items[0] != PREVIOUS_TURN,
+    turn_items,
+)
+check(
+    '1. argv length is the same: one item swapped, none lost',
+    len(after) == len(before),
+    (len(after), len(before)),
+)
 
-args = _app_server_argv(profile + [vault_arg, turn_arg])
+# 2. No turn key in argv, so nothing gets swapped.
+before = app_server_command(profile + [VAULT_HEADER])
+after = prewarm_argv(before) or []
+check('2. with no turn key argv comes back unchanged', after == before, after)
 
-# 1. Only the turn header is swapped.
-argv = _argv_of_prewarm(args)
-check("1. the prewarm starts a process", argv is not None)
-argv = argv or []
-check("1. the hub Bearer survives the prewarm", auth_arg in argv, argv)
-check("1. the hub mode header survives", any(a.endswith('X-Naota-Mode="full"') for a in argv), argv)
-check("1. the vault header survives", vault_arg in argv, argv)
-turn_args = [a for a in argv if a.startswith(turn_context.CODEX_HEADER_KEY + "=")]
-check("1. exactly one turn header", len(turn_args) == 1, turn_args)
-check("1. the turn header carries a fresh lane key", turn_args and turn_args[0] != turn_arg, turn_args)
-check("1. argv keeps its length (one swap, nothing dropped)", len(argv) == len(args), (len(argv), len(args)))
-
-# 2. No turn key: nothing to swap.
-args_no_turn = _app_server_argv(profile + [vault_arg])
-argv2 = _argv_of_prewarm(args_no_turn) or []
-check("2. without a turn key the argv is unchanged", argv2 == args_no_turn, argv2)
-
-if fails:
-    raise SystemExit(f"{len(fails)} check(s) failed: {fails}")
-print("all ok")
+if failures:
+    raise SystemExit(f'{len(failures)} check(s) failed: {failures}')
+print('all ok')

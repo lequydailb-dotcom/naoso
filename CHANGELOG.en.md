@@ -4,6 +4,15 @@
 
 NAOSO release history. Newest first.
 
+## [1.160.1] - 2026-12-19
+### Fixed
+
+## [1.160.0] - 2026-12-19
+### Added
+- **Go back to a pack's previous version in the Store.** After an update, NAOSO keeps the old version on the machine. If the new one misbehaves, press **Back to ...** on the pack card. Press it again to return to the newer version.
+- The pack's settings, data and on/off switch stay as they are. If the kept version was changed on disk or does not fit the NAOSO version you run, NAOSO says so and does not run it.
+- **If a new version cannot run, NAOSO keeps the one in use** instead of leaving the pack doing nothing.
+
 ## [1.103.0] - 2026-12-06
 ### Fixed
 - **A task card in the chat keeps its tick.** Ticking it, leaving the chat and coming back used to show it undone, though the tick was saved. The card now reads the real state from Tasks, ticks made on the Tasks page included.

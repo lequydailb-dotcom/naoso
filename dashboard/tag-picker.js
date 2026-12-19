@@ -1,68 +1,95 @@
-/* tag-picker.js - the tag pieces shared by the Partners page and the Teams page.
+// tag-picker.js: phần thẻ (tag) dùng chung cho trang Đối tác và trang Teams.
+//
+// Dùng lại cái đã có thay vì viết tính năng mới cho cùng một việc trong cùng một app. Đây là các mảnh
+// của trang Đối tác chuyển sang nguyên vẹn, để hai trang vẽ và cư xử giống nhau:
+// - barHtml: nút lọc trên đầu danh sách ("Tất cả đối tác" hay một thẻ, kèm mũi tên) cộng nút xoá lọc;
+//   danh sách thả xuống nó mở là NaotaChatSide.menu dùng chung.
+// - pickerHtml + bind: bộ chọn "Thẻ" trong menu của một dòng: dòng quay lại, ô thêm thẻ mới, rồi mỗi
+//   thẻ là một dòng tick (chạm để thêm hay bỏ). Bộ chọn mở nguyên để đặt nhiều thẻ một lượt.
+// Chữ do nơi gọi đưa (mỗi trang có nhãn "Tất cả ..." riêng); chữ của chính bộ chọn là các khoá ws.tag_*.
+(() => {
+	'use strict';
 
-   Reuse what already exists instead of coding a new feature for the same thing in the same app.
-   These are the Partners page pieces moved here unchanged, so both pages draw
-   and behave the same:
-   - barHtml: the filter button on top of a list ("All partners" / a tag, with a chevron) plus the clear button; the
-     dropdown it opens is the shared NaotaChatSide.menu.
-   - pickerHtml + bind: the "Tag" picker inside a row's menu: back row, a box to add a new tag, then every tag as a
-     check row (tap to add or remove). It stays open so several tags can be set in one go.
-   Words come from the caller (each page has its own "All ..." label); the picker's own words are the ws.tag_* keys.
-   No em dash anywhere (project rule). */
-(function () {
-  "use strict";
-  var t = function (k, v) { return (typeof window !== "undefined" && window.t ? window.t(k, v) : k); };
-  var ic = function (n, o) { return (typeof window !== "undefined" && window.ic ? window.ic(n, o) : ""); };
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
-    });
-  }
+	const hasWindow = typeof window !== 'undefined';
+	const t = (key, vars) => (hasWindow && window.t ? window.t(key, vars) : key);
+	const ic = (name, opts) => (hasWindow && window.ic ? window.ic(name, opts) : '');
+	const ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const esc = (value) =>
+		String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ENTITIES[ch]);
 
-  // Filter bar. `o`: {label, icon, canClear, pickTitle, clearTitle}.
-  function barHtml(o) {
-    return '<button type="button" class="cs-proj-cur" title="' + esc(o.pickTitle) + '">' +
-        '<span class="cs-proj-name">' + ic(o.icon || "layers") + ' ' + esc(o.label) + '</span>' +
-        '<span class="cs-proj-caret">' + ic("chevron-down") + '</span></button>' +
-      (o.canClear ? '<button type="button" class="cs-proj-x" title="' + esc(o.clearTitle) + '">' + ic("x") + '</button>' : '');
-  }
+	// Thanh lọc. `o`: {label, icon, canClear, pickTitle, clearTitle}.
+	function barHtml(o) {
+		const pick =
+			`<button type="button" class="cs-proj-cur" title="${esc(o.pickTitle)}">` +
+			`<span class="cs-proj-name">${ic(o.icon || 'layers')} ${esc(o.label)}</span>` +
+			`<span class="cs-proj-caret">${ic('chevron-down')}</span></button>`;
+		const clear = o.canClear
+			? `<button type="button" class="cs-proj-x" title="${esc(o.clearTitle)}">${ic('x')}</button>`
+			: '';
+		return pick + clear;
+	}
 
-  // Picker rows: `rows` = [{ten, key, on}], already in display order.
-  function pickerHtml(rows) {
-    return '<button type="button" class="ws-menu-it quay" data-act="quay">' + ic("chevron-left") +
-        '<span>' + esc(t("ws.tag_menu")) + '</span></button>' +
-      '<form class="ws-tag-new" data-act="moi"><input type="text" maxlength="40" class="ws-tag-in" ' +
-        'placeholder="' + esc(t("ws.tag_new_ph")) + '" aria-label="' + esc(t("ws.tag_new_ph")) + '">' +
-        '<button type="submit" class="ws-btn">' + esc(t("ws.tag_add")) + '</button></form>' +
-      (rows || []).map(function (g) {
-        return '<button type="button" role="menuitemcheckbox" aria-checked="' + g.on + '" class="ws-menu-it' +
-          (g.on ? " on" : "") + '" data-tag="' + esc(g.ten) + '" data-key="' + esc(g.key) + '" title="' +
-          esc(t(g.on ? "ws.tag_remove_title" : "ws.tag_add_title", { ten: g.ten })) +
-          '">' + ic(g.on ? "check" : "tag") + '<span>' + esc(g.ten) + '</span></button>';
-      }).join("");
-  }
+	function tagRowHtml(row) {
+		const titleKey = row.on ? 'ws.tag_remove_title' : 'ws.tag_add_title';
+		const cls = row.on ? 'ws-menu-it on' : 'ws-menu-it';
+		return (
+			`<button type="button" role="menuitemcheckbox" aria-checked="${row.on}" class="${cls}"` +
+			` data-tag="${esc(row.ten)}" data-key="${esc(row.key)}" title="${esc(t(titleKey, { ten: row.ten }))}">` +
+			`${ic(row.on ? 'check' : 'tag')}<span>${esc(row.ten)}</span></button>`
+		);
+	}
 
-  // Wire a drawn picker. `h`: {back(), add(ten), toggle(ten, on, key)}. `focusKey`: FOCUS_INPUT after adding a new tag,
-  // the key of the tag just toggled, or null (the input) after a redraw, so the keyboard keeps its place.
-  var FOCUS_INPUT = "\u0001in";
-  function bind(m, h, focusKey) {
-    var back = m.querySelector('[data-act="quay"]');
-    if (back) back.onclick = function () { h.back(); };
-    var form = m.querySelector('[data-act="moi"]'), o = m.querySelector(".ws-tag-in");
-    if (form) form.onsubmit = function (e) {
-      e.preventDefault();
-      var ten = String(o.value || "").trim();
-      if (ten) h.add(ten);
-    };
-    Array.prototype.forEach.call(m.querySelectorAll("[data-tag]"), function (b) {
-      b.onclick = function () { h.toggle(b.dataset.tag, b.getAttribute("aria-checked") === "true", b.dataset.key); };
-    });
-    var nhan = focusKey === FOCUS_INPUT || focusKey == null ? o
-      : Array.prototype.find.call(m.querySelectorAll("[data-tag]"), function (b) { return b.dataset.key === focusKey; });
-    if (nhan) try { nhan.focus(); } catch (e) {}
-  }
+	// Các dòng của bộ chọn: `rows` = [{ten, key, on}], đã đúng thứ tự hiện.
+	function pickerHtml(rows) {
+		const placeholder = esc(t('ws.tag_new_ph'));
+		const back =
+			`<button type="button" class="ws-menu-it quay" data-act="quay">${ic('chevron-left')}` +
+			`<span>${esc(t('ws.tag_menu'))}</span></button>`;
+		const addForm =
+			'<form class="ws-tag-new" data-act="moi"><input type="text" maxlength="40" class="ws-tag-in" ' +
+			`placeholder="${placeholder}" aria-label="${placeholder}">` +
+			`<button type="submit" class="ws-btn">${esc(t('ws.tag_add'))}</button></form>`;
+		return back + addForm + (rows || []).map(tagRowHtml).join('');
+	}
 
-  var API = { barHtml: barHtml, pickerHtml: pickerHtml, bind: bind, FOCUS_INPUT: FOCUS_INPUT };
-  if (typeof window !== "undefined") window.NaotaTagPicker = API;
-  if (typeof module !== "undefined" && module.exports) module.exports = API;
+	// Nối sự kiện cho bộ chọn đã vẽ. `h`: {back(), add(ten), toggle(ten, on, key)}. `focusKey`: FOCUS_INPUT
+	// sau khi thêm thẻ mới, khoá của thẻ vừa bấm, hay null (ô nhập) sau khi vẽ lại, để bàn phím giữ chỗ.
+	const FOCUS_INPUT = '\u0001in';
+
+	function bind(m, h, focusKey) {
+		const back = m.querySelector('[data-act="quay"]');
+		if (back) back.onclick = () => h.back();
+		const form = m.querySelector('[data-act="moi"]');
+		const input = m.querySelector('.ws-tag-in');
+		if (form) {
+			form.onsubmit = (event) => {
+				event.preventDefault();
+				const name = String(input.value || '').trim();
+				if (name) h.add(name);
+			};
+		}
+		const tagButtons = Array.from(m.querySelectorAll('[data-tag]'));
+		for (const button of tagButtons) {
+			button.onclick = () =>
+				h.toggle(
+					button.dataset.tag,
+					button.getAttribute('aria-checked') === 'true',
+					button.dataset.key,
+				);
+		}
+		const wantsInput = focusKey === FOCUS_INPUT || focusKey == null;
+		const target = wantsInput
+			? input
+			: tagButtons.find((button) => button.dataset.key === focusKey);
+		if (!target) return;
+		try {
+			target.focus();
+		} catch (_cannotFocus) {
+			// phần tử đã rời trang thì thôi
+		}
+	}
+
+	const API = { barHtml, pickerHtml, bind, FOCUS_INPUT };
+	if (hasWindow) window.NaotaTagPicker = API;
+	if (typeof module !== 'undefined' && module.exports) module.exports = API;
 })();

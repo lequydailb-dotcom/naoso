@@ -1,15 +1,15 @@
-"""Chọn nhiều skill/workflow/agent rồi tải về MỘT gói - và gói đó nhập lại được nguyên vẹn.
+"""Pick several skills/workflows/agents, download ONE bundle, and import it back intact.
 
-    python tests/run.py xuat_nhieu_mot_goi     (KHÔNG mạng)
+    python tests/run.py xuat_nhieu_mot_goi     (offline)
 
-Yêu cầu: trang Skills/Workflows chưa có "chọn tất cả" và "tải về những
-cái đã chọn" - muốn chia sẻ 10 skill là phải bấm Xuất 10 lần, nhận 10 file zip. Nay:
-tick từng thẻ hoặc Chọn tất cả → MỘT gói naota-bundle duy nhất, nhập lại một phát.
+The ask: the Skills/Workflows pages had no "select all" and no "download selected", so
+sharing 10 skills meant clicking Export 10 times and getting 10 zip files. Now you tick cards
+(or Select all) and get a SINGLE naota-bundle that imports in one go.
 
-Điểm phải ghim: manifest v1 GIỮ NGUYÊN hình dạng (primary + items) nên gói chọn-nhiều
-mở được bằng cả bản Naota cũ - items vốn là danh sách từ đầu, phía nhập không cần biết
-gì mới.
+What must stay pinned: manifest v1 keeps its shape (primary + items), so a multi-pick bundle
+still opens in older NAOSO builds. `items` was always a list, so the importer needs nothing new.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import io
 import json
@@ -19,98 +19,157 @@ import zipfile
 from pathlib import Path
 
 try:
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
+    print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
 import share_bundle  # noqa: E402
 
 
-def _dung_brain(td):
-    """Brain giả: 2 workflow dùng 2 agent, mỗi agent 1 skill; thêm 1 skill mồ côi."""
-    ag, wf, sk = Path(td) / "agents", Path(td) / "workflows", Path(td) / "skills"
-    for d in (ag, wf, sk):
-        d.mkdir(parents=True, exist_ok=True)
-    for i in (1, 2):
-        (sk / f"skill-{i}").mkdir()
-        (sk / f"skill-{i}" / "SKILL.md").write_text(
-            f"---\nname: Skill {i}\n---\nthân {i}\n", encoding="utf-8")
-        (ag / f"agent-{i}.md").write_text(
-            f"---\nname: Agent {i}\nrole: vai {i}\nskills:\n  - skill-{i}\n---\n",
-            encoding="utf-8")
-        (wf / f"wf-{i}.md").write_text(
-            f"---\nname: Wf {i}\nsteps:\n  - agent: agent-{i}\n    task: lam viec\n---\n",
-            encoding="utf-8")
-    (sk / "skill-le").mkdir()
-    (sk / "skill-le" / "SKILL.md").write_text("---\nname: Skill lẻ\n---\n", encoding="utf-8")
-    return ag, wf, sk
+def brain_dirs(root):
+    """The three capability folders of a brain rooted at `root`, as keyword arguments."""
+    root = Path(root)
+    return {
+        'agents_dir': root / 'agents',
+        'workflows_dir': root / 'workflows',
+        'skills_root': root / 'skills',
+    }
 
 
-with tempfile.TemporaryDirectory() as td:
-    ag, wf, sk = _dung_brain(td)
-    KW = dict(agents_dir=ag, workflows_dir=wf, skills_root=sk)
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
 
-    # ---- 1. Một slug (đường cũ) vẫn y nguyên ----
-    data1, ten1 = share_bundle.build_bundle("workflow", "wf-1", **KW)
-    check("một slug: vẫn xuất được như cũ", bool(data1) and ten1.endswith(".naota.zip"))
-    z1 = zipfile.ZipFile(io.BytesIO(data1))
-    check("một slug: tên file theo TÊN năng lực (không đổi hành vi cũ)", ten1 == "Wf-1.naota.zip")
 
-    # ---- 2. Nhiều slug → MỘT gói, đủ phụ thuộc ----
-    data, ten = share_bundle.build_bundle("workflow", ["wf-1", "wf-2"], **KW)
-    check("CANARY: chọn 2 workflow ra MỘT gói", bool(data))
-    z = zipfile.ZipFile(io.BytesIO(data))
-    co = set(z.namelist())
-    for f in ("workflows/wf-1.md", "workflows/wf-2.md", "agents/agent-1.md",
-              "agents/agent-2.md", "skills/skill-1/SKILL.md", "skills/skill-2/SKILL.md"):
-        check(f"gói chứa {f}", f in co)
-    check("skill lẻ KHÔNG bị vơ vào", "skills/skill-le/SKILL.md" not in co)
-    check("tên file nói rõ số lượng", ten == "naota-workflow-x2.naota.zip")
+def seed_brain(root):
+    """Two workflows, each using its own agent, each agent using its own skill; plus one stray skill."""
+    dirs = brain_dirs(root)
+    for folder in dirs.values():
+        folder.mkdir(parents=True, exist_ok=True)
+    for n in (1, 2):
+        write(
+            dirs['skills_root'] / f'skill-{n}' / 'SKILL.md',
+            f'---\nname: Skill {n}\n---\nthân {n}\n',
+        )
+        write(
+            dirs['agents_dir'] / f'agent-{n}.md',
+            f'---\nname: Agent {n}\nrole: vai {n}\nskills:\n  - skill-{n}\n---\n',
+        )
+        write(
+            dirs['workflows_dir'] / f'wf-{n}.md',
+            f'---\nname: Wf {n}\nsteps:\n  - agent: agent-{n}\n    task: lam viec\n---\n',
+        )
+    write(dirs['skills_root'] / 'skill-le' / 'SKILL.md', '---\nname: Skill lẻ\n---\n')
+    return dirs
 
-    mf = json.loads(z.read("naota-bundle.json"))
-    check("manifest giữ hình dạng v1 (primary + items) - bản Naota cũ vẫn nhập được",
-          mf.get("version") == 1 and isinstance(mf.get("primary"), dict)
-          and isinstance(mf.get("items"), list))
-    check("items đủ 6 mục (2 wf + 2 agent + 2 skill)", len(mf["items"]) == 6)
 
-    # Slug rác trong danh sách không làm chết cả gói (bỏ qua như đường cũ).
-    d3, _ = share_bundle.build_bundle("workflow", ["wf-1", "khong-co"], **KW)
-    check("slug không tồn tại bị bỏ qua, gói vẫn ra", bool(d3))
+EXPECTED_MEMBERS = (
+    'workflows/wf-1.md',
+    'workflows/wf-2.md',
+    'agents/agent-1.md',
+    'agents/agent-2.md',
+    'skills/skill-1/SKILL.md',
+    'skills/skill-2/SKILL.md',
+)
 
-    # ---- 3. Vòng tròn: nhập gói vào brain TRỐNG, đủ lại nguyên bộ ----
-    with tempfile.TemporaryDirectory() as td2:
-        ag2, wf2, sk2 = Path(td2) / "agents", Path(td2) / "workflows", Path(td2) / "skills"
-        res = share_bundle.import_bundle(data, ten, agents_dir=ag2, workflows_dir=wf2,
-                                         skills_root=sk2)
-        check("CANARY: nhập lại không lỗi", not res.get("errors"))
-        check("đủ 2 workflow", (wf2 / "wf-1.md").is_file() and (wf2 / "wf-2.md").is_file())
-        check("đủ 2 agent", (ag2 / "agent-1.md").is_file() and (ag2 / "agent-2.md").is_file())
-        check("đủ 2 skill", (sk2 / "skill-1" / "SKILL.md").is_file()
-              and (sk2 / "skill-2" / "SKILL.md").is_file())
+with tempfile.TemporaryDirectory() as source_root:
+    source_dirs = seed_brain(source_root)
 
-# ---- 4. Dây nối endpoint + UI ----
-src = (SERVER / "main.py").read_text(encoding="utf-8")
-check("/export nhận slug CSV (chọn nhiều)", 'str(slug or "").split(",")' in src)
-check("/export có trần số lượng", "len(slugs) > 200" in src)
+    # ---- 1. A single slug (the old path) behaves exactly as before ----
+    single_data, single_name = share_bundle.build_bundle('workflow', 'wf-1', **source_dirs)
+    check(
+        'single slug: still exports as before',
+        bool(single_data) and single_name.endswith('.naota.zip'),
+    )
+    zipfile.ZipFile(io.BytesIO(single_data))  # must still be a readable zip
+    check(
+        'single slug: the file is named after the capability (unchanged)',
+        single_name == 'Wf-1.naota.zip',
+    )
 
-sj = (ROOT / "dashboard" / "studio.js").read_text(encoding="utf-8")
-check("UI có Chọn tất cả + Tải đã chọn dùng chung cho 3 trang",
-      "chonTatCa" in sj and "taiDaChon" in sj)
-for cls, trang in (("wf-sel", "workflow"), ("sk2-sel", "skill"), ("ag-sel", "agent")):
-    check(f"trang {trang} có ô tick từng thẻ ({cls})", f'class="{cls}"' in sj)
-check("skill hệ thống không vào diện chọn (không xuất được, brain nào cũng sẵn)",
-      "filter(s => !s.system)" in sj)
+    # ---- 2. Several slugs -> ONE bundle with every dependency ----
+    bundle_data, bundle_name = share_bundle.build_bundle(
+        'workflow', ['wf-1', 'wf-2'], **source_dirs
+    )
+    check('CANARY: picking 2 workflows yields ONE bundle', bool(bundle_data))
+    bundle = zipfile.ZipFile(io.BytesIO(bundle_data))
+    members = set(bundle.namelist())
+    for member in EXPECTED_MEMBERS:
+        check(f'bundle holds {member}', member in members)
+    check('the stray skill is NOT swept in', 'skills/skill-le/SKILL.md' not in members)
+    check('the file name states the count', bundle_name == 'naota-workflow-x2.naota.zip')
 
-if _fails:
-    print(f"\nFAIL {len(_fails)} muc: " + ", ".join(_fails))
+    manifest = json.loads(bundle.read('naota-bundle.json'))
+    check(
+        'manifest keeps the v1 shape (primary + items), so older NAOSO can import it',
+        manifest.get('version') == 1
+        and isinstance(manifest.get('primary'), dict)
+        and isinstance(manifest.get('items'), list),
+    )
+    check('items has all 6 entries (2 wf + 2 agent + 2 skill)', len(manifest['items']) == 6)
+
+    # A bogus slug in the list does not sink the whole bundle; it is skipped like before.
+    partial_data, _ = share_bundle.build_bundle('workflow', ['wf-1', 'khong-co'], **source_dirs)
+    check('an unknown slug is skipped and the bundle still comes out', bool(partial_data))
+
+    # ---- 3. Round trip: import into an EMPTY brain and get the full set back ----
+    with tempfile.TemporaryDirectory() as target_root:
+        target = brain_dirs(target_root)
+        outcome = share_bundle.import_bundle(bundle_data, bundle_name, **target)
+        check('CANARY: re-import reports no errors', not outcome.get('errors'))
+
+        def all_files(*paths):
+            return all(p.is_file() for p in paths)
+
+        check(
+            'both workflows are back',
+            all_files(target['workflows_dir'] / 'wf-1.md', target['workflows_dir'] / 'wf-2.md'),
+        )
+        check(
+            'both agents are back',
+            all_files(target['agents_dir'] / 'agent-1.md', target['agents_dir'] / 'agent-2.md'),
+        )
+        check(
+            'both skills are back',
+            all_files(
+                target['skills_root'] / 'skill-1' / 'SKILL.md',
+                target['skills_root'] / 'skill-2' / 'SKILL.md',
+            ),
+        )
+
+# ---- 4. Endpoint and UI wiring ----
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+check(
+    '/export takes a comma-separated slug list (multi-pick)',
+    'str(slug or "").split(",")' in main_source,
+)
+check('/export caps how many it accepts', '1 <= len(slugs) <= 200' in main_source)
+
+studio_js = (ROOT / 'dashboard' / 'studio.js').read_text(encoding='utf-8')
+check(
+    'the UI has Select all + Download selected, shared by all 3 pages',
+    'function togglePickAll(kind' in studio_js and 'function downloadPicked(kind)' in studio_js,
+)
+for css_class, page in (('wf-sel', 'workflow'), ('sk2-sel', 'skill'), ('ag-sel', 'agent')):
+    check(
+        f'the {page} page has a tick box per card ({css_class})',
+        f'class="{css_class}"' in studio_js,
+    )
+check(
+    'system skills cannot be picked (not exportable, every brain already has them)',
+    'skills.filter((skill) => !skill.system)' in studio_js,
+)
+
+if failures:
+    print(f'\nFAIL {len(failures)} muc: ' + ', '.join(failures))
     sys.exit(1)
-print("\nOK - test_xuat_nhieu_mot_goi: tat ca pass")
+print('\nOK - test_xuat_nhieu_mot_goi: tat ca pass')

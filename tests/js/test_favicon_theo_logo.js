@@ -1,114 +1,180 @@
-/* Đổi logo thì ICON TRÊN TAB phải đổi theo ngay.
+/* Changing the logo must update the BROWSER TAB ICON right away.
 
        node tests/js/test_favicon_theo_logo.js
 
-   Lỗi đã gặp: tải logo riêng lên thì ảnh trong trang đổi ngay, nhưng icon trên tab
-   trình duyệt vẫn là hình cũ.
+   The bug: after uploading a custom logo, the pictures inside the page changed at once but the icon
+   on the browser tab kept showing the old image.
 
-   Hai chỗ kẹt, và cả hai đều nằm ở phía trình duyệt chứ không phải máy chủ:
+   Two things got in the way, both in the browser rather than on the server:
 
-     1. `/favicon.ico` và `/brand-logo` phía máy chủ ĐÃ trả đúng logo hiện tại. Nhưng
-        index.html trỏ `/brand-logo?v=<phiên bản app>`, mà chuỗi `v` chỉ đổi khi app lên bản
-        mới. Tải ảnh khác lên thì URL không đổi, trình duyệt không có lý do gì đi lấy lại.
-     2. `bustLogos()` sau khi tải lên chỉ chạy qua các thẻ <img>, không đụng tới <link rel=icon>.
+     1. The server's `/favicon.ico` and `/brand-logo` ALREADY return the current logo. But index.html
+        points at `/brand-logo?v=<app version>`, and that `v` only changes with a new app release.
+        Uploading another image leaves the URL unchanged, so the browser has no reason to refetch.
+     2. After an upload, the logo refresh only walked the <img> tags and never touched <link rel=icon>.
 
-   Test này BÓC THẬT hàm bustLogos ra khỏi branding.js rồi chạy nó với một <head> giả, chứ
-   không soi mã nguồn bằng regex: một phép thử soi chữ vẫn xanh khi hàm gọi sai biến hay gọi
-   nhầm thứ tự (đúng vụ trang Cài đặt linh vật trắng trơn cùng ngày). */
-const fs = require("fs");
-const path = require("path");
+   This test CUTS the real refresh function out of branding.js and runs it against a fake <head>, rather
+   than grepping the source: a text check stays green when the function uses the wrong variable or runs
+   steps in the wrong order (exactly what left the mascot Settings page blank the same day). */
+const fs = require('fs');
+const path = require('path');
 
-const ROOT = path.resolve(__dirname, "..", "..");
-const fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? "ok   " : "FAIL ") + name + (cond || extra === undefined ? "" : "  [" + extra + "]"));
-  if (!cond) fails.push(name);
+const repoRoot = path.resolve(__dirname, '..', '..');
+const readDashboard = (name) => fs.readFileSync(path.join(repoRoot, 'dashboard', name), 'utf8');
+
+const failed = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
 }
 
-// ---- <head> giả, đủ để theo dõi thẻ link vào ra ----
-function taoLink(rel, href) {
-  const o = { tagName: "LINK", _at: { rel: rel || "", href: href || "" }, parentNode: null };
-  o.setAttribute = (k, v) => { o._at[k] = String(v); };
-  o.getAttribute = (k) => (k in o._at ? o._at[k] : null);
-  Object.defineProperty(o, "rel", { get: () => o._at.rel, set: (v) => { o._at.rel = String(v); } });
-  Object.defineProperty(o, "href", { get: () => o._at.href, set: (v) => { o._at.href = String(v); } });
-  return o;
-}
-function taoHead(banDau) {
-  const head = { con: banDau.slice() };
-  head.con.forEach((l) => { l.parentNode = head; });
-  head.appendChild = (l) => { l.parentNode = head; head.con.push(l); return l; };
-  head.removeChild = (l) => { head.con = head.con.filter((x) => x !== l); l.parentNode = null; return l; };
-  head.querySelectorAll = (sel) => {
-    const muon = (sel.match(/rel="([^"]+)"/g) || []).map((m) => m.slice(5, -1));
-    return head.con.filter((l) => muon.includes(l.getAttribute("rel")));
+// ---------- a fake <head> that is enough to follow link tags coming and going ----------
+function makeLink(rel, href) {
+  const attributes = { rel: rel || '', href: href || '' };
+  const link = {
+    tagName: 'LINK',
+    parentNode: null,
+    _at: attributes,
+    setAttribute: (name, value) => {
+      attributes[name] = String(value);
+    },
+    getAttribute: (name) => (name in attributes ? attributes[name] : null),
   };
+  for (const name of ['rel', 'href']) {
+    Object.defineProperty(link, name, {
+      get: () => attributes[name],
+      set: (value) => {
+        attributes[name] = String(value);
+      },
+    });
+  }
+  return link;
+}
+
+function makeHead(initialLinks) {
+  const head = { con: [] };
+  head.appendChild = (link) => {
+    link.parentNode = head;
+    head.con.push(link);
+    return link;
+  };
+  head.removeChild = (link) => {
+    head.con = head.con.filter((child) => child !== link);
+    link.parentNode = null;
+    return link;
+  };
+  // Only selectors of the form link[rel="..."], possibly several joined by commas, are needed.
+  head.querySelectorAll = (selector) => {
+    const wanted = (selector.match(/rel="([^"]+)"/g) || []).map((part) => part.slice(5, -1));
+    return head.con.filter((link) => wanted.includes(link.getAttribute('rel')));
+  };
+  initialLinks.forEach(head.appendChild);
   return head;
 }
 
-function bocHam(src, khai) {
-  const i = src.indexOf(khai);
-  if (i < 0) return null;
-  let d = 0, j = src.indexOf("{", i);
-  const dau = j;
-  for (; j < src.length; j++) {
-    if (src[j] === "{") d++;
-    else if (src[j] === "}" && !--d) break;
+// Return the body of the function whose declaration starts with `signature`, by brace matching.
+function functionBody(source, signature) {
+  const declaredAt = source.indexOf(signature);
+  if (declaredAt < 0) return null;
+  const open = source.indexOf('{', declaredAt);
+  let depth = 0;
+  let close = open;
+  for (; close < source.length; close++) {
+    if (source[close] === '{') depth++;
+    else if (source[close] === '}' && --depth === 0) break;
   }
-  return { than: src.slice(dau + 1, j), het: j };
+  return source.slice(open + 1, close);
 }
 
-const src = fs.readFileSync(path.join(ROOT, "dashboard", "branding.js"), "utf8");
-const html = fs.readFileSync(path.join(ROOT, "dashboard", "index.html"), "utf8");
+const brandingJs = readDashboard('branding.js');
+const indexHtml = readDashboard('index.html');
 
-// ---- 0. index.html vẫn khai hai thẻ icon trỏ vào logo ----
-check("index.html khai <link rel=icon> trỏ /brand-logo", /<link rel="icon" href="\/brand-logo/.test(html));
-check("index.html khai apple-touch-icon trỏ /brand-logo", /<link rel="apple-touch-icon" href="\/brand-logo/.test(html));
+// ---------- 0. index.html still declares both icon tags pointing at the logo ----------
+check(
+  'index.html declares <link rel=icon> pointing at /brand-logo',
+  /<link rel="icon" href="\/brand-logo/.test(indexHtml),
+);
+check(
+  'index.html declares apple-touch-icon pointing at /brand-logo',
+  /<link rel="apple-touch-icon" href="\/brand-logo/.test(indexHtml),
+);
 
-// ---- 1. Chạy THẬT bustLogos ----
-const bust = bocHam(src, "function bustLogos(rieng) {");
-const doi = bocHam(src, "function doiFavicon(v) {");
-check("bóc được bustLogos và doiFavicon khỏi branding.js", !!bust && !!doi);
+// ---------- 1. RUN the real refresh ----------
+const refreshBody = functionBody(brandingJs, 'function refreshLogos(custom) {');
+const swapBody = functionBody(brandingJs, 'function swapFavicon(href) {');
+check(
+  'refreshLogos and swapFavicon extracted from branding.js',
+  refreshBody != null && swapBody != null,
+);
 
-const head = taoHead([
-  taoLink("icon", "/brand-logo?v=5"),
-  taoLink("apple-touch-icon", "/brand-logo?v=5"),
-  taoLink("manifest", "/static/manifest.json?v=2"),
+const OLD_LOGO = '/brand-logo?v=5';
+const MANIFEST = '/static/manifest.json?v=2';
+const head = makeHead([
+  makeLink('icon', OLD_LOGO),
+  makeLink('apple-touch-icon', OLD_LOGO),
+  makeLink('manifest', MANIFEST),
 ]);
-const imgs = [{ src: "/brand-logo?v=5" }, { src: "/brand-logo?v=5" }];
-const doc = {
+const pageImages = [{ src: OLD_LOGO }, { src: OLD_LOGO }];
+const fakeDocument = {
   head,
-  querySelectorAll: () => imgs,
-  createElement: (tag) => (tag === "link" ? taoLink("", "") : {}),
+  querySelectorAll: () => pageImages,
+  createElement: (tag) => (tag === 'link' ? makeLink('', '') : {}),
 };
-let loi = null;
+
+const script =
+  'function swapFavicon(href) {' +
+  swapBody +
+  '}\n' +
+  'function refreshLogos(custom) {' +
+  refreshBody +
+  '}\n' +
+  'refreshLogos(true);';
+let thrown = null;
 try {
-  new Function("document", "window",
-    "function doiFavicon(v) {" + doi.than + "}\n" +
-    "function bustLogos(rieng) {" + bust.than + "}\n" +
-    "bustLogos(true);")(doc, {});
-} catch (e) {
-  loi = e;
+  new Function('document', 'window', script)(fakeDocument, {});
+} catch (error) {
+  thrown = error;
 }
-check("bustLogos CHẠY ĐƯỢC, không ném lỗi", loi === null, loi && loi.constructor.name + ": " + loi.message);
+check(
+  'the refresh RUNS without throwing',
+  thrown === null,
+  thrown && thrown.constructor.name + ': ' + thrown.message,
+);
 
-// ---- 2. Kết quả trên <head> ----
-const icons = head.con.filter((l) => ["icon", "apple-touch-icon"].includes(l.getAttribute("rel")));
-check("vẫn còn đúng hai thẻ icon (một icon, một apple-touch-icon)",
-  icons.length === 2 && new Set(icons.map((l) => l.getAttribute("rel"))).size === 2,
-  icons.map((l) => l.getAttribute("rel")).join(", "));
+// ---------- 2. what the <head> looks like afterwards ----------
+const ICON_RELS = ['icon', 'apple-touch-icon'];
+const iconLinks = head.con.filter((link) => ICON_RELS.includes(link.getAttribute('rel')));
+const iconRels = iconLinks.map((link) => link.getAttribute('rel'));
+check(
+  'still exactly two icon tags (one icon, one apple-touch-icon)',
+  iconLinks.length === 2 && new Set(iconRels).size === 2,
+  iconRels.join(', '),
+);
 
-const hrefs = icons.map((l) => l.getAttribute("href"));
-check("cả hai thẻ icon đã trỏ sang URL MỚI, không còn ?v=5",
-  hrefs.every((h) => /^\/brand-logo\?v=\d{10,}$/.test(h)), hrefs.join(", "));
-check("thẻ icon CŨ đã bị gỡ hẳn, không nằm lại trong head",
-  !head.con.some((l) => l.getAttribute("href") === "/brand-logo?v=5"),
-  head.con.map((l) => l.getAttribute("rel") + "=" + l.getAttribute("href")).join(" | "));
-check("KHÔNG đụng tới thẻ manifest",
-  head.con.some((l) => l.getAttribute("rel") === "manifest" && l.getAttribute("href") === "/static/manifest.json?v=2"));
-check("ảnh logo trong trang vẫn được làm mới như cũ",
-  imgs.every((i) => /^\/brand-logo\?v=\d{10,}$/.test(i.src)), imgs.map((i) => i.src).join(", "));
-check("ảnh và icon dùng CÙNG một chuỗi bể cache", imgs[0].src === hrefs[0]);
+const FRESH_LOGO = /^\/brand-logo\?v=\d{10,}$/;
+const iconHrefs = iconLinks.map((link) => link.getAttribute('href'));
+check(
+  'both icon tags now point at a NEW URL, no longer ?v=5',
+  iconHrefs.every((href) => FRESH_LOGO.test(href)),
+  iconHrefs.join(', '),
+);
+check(
+  'the OLD icon tags are removed, not left behind in the head',
+  !head.con.some((link) => link.getAttribute('href') === OLD_LOGO),
+  head.con.map((link) => link.getAttribute('rel') + '=' + link.getAttribute('href')).join(' | '),
+);
+check(
+  'the manifest tag is NOT touched',
+  head.con.some(
+    (link) => link.getAttribute('rel') === 'manifest' && link.getAttribute('href') === MANIFEST,
+  ),
+);
+check(
+  'logo images in the page are still refreshed as before',
+  pageImages.every((image) => FRESH_LOGO.test(image.src)),
+  pageImages.map((image) => image.src).join(', '),
+);
+check('images and icons share the SAME cache-busting value', pageImages[0].src === iconHrefs[0]);
 
-console.log(fails.length ? "\nFAIL: " + fails.join(", ") : "\nTat ca OK");
-process.exit(fails.length ? 1 : 0);
+console.log(failed.length ? '\nFAIL: ' + failed.join(', ') : '\nTat ca OK');
+process.exit(failed.length ? 1 : 0);

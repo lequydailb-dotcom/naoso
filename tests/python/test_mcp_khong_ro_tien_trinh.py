@@ -1,112 +1,138 @@
-"""Đóng session MCP stdio phải giết CẢ CÂY tiến trình, không riêng launcher.
+"""Closing a stdio MCP session has to kill the ENTIRE process tree, not only the launcher.
 
-    python tests/run.py mcp_khong_ro_tien_trinh     (KHÔNG mạng)
+Run with `python tests/run.py mcp_khong_ro_tien_trinh` (offline).
 
-Lỗi thật (VPS Hostinger): lệnh stdio hay là launcher (uvx/npx) spawn tiếp server
-thật bên dưới. close() cũ chỉ proc.kill() launcher, server thật thành mồ côi (PPid=1)
-và sống mãi. Cộng với _IDLE_TTL == HEALTH_INTERVAL == 600 nên session vừa bị dọn xong
-ngay trước mỗi vòng quét sức khoẻ → vòng nào cũng đẻ tiến trình mới. Sau 20 giờ: 100
-tiến trình mcp-google-sheets, 96 cái mồ côi, ăn 6,9/7,9 GB RAM của VPS.
+What happened on a Hostinger VPS: stdio commands are often launchers (uvx, npx) whose child
+is the real server. close() used to call proc.kill() on the launcher alone, so the real server
+became an orphan (PPid=1) and never went away. Worse, _IDLE_TTL was equal to HEALTH_INTERVAL
+(600), so a session got swept just before every health round and each round spawned a fresh
+process. Twenty hours later there were 100 mcp-google-sheets processes, 96 of them orphans,
+holding 6.9 of the VPS's 7.9 GB of RAM.
 
-Test dùng cây tiến trình THẬT (bash spawn cháu sleep) chứ không mock, vì chính hành vi
-"cháu có chết theo không" là thứ cần chứng minh.
+No mocks for the tree part: a REAL tree (bash with a sleeping grandchild) is built, because
+"does the grandchild die as well" is precisely what needs proving.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
 import sys
+from pathlib import Path
 
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-except Exception:
-    pass
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
 
-_fails = []
+import connect_health  # noqa: E402
+import mcp_client  # noqa: E402
+
+failed_labels = []
+
+# The grandchild sends its output to /dev/null. Holding on to the inherited stdout pipe would
+# make asyncio's Process.wait() wait for that pipe to close as well as for the exit code, and
+# the test would never finish.
+DETACHED_SLEEP = 'sleep 300 >/dev/null 2>&1 & echo $!'
+SETTLE_SECONDS = 0.3
 
 
-def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-import mcp_client        # noqa: E402
-import connect_health    # noqa: E402
+def intervals_do_not_resonate():
+    # With equal values the session is swept right before the health round shows up, so every
+    # round rebuilds the server. A TTL longer than the interval lets the health round itself
+    # keep the session warm.
+    expect(
+        'CANARY: _IDLE_TTL > HEALTH_INTERVAL (no sweep-then-rebuild resonance)',
+        mcp_client._IDLE_TTL > connect_health.HEALTH_INTERVAL,
+    )
 
-# ---- 1. Hai mốc thời gian phải LỆCH nhau ----
-# TTL == interval là cái bẫy cộng hưởng: session bị dọn đúng trước lúc vòng quét tới,
-# vòng nào cũng dựng server mới. TTL > interval thì chính vòng quét giữ session ấm.
-check("CANARY: _IDLE_TTL > HEALTH_INTERVAL (chống cộng hưởng dọn-rồi-dựng-lại)",
-      mcp_client._IDLE_TTL > connect_health.HEALTH_INTERVAL)
 
-def _da_chet(pid):
-    """Tiến trình coi là CHẾT nếu không còn, hoặc còn xác zombie chờ init reap.
-    os.kill(pid, 0) với zombie vẫn OK nên không dùng được một mình: cháu mồ côi về
-    PPid=1, môi trường container pid 1 có khi không reap ngay, xác nằm đó nhưng
-    RAM đã trả - đúng mục tiêu của fix."""
+def _zombie_or_missing(pid):
+    """Read /proc for a process that still answers signals: zombie or already vanished?"""
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    try:
-        st = open(f"/proc/{pid}/status", encoding="utf-8").read()
-        return "State:\tZ" in st
+        status = Path(f'/proc/{pid}/status').read_text(encoding='utf-8')
     except FileNotFoundError:
         return True
     except Exception:
         return False
+    return 'State:\tZ' in status
 
 
-if os.name == "nt":
-    # Nhánh Windows dùng taskkill /T - không kiểm được trên CI Linux, và ngược lại.
-    print("ok   (bỏ qua phần cây tiến trình - Windows dùng taskkill /T)")
-else:
-    async def _kiem_cay():
-        ket = {}
-        # Launcher bash spawn CHÁU (sleep) rồi in pid của cháu ra stdout - đúng hình
-        # dạng uvx spawn server Python thật. Cháu phải NGẬM /dev/null: nếu nó giữ ống
-        # stdout thừa kế, asyncio Process.wait() sẽ đợi ống đóng chứ không riêng exit
-        # code, và test treo vô hạn.
-        sess = mcp_client.McpStdioSession(
-            "bash", ["-c", "sleep 300 >/dev/null 2>&1 & echo $!; wait"], label="test-cay")
-        await sess.start()
-        line = await asyncio.wait_for(sess.proc.stdout.readline(), timeout=10)
-        ket["chau_pid"] = int(line.strip())
-        ket["launcher_pid"] = sess.proc.pid
-        # start_new_session phải ăn: nhóm của child KHÁC nhóm của test/server.
-        ket["nhom_rieng"] = os.getpgid(sess.proc.pid) != os.getpgid(0)
-        ket["nhom_la_chinh_no"] = os.getpgid(sess.proc.pid) == sess.proc.pid
-        # Cháu phải đang sống thật (không phải zombie) trước khi đóng.
-        ket["chau_song_truoc"] = not _da_chet(ket["chau_pid"])
-        await sess.close()
-        await asyncio.sleep(0.3)
-        ket["chau_chet_sau"] = _da_chet(ket["chau_pid"])
-        return ket
+def is_gone(pid):
+    """True once the process is gone, or is a zombie still waiting to be reaped.
 
-    async def _kiem_launcher_chet_truoc():
-        # Launcher chết TRƯỚC khi close (đúng ca uvx crash lúc import): cháu mồ côi
-        # vẫn phải bị quét vì killpg đi theo group id, không cần leader còn sống.
-        sess = mcp_client.McpStdioSession(
-            "bash", ["-c", "sleep 300 >/dev/null 2>&1 & echo $!"], label="test-mo-coi")
-        await sess.start()
-        line = await asyncio.wait_for(sess.proc.stdout.readline(), timeout=10)
-        chau = int(line.strip())
-        await sess.proc.wait()          # bash thoát ngay sau echo → cháu mồ côi
-        if _da_chet(chau):
-            return False                # tiền đề hỏng: cháu phải đang sống
-        await sess.close()
-        await asyncio.sleep(0.3)
-        return _da_chet(chau)
+    os.kill(pid, 0) also succeeds on a zombie, so it cannot decide alone: an orphaned
+    grandchild is handed to PID 1, which inside a container may take its time reaping. The
+    corpse stays listed but its memory is already released, and that is all the fix wants.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return _zombie_or_missing(pid)
 
-    ket = asyncio.run(_kiem_cay())
-    check("child được tách nhóm riêng (start_new_session)", ket["nhom_rieng"])
-    check("child là leader của nhóm nó (pgid == pid)", ket["nhom_la_chinh_no"])
-    check("cháu sống trước khi close", ket["chau_song_truoc"])
-    check("CANARY: close() giết được CHÁU, không riêng launcher", ket["chau_chet_sau"])
-    check("CANARY: launcher chết trước thì cháu mồ côi vẫn bị dọn khi close",
-          asyncio.run(_kiem_launcher_chet_truoc()))
 
-if _fails:
-    print(f"\nFAIL {len(_fails)} muc: " + ", ".join(_fails))
+async def start_launcher(script, label):
+    """Run bash as the launcher; its first output line is the grandchild's pid."""
+    session = mcp_client.McpStdioSession('bash', ['-c', script], label=label)
+    await session.start()
+    pid_line = await asyncio.wait_for(session.proc.stdout.readline(), timeout=10)
+    return session, int(pid_line.strip())
+
+
+async def close_and_settle(session):
+    await session.close()
+    await asyncio.sleep(SETTLE_SECONDS)
+
+
+async def inspect_tree_close():
+    # Same shape as uvx launching a real Python server: the launcher waits on its child.
+    session, grandchild = await start_launcher(DETACHED_SLEEP + '; wait', 'test-cay')
+    launcher_pid = session.proc.pid
+    launcher_group = os.getpgid(launcher_pid)
+    findings = {
+        'own_group': launcher_group != os.getpgid(0),
+        'group_leader': launcher_group == launcher_pid,
+        'alive_before': not is_gone(grandchild),
+    }
+    await close_and_settle(session)
+    findings['gone_after'] = is_gone(grandchild)
+    return findings
+
+
+async def orphan_reaped_after_launcher_exit():
+    # The launcher is dead BEFORE close (as when uvx crashes while importing). The orphan must
+    # still be swept: killpg aims at the group id and does not need a living leader.
+    session, grandchild = await start_launcher(DETACHED_SLEEP, 'test-mo-coi')
+    await session.proc.wait()  # bash quits right after echo, leaving the sleep orphaned
+    if is_gone(grandchild):
+        return False  # the setup failed: the grandchild ought to be running still
+    await close_and_settle(session)
+    return is_gone(grandchild)
+
+
+def process_tree_is_killed():
+    if os.name == 'nt':
+        print('ok   (process-tree part skipped - Windows uses taskkill /T)')
+        return
+    tree = asyncio.run(inspect_tree_close())
+    expect('the child gets its own process group (start_new_session)', tree['own_group'])
+    expect('the child leads its group (pgid == pid)', tree['group_leader'])
+    expect('the grandchild is alive before close', tree['alive_before'])
+    expect('CANARY: close() kills the GRANDCHILD, not only the launcher', tree['gone_after'])
+    expect(
+        'CANARY: with the launcher already dead, the orphan is still swept on close',
+        asyncio.run(orphan_reaped_after_launcher_exit()),
+    )
+
+
+intervals_do_not_resonate()
+process_tree_is_killed()
+
+if failed_labels:
+    print(f'\nFAIL {len(failed_labels)} muc: ' + ', '.join(failed_labels))
     sys.exit(1)
-print("\nOK - test_mcp_khong_ro_tien_trinh: tat ca pass")
+print('\nOK - test_mcp_khong_ro_tien_trinh: tat ca pass')

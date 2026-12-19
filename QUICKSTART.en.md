@@ -17,7 +17,7 @@ Install NAOSO like any other app: download one file, open it, and you get a NAOS
 
   Prefer a file? Download [Naota-macOS.dmg](https://github.com/vuongtex/naota/releases/download/desktop/Naota-macOS.dmg), open it, drag **NAOSO** into **Applications**, then open it from Launchpad. It is not signed with an Apple Developer ID yet, so macOS blocks the first open: how to allow it is under "blocked" below.
 
-Clicking the icon opens NAOSO in its own window (no address bar), NAOSO starts with the computer, and the in-app **Update** button works as usual. Your data lives in the `Naota` folder in your user folder; uninstalling the app keeps that folder.
+Clicking the icon opens NAOSO in its own window (no address bar), NAOSO starts with the computer, and the in-app **Update** button works as usual. Your data lives in the `NAOSO` folder in your user folder; uninstalling the app keeps that folder.
 
 **Windows: install without the warning screen (recommended).** The Windows installer is not code-signed yet, so a browser download gets blocked the first time. Paste one line instead and you get the same installer with the NAOSO logo, unblocked: press Start, type `PowerShell`, open it, paste this line and press Enter:
 ```

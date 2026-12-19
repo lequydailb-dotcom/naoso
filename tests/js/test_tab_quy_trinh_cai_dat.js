@@ -1,88 +1,141 @@
-/* Trang Cộng sự: mở một QUY TRÌNH là cột phải về tab Cài đặt (nút Chạy quy trình nằm ở đó),
-   còn trợ lý vẫn mở ở Lịch sử như đã chốt. Hai loại NHỚ TAB RIÊNG, và tab của quy trình
-   không ghi xuống localStorage: "khởi đầu vào luôn cài đặt" là điều yêu cầu,
-   nhớ tab cũ qua F5 là làm ngược lại.
+/* Partners page: opening a WORKFLOW lands the right column on the Settings tab (that is where
+   the Run workflow button lives), while an assistant still opens on History as agreed. Each
+   kind remembers its own tab, and the workflow tab is never written to localStorage: the
+   request was "always start on Settings", so surviving an F5 would be the opposite.
 
-   Chạy: node tests/js/test_tab_quy_trinh_cai_dat.js
-   Ghi chú: KHÔNG dùng ký tự em dash. */
-"use strict";
-const fs = require("fs");
-const path = require("path");
-const vm = require("vm");
+   Run: node tests/js/test_tab_quy_trinh_cai_dat.js */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
 
-const root = path.join(__dirname, "..", "..");
-const ws = fs.readFileSync(path.join(root, "dashboard", "workspace.js"), "utf8");
+const workspacePath = path.join(__dirname, '..', '..', 'dashboard', 'workspace.js');
+const workspaceSource = fs.readFileSync(workspacePath, 'utf8');
 
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? "ok   " : "FAIL ") + name);
-  if (!cond) fails.push(name);
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-// ---- 1. Hình dạng nguồn: hai ô nhớ riêng, mặc định đúng ----
-check("S có ô nhớ tab theo loại, quy trình mặc định Cài đặt, trợ lý mặc định Lịch sử",
-  /tabCua: \{ agent: "lichsu", workflow: "cai" \}/.test(ws));
-check("mở trang: tab trợ lý lấy từ localStorage, tab quy trình LUÔN về Cài đặt",
-  /S\.tabCua = \{ agent: S\.tabPhai, workflow: "cai" \};\s*\n\s*S\.tabPhai = S\.tabCua\[S\.loai\] \|\| S\.tabPhai;/.test(ws));
-check("CANARY: mặc định của trợ lý vẫn là Lịch sử (quyết định này không bị lật)",
-  /tabPhai: "lichsu"/.test(ws) && /TAB_PHAI\.indexOf\(r\) >= 0 \? r : "lichsu"/.test(ws));
-check("vẽ cột phải chọn tab THEO LOẠI đang xem (cả khi có mục lẫn khi trống)",
-  (ws.match(/chonTabPhai\(tabTheoLoai\(\)\)/g) || []).length >= 2
-  && /function tabTheoLoai\(\) \{ return \(S\.tabCua && S\.tabCua\[S\.loai\]\) \|\| S\.tabPhai; \}/.test(ws));
-check("chỉ tab của trợ lý mới ghi xuống localStorage",
-  /if \(S\.loai !== "workflow"\) \{ try \{ localStorage\.setItem\("naota_ws_rtab", S\.tabPhai\); \}/.test(ws));
+// ---- Source shape: two separate tab memories with the right defaults
+check(
+  'view keeps a tab per kind: workflow defaults to Settings, assistant to History',
+  /tabCua: \{ agent: 'lichsu', workflow: 'cai' \}/.test(workspaceSource),
+);
+check(
+  'on page load the assistant tab comes from localStorage, the workflow tab is always Settings',
+  /view\.tabCua = \{ agent: view\.tabPhai, workflow: 'cai' \};\s*\n\s*view\.tabPhai = view\.tabCua\[view\.loai\] \|\| view\.tabPhai;/.test(
+    workspaceSource,
+  ),
+);
+check(
+  'CANARY: the assistant default is still History (that decision stands)',
+  /tabPhai: 'lichsu'/.test(workspaceSource) &&
+    /RIGHT_TABS\.indexOf\(savedTab\) >= 0 \? savedTab : 'lichsu'/.test(workspaceSource),
+);
+const perKindCalls = workspaceSource.match(/pickRightTab\(rightTabForKind\(\)\)/g) || [];
+check(
+  'the right column picks its tab by the kind on screen (with or without an item)',
+  perKindCalls.length >= 2 &&
+    /function rightTabForKind\(\) \{\s*return \(view\.tabCua && view\.tabCua\[view\.loai\]\) \|\| view\.tabPhai;\s*\}/.test(
+      workspaceSource,
+    ),
+);
+check(
+  'only the assistant tab is persisted to localStorage',
+  /if \(view\.loai !== 'workflow'\) \{\s*try \{\s*localStorage\.setItem\('naota_ws_rtab', view\.tabPhai\);\s*\}/.test(
+    workspaceSource,
+  ),
+);
 
-// ---- 2. Hành vi: bóc chonTabPhai ra chạy thật ----
-const iBat = ws.indexOf("  function chonTabPhai(tab) {");
-const iKet = ws.indexOf("\n  }\n", iBat) + 4;
-const doan = ws.slice(iBat, iKet);
-check("bóc được chonTabPhai", iBat > 0 && /function chonTabPhai/.test(doan) && /traCayThuMuc\(\)/.test(doan));
+// ---- Behaviour: run the real pickRightTab
+const pickerStart = workspaceSource.indexOf('\tfunction pickRightTab(tab) {');
+const pickerEnd = workspaceSource.indexOf('\n\t}\n', pickerStart) + 4;
+const pickerSource = workspaceSource.slice(pickerStart, pickerEnd);
+check(
+  'pickRightTab cut out of workspace.js',
+  pickerStart > 0 &&
+    /function pickRightTab/.test(pickerSource) &&
+    /returnVaultTree\(\)/.test(pickerSource),
+);
 
-function dungCtx(loai, tabCua) {
-  const kho = {};
-  const nut = [], khung = [];
-  const el = {
-    querySelectorAll: (q) => (q === "[data-rtab]" ? nut : q === "[data-rpane]" ? khung : []),
-    querySelector: () => null,
+// A page sandbox for one kind ("agent" or "workflow"); `saved` exposes the fake localStorage.
+function pageFor(kind, tabMemory) {
+  const saved = {};
+  const tabButtons = [];
+  const tabPanes = [];
+  const byQuery = { '[data-rtab]': tabButtons, '[data-rpane]': tabPanes };
+  const sandbox = {
+    view: {
+      loai: kind,
+      el: { querySelectorAll: (query) => byQuery[query] || [], querySelector: () => null },
+      tabPhai: 'lichsu',
+      tabCua: tabMemory,
+    },
+    RIGHT_TABS: ['lichsu', 'files', 'cai'],
+    localStorage: {
+      getItem: (key) => (key in saved ? saved[key] : null),
+      setItem(key, value) {
+        saved[key] = String(value);
+      },
+    },
+    window: {
+      NaotaVaultPanel: {
+        borrow() {
+          return true;
+        },
+        giveBack() {},
+      },
+    },
+    returnVaultTree() {},
+    // Draws the red dots on the History and Jobs tabs; lives outside the cut function.
+    paintRightTabDots() {},
+    // Jobs tab state that pickRightTab clears on leaving that tab; also outside the cut.
+    jobsPanel: null,
+    saved,
   };
-  const ctx = {
-    S: { loai: loai, el: el, tabPhai: "lichsu", tabCua: tabCua },
-    TAB_PHAI: ["lichsu", "files", "cai"],
-    localStorage: { getItem: (k) => (k in kho ? kho[k] : null), setItem(k, v) { kho[k] = String(v); } },
-    window: { NaotaVaultPanel: { borrow() { return true; }, giveBack() {} } },
-    traCayThuMuc() {},
-    // The red dots on the History and Jobs tabs (workspace.js helper, outside the cut).
-    drawRtabDots() {},
-    // rời tab Công việc thì gỡ tab đó (biến của workspace.js, ngoài đoạn được bóc).
-    _congViec: null,
-    kho: kho,
-  };
-  vm.createContext(ctx); vm.runInContext(doan, ctx);
-  return ctx;
+  vm.createContext(sandbox);
+  vm.runInContext(pickerSource, sandbox);
+  return sandbox;
 }
 
-// Quy trình: đổi tab thì nhớ TRONG PHIÊN (S.tabCua.workflow) nhưng KHÔNG ghi localStorage.
-{
-  const c = dungCtx("workflow", { agent: "lichsu", workflow: "cai" });
-  c.chonTabPhai("lichsu");
-  check("quy trình: đổi sang Lịch sử thì S.tabCua.workflow nhớ", c.S.tabCua.workflow === "lichsu" && c.S.tabPhai === "lichsu");
-  check("quy trình: KHÔNG ghi naota_ws_rtab (F5 là về Cài đặt)", !("naota_ws_rtab" in c.kho));
-  check("quy trình: ô nhớ của trợ lý không bị đè", c.S.tabCua.agent === "lichsu");
-}
-// Trợ lý: vẫn nhớ qua localStorage như trước.
-{
-  const c = dungCtx("agent", { agent: "lichsu", workflow: "cai" });
-  c.chonTabPhai("files");
-  check("trợ lý: đổi tab thì ghi naota_ws_rtab như cũ", c.kho["naota_ws_rtab"] === "files" && c.S.tabCua.agent === "files");
-  check("trợ lý: ô nhớ của quy trình vẫn là Cài đặt", c.S.tabCua.workflow === "cai");
-}
-// Không có S.tabCua (khung test cũ) thì vẫn chạy, không ném lỗi.
-{
-  const c = dungCtx("agent", undefined);
-  let loi = null;
-  try { c.chonTabPhai("cai"); } catch (e) { loi = e; }
-  check("thiếu S.tabCua vẫn không ném lỗi", !loi && c.S.tabPhai === "cai");
-}
+const defaultMemory = () => ({ agent: 'lichsu', workflow: 'cai' });
 
-if (fails.length) { console.log("\nFAIL:", fails.length, fails); process.exit(1); }
-console.log("\nOK - tab quy trình mở ở Cài đặt");
+// Workflow: the choice is remembered for this visit (view.tabCua.workflow) but never persisted.
+const workflowPage = pageFor('workflow', defaultMemory());
+workflowPage.pickRightTab('lichsu');
+check(
+  'workflow: switching to History is remembered in view.tabCua.workflow',
+  workflowPage.view.tabCua.workflow === 'lichsu' && workflowPage.view.tabPhai === 'lichsu',
+);
+check(
+  'workflow: naota_ws_rtab is not written (F5 returns to Settings)',
+  !('naota_ws_rtab' in workflowPage.saved),
+);
+check('workflow: the assistant slot is untouched', workflowPage.view.tabCua.agent === 'lichsu');
+
+// Assistant: persisted through localStorage as before.
+const assistantPage = pageFor('agent', defaultMemory());
+assistantPage.pickRightTab('files');
+check(
+  'assistant: switching tabs writes naota_ws_rtab as before',
+  assistantPage.saved['naota_ws_rtab'] === 'files' && assistantPage.view.tabCua.agent === 'files',
+);
+check('assistant: the workflow slot stays on Settings', assistantPage.view.tabCua.workflow === 'cai');
+
+// Older setups without view.tabCua must keep working.
+const legacyPage = pageFor('agent', undefined);
+let thrown = null;
+try {
+  legacyPage.pickRightTab('cai');
+} catch (err) {
+  thrown = err;
+}
+check('no view.tabCua: still no exception', !thrown && legacyPage.view.tabPhai === 'cai');
+
+if (failed.length) {
+  console.log('\nFAIL:', failed.length, failed);
+  process.exit(1);
+}
+console.log('\nOK - workflows open on the Settings tab');

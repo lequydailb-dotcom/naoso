@@ -1,282 +1,438 @@
-/* Hộp chọn thư mục (NaotaFolderPicker): NẠP THẬT module rồi GỌI THẬT open().
+/* Folder picker (NaotaFolderPicker), exercised for real: load the module, call open(), click.
  *
  *     node tests/js/test_hop_chon_thu_muc.js
  *
- * Vì sao có file này: lỗi đã gặp: "thêm thư mục nên MỞ RA CHỌN thư mục
- * chứ không phải điền đường dẫn". Một test quét chuỗi chỉ chứng minh trong mã CÓ chữ
- * NaotaFolderPicker; nó không chứng minh bấm vào một thư mục thì đi vào được thư mục đó, hay
- * chọn xong thì đường dẫn giao ra đúng. Nên file này chạy thật cái hộp.
+ * Why this exists: a user once asked that "add folder" should OPEN a picker instead of asking
+ * them to type a path. Grepping the source for NaotaFolderPicker only proves the name is there;
+ * it says nothing about whether clicking a folder walks into it or whether the chosen path comes
+ * back correctly. So here the picker actually runs.
  *
- * Không có jsdom trong repo. Bản DOM giả dưới đây KHÔNG parse HTML: nó ghi nhớ chuỗi vừa gán
- * vào innerHTML, và querySelector trả về một thẻ stub cho mỗi bộ chọn. Bấy nhiêu là đủ, vì
- * hộp này tìm các thẻ của nó theo bộ chọn cố định, còn phần đáng kiểm là LUỒNG: gọi /browse
- * với tham số nào, dựng bao nhiêu hàng, bấm hàng thì đi đâu, bấm Dùng thì giao ra gì.
+ * The repo has no jsdom. The fake DOM below does not parse HTML at all: an element just keeps
+ * the last string written to innerHTML, and querySelector hands back one stub element per
+ * selector. That is enough because the picker looks up its own parts by fixed selectors, and
+ * what we care about is the FLOW: which /browse URLs it calls, how many rows it builds, where a
+ * row click leads, and what "Use this folder" returns.
  *
- * Kiểu test: xem ghi chú dài ở test_go_ket_noi_hoi_lai.js. */
-const fs = require("fs");
-const path = require("path");
+ * Test style notes: see the long header in test_go_ket_noi_hoi_lai.js. */
+const fs = require('fs');
+const path = require('path');
 
-const ROOT = path.resolve(__dirname, "..", "..");
-const fails = [];
-function check(name, cond, them) {
-  console.log((cond ? "ok   " : "FAIL ") + name + (!cond && them ? "  [" + them + "]" : ""));
-  if (!cond) fails.push(name);
+const REPO = path.resolve(__dirname, '..', '..');
+const PICKER_FILE = path.join(REPO, 'dashboard', 'folder-picker.js');
+
+const failed = [];
+function check(label, passed, detail) {
+  const extra = !passed && detail ? '  [' + detail + ']' : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + extra);
+  if (!passed) failed.push(label);
 }
 
-// ---- DOM giả ----------------------------------------------------------------------------
-function theMoi(ten) {
-  const el = {
-    tagName: ten, id: "", className: "", disabled: false, value: "", textContent: "",
-    parentNode: null, con: [], _sel: {},
-    onclick: null, onkeydown: null,
-    _html: "",
-    get innerHTML() { return this._html; },
-    set innerHTML(v) { this._html = String(v); if (v === "") this.con = []; },
-    appendChild(c) { this.con.push(c); c.parentNode = this; return c; },
-    removeChild(c) { this.con = this.con.filter((x) => x !== c); c.parentNode = null; },
-    querySelector(sel) { return (this._sel[sel] = this._sel[sel] || theMoi("div")); },
-    querySelectorAll() { return []; },
-    addEventListener(loai, fn) { this["on" + loai] = fn; },
-    classList: { _t: new Set(), add(c) { this._t.add(c); }, remove(c) { this._t.delete(c); },
-                 toggle(c, tren) { if (tren) this._t.add(c); else this._t.delete(c); },
-                 contains(c) { return this._t.has(c); } },
-    style: {}, focus() {}, getBoundingClientRect: () => ({ left: 0, top: 0 }),
-    setAttribute() {}, getAttribute: () => null,
-  };
-  return el;
+// ---- Minimal fake DOM -------------------------------------------------------------------
+
+class FakeClassList {
+  constructor() {
+    this.names = new Set();
+  }
+  add(name) {
+    this.names.add(name);
+  }
+  remove(name) {
+    this.names.delete(name);
+  }
+  toggle(name, on) {
+    if (on) this.names.add(name);
+    else this.names.delete(name);
+  }
+  contains(name) {
+    return this.names.has(name);
+  }
 }
 
-function moiTruong(traLoi) {
-  const body = theMoi("body");
-  const goiBrowse = [];
+class FakeElement {
+  constructor(tagName) {
+    this.tagName = tagName;
+    this.id = '';
+    this.className = '';
+    this.disabled = false;
+    this.value = '';
+    this.textContent = '';
+    this.parentNode = null;
+    this.onclick = null;
+    this.onkeydown = null;
+    this.style = {};
+    this.classList = new FakeClassList();
+    // Test-side bookkeeping, never read by the picker itself.
+    this.kids = [];
+    this.markup = '';
+    this.stubsBySelector = {};
+  }
+  get innerHTML() {
+    return this.markup;
+  }
+  set innerHTML(html) {
+    this.markup = String(html);
+    // Clearing the markup is how the picker empties its list before redrawing.
+    if (html === '') this.kids = [];
+  }
+  appendChild(child) {
+    this.kids.push(child);
+    child.parentNode = this;
+    return child;
+  }
+  removeChild(child) {
+    this.kids = this.kids.filter((kid) => kid !== child);
+    child.parentNode = null;
+  }
+  querySelector(selector) {
+    if (!this.stubsBySelector[selector]) this.stubsBySelector[selector] = new FakeElement('div');
+    return this.stubsBySelector[selector];
+  }
+  querySelectorAll() {
+    return [];
+  }
+  addEventListener(type, handler) {
+    this['on' + type] = handler;
+  }
+  focus() {}
+  getBoundingClientRect() {
+    return { left: 0, top: 0 };
+  }
+  setAttribute() {}
+  getAttribute() {
+    return null;
+  }
+}
+
+// Install fake document/window/fetch globals. Every fetched URL is recorded in order.
+function installFakeBrowser(answerFor) {
+  const body = new FakeElement('body');
+  const browseCalls = [];
   global.document = {
     body,
     activeElement: null,
-    createElement: (t) => theMoi(t),
+    createElement: (tag) => new FakeElement(tag),
     getElementById: () => null,
     addEventListener() {},
   };
   global.fetch = async (url) => {
-    goiBrowse.push(url);
-    return { json: async () => traLoi(url) };
+    browseCalls.push(url);
+    return { json: async () => answerFor(url) };
   };
   global.window = {
-    t: (k) => k,
-    ic: (n) => "<svg data-ic=\"" + n + "\"></svg>",
+    t: (key) => key,
+    ic: (name) => '<svg data-ic="' + name + '"></svg>',
     innerWidth: 1200,
   };
-  return { body, goiBrowse };
+  return { body, browseCalls };
 }
 
-const NHA = { path: "/home/me", parent: "/home", here_md: null, git: false, dirs: [
-    { name: "du-an", path: "/home/me/du-an", md: null, git: true },
-    { name: "tai-lieu", path: "/home/me/tai-lieu", md: null, git: false },
-  ] };
-const CAY = {
-  // Server coi path rỗng là thư mục nhà, nên hai khoá này trỏ cùng một chỗ.
-  "/home/me": NHA,
-  "": { path: "/home/me", parent: "/home", here_md: null, git: false, dirs: [
-    { name: "du-an", path: "/home/me/du-an", md: null, git: true },
-    { name: "tai-lieu", path: "/home/me/tai-lieu", md: null, git: false },
-  ] },
-  "/home/me/du-an": { path: "/home/me/du-an", parent: "/home/me", here_md: null, git: true, dirs: [
-    { name: "server", path: "/home/me/du-an/server", md: null, git: false },
-  ] },
+// ---- Fake server data -------------------------------------------------------------------
+
+function homeListing() {
+  return {
+    path: '/home/me',
+    parent: '/home',
+    here_md: null,
+    git: false,
+    dirs: [
+      { name: 'du-an', path: '/home/me/du-an', md: null, git: true },
+      { name: 'tai-lieu', path: '/home/me/tai-lieu', md: null, git: false },
+    ],
+  };
+}
+
+// The server treats an empty path as the home folder, so '' and '/home/me' list the same thing.
+const FOLDER_TREE = {
+  '/home/me': homeListing(),
+  '': homeListing(),
+  '/home/me/du-an': {
+    path: '/home/me/du-an',
+    parent: '/home/me',
+    here_md: null,
+    git: true,
+    dirs: [{ name: 'server', path: '/home/me/du-an/server', md: null, git: false }],
+  },
 };
-const DIEM = [
-  { ten: "My Second Brain", duong_dan: "/home/me/brains/My Second Brain", ghi_chu: "brain", git: false },
-  { ten: "brains", duong_dan: "/home/me/brains", ghi_chu: "brains", git: false },
-  { ten: "~", duong_dan: "/home/me", ghi_chu: "home", git: false },
+
+const START_POINTS = [
+  {
+    ten: 'My Second Brain',
+    duong_dan: '/home/me/brains/My Second Brain',
+    ghi_chu: 'brain',
+    git: false,
+  },
+  { ten: 'brains', duong_dan: '/home/me/brains', ghi_chu: 'brains', git: false },
+  { ten: '~', duong_dan: '/home/me', ghi_chu: 'home', git: false },
 ];
-const traLoi = (url) => {
-  if (url.indexOf("/browse/starts") === 0) return { diem: DIEM };
-  const m = /[?&]path=([^&]*)/.exec(url);
-  const p = decodeURIComponent(m ? m[1] : "");
-  return CAY[p] || { error: "Không phải thư mục", path: p, parent: null, dirs: [] };
-};
-// Bản server KHÔNG có endpoint điểm xuất phát (bản cũ chưa cập nhật): phải suy biến êm.
-const traLoiCu = (url) => {
-  if (url.indexOf("/browse/starts") === 0) return { diem: [] };
-  return traLoi(url);
-};
 
-const cho = () => new Promise((r) => setImmediate(r));
-const nap = () => {
-  delete require.cache[require.resolve(path.join(ROOT, "dashboard", "folder-picker.js"))];
-  return require(path.join(ROOT, "dashboard", "folder-picker.js"));
-};
+function currentServer(url) {
+  if (url.indexOf('/browse/starts') === 0) return { diem: START_POINTS };
+  const match = /[?&]path=([^&]*)/.exec(url);
+  const asked = decodeURIComponent(match ? match[1] : '');
+  return FOLDER_TREE[asked] || { error: 'Không phải thư mục', path: asked, parent: null, dirs: [] };
+}
 
-(async function () {
-  // ---- 1. Mở hộp: gọi /browse, dựng hàng cho từng thư mục con ----
-  {
-    const mt = moiTruong(traLoi);
-    const FP = nap();
-    let giaoRa = null;
-    FP.open({ demMd: false, chon: async (p) => { giaoRa = p; return ""; } });
-    await cho(); await cho();
+// An older server with no start-point list yet: the picker must fall back quietly.
+function olderServer(url) {
+  if (url.indexOf('/browse/starts') === 0) return { diem: [] };
+  return currentServer(url);
+}
 
-    const lop = mt.body.con[0];
-    check("hộp được gắn vào body", !!lop && lop.id === "fpModal");
-    // Mở ra là màn ĐIỂM XUẤT PHÁT, không đổ thẳng vào thư mục nhà: trên VPS thư mục nhà chỉ
-    // có file ẩn nên hộp hiện ra trống trơn, người dùng lại phải gõ tay đường dẫn.
-    check("mở hộp thì hỏi điểm xuất phát, chưa duyệt thư mục nào",
-      mt.goiBrowse.length === 1 && mt.goiBrowse[0].indexOf("/browse/starts") === 0,
-      mt.goiBrowse.join(" "));
-    const dsD = lop.querySelector(".fm-list");
-    check("bày đúng các điểm xuất phát server trả về", dsD.con.length === DIEM.length,
-      "có " + dsD.con.length);
-    check("mỗi điểm nói rõ nó là chỗ nào",
-      dsD.con[0]._html.includes("fp.start_brain") && dsD.con[2]._html.includes("fp.start_home"));
-    check("mỗi điểm mang đường dẫn đầy đủ ở tooltip", dsD.con[0].title === DIEM[0].duong_dan);
-    check("chưa đứng ở thư mục nào thì chưa bấm Dùng được",
-      lop.querySelector("[data-dung]").disabled === true);
+// ---- Helpers ----------------------------------------------------------------------------
 
-    // ---- 2. Bấm một điểm xuất phát là DUYỆT vào đó ----
-    dsD.con[2].onclick();          // "~" -> /home/me
-    await cho(); await cho();
-    check("bấm một điểm thì duyệt vào đúng đường dẫn của nó",
-      /\/browse\?md=0&path=%2Fhome%2Fme$/.test(mt.goiBrowse[1] || ""), mt.goiBrowse.join(" "));
-    check("gọi với md=0: chọn thư mục CODE thì đừng quét đếm .md",
-      /\/browse\?md=0&/.test(mt.goiBrowse[1] || ""), mt.goiBrowse[1]);
+async function settle(rounds) {
+  for (let i = 0; i < rounds; i++) await new Promise((done) => setImmediate(done));
+}
 
-    const ds = lop.querySelector(".fm-list");
-    check("dựng đủ hàng: một hàng 'lên trên' cộng hai thư mục con", ds.con.length === 3,
-      "có " + ds.con.length);
-    check("hàng đầu là 'lên trên'", ds.con[0].className.includes("up"));
-    check("thư mục là repo git thì mang dấu riêng",
-      ds.con[1]._html.includes("folder-git") && ds.con[1]._html.includes("fp.git"));
-    check("thư mục thường thì không mang dấu git",
-      !ds.con[2]._html.includes("folder-git") && !ds.con[2]._html.includes("fp.git"));
-    check("KHÔNG in nhãn .md khi md=0", !/\.md/.test(ds.con[1]._html + ds.con[2]._html));
+// Fresh copy of the module each time, so no state leaks between scenarios.
+function loadPicker() {
+  delete require.cache[require.resolve(PICKER_FILE)];
+  return require(PICKER_FILE);
+}
 
-    // ---- 3. Bấm một thư mục là ĐI VÀO nó ----
-    ds.con[1].onclick();
-    await cho(); await cho();
-    check("bấm thư mục con thì duyệt tiếp vào đó",
-      /path=%2Fhome%2Fme%2Fdu-an$/.test(mt.goiBrowse[2] || ""), (mt.goiBrowse[2] || "") + "");
-    const ds2 = lop.querySelector(".fm-list");
-    check("danh sách vẽ lại theo thư mục mới", ds2.con.length === 2, "có " + ds2.con.length);
-    check("ô đường dẫn hiện chỗ đang đứng",
-      lop.querySelector(".fp-go").value === "/home/me/du-an", lop.querySelector(".fp-go").value);
+// Install the fakes, open the picker with the given options and let the first fetches land.
+async function openPicker(answerFor, options, rounds = 2) {
+  const env = installFakeBrowser(answerFor);
+  loadPicker().open(options);
+  await settle(rounds);
+  return { env, modal: env.body.kids[0] };
+}
 
-    // ---- 3. Bấm "Dùng thư mục này" là giao ra đúng đường dẫn rồi ĐÓNG ----
-    await lop.querySelector("[data-dung]").onclick();
-    await cho();
-    check("giao ra đúng đường dẫn đang đứng", giaoRa === "/home/me/du-an", String(giaoRa));
-    check("chọn xong thì đóng hộp", mt.body.con.length === 0);
-  }
+const noopChoose = async () => '';
 
-  // ---- 4. Dán đường dẫn rồi Enter ----
-  {
-    const mt = moiTruong(traLoi);
-    const FP = nap();
-    FP.open({ demMd: false, chon: async () => "" });
-    await cho(); await cho();
-    const lop = mt.body.con[0];
-    const o = lop.querySelector(".fp-go");
-    o.value = "/home/me/du-an";
-    o.onkeydown({ key: "Enter", preventDefault() {} });
-    await cho(); await cho();
-    check("dán đường dẫn rồi Enter thì nhảy thẳng tới đó",
-      /path=%2Fhome%2Fme%2Fdu-an$/.test(mt.goiBrowse[1] || ""), mt.goiBrowse.join(" "));
-  }
+async function typePathAndEnter(modal, typed) {
+  const pathBox = modal.querySelector('.fp-go');
+  pathBox.value = typed;
+  pathBox.onkeydown({ key: 'Enter', preventDefault() {} });
+  await settle(2);
+}
 
-  // ---- 5. Lỗi thì GIỮ hộp mở và báo tại chỗ ----
-  {
-    const mt = moiTruong(traLoi);
-    const FP = nap();
-    FP.open({ batDau: "/home/me/du-an", demMd: false,
-              chon: async () => "Thư mục này không đọc được" });
-    await cho(); await cho();
-    const lop = mt.body.con[0];
-    await lop.querySelector("[data-dung]").onclick();
-    await cho();
-    check("chọn lỗi thì KHÔNG đóng hộp", mt.body.con.length === 1);
-    check("và in câu lỗi tại chỗ",
-      lop.querySelector(".fm-hint").textContent === "Thư mục này không đọc được",
-      lop.querySelector(".fm-hint").textContent);
-    check("dòng gợi ý đổi sang dạng lỗi",
-      lop.querySelector(".fm-hint").classList.contains("fm-hint-loi"));
-  }
+// ---- Scenarios --------------------------------------------------------------------------
 
-  // ---- 6. Đường dẫn sai thì nói ra, không im lặng ----
-  {
-    const mt = moiTruong(traLoi);
-    const FP = nap();
-    FP.open({ demMd: false, chon: async () => "" });
-    await cho(); await cho();
-    const lop = mt.body.con[0];
-    const o = lop.querySelector(".fp-go");
-    o.value = "/khong-co-that";
-    o.onkeydown({ key: "Enter", preventDefault() {} });
-    await cho(); await cho();
-    check("path sai thì in câu lỗi của server",
-      lop.querySelector(".fm-hint").textContent === "Không phải thư mục",
-      lop.querySelector(".fm-hint").textContent);
-    check("hộp vẫn mở để chọn lại", mt.body.con.length === 1);
-  }
+async function walkFromStartPointsToChoice() {
+  let delivered = null;
+  const { env, modal } = await openPicker(currentServer, {
+    demMd: false,
+    chon: async (picked) => {
+      delivered = picked;
+      return '';
+    },
+  });
+  const calls = env.browseCalls;
 
-  // ---- 7. demMd=true vẫn là đường cũ của hộp chọn brain ----
-  {
-    const mt = moiTruong(() => ({ path: "/x", parent: null, here_md: 3, git: false,
-                                  dirs: [{ name: "brain", path: "/x/brain", md: 7, git: false }] }));
-    const FP = nap();
-    FP.open({ batDau: "/x", demMd: true, chon: async () => "" });
-    await cho(); await cho();
-    check("demMd=true thì gọi md=1", /md=1&/.test(mt.goiBrowse[0]), mt.goiBrowse[0]);
-    check("và in con số .md như hộp chọn brain",
-      mt.body.con[0].querySelector(".fm-list").con[0]._html.includes("7 .md"));
-  }
+  // Opening shows the START POINTS first rather than diving into home: on a VPS the home folder
+  // often holds only hidden files, the box looked empty and people went back to typing paths.
+  check('the modal is attached to body', !!modal && modal.id === 'fpModal');
+  check(
+    'opening asks for start points and browses nothing yet',
+    calls.length === 1 && calls[0].indexOf('/browse/starts') === 0,
+    calls.join(' '),
+  );
+  const startList = modal.querySelector('.fm-list');
+  check(
+    'one row per start point the server returned',
+    startList.kids.length === START_POINTS.length,
+    'có ' + startList.kids.length,
+  );
+  check(
+    'each start point says what kind of place it is',
+    startList.kids[0].markup.includes('fp.start_brain') &&
+      startList.kids[2].markup.includes('fp.start_home'),
+  );
+  check(
+    'each start point shows its full path as tooltip',
+    startList.kids[0].title === START_POINTS[0].duong_dan,
+  );
+  check(
+    'Use stays disabled while no folder is open',
+    modal.querySelector('[data-dung]').disabled === true,
+  );
 
-  // ---- 8. Không đẻ endpoint mới, không tự vẽ kiểu dáng ----
-  {
-    const SRC = fs.readFileSync(path.join(ROOT, "dashboard", "folder-picker.js"), "utf8");
-    // Bóc cả chú thích CUỐI DÒNG: giải thích bằng tiếng Việt là quy ước của repo này, chỉ
-    // chữ HIỆN RA MÀN HÌNH mới phải đi qua từ điển.
-    const MA = SRC.replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/^\s*\/\/.*$/gm, "")
-      .replace(/(^|[^:])\/\/.*$/gm, "$1");
-    check("chỉ đứng trên hai đường /browse có sẵn, không đẻ endpoint thứ ba",
-      (MA.match(/fetch\(/g) || []).length === 2
-      && /fetch\("\/browse\?/.test(MA) && /fetch\("\/browse\/starts\?/.test(MA));
-    check("mặc bộ lớp .folder-modal/.fm-* có sẵn của style.css",
-      /class="folder-modal"/.test(MA) && /class="fm-head"/.test(MA)
-      && /class="fm-list"/.test(MA) && /class="fm-foot"/.test(MA));
-    check("không nhúng style vào mã", !/<style|\.style\.(width|background|border)/.test(MA));
-    check("chữ hiện ra đi qua từ điển", !/[ăâđêôơưáàảãạéèẻ]/i.test(MA));
-  }
+  // Clicking a start point browses into it. Row 2 is "~", i.e. /home/me.
+  startList.kids[2].onclick();
+  await settle(2);
+  check(
+    'clicking a start point browses exactly its path',
+    /\/browse\?md=0&path=%2Fhome%2Fme$/.test(calls[1] || ''),
+    calls.join(' '),
+  );
+  check(
+    'browse uses md=0: picking a CODE folder must not count .md files',
+    /\/browse\?md=0&/.test(calls[1] || ''),
+    calls[1],
+  );
 
-  // ---- 9. Server CHƯA có endpoint điểm xuất phát: suy biến về hành vi cũ ----
-  {
-    const mt = moiTruong(traLoiCu);
-    const FP = nap();
-    FP.open({ demMd: false, chon: async () => "" });
-    await cho(); await cho(); await cho();
-    const lop = mt.body.con[0];
-    check("không có điểm nào thì vẫn duyệt thư mục nhà, KHÔNG bày màn rỗng",
-      /\/browse\?md=0&path=$/.test(mt.goiBrowse[1] || ""), mt.goiBrowse.join(" "));
-    check("và vẫn dựng được danh sách", lop.querySelector(".fm-list").con.length === 3);
-  }
+  const homeRows = modal.querySelector('.fm-list');
+  check(
+    'rows built: one "go up" plus the two subfolders',
+    homeRows.kids.length === 3,
+    'có ' + homeRows.kids.length,
+  );
+  check('first row is "go up"', homeRows.kids[0].className.includes('up'));
+  check(
+    'a git repo folder carries the git badge',
+    homeRows.kids[1].markup.includes('folder-git') && homeRows.kids[1].markup.includes('fp.git'),
+  );
+  check(
+    'a plain folder has no git badge',
+    !homeRows.kids[2].markup.includes('folder-git') && !homeRows.kids[2].markup.includes('fp.git'),
+  );
+  check('no .md label when md=0', !/\.md/.test(homeRows.kids[1].markup + homeRows.kids[2].markup));
 
-  // ---- 10. Đường VỀ màn điểm xuất phát sau khi đã duyệt sâu ----
-  {
-    const mt = moiTruong(traLoi);
-    const FP = nap();
-    FP.open({ batDau: "/home/me/du-an", demMd: false, chon: async () => "" });
-    await cho(); await cho();
-    const lop = mt.body.con[0];
-    check("mở thẳng vào thư mục chỉ định thì KHÔNG hỏi điểm xuất phát",
-      mt.goiBrowse.length === 1 && mt.goiBrowse[0].indexOf("/browse?") === 0,
-      mt.goiBrowse.join(" "));
-    lop.querySelector("[data-nha]").onclick();
-    await cho(); await cho();
-    check("bấm nút nhà thì quay về màn điểm xuất phát",
-      lop.querySelector(".fm-list").con.length === DIEM.length);
-    check("và nút Dùng khoá lại vì chưa đứng ở thư mục nào",
-      lop.querySelector("[data-dung]").disabled === true);
-  }
+  // Clicking a folder row walks INTO that folder.
+  homeRows.kids[1].onclick();
+  await settle(2);
+  check(
+    'clicking a subfolder browses into it',
+    /path=%2Fhome%2Fme%2Fdu-an$/.test(calls[2] || ''),
+    (calls[2] || '') + '',
+  );
+  const projectRows = modal.querySelector('.fm-list');
+  check(
+    'the list is redrawn for the new folder',
+    projectRows.kids.length === 2,
+    'có ' + projectRows.kids.length,
+  );
+  const pathBox = modal.querySelector('.fp-go');
+  check('the path box shows where we stand', pathBox.value === '/home/me/du-an', pathBox.value);
+
+  // "Use this folder" hands back the current path and then closes.
+  await modal.querySelector('[data-dung]').onclick();
+  await settle(1);
+  check('the current path is handed back', delivered === '/home/me/du-an', String(delivered));
+  check('the modal closes after a good choice', env.body.kids.length === 0);
+}
+
+async function pastePathAndPressEnter() {
+  const { env, modal } = await openPicker(currentServer, { demMd: false, chon: noopChoose });
+  await typePathAndEnter(modal, '/home/me/du-an');
+  check(
+    'a pasted path plus Enter jumps straight there',
+    /path=%2Fhome%2Fme%2Fdu-an$/.test(env.browseCalls[1] || ''),
+    env.browseCalls.join(' '),
+  );
+}
+
+async function rejectedChoiceKeepsModalOpen() {
+  const { env, modal } = await openPicker(currentServer, {
+    batDau: '/home/me/du-an',
+    demMd: false,
+    chon: async () => 'Thư mục này không đọc được',
+  });
+  await modal.querySelector('[data-dung]').onclick();
+  await settle(1);
+  const hint = modal.querySelector('.fm-hint');
+  check('a rejected choice does NOT close the modal', env.body.kids.length === 1);
+  check(
+    'and the error is shown in place',
+    hint.textContent === 'Thư mục này không đọc được',
+    hint.textContent,
+  );
+  check('the hint line switches to its error style', hint.classList.contains('fm-hint-loi'));
+}
+
+async function badPathIsReported() {
+  const { env, modal } = await openPicker(currentServer, { demMd: false, chon: noopChoose });
+  await typePathAndEnter(modal, '/khong-co-that');
+  const hint = modal.querySelector('.fm-hint');
+  check(
+    'a bad path shows the server error',
+    hint.textContent === 'Không phải thư mục',
+    hint.textContent,
+  );
+  check('the modal stays open so the user can pick again', env.body.kids.length === 1);
+}
+
+// demMd=true is the older brain picker path: it counts notes and shows the count.
+async function brainPickerCountsNotes() {
+  const singleBrain = () => ({
+    path: '/x',
+    parent: null,
+    here_md: 3,
+    git: false,
+    dirs: [{ name: 'brain', path: '/x/brain', md: 7, git: false }],
+  });
+  const { env } = await openPicker(singleBrain, { batDau: '/x', demMd: true, chon: noopChoose });
+  check('demMd=true calls md=1', /md=1&/.test(env.browseCalls[0]), env.browseCalls[0]);
+  check(
+    'and prints the .md count like the brain picker',
+    env.body.kids[0].querySelector('.fm-list').kids[0].markup.includes('7 .md'),
+  );
+}
+
+// Static rules on the source: reuse the existing endpoints and stylesheet, translate all text.
+function sourceStaysWithinConventions() {
+  const source = fs.readFileSync(PICKER_FILE, 'utf8');
+  // Strip block comments, whole-line comments and trailing comments too: Vietnamese comments
+  // are the house style here, only text that reaches the screen has to go through the dictionary.
+  const code = source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1');
+  check(
+    'only the two existing /browse routes, no third endpoint',
+    (code.match(/fetch\(/g) || []).length === 2 &&
+      /fetch\(\s*'\/browse\?/.test(code) &&
+      /fetch\(\s*'\/browse\/starts\?/.test(code),
+  );
+  check(
+    'reuses the .folder-modal/.fm-* classes from style.css',
+    /class="folder-modal"/.test(code) &&
+      /class="fm-head"/.test(code) &&
+      /class="fm-list"/.test(code) &&
+      /class="fm-foot"/.test(code),
+  );
+  check('no inline styling in the code', !/<style|\.style\.(width|background|border)/.test(code));
+  check('visible text goes through the dictionary', !/[ăâđêôơưáàảãạéèẻ]/i.test(code));
+}
+
+async function olderServerFallsBackToHome() {
+  const { env, modal } = await openPicker(olderServer, { demMd: false, chon: noopChoose }, 3);
+  check(
+    'with no start points it still browses home, never an empty screen',
+    /\/browse\?md=0&path=$/.test(env.browseCalls[1] || ''),
+    env.browseCalls.join(' '),
+  );
+  check('and the list still gets built', modal.querySelector('.fm-list').kids.length === 3);
+}
+
+async function homeButtonReturnsToStartPoints() {
+  const { env, modal } = await openPicker(currentServer, {
+    batDau: '/home/me/du-an',
+    demMd: false,
+    chon: noopChoose,
+  });
+  check(
+    'opening at a given folder skips the start-point request',
+    env.browseCalls.length === 1 && env.browseCalls[0].indexOf('/browse?') === 0,
+    env.browseCalls.join(' '),
+  );
+  modal.querySelector('[data-nha]').onclick();
+  await settle(2);
+  check(
+    'the home button brings back the start-point screen',
+    modal.querySelector('.fm-list').kids.length === START_POINTS.length,
+  );
+  check(
+    'and Use is locked again since no folder is open',
+    modal.querySelector('[data-dung]').disabled === true,
+  );
+}
+
+(async function main() {
+  await walkFromStartPointsToChoice();
+  await pastePathAndPressEnter();
+  await rejectedChoiceKeepsModalOpen();
+  await badPathIsReported();
+  await brainPickerCountsNotes();
+  sourceStaysWithinConventions();
+  await olderServerFallsBackToHome();
+  await homeButtonReturnsToStartPoints();
 
   console.log();
-  if (fails.length) { console.log("FAIL " + fails.length + " test: " + fails.join(", ")); process.exit(1); }
-  console.log("TẤT CẢ PASS");
+  if (failed.length) {
+    console.log('FAIL ' + failed.length + ' test: ' + failed.join(', '));
+    process.exit(1);
+  }
+  console.log('TẤT CẢ PASS');
 })();

@@ -1,151 +1,207 @@
-"""Background terminal job registered from a worker thread still gets watched.
+"""A background terminal job registered from a worker thread is still watched.
 
     python tests/run.py background_watcher_from_thread
 
-An API engine's `naota_terminal background=true` reaches `coding_terminal.chay_nen` through
-`asyncio.to_thread` in the hub. `tien_trinh_nen.theo_doi_nhom` then registered the job but could
-not start the watcher (no running loop in that thread), so the job stayed "running" forever and
-the chat was never told it finished, until the next server restart. This test runs that exact
-path on a live loop with a real process group.
-"""
-from _paths import ROOT, SERVER  # noqa: E402,F401
+An API engine's `naota_terminal background=true` reaches `coding_terminal.chay_nen` through the
+hub's `asyncio.to_thread`. `tien_trinh_nen.theo_doi_nhom` then registered the job but could not
+start the watcher (that thread has no running loop), so the job stayed "running" for good and the
+chat never heard that it finished, not until the next server restart. This test walks that exact
+path on a live loop with a real process group."""
+
+from _paths import SERVER  # noqa: E402  (also puts server/ on sys.path)
 import asyncio
 import os
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
 
-_TMP = tempfile.mkdtemp(prefix="naota-bgwatch-")
-os.environ["NAOTA_STATE_DIR"] = _TMP
+scratch_dir = tempfile.mkdtemp(prefix='naota-bgwatch-')
+os.environ['NAOTA_STATE_DIR'] = scratch_dir
 
-import coding_terminal as ct  # noqa: E402
-import tien_trinh_nen as T  # noqa: E402
+import coding_terminal  # noqa: E402
+import tien_trinh_nen as background_jobs  # noqa: E402
 
-_fails = []
-
-
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (f"  [{extra}]" if extra and not cond else ""))
-    if not cond:
-        _fails.append(name)
+failed = []
 
 
-if os.name == "nt" or not ct._git_bash():
-    print("skip: process groups and a real bash are POSIX only")
-    print("OK - test_background_watcher_from_thread: skipped")
+def check(label, passed, detail=''):
+    suffix = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed.append(label)
+
+
+if os.name == 'nt' or not coding_terminal._git_bash():
+    print('skip: process groups and a real bash are POSIX only')
+    print('OK - test_background_watcher_from_thread: skipped')
     sys.exit(0)
 
-T.NHIP_GIAY = 0.2          # poll fast so the test does not wait seconds per tick
-WS = Path(_TMP) / "project"
-WS.mkdir(parents=True)
-G = [str(WS.resolve())]
+background_jobs.NHIP_GIAY = 0.2
+project_dir = Path(scratch_dir) / 'project'
+project_dir.mkdir(parents=True)
+ALLOWED_ROOTS = [str(project_dir.resolve())]
 
 
-def watchers(loop):
-    return [t for t in asyncio.all_tasks(loop)
-            if getattr(t.get_coro(), "__name__", "") == "_vong_theo_doi" and not t.done()]
+def live_watchers(loop):
+    """The `_watch_loop` tasks still running on `loop`."""
+    return [
+        task
+        for task in asyncio.all_tasks(loop)
+        if not task.done() and getattr(task.get_coro(), '__name__', '') == '_watch_loop'
+    ]
 
 
-async def wait_for(cond, timeout=10.0):
-    end = time.time() + timeout
-    while time.time() < end:
-        if cond():
+async def eventually(condition, timeout=10.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if condition():
             return True
         await asyncio.sleep(0.05)
-    return bool(cond())
+    return bool(condition())
 
 
-async def main():
+def start_in_background(command, session, chat_id):
+    return asyncio.to_thread(
+        coding_terminal.chay_nen, command, session, ALLOWED_ROOTS, '', str(project_dir), chat_id
+    )
+
+
+async def scenario():
     loop = asyncio.get_running_loop()
-    done = []
+    reported = []
 
-    async def on_done(v):
-        done.append(v)
+    async def on_finished(job):
+        reported.append(job)
 
-    T.dat_khi_xong(on_done)
-    T.khoi_dong()           # the server's startup event: runs on the loop, nothing to watch yet
-    check("startup remembers the server loop", getattr(T, "_LOOP", None) is loop)
-    check("no job yet: no watcher", not watchers(loop))
+    background_jobs.dat_khi_xong(on_finished)
+    background_jobs.khoi_dong()
+    check(
+        'startup remembers the server loop',
+        getattr(background_jobs, '_server_loop', None) is loop,
+    )
+    check('no job yet: no watcher', not live_watchers(loop))
 
-    # ---- 1. The hub path: chay_nen in a worker thread, exactly like mcp_hub's _terminal ----
-    out = await asyncio.to_thread(ct.chay_nen, "sleep 0.6; echo done > out.txt", "s1", G, "",
-                                  str(WS), "web:issue1392")
-    check("background command started", "proc_" in out, out)
-    jobs = T.dang_chay("web:issue1392")
-    check("job registered in the registry", len(jobs) == 1, jobs)
-    started = await wait_for(lambda: bool(watchers(loop)), 3)
-    check("watcher task starts on the server loop although the job came from a thread", started)
-    check("exactly one watcher", len(watchers(loop)) == 1, watchers(loop))
+    # Case 1, the hub path: chay_nen on a worker thread, exactly as mcp_hub's _terminal does.
+    chat = 'web:issue1392'
+    started_text = await start_in_background('sleep 0.6; echo done > out.txt', 's1', chat)
+    check('background command started', 'proc_' in started_text, started_text)
+    running = background_jobs.dang_chay(chat)
+    check('job registered in the registry', len(running) == 1, running)
+    check(
+        'watcher task starts on the server loop although the job came from a thread',
+        await eventually(lambda: bool(live_watchers(loop)), 3),
+    )
+    check('exactly one watcher', len(live_watchers(loop)) == 1, live_watchers(loop))
 
-    reaped = await wait_for(lambda: not T.dang_chay("web:issue1392") and bool(done), 10)
-    check("dead process group is reaped (job leaves the running list)", reaped, T.dang_chay())
-    await asyncio.sleep(3 * T.NHIP_GIAY)
-    mine = [v for v in done if v.get("chat_id") == "web:issue1392"]
-    check("completion callback fires exactly once", len(mine) == 1, mine)
-    check("reported as finished with the new file",
-          bool(mine) and mine[0].get("trang_thai") == "xong"
-          and any(f.endswith("out.txt") for f in mine[0].get("file_moi") or []), mine)
-    stopped = await wait_for(lambda: not watchers(loop), 3)
-    check("watcher rests once nothing is running", stopped)
+    reaped = await eventually(lambda: not background_jobs.dang_chay(chat) and bool(reported), 10)
+    check(
+        'dead process group is reaped (job leaves the running list)',
+        reaped,
+        background_jobs.dang_chay(),
+    )
+    await asyncio.sleep(3 * background_jobs.NHIP_GIAY)
+    for_this_chat = [job for job in reported if job.get('chat_id') == chat]
+    check('completion callback fires exactly once', len(for_this_chat) == 1, for_this_chat)
+    new_files = (for_this_chat[0].get('file_moi') or []) if for_this_chat else []
+    check(
+        'reported as finished with the new file',
+        bool(for_this_chat)
+        and for_this_chat[0].get('trang_thai') == 'xong'
+        and any(name.endswith('out.txt') for name in new_files),
+        for_this_chat,
+    )
+    check(
+        'watcher rests once nothing is running',
+        await eventually(lambda: not live_watchers(loop), 3),
+    )
 
-    # ---- 2. Several threads at once still start a single watcher ----
-    done.clear()
-    outs = await asyncio.gather(*[
-        asyncio.to_thread(ct.chay_nen, "sleep 0.5", f"s{i}", G, "", str(WS), f"web:many{i}")
-        for i in range(2, 5)])
-    check("three background commands started", all("proc_" in o for o in outs), outs)
-    await wait_for(lambda: bool(watchers(loop)), 3)
-    check("concurrent registrations share one watcher", len(watchers(loop)) == 1, watchers(loop))
-    await wait_for(lambda: not T.dang_chay() and len(done) >= 3, 10)
-    ids = [v["id"] for v in done]
-    check("each of them reported exactly once", len(ids) == 3 and len(set(ids)) == 3, ids)
+    # Case 2: several threads at the same time still end up with one watcher.
+    reported.clear()
+    started_texts = await asyncio.gather(
+        *[start_in_background('sleep 0.5', f's{n}', f'web:many{n}') for n in range(2, 5)]
+    )
+    check(
+        'three background commands started',
+        all('proc_' in text for text in started_texts),
+        started_texts,
+    )
+    await eventually(lambda: bool(live_watchers(loop)), 3)
+    check(
+        'concurrent registrations share one watcher',
+        len(live_watchers(loop)) == 1,
+        live_watchers(loop),
+    )
+    await eventually(lambda: not background_jobs.dang_chay() and len(reported) >= 3, 10)
+    reported_ids = [job['id'] for job in reported]
+    check(
+        'each of them reported exactly once',
+        len(reported_ids) == 3 and len(set(reported_ids)) == 3,
+        reported_ids,
+    )
 
-    # ---- 3. Adopting on the loop itself (nhan_nuoi_theo_tag) still works ----
-    done.clear()
-    import subprocess
-    p = subprocess.Popen(["sh", "-c", "(sleep 0.5) &\nexit 0"], cwd=str(WS), start_new_session=True,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    p.wait()
-    T.ghi_nhom("chat:adopt:1", p.pid)
-    adopted = T.nhan_nuoi_theo_tag("chat:adopt:1", str(WS), "web:adopt")
-    check("left-behind group adopted from the loop", len(adopted) == 1, adopted)
-    check("watcher started directly on the loop", len(watchers(loop)) == 1)
-    await wait_for(lambda: bool(done), 10)
-    check("adopted job reported once", [v["chat_id"] for v in done] == ["web:adopt"], done)
+    # Case 3: adopting on the loop itself (nhan_nuoi_theo_tag) keeps working.
+    reported.clear()
+    leader = subprocess.Popen(
+        ['sh', '-c', '(sleep 0.5) &\nexit 0'],
+        cwd=str(project_dir),
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    leader.wait()
+    background_jobs.ghi_nhom('chat:adopt:1', leader.pid)
+    adopted = background_jobs.nhan_nuoi_theo_tag('chat:adopt:1', str(project_dir), 'web:adopt')
+    check('left-behind group adopted from the loop', len(adopted) == 1, adopted)
+    check('watcher started directly on the loop', len(live_watchers(loop)) == 1)
+    await eventually(lambda: bool(reported), 10)
+    check(
+        'adopted job reported once',
+        [job['chat_id'] for job in reported] == ['web:adopt'],
+        reported,
+    )
     return loop
 
 
-loop = asyncio.run(main())
+finished_loop = asyncio.run(scenario())
+check(
+    'the remembered loop is closed after the run',
+    getattr(background_jobs, '_server_loop', None) is finished_loop and finished_loop.is_closed(),
+)
 
-# ---- 4. Fail safe: the server loop is gone, a thread registers a job ----
-check("the remembered loop is closed after the run", getattr(T, "_LOOP", None) is loop and loop.is_closed())
-err = []
+# Case 4, failing safe: the server loop is gone and a thread registers a job. Nothing may crash.
+thread_errors = []
 
 
-def from_thread():
+def ensure_from_worker():
     try:
-        T._dam_bao_vong()
-    except Exception as e:      # noqa: BLE001
-        err.append(e)
+        background_jobs._dam_bao_vong()
+    except Exception as exc:  # noqa: BLE001
+        thread_errors.append(exc)
 
-th = threading.Thread(target=from_thread)
-th.start()
-th.join()
-check("closed loop: no crash from a worker thread", not err, err)
+
+worker = threading.Thread(target=ensure_from_worker)
+worker.start()
+worker.join()
+check('closed loop: no crash from a worker thread', not thread_errors, thread_errors)
 try:
-    T._dam_bao_vong()
-    ok = True
-except Exception:              # noqa: BLE001
-    ok = False
-check("closed loop: no crash without any loop", ok)
+    background_jobs._dam_bao_vong()
+except Exception:  # noqa: BLE001
+    survived = False
+else:
+    survived = True
+check('closed loop: no crash without any loop', survived)
 
-src = (SERVER / "tien_trinh_nen.py").read_text(encoding="utf-8")
-check("hand-off to the server loop is thread safe", "call_soon_threadsafe(_dam_bao_vong)" in src)
+module_source = (SERVER / 'tien_trinh_nen.py').read_text(encoding='utf-8')
+check(
+    'hand-off to the server loop is thread safe',
+    'call_soon_threadsafe(_dam_bao_vong)' in module_source,
+)
 
 print()
-if _fails:
-    print(f"FAIL - test_background_watcher_from_thread: {len(_fails)}: {_fails}")
+if failed:
+    print(f'FAIL - test_background_watcher_from_thread: {len(failed)}: {failed}')
     sys.exit(1)
-print("OK - test_background_watcher_from_thread: all pass")
+print('OK - test_background_watcher_from_thread: all pass')

@@ -1,27 +1,29 @@
-"""Claude Code chat turns on a `claude` process kept warm between turns.
+"""Owner chat turns on Claude Code, served by one long-lived `claude` process per conversation.
 
-Spec: toc-do-luot-chat-spec. `ClaudeSDK.query` opens a new ClaudeSDKClient for every turn and
-closes it at the end, so each turn pays the CLI start-up and reconnects every MCP server before the model starts. This
-module runs the same turn on a client kept in warm_pool, so the next turn of the conversation only sends its message.
+Background (toc-do-luot-chat-spec): a cold turn through `ClaudeSDK.query` boots the CLI and reconnects every MCP
+server before the model sees a single token. NAOSO instead parks the connected client in warm_pool after the turn,
+so the next message of the same conversation is simply written to a process that is already up.
 
-Why a separate module: claude_sdk_engine.py is pinned by the native qualification evidence (its source hash is checked
-in tests/python/test_plan_limits.py), so it is not edited. The loop below follows `ClaudeSDK.query` and reuses its
-helpers by module attribute (`eng.map_message`, so the plan_limits wrapper still sees rate-limit events).
+Why a separate module: claude_sdk_engine.py is pinned to its qualified bytes (tests/python/test_plan_limits.py hashes
+it), so nothing can be added there. The turn loop here follows the engine's own loop and reaches the engine's helpers
+as module attributes (`eng.map_message` and friends), which keeps the plan_limits wrapper in the path.
 
-What stays exactly as before: the options (built by the engine's own `_options`), the watchdogs, the events yielded.
-What differs for a warm client:
-- the hub turn header is the slot's lane key (turn_lane.Lane), pointed at the running turn each time;
-- the client connects inside the lane's context, so hooks and in-process plugin tools (they run in tasks the SDK
-  creates at connect time) see the turn that is running, not the first one;
-- the steer hook and the stderr callback go through the handle to the engine of the running turn.
-The system prompt is not part of the fingerprint: Claude Code keeps the system prompt of the first turn of a session
-when it resumes (measured), so a warm process does not change what the model sees.
+What a reused process changes, and what it does not:
+- options, watchdogs and the yielded events are the cold turn's own (built by the engine's `_options`);
+- the hub header names the slot's lane (turn_lane.Lane), and the lane follows whichever turn is current;
+- connecting happens inside the lane's context, so the SDK tasks born at connect time (hooks, in-process plugin
+  tools) run on behalf of the current turn;
+- steering and stderr reach the current turn's engine through the handle.
+The system prompt is not part of the fingerprint. Claude Code keeps the prompt of a session's first turn when it
+resumes that session (measured), so a reused process shows the model exactly what a fresh one would.
 
-`query(cli, prompt, key)` falls back to `cli.query(prompt)` whenever the turn is not eligible.
+`query(cli, prompt, key)` falls back to `cli.query(prompt)` whenever a turn is not eligible.
 """
+
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -33,681 +35,963 @@ import turn_lane
 import warm_pool
 
 
+def _log(line: str) -> None:
+    print(line, file=sys.stderr)
+
+
+def _end_of_turn_note(message) -> bool:
+    """True for a trailing system note that is safe to skip (background task news is not)."""
+    is_system = isinstance(message, dict) and message.get('type') == 'system'
+    return is_system and not str(message.get('subtype') or '').startswith('task_')
+
+
+def _reader_open(sdk_query) -> bool:
+    reader_task = getattr(sdk_query, '_read_task', None)
+    closed = getattr(sdk_query, '_closed', False)
+    return not closed and (reader_task is None or not reader_task.done())
+
+
+def _process_running(client) -> bool:
+    """Peek at the SDK's private state. Raises when those fields are missing; the caller deals with it."""
+    child = client._transport._process
+    return child is not None and child.returncode is None and _reader_open(client._query)
+
+
+def _queued(inbox, empty_signal):
+    """Yield the messages already waiting in the stream, without blocking; stop once it is empty."""
+    while True:
+        try:
+            yield inbox.receive_nowait()
+        except empty_signal:
+            return
+
+
 class ClaudeHandle(warm_pool.Handle):
-    kind = "claude"
+    kind = 'claude'
 
     def __init__(self, client, lane):
         self.client = client
         self.lane = lane
-        self.cli = None          # the engine of the turn now running (hook and stderr target)
-        self.parts = None        # fingerprint parts it was last released with (to log what changed on a miss)
-        self.new_thread = None   # (parts, recipe) of the same process on a NEW thread, see prepare_new_thread
         self.dead = False
+        # The engine whose turn is on this process at the moment (hooks and stderr go there).
+        self.cli = None
+        # Fingerprint parts as of the last release; a later miss reports which of them moved.
+        self.parts = None
+        # (parts, recipe) to restart this process on a fresh thread, used by prepare_new_thread.
+        self.new_thread = None
 
     def alive(self) -> bool:
         if self.dead:
             return False
-        try:
-            proc = self.client._transport._process
-            if proc is None or proc.returncode is not None:
-                return False
-            q = self.client._query
-            task = getattr(q, "_read_task", None)
-            return not getattr(q, "_closed", False) and not (task is not None and task.done())
-        except Exception:  # noqa: BLE001 - an SDK without those fields: trust our own flag
-            return True
+        # An SDK without those private fields leaves only our own flag to go by.
+        with contextlib.suppress(Exception):
+            return _process_running(self.client)
+        return True
 
     def quiet(self) -> bool:
-        """Nothing left over from the last turn. The client has ONE message stream: whatever the CLI wrote after the
-        last result (a background task's news, a turn it started by itself) would be read as this turn's. Only the
-        end-of-turn system notes are drained; anything else means the process is not in a known state."""
+        """Whether the last turn left the message stream empty.
+
+        There is one stream per client, so anything the CLI emitted after the last result (a background task
+        reporting in, a turn it started by itself) would leak into the next turn. Harmless end-of-turn notes are
+        consumed; any other leftover means the state is unknown and the process is not reused."""
         try:
             import anyio
-            stream = self.client._query._message_receive
+
+            inbox = self.client._query._message_receive
         except Exception:  # noqa: BLE001
             return True
-        while True:
-            try:
-                m = stream.receive_nowait()
-            except anyio.WouldBlock:
-                return True
-            except Exception:  # noqa: BLE001 - closed or broken: not reusable
-                return False
-            sub = str((m or {}).get("subtype") or "") if isinstance(m, dict) else ""
-            if not (isinstance(m, dict) and m.get("type") == "system" and not sub.startswith("task_")):
-                return False
+        try:
+            return all(map(_end_of_turn_note, _queued(inbox, anyio.WouldBlock)))
+        except Exception:  # noqa: BLE001 - a broken stream cannot be reused
+            return False
+
+    def attach_turn(self, engine) -> None:
+        """Bind the lane and the forwarded hooks to the turn that is starting."""
+        self.lane.attach()
+        self.cli = engine
+
+    def detach_turn(self) -> None:
+        self.lane.detach()
+        self.cli = None
 
     async def close(self) -> None:
         self.dead = True
-        try:
+        with contextlib.suppress(Exception):
             await self.client.disconnect()
-        except Exception:  # noqa: BLE001
-            pass
-        if self.lane is not None:
-            self.lane.close()
+        own_lane = self.lane
+        if own_lane is not None:
+            own_lane.close()
 
     async def steer_hook(self, input_data, tool_use_id, context):
-        cli = self.cli
-        if cli is None:
-            return {}
-        return await cli._steer_hook(input_data, tool_use_id, context)
+        current = self.cli
+        steer = (
+            {} if current is None else await current._steer_hook(input_data, tool_use_id, context)
+        )
+        return steer
 
     def on_stderr(self, line):
-        cli = self.cli
-        if cli is not None:
-            cli._on_stderr(line)
+        forward_to = self.cli
+        if forward_to is not None:
+            forward_to._on_stderr(line)
+
+
+def _gated(cli) -> bool:
+    return bool(cli.allowed_tools or getattr(cli, 'team_gate', None) or cli.max_wall_s)
+
+
+# Checked in order; the first one that holds names why the turn stays cold.
+_COLD_RULES = (
+    ('pool_off', lambda cli: warm_pool.budget_mb() <= 0),
+    ('engine_not_sdk', lambda cli: type(cli).__name__ != 'ClaudeSDK'),
+    ('trial_profile', lambda cli: getattr(cli, 'trial_profile', None) is not None),
+    ('gated_engine', _gated),
+    ('not_owner_chat', lambda cli: not str(cli.tag or '').startswith('chat:')),
+)
 
 
 def ineligible_reason(cli) -> str:
-    """Why this engine never uses a warm process, "" when it may. Only the owner's dashboard chat engine does: SDK
-    engine, no allowlist (background lanes), no trial profile."""
-    if warm_pool.budget_mb() <= 0:
-        return "pool_off"
-    if type(cli).__name__ != "ClaudeSDK":
-        return "engine_not_sdk"
-    if getattr(cli, "trial_profile", None) is not None:
-        return "trial_profile"
-    if cli.allowed_tools or getattr(cli, "team_gate", None) or cli.max_wall_s:
-        return "gated_engine"
-    return "" if str(cli.tag or "").startswith("chat:") else "not_owner_chat"
+    """The reason this engine must take the cold path, or an empty string when it may run warm.
+
+    Eligible means: the owner's dashboard chat on the SDK engine, with no tool allowlist (a background lane has
+    one) and no trial profile."""
+    for reason, applies in _COLD_RULES:
+        if applies(cli):
+            return reason
+    return ''
 
 
 def eligible(cli) -> bool:
-    return not ineligible_reason(cli)
+    return ineligible_reason(cli) == ''
 
 
-def _stat(p) -> str:
-    try:
-        st = os.stat(p)
-        return f"{st.st_size}:{st.st_mtime_ns}"
-    except OSError:
-        return "-"
+def _file_stamp(path) -> str:
+    """'<size>:<mtime_ns>' of a file, or '-' if it cannot be stat'ed."""
+    with contextlib.suppress(OSError):
+        st = os.stat(path)
+        return f'{st.st_size}:{st.st_mtime_ns}'
+    return '-'
 
 
-def _skills_stat(root: str) -> str:
-    """Every SKILL.md under the mirrored skills folder: an edited skill changes its file, not the folder."""
-    out = [_stat(root)]
-    try:
-        for e in sorted(os.scandir(root), key=lambda e: e.name):
-            if e.is_dir():
-                out.append(e.name + "=" + _stat(os.path.join(e.path, "SKILL.md")))
-    except OSError:
-        pass
-    return hashlib.sha256("|".join(out).encode("utf-8")).hexdigest()
+def _sha_text(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
-def fingerprint(cli, opts) -> str:
-    """What decides whether a warm process still fits this turn. The resumed session is part of it."""
-    return _hash_parts(fingerprint_parts(cli, opts))
+def _skills_stamp(root: str) -> str:
+    """One digest for all SKILL.md files under the mirrored skills folder. An edit changes the file's stamp but
+    not the folder's, hence the walk."""
+    stamps = [_file_stamp(root)]
+    with contextlib.suppress(OSError):
+        for child in sorted(os.scandir(root), key=lambda item: item.name):
+            if child.is_dir():
+                skill_file = os.path.join(child.path, 'SKILL.md')
+                stamps.append(child.name + '=' + _file_stamp(skill_file))
+    return _sha_text('|'.join(stamps))
 
 
 def _hash_parts(parts: dict) -> str:
-    return hashlib.sha256(json.dumps(parts, default=str, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    encoded = json.dumps(parts, default=str, ensure_ascii=False, sort_keys=True)
+    return _sha_text(encoded)
+
+
+def fingerprint(cli, opts) -> str:
+    """One digest over everything that decides whether a parked process still suits this turn (the resumed
+    session is part of it)."""
+    return _hash_parts(fingerprint_parts(cli, opts))
 
 
 def changed_parts(old: dict, new: dict) -> list:
-    """Names of the fingerprint parts that differ, for the one log line a missed warm process leaves."""
-    return sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k))
-
-
-def _prompt_mark(text) -> str:
-    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+    """Names of the fingerprint parts that differ, logged once when a parked process is passed over."""
+    return sorted(name for name in {*old, *new} if old.get(name) != new.get(name))
 
 
 def new_thread_parts(parts: dict) -> dict:
-    """The parts of the same process when it is opened ahead on a NEW thread: nothing to resume. The system prompt
-    text is left out, as it is for a resumed process: a warm process always runs on the prompt it started with."""
-    return {**parts, "resume": "", "new_thread_prompt": ""}
+    """Parts of the same process started ahead on a fresh thread: nothing is resumed. As with a resumed process
+    the prompt text is left out, since a parked process always keeps the prompt it started with."""
+    return {**parts, 'resume': '', 'new_thread_prompt': ''}
 
 
 def fingerprint_parts(cli, opts, own_prompt: bool = False) -> dict:
-    """`own_prompt`: this turn starts a thread and its per-turn context rides in the SYSTEM prompt (a prompt that is
-    not plain text cannot carry it, see main._with_turn_context). A process opened ahead does not have that context,
-    so the prompt text counts for this one turn and such a process never matches."""
-    parts = _base_parts(cli, opts)
-    if own_prompt and not parts["resume"]:
-        raw = getattr(opts, "system_prompt", None)
-        parts["new_thread_prompt"] = _prompt_mark(str(getattr(cli, "system_prompt", "") or "")
-                                                  + "\x00" + (raw if isinstance(raw, str) else ""))
-    return parts
+    """`own_prompt` marks a turn that starts a thread and puts its per-turn context into the SYSTEM prompt
+    (block prompts have nowhere else for it, see main._with_turn_context). No process started ahead carried that
+    context, so for this one turn the prompt text joins the fingerprint and nothing parked can match."""
+    snapshot = _base_parts(cli, opts)
+    if own_prompt and not snapshot['resume']:
+        turn_prompt = getattr(opts, 'system_prompt', None)
+        turn_prompt = turn_prompt if isinstance(turn_prompt, str) else ''
+        base_prompt = str(getattr(cli, 'system_prompt', '') or '')
+        snapshot['new_thread_prompt'] = _sha_text(base_prompt + '\x00' + turn_prompt)
+    return snapshot
 
 
-def _base_parts(cli, opts) -> dict:
+def _strip_turn_header(conf: dict, header_name: str) -> dict:
+    trimmed = dict(conf)
+    sent = trimmed.get('headers')
+    if isinstance(sent, dict):
+        trimmed['headers'] = {k: v for k, v in sent.items() if k != header_name}
+    return trimmed
+
+
+def _server_shapes(raw):
+    """MCP servers reduced to what matters for reuse: in-process ones by type, remote ones without the
+    per-turn header."""
+    if not isinstance(raw, dict):
+        return str(raw)
     import turn_context
-    servers = {}
-    raw = getattr(opts, "mcp_servers", None)
-    if isinstance(raw, dict):
-        for name, conf in raw.items():
-            if isinstance(conf, dict) and conf.get("type") == "sdk":
-                servers[name] = "sdk"
-            elif isinstance(conf, dict):
-                c = dict(conf)
-                if isinstance(c.get("headers"), dict):
-                    c["headers"] = {k: v for k, v in c["headers"].items() if k != turn_context.HEADER}
-                servers[name] = c
-    else:
-        servers = str(raw)
-    try:
+
+    reduced = {}
+    for server_name, conf in raw.items():
+        if isinstance(conf, dict):
+            is_sdk = conf.get('type') == 'sdk'
+            reduced[server_name] = (
+                'sdk' if is_sdk else _strip_turn_header(conf, turn_context.HEADER)
+            )
+    return reduced
+
+
+def _plugin_signature(engine) -> str:
+    with contextlib.suppress(Exception):
         import plugins_host
-        plugins = repr(plugins_host._signature(cli.naota_vault, scope_vault=False))
-    except Exception:  # noqa: BLE001
-        plugins = ""
-    env = getattr(opts, "env", None) or {}
-    auth = sorted((k, v) for k, v in env.items() if k.startswith(("ANTHROPIC_", "CLAUDE_")))
-    cli_path = getattr(opts, "cli_path", None) or ""
-    sp = getattr(opts, "system_prompt", None)
-    cwd = str(getattr(opts, "cwd", "") or "")
-    conf_dir = env.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-    return {
-        "cli": [str(cli_path), _stat(cli_path) if cli_path else ""], "cwd": cwd, "model": getattr(opts, "model", None),
-        "effort": getattr(opts, "effort", None), "settings": str(getattr(opts, "settings", None)),
-        "permission_mode": getattr(opts, "permission_mode", None),
-        "setting_sources": list(getattr(opts, "setting_sources", None) or []),
-        "disallowed_tools": list(getattr(opts, "disallowed_tools", None) or []),
-        "stream_flags": [bool(getattr(opts, "include_partial_messages", False)),
-                         bool(getattr(opts, "include_hook_events", False))],
-        "system_prompt_type": sp.get("type") if isinstance(sp, dict) else ("raw" if sp else ""),
-        "mcp_servers": servers, "plugins": plugins, "auth_env": hashlib.sha256(json.dumps(auth).encode()).hexdigest(),
-        "mode": cli.naota_mode, "vault": str(cli.naota_vault or ""), "hooks": bool(getattr(opts, "hooks", None)),
-        "resume": str(getattr(opts, "resume", None) or ""),
-        "new_thread_prompt": "",       # filled only by fingerprint_parts(own_prompt=True)
-        # Claude Code reads these at start-up only: a new skill or a CLAUDE.md edit needs a new process.
-        "claude_md": _stat(os.path.join(cwd, "CLAUDE.md")),
-        "skills": _skills_stat(os.path.join(cwd, ".claude", "skills")),
-        "mcp_json": _stat(os.path.join(cwd, ".mcp.json")),
-        "project_settings": [_stat(os.path.join(cwd, ".claude", "settings.json")),
-                             _stat(os.path.join(cwd, ".claude", "settings.local.json"))],
-        "user_settings": _stat(os.path.join(conf_dir, "settings.json")),
-        # NOT the credentials file: Claude Code rewrites it on every run, so its stat changes every turn and no warm
-        # process would ever be reused. A sign-in or sign-out through NAOSO drops the Claude slots instead
-        # (warm_pool.drop_kind in main's /claude/login* and /claude/logout).
-        "strict_mcp": bool(getattr(opts, "strict_mcp_config", False)),
-        # CLI flags are read at start-up only, so turning Claude in Chrome on (`--chrome`) needs a new process.
-        # The prompt file's path changes every turn and is left out, like the prompt text.
-        "cli_flags": {k: v for k, v in (getattr(opts, "extra_args", None) or {}).items()
-                      if k != "append-system-prompt-file"},
+
+        return repr(plugins_host._signature(engine.naota_vault, scope_vault=False))
+    return ''
+
+
+def _auth_digest(env: dict) -> str:
+    auth_vars = [(k, v) for k, v in env.items() if k.startswith(('ANTHROPIC_', 'CLAUDE_'))]
+    auth_vars.sort()
+    return hashlib.sha256(json.dumps(auth_vars).encode()).hexdigest()
+
+
+def _prompt_kind(option_prompt) -> str:
+    if not isinstance(option_prompt, dict):
+        return 'raw' if option_prompt else ''
+    return option_prompt.get('type')
+
+
+def _option_list(opts, name: str) -> list:
+    return list(getattr(opts, name, None) or [])
+
+
+def _startup_files(cwd: str, config_dir: str) -> dict:
+    """Stamps of the files Claude Code reads only when it starts: changing one (a new skill, an edited
+    CLAUDE.md) needs a new process.
+
+    The credentials file is left out on purpose. Claude Code rewrites it on each run, so its stamp would differ
+    every turn and nothing could be reused; NAOSO's sign-in and sign-out routes drop the Claude slots instead
+    (warm_pool.drop_kind in main's /claude/login* and /claude/logout)."""
+
+    def under_cwd(*segments):
+        return _file_stamp(os.path.join(cwd, *segments))
+
+    return dict(
+        claude_md=under_cwd('CLAUDE.md'),
+        mcp_json=under_cwd('.mcp.json'),
+        skills=_skills_stamp(os.path.join(cwd, '.claude', 'skills')),
+        project_settings=[
+            under_cwd('.claude', 'settings.json'),
+            under_cwd('.claude', 'settings.local.json'),
+        ],
+        user_settings=_file_stamp(os.path.join(config_dir, 'settings.json')),
+    )
+
+
+def _base_parts(engine, options) -> dict:
+    def opt(name, fallback=None):
+        return getattr(options, name, fallback)
+
+    env = opt('env') or {}
+    cwd = str(opt('cwd', '') or '')
+    binary = opt('cli_path') or ''
+    config_dir = (
+        env.get('CLAUDE_CONFIG_DIR')
+        or os.environ.get('CLAUDE_CONFIG_DIR')
+        or os.path.expanduser('~/.claude')
+    )
+    # Start-up flags count too (Claude in Chrome adds `--chrome`), except the prompt file, whose path is new on
+    # every turn and is ignored like the prompt text.
+    start_flags = {
+        k: v for k, v in (opt('extra_args') or {}).items() if k != 'append-system-prompt-file'
     }
+    snapshot = {
+        'resume': str(opt('resume') or ''),
+        'new_thread_prompt': '',  # filled by fingerprint_parts(own_prompt=True)
+        'cli': [str(binary), _file_stamp(binary) if binary else ''],
+        'cli_flags': start_flags,
+        'cwd': cwd,
+        'model': opt('model'),
+        'effort': opt('effort'),
+        'permission_mode': opt('permission_mode'),
+        'settings': str(opt('settings')),
+        'setting_sources': _option_list(options, 'setting_sources'),
+        'disallowed_tools': _option_list(options, 'disallowed_tools'),
+        'strict_mcp': bool(opt('strict_mcp_config', False)),
+        'stream_flags': [
+            bool(opt('include_partial_messages', False)),
+            bool(opt('include_hook_events', False)),
+        ],
+        'hooks': bool(opt('hooks')),
+        'system_prompt_type': _prompt_kind(opt('system_prompt')),
+        'mcp_servers': _server_shapes(opt('mcp_servers')),
+        'plugins': _plugin_signature(engine),
+        'auth_env': _auth_digest(env),
+        'mode': engine.naota_mode,
+        'vault': str(engine.naota_vault or ''),
+    }
+    snapshot.update(_startup_files(cwd, config_dir))
+    return snapshot
 
 
-def _warm_options(cli, opts, handle: ClaudeHandle):
-    """The engine's own options, rerouted to the slot: lane key in the hub header, hooks and stderr via the handle."""
+def _warm_options(engine, options, handle: ClaudeHandle):
+    """Point the engine's own options at the slot: the hub header carries the lane key, hooks and stderr go
+    through the handle."""
     import turn_context
-    servers = getattr(opts, "mcp_servers", None)
-    if isinstance(servers, dict) and isinstance(servers.get("naota"), dict):
-        hub = dict(servers["naota"])
-        if isinstance(hub.get("headers"), dict):
-            hub["headers"] = {**hub["headers"], turn_context.HEADER: handle.lane.key}
-            opts.mcp_servers = {**servers, "naota": hub}
-    if getattr(opts, "hooks", None):
+
+    servers = getattr(options, 'mcp_servers', None)
+    hub = servers.get('naota') if isinstance(servers, dict) else None
+    if isinstance(hub, dict) and isinstance(hub.get('headers'), dict):
+        lane_headers = dict(hub['headers'])
+        lane_headers[turn_context.HEADER] = handle.lane.key
+        options.mcp_servers = {**servers, 'naota': {**hub, 'headers': lane_headers}}
+    if getattr(options, 'hooks', None):
         from claude_agent_sdk import HookMatcher
-        hooks = {}
-        for event in opts.hooks:
-            if event in ("PostToolUse", "PostToolUseFailure"):
-                hooks[event] = [HookMatcher(matcher=None, hooks=[handle.steer_hook])]
-        opts.hooks = hooks or None
-    if getattr(opts, "stderr", None) is not None:
-        opts.stderr = handle.on_stderr
-    return opts
+
+        wanted = ('PostToolUse', 'PostToolUseFailure')
+        rerouted = {}
+        for hook_event in options.hooks:
+            if hook_event in wanted:
+                rerouted[hook_event] = [HookMatcher(matcher=None, hooks=[handle.steer_hook])]
+        options.hooks = rerouted if rerouted else None
+    if getattr(options, 'stderr', None) is not None:
+        options.stderr = handle.on_stderr
+    return options
 
 
-async def _open(opts, handle: ClaudeHandle):
+async def _open(options, handle: ClaudeHandle):
     from claude_agent_sdk import ClaudeSDKClient
-    client = ClaudeSDKClient(options=opts)
-    handle.client = client
-    # The SDK makes its reader task (and every hook and in-process tool task after it) at connect time, copying the
-    # context of whoever connects. Connecting inside the lane's context makes them follow the lane.
-    # ctx.run around create_task works on every Python (create_task(context=) needs 3.11).
-    await handle.lane.context().run(asyncio.get_running_loop().create_task, client.connect())
+
+    handle.client = sdk_client = ClaudeSDKClient(options=options)
+    # connect() starts the SDK's reader task, and every later hook or in-process tool task inherits the
+    # creator's context. Starting it from the lane's context binds them all to the lane. Going through
+    # Context.run instead of create_task(context=...) keeps Python 3.10 working.
+    lane_ctx = handle.lane.context()
+    await lane_ctx.run(asyncio.get_running_loop().create_task, sdk_client.connect())
     return handle
 
 
-def _recipe(cli, opts, sysprompt_text: Optional[str], parts: Optional[dict] = None):
-    """Reopen the same process later (prewarm) on the session it ended with. The prompt file of the turn is gone by
-    then, so it is written again for the start-up and removed after. `parts` are the fingerprint parts it is opened
-    for, kept on the handle so a later miss can name what changed."""
+def _with_prompt_file(engine, options, sysprompt_text):
+    """Rewrite the turn's prompt file (deleted by now) into a copy of the options. Returns (options, path)."""
+    flags = dict(getattr(options, 'extra_args', None) or {})
+    if sysprompt_text is None or 'append-system-prompt-file' not in flags:
+        return options, None
+    written = engine._write_sysprompt_file(sysprompt_text)
+    flags['append-system-prompt-file'] = written
+    options.extra_args = flags
+    return options, written
+
+
+def _reopener(engine, base_options, sysprompt_text: Optional[str], parts: Optional[dict] = None):
+    """Factory for a coroutine that later restarts this very process (prewarm) on the session it ended with.
+
+    The prompt file is recreated for start-up and deleted once the process is up. `parts` travels on the new
+    handle so a later miss can name what changed."""
     import copy
 
-    async def _again() -> ClaudeHandle:
-        import turn_context
-        o = copy.copy(opts)
-        tmp = None
-        extra = dict(getattr(o, "extra_args", None) or {})
-        if "append-system-prompt-file" in extra and sysprompt_text is not None:
-            tmp = cli._write_sysprompt_file(sysprompt_text)
-            extra["append-system-prompt-file"] = tmp
-            o.extra_args = extra
-        handle = ClaudeHandle(None, turn_lane.Lane())
-        handle.cli = cli
-        handle.parts = parts
-        o = _warm_options(cli, o, handle)
+    async def reopen() -> ClaudeHandle:
+        options, temp_prompt = _with_prompt_file(engine, copy.copy(base_options), sysprompt_text)
+        fresh = _blank_handle()
+        fresh.engine = engine
+        fresh.parts = parts
+        options = _warm_options(engine, options, fresh)
         try:
-            return await _open(o, handle)
+            return await _open(options, fresh)
         except BaseException:
-            await handle.close()
+            await fresh.close()
             raise
         finally:
-            if tmp:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-            handle.cli = None
-    return _again
+            if temp_prompt:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp_prompt)
+            fresh.engine = None
+
+    return reopen
+
+
+def _blank_handle() -> ClaudeHandle:
+    """A handle with its own lane and no client yet; _open fills the client in."""
+    return ClaudeHandle(None, turn_lane.Lane())
 
 
 class _WarmStartFailed(Exception):
-    """The warm process refused the message before the turn started: rerun the turn cold."""
+    """Raised when the parked process refused the message before the turn started; the caller retries cold."""
+
+
+def _install_mark(cli, env_mark) -> None:
+    plain_options = getattr(cli, '_naota_bg_base', None) or cli._options
+
+    def options_with_mark():
+        built = plain_options()
+        with contextlib.suppress(Exception):  # options with no env: nothing to mark
+            built.env = {**(getattr(built, 'env', None) or {}), **cli._naota_bg_env}
+        return built
+
+    cli._naota_bg_base = plain_options
+    cli._naota_bg_env = env_mark
+    cli._options = options_with_mark
 
 
 def mark_background(cli, mark) -> None:
-    """Start this engine's `claude` with tien_trinh_nen's environment mark, and note the mark for this turn's tag, so
-    a command it leaves running (`nohup ffmpeg ... &`, a background task still running when the turn ends) is adopted
-    and reported back to the chat when it finishes. Wraps the instance's `_options` (claude_sdk_engine.py is pinned).
-    Idempotent: a Telegram engine is kept across turns."""
+    """Start this engine's `claude` with tien_trinh_nen's environment mark and note the mark for the turn's tag,
+    so a command still running when the turn ends (`nohup ffmpeg ... &`, a live background task) is adopted
+    and reported back to the chat when it is done.
+
+    `_options` is wrapped, not edited, because claude_sdk_engine.py is pinned. Repeated calls are safe, which
+    matters for a Telegram engine that outlives its turns."""
     try:
         import tien_trinh_nen
-        env = tien_trinh_nen.env_mark(mark)
-        if not env:
-            return
-        tien_trinh_nen.note_mark(getattr(cli, "tag", ""), mark)
-        if getattr(cli, "_naota_bg_env", None) == env:
-            return
-        base = getattr(cli, "_naota_bg_base", None) or cli._options
 
-        def _options():
-            opts = base()
-            try:
-                opts.env = {**(getattr(opts, "env", None) or {}), **cli._naota_bg_env}
-            except Exception:  # noqa: BLE001 - an options object without env: nothing to mark
-                pass
-            return opts
-        cli._naota_bg_base = base
-        cli._naota_bg_env = env
-        cli._options = _options
-    except Exception as e:  # noqa: BLE001 - the mark is a bonus, never a reason to fail a turn
-        print(f"[claude warm] background mark: {type(e).__name__}: {e}", file=sys.stderr)
+        env_mark = tien_trinh_nen.env_mark(mark)
+        if env_mark:
+            tien_trinh_nen.note_mark(getattr(cli, 'tag', ''), mark)
+            if getattr(cli, '_naota_bg_env', None) != env_mark:
+                _install_mark(cli, env_mark)
+    except Exception as exc:  # noqa: BLE001 - the mark is optional and must never fail a turn
+        _log(f'[claude warm] background mark: {type(exc).__name__}: {exc}')
 
 
-# A turn that ends while Claude Code still runs background tasks (the wait hit its cap, or the follow-up started more):
-# closing the process would kill those tasks, so the render the owner is waiting for dies with the turn. The process
-# is kept, out of the pool, until its tasks finish (tien_trinh_nen adopts them and reports back), then closed.
+# A turn may end with Claude Code background tasks still going (the wait hit its cap, or the follow-up started
+# more). Closing the process then would kill the very job the owner is waiting on, so the process leaves the pool
+# but stays open until those tasks end (tien_trinh_nen adopts and reports them), and only then closes.
 LINGER_MAX_S = 6 * 3600
-_LINGERING: set = set()
+_lingering_tasks: set = set()
 
 
-def _linger(handle: "ClaudeHandle", completion, cap: float = LINGER_MAX_S) -> None:
-    async def _run():
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + cap
+async def _drain_until_done(handle, completion, cap: float) -> None:
+    clock = asyncio.get_running_loop()
+    give_up_at = clock.time() + cap
+    stream = handle.client.receive_messages().__aiter__()
+    while completion.tasks:
+        budget = give_up_at - clock.time()
+        if budget <= 0:
+            _log('[claude warm] background tasks still running at the linger cap, closing')
+            return
         try:
-            agen = handle.client.receive_messages().__aiter__()
-            while completion.tasks:
-                left = deadline - loop.time()
-                if left <= 0:
-                    print("[claude warm] background tasks still running at the linger cap, closing", file=sys.stderr)
-                    break
-                try:
-                    msg = await asyncio.wait_for(agen.__anext__(), timeout=left)
-                except (StopAsyncIteration, asyncio.TimeoutError):
-                    break
-                completion.observe(msg, 0, loop.time())
-        except Exception as e:  # noqa: BLE001
-            print(f"[claude warm] linger: {type(e).__name__}: {e}", file=sys.stderr)
+            incoming = await asyncio.wait_for(stream.__anext__(), timeout=budget)
+        except (StopAsyncIteration, asyncio.TimeoutError):
+            return
+        completion.observe(incoming, 0, clock.time())
+
+
+def _linger(handle: 'ClaudeHandle', completion, cap: float = LINGER_MAX_S) -> None:
+    async def keep_open():
+        try:
+            await _drain_until_done(handle, completion, cap)
+        except Exception as exc:  # noqa: BLE001
+            _log(f'[claude warm] linger: {type(exc).__name__}: {exc}')
         finally:
             await handle.close()
+
     try:
-        t = asyncio.get_running_loop().create_task(_run())
+        job = asyncio.get_running_loop().create_task(keep_open())
     except RuntimeError:
         return
-    _LINGERING.add(t)
-    t.add_done_callback(_LINGERING.discard)
+    _lingering_tasks.add(job)
+    job.add_done_callback(_lingering_tasks.discard)
 
 
-# A lost thread reported as an EXCEPTION instead of a ResultMessage. Claude Code 2.1.31x
-# prints "No conversation found with session ID" and exits 1 at once, so the SDK raises (ProcessError "exit code 1 ...
-# Check stderr output for details" on some CLI builds, ResultError on others) before any ResultMessage reaches
-# claude_sdk_engine.map_message, and the chat showed that raw error instead of priming a new thread. Seen every time a
-# chat moved to another Claude account: the thread lives in the first account's config folder. Measured on 2.1.319.
-# Recognised here and not in claude_sdk_engine.py, which must stay byte for byte the qualified source.
-_LOST_THREAD = "no conversation found with session id"
+# A lost thread does not always come back as a ResultMessage. Claude Code 2.1.31x prints "No conversation found
+# with session ID" and exits with status 1 at once, so the SDK raises (ProcessError "exit code 1 ... Check stderr
+# output for details" on some builds, ResultError on others) before claude_sdk_engine.map_message can look at it,
+# and the chat showed that raw error instead of moving to a new thread. Every switch to another Claude account
+# triggers it, because the thread is stored in the first account's config folder (seen on 2.1.319). The check is
+# done here since claude_sdk_engine.py may not change.
+_LOST_THREAD_TEXT = 'no conversation found with session id'
 
 
 def resume_lost(text: str, stderr_lines=()) -> bool:
-    try:
-        return _LOST_THREAD in (str(text or "") + " " + " ".join(str(x) for x in (stderr_lines or ()))).lower()
-    except Exception:  # noqa: BLE001
-        return False
+    with contextlib.suppress(Exception):
+        stderr_text = ' '.join(map(str, stderr_lines or ()))
+        return _LOST_THREAD_TEXT in f'{text or ""} {stderr_text}'.lower()
+    return False
 
 
 def resume_lost_event() -> dict:
-    """The event map_message gives a lost thread, so callers prime a new thread from the saved history."""
+    """The event map_message produces for a lost thread, so the caller seeds a new thread from saved history."""
     import localefmt
-    return {"type": "error", "resume_failed": True,
-            "content": localefmt.chu(
-                "Phiên Claude cũ không còn trên máy (mạch hội thoại phía Claude Code đã mất). NAOSO mở mạch mới và "
-                "mồi lại từ lịch sử đã lưu.",
-                "The old Claude session is no longer on this machine (Claude Code lost the conversation thread). "
-                "NAOSO opens a new thread and primes it from the saved history.")}
+
+    message = localefmt.chu(
+        'Phiên Claude cũ không còn trên máy (mạch hội thoại phía Claude Code đã mất). NAOSO mở mạch mới và '
+        'mồi lại từ lịch sử đã lưu.',
+        'The old Claude session is no longer on this machine (Claude Code lost the conversation thread). '
+        'NAOSO opens a new thread and primes it from the saved history.',
+    )
+    return dict(type='error', resume_failed=True, content=message)
+
+
+def _is_lost_thread(cli, event: dict) -> bool:
+    plain_error = event.get('type') == 'error' and not event.get('resume_failed')
+    return plain_error and resume_lost(event.get('content'), getattr(cli, '_stderr_tail', ()))
 
 
 async def cold_query(cli, prompt) -> AsyncIterator[dict]:
-    """`cli.query`, with a lost thread reported by an exit code turned into the `resume_failed` event, and a full
-    thread after a tool ran not marked for a rerun (claude_thread_full.after_tools)."""
+    """Plain `cli.query`, with two corrections: a lost thread reported through an exit code turns into the
+    `resume_failed` event, and a full thread is not marked for a rerun once a tool has run
+    (claude_thread_full.after_tools)."""
     import claude_thread_full
-    had = bool(getattr(cli, "session_id", None))
-    ran_tool = False
-    async for ev in cli.query(prompt):
-        if ev.get("type") == "tool_call":
-            ran_tool = True
-        if (had and ev.get("type") == "error" and not ev.get("resume_failed")
-                and resume_lost(ev.get("content"), getattr(cli, "_stderr_tail", ()))):
+
+    had_session = bool(getattr(cli, 'session_id', None))
+    any_tool = False
+    async for event in cli.query(prompt):
+        any_tool = any_tool or event.get('type') == 'tool_call'
+        if had_session and _is_lost_thread(cli, event):
             cli.session_id = None
-            ev = resume_lost_event()
-        yield claude_thread_full.after_tools(ev, ran_tool)
+            event = resume_lost_event()
+        yield claude_thread_full.after_tools(event, any_tool)
+
+
+def _cold_reason_for(cli, key: str) -> str:
+    if not key:
+        return 'no_key'
+    why = ineligible_reason(cli)
+    if why:
+        return why
+    return '' if cli.is_available() else 'engine_unavailable'
 
 
 async def query(cli, prompt, key: str) -> AsyncIterator[dict]:
-    """One chat turn, on the conversation's warm `claude` when it has one that fits, else cold, keeping the process
-    afterwards when the pool has room. Same events as `ClaudeSDK.query`."""
+    """A whole chat turn: on the conversation's parked `claude` if a matching one exists, cold otherwise, and the
+    process is parked afterwards if the pool has room. Yields what `ClaudeSDK.query` yields."""
     import tien_trinh_nen
-    mark_background(cli, tien_trinh_nen.mark_for(getattr(cli, "tag", "")) or key)
-    never = "no_key" if not key else ineligible_reason(cli) or ("" if cli.is_available() else "engine_unavailable")
-    if never:
-        yield {"type": "warm", "warm": False, "cold": never}
-        async for ev in cold_query(cli, prompt):
-            yield ev
+
+    mark_background(cli, tien_trinh_nen.mark_for(getattr(cli, 'tag', '')) or key)
+    cold_because = _cold_reason_for(cli, key)
+    if cold_because:
+        yield {'type': 'warm', 'warm': False, 'cold': cold_because}
+        async for event in cold_query(cli, prompt):
+            yield event
         return
+    attempt = _query(cli, prompt, key, allow_warm=True)
     try:
-        async for ev in _query(cli, prompt, key, allow_warm=True):
-            yield ev
-    except _WarmStartFailed as e:
-        print(f"[claude warm] the warm process failed before the turn started ({e}), running it cold", file=sys.stderr)
-        async for ev in _query(cli, prompt, key, allow_warm=False):
-            yield ev
+        async for event in attempt:
+            yield event
+    except _WarmStartFailed as exc:
+        _log(
+            f'[claude warm] the warm process failed before the turn started ({exc}), running it cold'
+        )
+        async for event in _query(cli, prompt, key, allow_warm=False):
+            yield event
 
 
 def _warm_event(warm: bool, why: dict, opened_ahead: bool = False) -> dict:
-    """What the caller learns once the message is sent: served warm, or cold and why. `opened_ahead` marks a new
-    thread served by the process prepare_new_thread opened for it."""
-    ev = {"type": "warm", "warm": bool(warm)}
-    if warm and opened_ahead:
-        ev["opened_ahead"] = True
-    if not warm:
-        ev["cold"] = why.get("cold") or "unknown"
-        if why.get("cold_parts") and ev["cold"] in ("config_changed", "new_thread"):
-            ev["cold_parts"] = list(why["cold_parts"])[:12]
-    return ev
+    """The status sent once the message has gone out: warm, or cold with its reason. `opened_ahead` marks a new
+    thread served by the process that prepare_new_thread started for it."""
+    if warm:
+        return {'type': 'warm', 'warm': True, **({'opened_ahead': True} if opened_ahead else {})}
+    cold = why.get('cold') or 'unknown'
+    status = {'type': 'warm', 'warm': False, 'cold': cold}
+    changed = why.get('cold_parts')
+    if changed and cold in ('config_changed', 'new_thread'):
+        status['cold_parts'] = list(changed)[:12]
+    return status
 
 
-def _new_thread_plan(cli, opts, parts_now: dict, sysprompt_text):
-    """(parts, recipe) to reopen this very configuration on a NEW thread. Nothing is opened here."""
+def _fresh_thread_plan(engine, options, snapshot: dict, sysprompt_text):
+    """(parts, recipe) able to restart this exact setup on a new thread. Starts nothing by itself."""
     import copy
-    fresh = copy.copy(opts)
-    fresh.resume = None
-    parts = new_thread_parts(parts_now)
-    return parts, _recipe(cli, fresh, sysprompt_text, parts)
+
+    without_resume = copy.copy(options)
+    without_resume.resume = None
+    thread_parts = new_thread_parts(snapshot)
+    return thread_parts, _reopener(engine, without_resume, sysprompt_text, thread_parts)
+
+
+def _head_start_disabled() -> bool:
+    raw = os.environ.get('NAOTA_WARM_NEW_THREAD', '1')
+    return raw.strip().lower() in {'0', 'false', 'off', 'no'}
+
+
+def _swap_in_new_thread(key: str) -> bool:
+    parked = warm_pool.POOL.peek(key)
+    idle = parked is not None and not parked.busy
+    plan = getattr(parked.handle, 'new_thread', None) if idle else None
+    if plan and parked.kind == 'claude':
+        thread_parts, recipe = plan
+        return warm_pool.POOL.swap_recipe(key, 'claude', _hash_parts(thread_parts), recipe)
+    return False
 
 
 async def prepare_new_thread(key: str) -> bool:
-    """The next turn of this conversation will start a new thread (main decides, compaction.next_turn_rotates): swap
-    its idle process, which resumes the old thread and so cannot serve that turn, for one opened ahead on a new
-    thread. Same slot, the old process is closed first, so no extra RAM. True when the swap was scheduled.
+    """Run when the next turn of this conversation will start a new thread (decided in main, through
+    compaction.next_turn_rotates). The parked process resumes the old thread and cannot serve that turn, so it is
+    swapped for one started ahead on a new thread, inside the same slot and after the old one is closed: no extra
+    memory. True when the swap was queued.
 
-    Measured on two weeks of real turns: 38% of Claude turns ran cold for this one reason.
+    In two weeks of real traffic this one cause made 38% of Claude turns cold.
 
-    The new process starts on the system prompt of the turn that just ended, not of the turn it will serve. That is
-    the rule every warm turn already lives by (the fingerprint leaves the prompt text out), and requiring the same
-    text would defeat this: on the same two weeks the prompt differed from the previous turn's on 70% of rotated
-    turns. NAOTA_WARM_NEW_THREAD=0 switches the head start off."""
-    if os.environ.get("NAOTA_WARM_NEW_THREAD", "1").strip().lower() in ("0", "false", "off", "no"):
+    The replacement starts with the system prompt of the turn that just finished, not the one it will serve.
+    Warm turns already behave that way (prompt text is not fingerprinted), and demanding the same text would
+    defeat the point: in those two weeks the prompt changed between turns on 70% of rotations.
+    Set NAOTA_WARM_NEW_THREAD=0 to switch the head start off."""
+    if _head_start_disabled():
         return False
     try:
-        slot = warm_pool.POOL.peek(key)
-        plan = getattr(slot.handle, "new_thread", None) if slot is not None and not slot.busy else None
-        if not plan or slot.kind != "claude":
-            return False
-        parts, recipe = plan
-        return warm_pool.POOL.swap_recipe(key, "claude", _hash_parts(parts), recipe)
-    except Exception as e:  # noqa: BLE001 - a missed head start only costs the seconds it would have saved
-        print(f"[claude warm] prepare new thread: {type(e).__name__}: {e}", file=sys.stderr)
+        return _swap_in_new_thread(key)
+    except Exception as exc:  # noqa: BLE001 - losing the head start only costs the seconds it saves
+        _log(f'[claude warm] prepare new thread: {type(exc).__name__}: {exc}')
         return False
 
 
-def _options_and_fingerprint(cli, own_prompt: bool = False):
-    opts = cli._options()
-    parts = fingerprint_parts(cli, opts, own_prompt)
-    return opts, _hash_parts(parts), parts
+def _options_with_fingerprint(engine, own_prompt: bool = False):
+    built = engine._options()
+    snapshot = fingerprint_parts(engine, built, own_prompt)
+    return built, _hash_parts(snapshot), snapshot
 
 
-async def _query(cli, prompt, key: str, allow_warm: bool) -> AsyncIterator[dict]:
+async def _as_stream(blocks):
+    """Content blocks wrapped as a stream of one user message, the form the SDK takes them in."""
+    message = {'role': 'user', 'content': blocks}
+    yield {'type': 'user', 'message': message, 'parent_tool_use_id': None}
+
+
+# Watchdog notices per timed-out wait: (Vietnamese, English), each formatted with the limit in whole seconds.
+_STALL_TEXT = {
+    'tool': (
+        'Tool chạy quá {s}s chưa xong - đã dừng để tránh treo server. '
+        '(tăng NAOTA_CLAUDE_TOOL_TIMEOUT nếu tác vụ thật sự dài hơn, đặt 0 để bỏ hẳn trần)',
+        'A tool ran over {s}s without finishing - stopped to avoid hanging the server. '
+        '(raise NAOTA_CLAUDE_TOOL_TIMEOUT if the job really takes longer, set 0 to remove the limit)',
+    ),
+    'first': (
+        'Claude chưa trả lời gì sau {s}s - đã dừng để tránh treo server. Hay gặp khi '
+        'hội thoại đã rất dài: lượt đầu phải nạp lại toàn bộ ngữ cảnh nên lâu. Mở hội thoại mới '
+        'thường hết ngay. (NAOTA_CLAUDE_FIRST_TIMEOUT=0 để bỏ hẳn trần này)',
+        'Claude had not answered after {s}s - stopped to avoid hanging the server. '
+        'Common when the conversation is very long: the first turn must reload the whole context, '
+        'which is slow. A new conversation usually fixes it. '
+        '(NAOTA_CLAUDE_FIRST_TIMEOUT=0 removes this limit)',
+    ),
+    'silent': (
+        'Claude đang trả lời rồi im {s}s - đã dừng để tránh treo server. '
+        '(NAOTA_CLAUDE_IDLE_TIMEOUT=0 để bỏ hẳn trần này)',
+        'Claude went silent for {s}s mid-answer - stopped to avoid hanging the server. '
+        '(NAOTA_CLAUDE_IDLE_TIMEOUT=0 removes this limit)',
+    ),
+}
+
+
+def _earliest(current, candidate):
+    """Pick the (timeout, reason) pair that fires first; a None timeout means no limit."""
+    if current[0] is None or candidate[0] < current[0]:
+        return candidate
+    return current
+
+
+class _Turn:
+    """What one turn on the warm lane keeps track of while it runs."""
+
+    def __init__(self, limits: dict):
+        self.limits = limits
+        self.tools_running = 0
+        self.ran_tool = False
+        self.heard = False
+        # Set when another process consumed the refresh token; only a new process rereads the file.
+        self.auth_race = False
+        # The ResultMessage arrived, so the client is in a known state and may be parked.
+        self.clean = False
+        # Background tasks of Claude Code were still running at the end: keep the process for them.
+        self.linger = False
+
+    def _watchdog(self):
+        phase = 'silent' if self.heard else 'first'
+        if self.tools_running > 0:
+            phase = 'tool'
+        return self.limits[phase], phase
+
+    def next_wait(self, completion, background, loop):
+        """The (timeout seconds or None, reason) to use for the next read from the client."""
+        pick = self._watchdog()
+        if completion.deadline is not None:
+            pick = _earliest(pick, (max(0.0, completion.deadline - loop.time()), 'result'))
+        bg_due = background.due(completion, loop.time())
+        if bg_due is not None:
+            pick = _earliest(pick, bg_due)
+        return pick
+
+    def stall_error(self, reason: str) -> str:
+        import localefmt
+
+        limit_s = int(self.limits[reason])
+        vi_text, en_text = (template.format(s=limit_s) for template in _STALL_TEXT[reason])
+        return localefmt.chu(vi_text, en_text)
+
+    def finish(self, engine, result, completion) -> None:
+        """Called at the ResultMessage. Parking is allowed only from a known state: a successful result with
+        nothing left running in the background."""
+        ok = not getattr(result, 'is_error', False)
+        self.linger = ok and bool(completion.tasks)
+        self.clean = all(
+            (
+                ok,
+                bool(engine.session_id),
+                not self.auth_race,
+                not completion.tasks,
+                not completion.untracked_work,
+            )
+        )
+
+    def note_event(self, engine, event: dict) -> None:
+        if event.get('auth_refresh_race') or event.get('dua_token'):
+            self.auth_race = True
+        kind = event['type']
+        if kind == 'tool_result':
+            self.tools_running = max(0, self.tools_running - 1)
+        elif kind == 'tool_call':
+            self.ran_tool = True
+            self.tools_running += 1
+        elif event.get('resume_failed'):
+            engine.session_id = None
+
+
+def _adopt_session(engine, session_id) -> None:
+    if engine.naota_vault and session_id != engine.session_id:
+        with contextlib.suppress(Exception):
+            import session_brain
+
+            session_brain.record(session_id, engine.naota_vault)
+    engine.session_id = session_id
+
+
+def _claim_slot(engine, key: str, digest: str, parts: dict, allow_warm: bool):
+    """The conversation's parked process if it fits. Returns (slot or None, notes on why it ran cold)."""
+    if not allow_warm:
+        return None, {'cold': 'warm_start_failed'}
+    notes = {}
+    parked = warm_pool.POOL.peek(key)
+    stale = parked is not None and parked.fingerprint != digest
+    if stale and getattr(parked.handle, 'parts', None):
+        notes['cold_parts'] = changed_parts(parked.handle.parts, parts)
+        if engine.session_id:
+            what = ', '.join(notes['cold_parts'])
+            _log(f'[claude warm] {key[:12]}: config changed ({what}), opening a new process')
+    # With no session (new or rotated thread) only a process that prepare_new_thread started for exactly this
+    # setup can match; anything else runs cold as before.
+    taken = warm_pool.POOL.take(key, 'claude', digest, notes)
+    if taken is None or taken.handle.quiet():
+        return taken, notes
+    warm_pool.POOL.release(taken, keep=False)
+    notes['cold'] = 'leftover_output'
+    return None, notes
+
+
+def _explain_new_thread(engine, miss: dict) -> None:
+    """Relabel a sessionless miss as "new_thread" when that is what it is: nothing was parked, or the parked
+    process resumes the thread this turn is leaving."""
+    if engine.session_id:
+        return
+    label = miss.get('cold')
+    resumed_old = label == 'config_changed' and 'resume' in miss.get('cold_parts', ())
+    if resumed_old or label == 'not_held':
+        miss['cold'] = 'new_thread'
+
+
+async def _wait_token_queue() -> None:
+    with contextlib.suppress(Exception):
+        import claude_token_gate
+
+        position = await claude_token_gate.xep_hang()
+        if position:
+            _log(f'[claude token] xếp hàng làm mới: {position}')
+
+
+def _init_timeout_diagnosis(engine, exc, started: float):
+    if 'Control request timeout: initialize' not in str(exc):
+        return None
+    found = engine._startup_diagnosis(started)
+    elapsed = time.time() - started
+    _log(f'[claude init timeout] tag={engine.tag} sau={elapsed:.0f}s chan_doan={found}')
+    return found
+
+
+_STREAM_END = object()
+
+
+async def _read_next(replies, timeout):
+    """The next reply within `timeout` seconds, or _STREAM_END when the stream is over. A timeout raises."""
+    with contextlib.suppress(StopAsyncIteration):
+        return await asyncio.wait_for(replies.__anext__(), timeout=timeout)
+    return _STREAM_END
+
+
+async def _timeout_event(reason: str, ctx, result_limit) -> dict:
+    """The last event of a turn whose wait ran out, for every reason except the background nudge."""
+    engine, client, turn, completion, background = ctx
+    if reason == 'result':
+        _log(
+            f'[claude completion] tag={engine.tag} session={engine.session_id} '
+            f'end_turn without result after {result_limit}s'
+        )
+        return dict(
+            type='final',
+            content=completion.text,
+            session_id=engine.session_id,
+            completion_recovered=True,
+        )
+    if reason == 'bg':
+        return {'type': 'text', 'content': background.gave_up_text()}
+    notice = turn.stall_error(reason)
+    with contextlib.suppress(Exception):
+        await client.interrupt()
+    return {'type': 'error', 'content': notice}
+
+
+async def _query(engine, prompt, key: str, allow_warm: bool) -> AsyncIterator[dict]:
     import claude_bg_wait
     import claude_sdk_engine as eng
     import claude_thread_full
-    import localefmt
-    import turn_context
     from claude_agent_sdk import ResultMessage
 
-    IDLE = eng.tran_watchdog("NAOTA_CLAUDE_IDLE_TIMEOUT", "0")
-    TOOL_IDLE = eng.tran_watchdog("NAOTA_CLAUDE_TOOL_TIMEOUT", "0")
-    FIRST_IDLE = eng.tran_watchdog("NAOTA_CLAUDE_FIRST_TIMEOUT", "0")
-    RESULT_IDLE = eng.tran_watchdog("NAOTA_CLAUDE_RESULT_TIMEOUT", "30")
-    cli._sweep_stale_tmp()
-    tran_init = eng.ap_tran_khoi_dong()
-    cli._stderr_tail.clear()
-    loop = asyncio.get_running_loop()
-    # Off the loop: _options loads plugins and writes the prompt file, the fingerprint stats a few files.
-    own_prompt = not cli.session_id and not isinstance(prompt, str)
-    opts, fp, parts = await asyncio.to_thread(_options_and_fingerprint, cli, own_prompt)
-    why = {} if allow_warm else {"cold": "warm_start_failed"}
-    if allow_warm:
-        held = warm_pool.POOL.peek(key)
-        if held is not None and held.fingerprint != fp and getattr(held.handle, "parts", None):
-            why["cold_parts"] = changed_parts(held.handle.parts, parts)
-            if cli.session_id:
-                print(f"[claude warm] {key[:12]}: config changed ({', '.join(why['cold_parts'])}),"
-                      f" opening a new process", file=sys.stderr)
-    # A turn without a session (a new or a rotated thread) only finds a process when prepare_new_thread opened one
-    # ahead for exactly this configuration; otherwise it runs cold as it always did.
-    slot = warm_pool.POOL.take(key, "claude", fp, why) if allow_warm else None
-    if slot is not None and not slot.handle.quiet():
-        warm_pool.POOL.release(slot, keep=False)
-        slot = None
-        why["cold"] = "leftover_output"
-    if not cli.session_id and (why.get("cold") == "not_held" or (
-            why.get("cold") == "config_changed" and "resume" in why.get("cold_parts", ()))):
-        why["cold"] = "new_thread"      # nothing kept, or what was kept belongs to the thread this turn leaves behind
-    handle: Optional[ClaudeHandle] = None
-    if slot is not None:
-        handle = slot.handle
-        cli._cleanup_tmp()     # the prompt file of this turn is not needed: the process is running already
-    completion = eng._CompletionWatch(RESULT_IDLE if getattr(opts, "include_hook_events", False) else None)
-    started = time.time()
-    tools_running = 0
-    ran_tool = False
-    got_any = False
-    auth_race = False
-    clean = False              # the turn reached its ResultMessage: the client is in a known state
-    linger = False             # the turn ended while Claude Code's background tasks still run: keep them alive
-    sysprompt_text = cli.system_prompt if not cli.system_prompt_raw else None
+    turn = _Turn(
+        {
+            'silent': eng.tran_watchdog('NAOTA_CLAUDE_IDLE_TIMEOUT', '0'),
+            'tool': eng.tran_watchdog('NAOTA_CLAUDE_TOOL_TIMEOUT', '0'),
+            'first': eng.tran_watchdog('NAOTA_CLAUDE_FIRST_TIMEOUT', '0'),
+        }
+    )
+    result_limit = eng.tran_watchdog('NAOTA_CLAUDE_RESULT_TIMEOUT', '30')
+    engine._sweep_stale_tmp()
+    startup_limit = eng.ap_tran_khoi_dong()
+    engine._stderr_tail.clear()
+    ev_loop = asyncio.get_running_loop()
+    # Done in a worker thread: _options loads plugins and writes the prompt file, and fingerprinting stats files.
+    own_prompt = not (engine.session_id or isinstance(prompt, str))
+    options, digest, parts = await asyncio.to_thread(_options_with_fingerprint, engine, own_prompt)
+    pooled, miss = _claim_slot(engine, key, digest, parts, allow_warm)
+    _explain_new_thread(engine, miss)
+
+    handle: Optional[ClaudeHandle] = pooled.handle if pooled is not None else None
+    if pooled is not None:
+        engine._cleanup_tmp()  # the process is up already; this turn's prompt file is not used
+    completion = eng._CompletionWatch(
+        result_limit if getattr(options, 'include_hook_events', False) else None
+    )
+    began = time.time()
+    sysprompt_text = engine.system_prompt if not engine.system_prompt_raw else None
     try:
-        try:
-            import claude_token_gate
-            nhan = await claude_token_gate.xep_hang()
-            if nhan:
-                print(f"[claude token] xếp hàng làm mới: {nhan}", file=sys.stderr)
-        except Exception:
-            pass
-        if handle is None:
-            handle = ClaudeHandle(None, turn_lane.Lane())
-            handle.lane.attach()
-            handle.cli = cli
-            await _open(_warm_options(cli, opts, handle), handle)
-        else:
-            handle.lane.attach()
-            handle.cli = cli
+        await _wait_token_queue()
+        must_open = handle is None
+        if must_open:
+            handle = _blank_handle()
+        handle.attach_turn(engine)
+        if must_open:
+            await _open(_warm_options(engine, options, handle), handle)
         client = handle.client
         with eng._LOCK:
-            eng._ACTIVE[client] = (cli.tag, loop)
+            eng._ACTIVE[client] = (engine.tag, ev_loop)
+        outgoing = _as_stream(prompt) if isinstance(prompt, list) else prompt
         try:
-            if isinstance(prompt, list):
-                blocks = prompt
-
-                async def _one_message():
-                    yield {"type": "user", "message": {"role": "user", "content": blocks}, "parent_tool_use_id": None}
-                await client.query(_one_message())
-            else:
-                await client.query(prompt)
-        except Exception as e:
-            if slot is not None:
-                raise _WarmStartFailed(f"{type(e).__name__}: {e}")
+            await client.query(outgoing)
+        except Exception as exc:
+            if pooled is not None:
+                raise _WarmStartFailed(f'{type(exc).__name__}: {exc}')
             raise
-        yield _warm_event(slot is not None, why, opened_ahead=slot is not None and not cli.session_id)
-        agen = client.receive_response().__aiter__()
-        bg = claude_bg_wait.BackgroundWait(claude_bg_wait.bg_wait_cap())
-        while True:
-            waiting_tool = tools_running > 0
-            if waiting_tool:
-                tran, ly_do = TOOL_IDLE, "tool"
-            elif got_any:
-                tran, ly_do = IDLE, "im"
-            else:
-                tran, ly_do = FIRST_IDLE, "dau"
-            if completion.deadline is not None:
-                con_lai = max(0.0, completion.deadline - loop.time())
-                if tran is None or con_lai < tran:
-                    tran, ly_do = con_lai, "ket"
-            cho_nen = bg.due(completion, loop.time())
-            if cho_nen is not None and (tran is None or cho_nen[0] < tran):
-                tran, ly_do = cho_nen
+        reused = pooled is not None
+        yield _warm_event(reused, miss, opened_ahead=reused and not engine.session_id)
+
+        background = claude_bg_wait.BackgroundWait(claude_bg_wait.bg_wait_cap())
+        replies = client.receive_response().__aiter__()
+        turn_open = True
+        while turn_open:
+            timeout, reason = turn.next_wait(completion, background, ev_loop)
             try:
-                msg = await asyncio.wait_for(agen.__anext__(), timeout=tran)
-            except StopAsyncIteration:
-                break
+                message = await _read_next(replies, timeout)
             except asyncio.TimeoutError:
-                if ly_do == "bg_nudge":
-                    bg.nudge()
+                if reason == 'bg_nudge':
+                    background.nudge()
                     await client.query(claude_bg_wait.BG_NUDGE)
-                    agen = client.receive_response().__aiter__()
+                    replies = client.receive_response().__aiter__()
                     continue
-                if ly_do == "bg":
-                    yield {"type": "text", "content": bg.gave_up_text()}
-                    linger = bool(completion.tasks)
-                    break
-                if ly_do == "ket":
-                    print(f"[claude completion] tag={cli.tag} session={cli.session_id} "
-                          f"end_turn without result after {RESULT_IDLE}s", file=sys.stderr)
-                    yield {"type": "final", "content": completion.text,
-                           "session_id": cli.session_id, "completion_recovered": True}
-                    break
-                if ly_do == "tool":
-                    err = localefmt.chu(
-                        f"Tool chạy quá {int(TOOL_IDLE)}s chưa xong - đã dừng để tránh treo server. "
-                        f"(tăng NAOTA_CLAUDE_TOOL_TIMEOUT nếu tác vụ thật sự dài hơn, đặt 0 để bỏ hẳn trần)",
-                        f"A tool ran over {int(TOOL_IDLE)}s without finishing - stopped to avoid hanging the server. "
-                        f"(raise NAOTA_CLAUDE_TOOL_TIMEOUT if the job really takes longer, set 0 to remove the limit)")
-                elif ly_do == "dau":
-                    err = localefmt.chu(
-                        f"Claude chưa trả lời gì sau {int(FIRST_IDLE)}s - đã dừng để tránh treo server. Hay gặp khi "
-                        f"hội thoại đã rất dài: lượt đầu phải nạp lại toàn bộ ngữ cảnh nên lâu. Mở hội thoại mới "
-                        f"thường hết ngay. (NAOTA_CLAUDE_FIRST_TIMEOUT=0 để bỏ hẳn trần này)",
-                        f"Claude had not answered after {int(FIRST_IDLE)}s - stopped to avoid hanging the server. "
-                        f"Common when the conversation is very long: the first turn must reload the whole context, "
-                        f"which is slow. A new conversation usually fixes it. "
-                        f"(NAOTA_CLAUDE_FIRST_TIMEOUT=0 removes this limit)")
+                ctx = (engine, client, turn, completion, background)
+                yield await _timeout_event(reason, ctx, result_limit)
+                if reason == 'bg':
+                    turn.linger = bool(completion.tasks)
+                break
+            if message is _STREAM_END:
+                break
+
+            turn.heard = True
+            if background.observe(message):
+                yield {'type': 'text', 'content': '\n\n'}
+            mapped, new_session = eng.map_message(message)
+            if new_session:
+                _adopt_session(engine, new_session)
+            for item in mapped:
+                turn.note_event(engine, item)
+                yield background.merge(claude_thread_full.after_tools(item, turn.ran_tool))
+            completion.observe(message, turn.tools_running, ev_loop.time())
+            if isinstance(message, ResultMessage):
+                if background.keep_going(message, completion, ev_loop.time()):
+                    replies = client.receive_response().__aiter__()
                 else:
-                    err = localefmt.chu(
-                        f"Claude đang trả lời rồi im {int(IDLE)}s - đã dừng để tránh treo server. "
-                        f"(NAOTA_CLAUDE_IDLE_TIMEOUT=0 để bỏ hẳn trần này)",
-                        f"Claude went silent for {int(IDLE)}s mid-answer - stopped to avoid hanging the server. "
-                        f"(NAOTA_CLAUDE_IDLE_TIMEOUT=0 removes this limit)")
-                try:
-                    await client.interrupt()
-                except Exception:
-                    pass
-                yield {"type": "error", "content": err}
-                break
-            got_any = True
-            if bg.observe(msg):
-                yield {"type": "text", "content": "\n\n"}
-            events, sid = eng.map_message(msg)
-            if sid:
-                if sid != cli.session_id and cli.naota_vault:
-                    try:
-                        import session_brain
-                        session_brain.record(sid, cli.naota_vault)
-                    except Exception:
-                        pass
-                cli.session_id = sid
-            for ev in events:
-                if ev.get("auth_refresh_race") or ev.get("dua_token"):
-                    auth_race = True   # another process spent the refresh token: a new process reads the fresh file
-                if ev["type"] == "tool_call":
-                    tools_running += 1
-                    ran_tool = True
-                elif ev["type"] == "tool_result":
-                    tools_running = max(0, tools_running - 1)
-                elif ev.get("resume_failed"):
-                    cli.session_id = None
-                yield bg.merge(claude_thread_full.after_tools(ev, ran_tool))
-            completion.observe(msg, tools_running, loop.time())
-            if isinstance(msg, ResultMessage) and bg.keep_going(msg, completion, loop.time()):
-                agen = client.receive_response().__aiter__()
-                continue
-            if isinstance(msg, ResultMessage):
-                # Reusable only in a known state: a good result, nothing still running in the background.
-                clean = (not getattr(msg, "is_error", False) and bool(cli.session_id) and not auth_race
-                         and not completion.tasks and not completion.untracked_work)
-                linger = bool(completion.tasks) and not getattr(msg, "is_error", False)
-                break
+                    turn.finish(engine, message, completion)
+                    turn_open = False
     except _WarmStartFailed:
-        clean = linger = False
+        turn.clean = turn.linger = False
         raise
-    except Exception as e:
-        linger = False
-        clean = False
-        if cli.session_id and resume_lost(str(e), cli._stderr_tail):
-            cli.session_id = None   # the thread is not in this account's folder, prime a new one
+    except Exception as exc:
+        turn.clean = turn.linger = False
+        if engine.session_id and resume_lost(str(exc), engine._stderr_tail):
+            # This account's folder does not hold the thread: start a new one from history.
+            engine.session_id = None
             yield resume_lost_event()
             return
-        chan_doan = None
-        if "Control request timeout: initialize" in str(e):
-            chan_doan = cli._startup_diagnosis(started)
-            print(f"[claude init timeout] tag={cli.tag} sau={time.time() - started:.0f}s chan_doan={chan_doan}",
-                  file=sys.stderr)
-        clean = False
-        import claude_exit_reason   # 12/11/2026: an exit code names the reason `claude` printed
-        yield claude_exit_reason.rewrite({"type": "error", "content": eng.loi_de_hieu(e, tran_init, chan_doan)},
-                                         cli._stderr_tail)
+        diagnosis = _init_timeout_diagnosis(engine, exc, began)
+        # From 12/11/2026 a bare exit code is replaced by the reason `claude` printed.
+        import claude_exit_reason
+
+        failure = {'type': 'error', 'content': eng.loi_de_hieu(exc, startup_limit, diagnosis)}
+        yield claude_exit_reason.rewrite(failure, engine._stderr_tail)
     finally:
-        if handle is not None and handle.client is not None:
-            with eng._LOCK:
-                eng._ACTIVE.pop(handle.client, None)
         if handle is not None:
-            handle.lane.detach()
-            handle.cli = None
-        if handle is not None:
-            if clean:
-                opts.resume = cli.session_id
-                parts_now = await asyncio.to_thread(fingerprint_parts, cli, opts)
-                fp_now = _hash_parts(parts_now)
-                handle.parts = parts_now
-                handle.new_thread = _new_thread_plan(cli, opts, parts_now, sysprompt_text)
-                if slot is not None:
-                    slot.recipe = _recipe(cli, opts, sysprompt_text, parts_now)   # a later prewarm resumes this session
-                    warm_pool.POOL.release(slot, fingerprint=fp_now)
-                else:
-                    new = warm_pool.POOL.admit(key, "claude", fp_now, handle,
-                                               recipe=_recipe(cli, opts, sysprompt_text, parts_now))
-                    if new is not None:
-                        warm_pool.POOL.release(new)
-                    else:
-                        await handle.close()
-            elif linger and handle.alive():
-                if slot is not None:
-                    warm_pool.POOL.detach(slot)
-                _linger(handle, completion)
-            elif slot is not None:
-                warm_pool.POOL.release(slot, keep=False)
-            else:
-                await handle.close()
-        cli._cleanup_tmp()
+            await _settle(
+                engine, options, key, pooled, handle, turn, completion, sysprompt_text, eng
+            )
+        engine._cleanup_tmp()
+
+
+async def _park(engine, options, key, pooled, handle: ClaudeHandle, sysprompt_text) -> None:
+    """A clean turn: record the state it ended in and return the process to the pool."""
+    options.resume = engine.session_id
+    snapshot = await asyncio.to_thread(fingerprint_parts, engine, options)
+    fp_now = _hash_parts(snapshot)
+    handle.parts = snapshot
+    handle.new_thread = _fresh_thread_plan(engine, options, snapshot, sysprompt_text)
+    # A later prewarm resumes the session this turn finished on.
+    restart = _reopener(engine, options, sysprompt_text, snapshot)
+    if pooled is not None:
+        pooled.recipe = restart
+        warm_pool.POOL.release(pooled, fingerprint=fp_now)
+        return
+    new_slot = warm_pool.POOL.admit(key, 'claude', fp_now, handle, recipe=restart)
+    if new_slot is None:  # no room in the pool
+        await handle.close()
+        return
+    warm_pool.POOL.release(new_slot)
+
+
+async def _settle(
+    engine, options, key, pooled, handle: ClaudeHandle, turn, completion, sysprompt_text, eng
+):
+    """After the turn: park the process, keep it for its background tasks, or shut it."""
+    if handle.client is not None:
+        with eng._LOCK:
+            eng._ACTIVE.pop(handle.client, None)
+    handle.detach_turn()
+    if turn.clean:
+        await _park(engine, options, key, pooled, handle, sysprompt_text)
+    elif turn.linger and handle.alive():
+        if pooled is not None:
+            warm_pool.POOL.detach(pooled)
+        _linger(handle, completion)
+    elif pooled is None:
+        await handle.close()
+    else:
+        warm_pool.POOL.release(pooled, keep=False)

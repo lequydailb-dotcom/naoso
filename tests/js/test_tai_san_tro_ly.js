@@ -1,126 +1,203 @@
-/* Ngăn kéo "File & link" mở được cho MỘT TRỢ LÝ, không chỉ cho project và cuộc trò chuyện.
+/* The "Files & links" drawer opens for an ASSISTANT too, not only for projects and conversations.
 
        node tests/js/test_tai_san_tro_ly.js
 
-   Ghi nhận: "agent cũng sẽ thêm được file và link kiểu như bên gom project của trò
-   chuyện ấy". Điều đáng canh KHÔNG phải là "có nút chưa" mà là CÓ ĐÚNG MỘT ngăn kéo: chép
-   thêm một bản thứ hai cho trang Cộng sự thì hai bản trôi lệch nhau ngay lần sửa đầu (sửa
-   luật ghim bên này, quên bên kia, và người dùng gặp hai cái khung trông y hệt nhau mà hành
-   xử khác nhau).
+   The request: assistants should be able to collect files and links the same way a chat project does.
+   What needs guarding is NOT "is there a button" but that there is EXACTLY ONE drawer. A second copy
+   for the Partners page would drift on the very first edit (a pin rule changed here, forgotten there),
+   and the user would face two identical-looking panels that behave differently.
 
-   Ba bẫy IM LẶNG được canh riêng:
-   - Thiếu `brain` trong lời gọi ghi: trợ lý là file trong brain, không như project và hội
-     thoại (nằm trong DB, server tự tra ra brain). Thiếu là thao tác rơi vào brain mặc định.
-   - Khoá từ điển theo chế độ: câu hỏi "gỡ khỏi project?" hiện lên khi đang gỡ khỏi trợ lý.
-   - Trợ lý CHƯA LƯU thì chưa có slug để gắn vào, nút phải đứng im kèm lý do. */
-const fs = require("fs");
-const path = require("path");
+   Three SILENT traps get their own checks:
+   - `brain` missing from a write call: an assistant is a file inside a brain, unlike projects and
+     conversations (rows in the DB the server can trace to a brain). Leave it out and the action lands
+     in the default brain.
+   - Dictionary keys per mode: otherwise "remove from project?" appears while removing from an assistant.
+   - An assistant that is NOT SAVED has no slug to attach to yet, so the button must stay disabled and
+     say why. */
+const fs = require('fs');
+const path = require('path');
 
-const ROOT = path.join(__dirname, "..", "..");
-const SU = fs.readFileSync(path.join(ROOT, "dashboard", "sessions-ui.js"), "utf8");
-const ST = fs.readFileSync(path.join(ROOT, "dashboard", "studio.js"), "utf8");
-const CSS = fs.readFileSync(path.join(ROOT, "dashboard", "console.css"), "utf8");
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, "dashboard", "i18n", "vi.json"), "utf8"));
-const EN = JSON.parse(fs.readFileSync(path.join(ROOT, "dashboard", "i18n", "en.json"), "utf8"));
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepo = (...parts) => fs.readFileSync(path.join(repoRoot, ...parts), 'utf8');
+const sessionsUi = readRepo('dashboard', 'sessions-ui.js');
+const studioJs = readRepo('dashboard', 'studio.js');
+const consoleCss = readRepo('dashboard', 'console.css');
+const viDictionary = JSON.parse(readRepo('dashboard', 'i18n', 'vi.json'));
+const enDictionary = JSON.parse(readRepo('dashboard', 'i18n', 'en.json'));
 
-const fails = [];
-const check = (ten, ok, them) => {
-  console.log((ok ? "ok   " : "FAIL ") + ten + (ok || them === undefined ? "" : "  [" + them + "]"));
-  if (!ok) fails.push(ten);
-};
+const failed = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
+}
 
-// ============================================================
-// 1. MỘT ngăn kéo, ba chế độ
-// ============================================================
-check("có chế độ agent", /function pdLaAgent\(\) \{ return pdCheDo === "agent"; \}/.test(SU));
-// thêm `giuCongSu` để trang Cộng sự giữ công tắc phạm vi khi chuyển qua lại.
-check("mở khung cho một trợ lý", /async function openAgentDrawer\(slug, ten(, giuCongSu)?\)/.test(SU));
-check("và nạp danh sách từ route của trợ lý",
-  /fetch\("\/agents\/" \+ encodeURIComponent\(slug\) \+ "\/assets\?brain="/.test(SU));
-check("pdApi trỏ đúng gốc của trợ lý",
-  /pdLaAgent\(\)\) return "\/agents\/" \+ encodeURIComponent\(\(agentTS \|\| \{\}\)\.slug \|\| ""\) \+ "\/assets"/.test(SU));
-// CANARY: không có bản ngăn kéo thứ hai cho trang Cộng sự.
-check("CANARY: chỉ có MỘT hàm vẽ ngăn kéo", (SU.match(/function veDrawer\(/g) || []).length === 1);
-check("CANARY: không dựng pane riêng cho trợ lý",
-  !/function paneAgentFile/.test(SU) && !/function paneAgentLink/.test(SU));
+// ---------- 1. ONE drawer, three modes ----------
+check(
+  'an agent mode exists',
+  /function inAssistantMode\(\) \{\s*return drawerMode === 'agent';\s*\}/.test(sessionsUi),
+);
+// The optional `keepPartner` lets the Partners page keep its scope switch while flipping between views.
+check(
+  'the drawer opens for an assistant',
+  /async function showAssistantDrawer\(slug, name(, keepPartner)?\)/.test(sessionsUi),
+);
+check(
+  'and loads its list from the assistant route',
+  /const url = `\/agents\/\$\{encodeURIComponent\(slug\)\}\/assets\?brain=/.test(sessionsUi) &&
+    /getJson\(url\)/.test(sessionsUi),
+);
+check(
+  'assetBase points at the assistant root',
+  /if \(inAssistantMode\(\)\)\s*return `\/agents\/\$\{encodeURIComponent\(\(assistantDocs \|\| \{\}\)\.slug \|\| ''\)\}\/assets`;/.test(
+    sessionsUi,
+  ),
+);
+// CANARY: no second drawer for the Partners page.
+check(
+  'CANARY: exactly ONE drawer render function',
+  (sessionsUi.match(/function paintDrawer\(/g) || []).length === 1,
+);
+check(
+  'CANARY: no separate panes built for assistants',
+  !/function paneAgentFile/.test(sessionsUi) && !/function paneAgentLink/.test(sessionsUi),
+);
 
-// ============================================================
-// 2. `brain` đi theo MỌI lời gọi ghi của chế độ trợ lý
-// ============================================================
-// Project và hội thoại nằm trong DB nên server tự tra ra brain của chúng. Trợ lý là một FILE,
-// nên thiếu `brain` là mọi thao tác rơi vào brain mặc định - im lặng và sai.
-check("có chỗ gắn trường đi kèm theo chế độ",
-  /function pdKem\(\) \{ return pdLaAgent\(\) \? \{ brain: brain\(\) \} : \{\}; \}/.test(SU));
-check("và mọi lời gọi ghi đi qua pdPost (đã gộp sẵn trường đó)",
-  /function pdPost\(duoi, fields\)[\s\S]{0,220}post\(pdApi\(\) \+ duoi, body\)/.test(SU));
-["themFile", "goNhanhFile", "ghimFile", "goFile", "themLink", "ghimLink", "goLink"].forEach((fn) => {
-  const than = (SU.match(new RegExp("async function " + fn + "\\([\\s\\S]*?\\n  \\}")) || [""])[0];
-  check(fn + " ghi qua pdPost", /pdPost\(/.test(than), than.slice(0, 80));
-});
+// ---------- 2. `brain` rides along with EVERY write in assistant mode ----------
+// Projects and conversations live in the DB, so the server finds their brain. An assistant is a FILE,
+// and without `brain` every action would quietly hit the default brain.
+check(
+  'there is one place that adds the mode-specific fields',
+  /function extraFields\(\) \{\s*return inAssistantMode\(\) \? \{ brain: activeBrain\(\) \} : \{\};\s*\}/.test(
+    sessionsUi,
+  ),
+);
+check(
+  'and every write goes through postAsset (which already merges them)',
+  /function postAsset\(suffix, additions\)[\s\S]{0,220}postForm\(assetBase\(\) \+ suffix, payload\)/.test(
+    sessionsUi,
+  ),
+);
+const writeFunctions = [
+  'attachFile',
+  'detachFromResults',
+  'toggleFilePin',
+  'detachFile',
+  'attachLink',
+  'toggleLinkPin',
+  'detachLink',
+];
+for (const name of writeFunctions) {
+  const bodyPattern = new RegExp('async function ' + name + '\\([\\s\\S]*?\\n\\t\\}');
+  const body = (sessionsUi.match(bodyPattern) || [''])[0];
+  check(name + ' writes through postAsset', /postAsset\(/.test(body), body.slice(0, 80));
+}
 
-// ============================================================
-// 3. Chữ trên màn hình nói ĐÚNG thứ đang thao tác
-// ============================================================
-check("khoá từ điển chọn theo chế độ",
-  /function pdK\(ten\) \{ return \(pdLaCuoc\(\) \? "cts\." : pdLaAgent\(\) \? "ags\." : "proj\."\) \+ ten; \}/.test(SU));
-// Mỗi khoá gọi qua pdK phải có ĐỦ ở cả ba tiền tố: thiếu một cái là chữ trên màn hình thành
-// chính cái mã khoá, mà test i18n không bắt được (khoá dựng động, không phải chuỗi literal).
-["files_empty", "links_empty", "pin_note", "err_load", "remove",
- "confirm_remove_file", "confirm_remove_link"].forEach((k) => {
-  ["proj.", "cts.", "ags."].forEach((ns) => {
-    check(`khoá ${ns}${k} có trong cả vi và en`, !!VI[ns + k] && !!EN[ns + k]);
-  });
-});
-check("câu gỡ của trợ lý nói đúng là gỡ khỏi TRỢ LÝ, file vẫn còn trong brain",
-  /trợ lý/.test(VI["ags.confirm_remove_file"] || "")
-  && /vẫn còn trong bộ não/.test(VI["ags.confirm_remove_file"] || ""));
-check("chú thích nói rõ phạm vi: tài liệu thuộc về trợ lý, không riêng một cuộc",
-  /quy trình/.test(VI["ags.note"] || ""));
-check("trần nạp trong chú thích khớp server",
-  /2000/.test(VI["ags.pin_note"] || "")
-  && /PROJECT_GHIM_FILE_MAX = 2000/.test(
-       fs.readFileSync(path.join(ROOT, "server", "main.py"), "utf8")));
+// ---------- 3. on-screen text names the RIGHT thing ----------
+check(
+  'dictionary key prefix depends on the mode',
+  /function modeKey\(suffix\) \{\s*return \(inChatMode\(\) \? 'cts\.' : inAssistantMode\(\) \? 'ags\.' : 'proj\.'\) \+ suffix;\s*\}/.test(
+    sessionsUi,
+  ),
+);
+// Each key reached through modeKey must exist under all three prefixes. A missing one shows the raw key on
+// screen, and the i18n test cannot catch it because the key is assembled at runtime.
+const modeKeys = [
+  'files_empty',
+  'links_empty',
+  'pin_note',
+  'err_load',
+  'remove',
+  'confirm_remove_file',
+  'confirm_remove_link',
+];
+for (const key of modeKeys) {
+  for (const prefix of ['proj.', 'cts.', 'ags.']) {
+    const fullKey = prefix + key;
+    check(
+      `key ${fullKey} exists in both vi and en`,
+      !!viDictionary[fullKey] && !!enDictionary[fullKey],
+    );
+  }
+}
+const removeQuestion = viDictionary['ags.confirm_remove_file'] || '';
+check(
+  'the assistant remove prompt says removing from the ASSISTANT, the file stays in the brain',
+  /trợ lý/.test(removeQuestion) && /vẫn còn trong bộ não/.test(removeQuestion),
+);
+check(
+  'the note states the scope: material belongs to the assistant, not one chat',
+  /quy trình/.test(viDictionary['ags.note'] || ''),
+);
+check(
+  'the load cap in the note matches the server',
+  /2000/.test(viDictionary['ags.pin_note'] || '') &&
+    /PROJECT_GHIM_FILE_MAX = 2000/.test(readRepo('server', 'main.py')),
+);
 
-// ============================================================
-// 4. Đầu khung và nút không nói chuyện của chế độ khác
-// ============================================================
-check("trợ lý không có tab Hướng dẫn (prompt của nó đã ở trình sửa)",
-  /if \(pdLaCuoc\(\) \|\| pdLaAgent\(\)\) return \[tabDocs\];/.test(SU));
-check("không bày nút đổi tên trong chế độ trợ lý",
-  /\.pd-ren"\)\.style\.display = \(laCuoc \|\| pdLaAgent\(\)\) \? "none" : ""/.test(SU));
-check("không bày nút ghim HỘI THOẠI trong chế độ trợ lý",
-  /if \(pdLaAgent\(\)\) \{ b\.style\.display = "none"; return; \}/.test(SU));
-check("chip số file/link chỉ nạp lại cho project",
-  /function napLaiChip\(\) \{ if \(pdCheDo === "project"\) loadProjects\(\); \}/.test(SU));
-check("đổi ngôn ngữ giữa chừng thì mở lại ĐÚNG chế độ trợ lý",
-  /else if \(dangMo && ag && ag\.slug\) openAgentDrawer\(ag\.slug, ag\.name\);/.test(SU));
+// ---------- 4. header and buttons do not speak for another mode ----------
+check(
+  'assistants get no Instructions tab (their prompt already lives in the editor)',
+  /if \(inChatMode\(\) \|\| inAssistantMode\(\)\) return \[tabDocs\];/.test(sessionsUi),
+);
+check(
+  'no rename button in assistant mode',
+  /\.pd-ren'\)\.style\.display = chatMode \|\| inAssistantMode\(\) \? 'none' : ''/.test(sessionsUi),
+);
+check(
+  'no CONVERSATION pin button in assistant mode',
+  /if \(inAssistantMode\(\)\) \{\s*btn\.style\.display = 'none';\s*return;\s*\}/.test(sessionsUi),
+);
+check(
+  'the file/link count chip reloads only for projects',
+  /function refreshChipCounts\(\) \{\s*if \(drawerMode === 'project'\) fetchProjects\(\);\s*\}/.test(
+    sessionsUi,
+  ),
+);
+check(
+  'switching language mid-way reopens the drawer in assistant mode',
+  /if \(inAssistantMode\(\) && docs\.slug\) return \(\) => showAssistantDrawer\(docs\.slug, docs\.name\);/.test(
+    sessionsUi,
+  ) && /const reopen = drawerOpen\(\) \? drawerReopener\(\) : null;/.test(sessionsUi),
+);
 
-// ============================================================
-// 5. Lối vào: nút trong Cài đặt trợ lý
-// ============================================================
-check("trang Cộng sự gọi được ngăn kéo của trợ lý",
-  /moKhungAgent: openAgentDrawer/.test(SU));
-check("trình sửa trợ lý có nút mở khung tài liệu", /id="agAssets"/.test(ST));
-check("nút gọi đúng cầu nối, không dựng khung riêng",
-  /window\.NaotaChatSide\.moKhungAgent\(a\.slug, a\.name \|\| a\.slug\)/.test(ST));
-// Trợ lý chưa lưu thì chưa có slug để gắn vào. Ẩn nút đi thì người dùng tưởng không có chức
-// năng; để nút bấm được thì bấm vào không có gì xảy ra. Đứng im kèm một câu là đường thứ ba.
-check("trợ lý chưa lưu thì nút đứng im", /a && a\.slug \? "" : " disabled"/.test(ST));
-check("và nói rõ vì sao", /Lưu trợ lý/.test(VI["studio.assets_new"] || ""));
-check("có kiểu cho hàng tài liệu trong form", /\.agent-editor \.ag-assets \{/.test(CSS));
+// ---------- 5. the way in: a button in the assistant's Settings ----------
+check(
+  'the Partners page can open the assistant drawer',
+  /moKhungAgent: showAssistantDrawer/.test(sessionsUi),
+);
+check('the assistant editor has a button for the material drawer', /id="agAssets"/.test(studioJs));
+check(
+  'the button calls the shared bridge instead of building its own panel',
+  /const side = window\.NaotaChatSide;\s*const title = agent\.name \|\| agent\.slug;/.test(studioJs) &&
+    /side\.moKhungAgent\(agent\.slug, title\)/.test(studioJs),
+);
+// An unsaved assistant has no slug yet. Hiding the button would suggest the feature is missing; leaving it
+// clickable would make a click do nothing. A disabled button with a reason is the third way.
+check(
+  'an unsaved assistant gets a disabled button',
+  /const saved = !!\(agent && agent\.slug\);/.test(studioJs) &&
+    /id="agAssets"\$\{saved \? '' : ' disabled'\}/.test(studioJs),
+);
+check('and is told why', /Lưu trợ lý/.test(viDictionary['studio.assets_new'] || ''));
+check('the material row in the form is styled', /\.agent-editor \.ag-assets \{/.test(consoleCss));
 
-// ============================================================
-// 6. Viền tiêu điểm không bị cắt (lỗi đã gặp cùng lượt)
-// ============================================================
-// Ngăn phải `overflow:auto`, mà viền tiêu điểm của ô nhập nằm HẲN ngoài hộp viền (outline 2px
-// + outline-offset 2px = 4px). Không chừa đệm thì bấm vào ô nào cũng thấy viền cam lẹm hai bên.
-check("ngăn cột phải chừa đệm cho viền tiêu điểm",
-  /\.ws-rpane \{ padding:4px; margin:0 -4px; \}/.test(CSS));
-check("và đệm đó đủ cho đúng bề dày viền đang dùng",
-  /\.agent-editor :is\(input,select,textarea\):focus-visible \{ outline:2px solid var\(--accent\); outline-offset:2px; \}/.test(CSS));
+// ---------- 6. focus rings are not clipped (a bug found in the same round) ----------
+// The right pane is `overflow:auto`, and an input's focus ring sits entirely outside its border box
+// (2px outline + 2px outline-offset = 4px). Without padding the orange ring is cut off on both sides.
+check(
+  'the right-column pane leaves padding for focus rings',
+  /\.ws-rpane \{ padding:4px; margin:0 -4px; \}/.test(consoleCss),
+);
+check(
+  'and that padding matches the ring width in use',
+  /\.agent-editor :is\(input,select,textarea\):focus-visible \{ outline:2px solid var\(--accent\); outline-offset:2px; \}/.test(
+    consoleCss,
+  ),
+);
 
-if (fails.length) {
-  console.log(`\nFAIL ${fails.length} muc: ` + fails.join(", "));
+if (failed.length) {
+  console.log(`\nFAIL ${failed.length} muc: ` + failed.join(', '));
   process.exit(1);
 }
-console.log("\nOK - test_tai_san_tro_ly: tat ca pass");
+console.log('\nOK - test_tai_san_tro_ly: tat ca pass');

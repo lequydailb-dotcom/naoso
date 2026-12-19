@@ -1,437 +1,522 @@
-"""Bảy chỗ còn lại mà hai bản dispatch engine trôi lệch nhau (phụ lục spec).
+"""The seven remaining places where the two engine dispatch paths drifted apart (spec appendix).
 
-    python tests/run.py dispatch_hai_kenh        (KHÔNG mạng)
+    python tests/run.py dispatch_hai_kenh        (NO network)
 
-Đánh số theo đúng phụ lục để đối chiếu:
+Numbered exactly as in the appendix so they can be cross-checked:
 
-  (3)  Telegram không phục hồi khi Codex resume thất bại - mất sạch ngữ cảnh, không dựng lại.
-  (4)  `_codex_safe_model` ép model hợp lệ nhưng KHÔNG ghi lại, và không báo user model đã đổi.
-  (5)  Sự kiện `error` đầu tiên huỷ cả lượt Telegram, kể cả khi luồng còn hồi phục được.
-       Dashboard coi lỗi là không chí mạng.
-  (6)  `compact_mem` chạy trong đường request - phiên dài phải chờ một vòng tóm tắt xong
-       mới thấy câu trả lời.
-  (8)  Dashboard: khung `response` của nhánh Claude nằm TRONG handler `final`, không có
-       `final` thì không có `response` - bong bóng chat treo mãi.
-  (9)  Nhánh Codex truyền `written=[]` cho `collect_turn_files`, trong khi nhánh Claude có
-       thu đường dẫn Write/NotebookEdit. File Codex ghi ra chỉ được đính kèm nếu đường dẫn
-       tình cờ xuất hiện trong câu trả lời.
-  (10) Không có bản tương ứng của `store.clear_codex_thread_id`: đổi provider sang Claude rồi
-       quay lại là resume một luồng Codex chưa hề thấy các lượt ở giữa.
+  (3)  Telegram did not recover when a Codex resume failed: all context was lost and never
+       rebuilt.
+  (4)  `_codex_safe_model` forced a valid model but did NOT save it, nor tell the user the model
+       had changed.
+  (5)  The first `error` event cancelled the whole Telegram turn, even when the stream could still
+       recover. The dashboard treats such errors as non-fatal.
+  (6)  `compact_mem` ran inside the request path, so a long session waited for a full summary
+       round before seeing its answer.
+  (8)  Dashboard: the `response` frame of the Claude branch lived INSIDE the `final` handler, so no
+       `final` meant no `response` and the chat bubble spun forever.
+  (9)  The Codex branch passed `written=[]` to `collect_turn_files`, while the Claude branch
+       collected Write/NotebookEdit paths. Files Codex wrote were attached only if their path
+       happened to appear in the answer text.
+  (10) There was no counterpart of `store.clear_codex_thread_id`: switching the provider to Claude
+       and back resumed a Codex thread that never saw the turns in between.
 
-Lỗi 3, 4, 5, 6, 9, 10 test bằng cách gọi THẲNG `_tg_answer` thật với engine giả (đo hành vi).
-Lỗi 8 nằm trong hàm lồng bên trong `@app.websocket("/ws")` nên không gọi thẳng được - test
-bằng AST, khẳng định đúng hai điều tạo nên lỗi: khung `response` KHÔNG nằm trong vòng lặp sự
-kiện, và vòng lặp có tích luỹ phần text đã stream để còn cái mà trả khi luồng đứt giữa chừng.
+Bugs 3, 4, 5, 6, 9 and 10 drive the REAL `_tg_answer` with fake engines, so they measure behaviour.
+Bug 8 lives in a function nested inside `@app.websocket("/ws")` that cannot be called on its own,
+so the AST is read instead, for exactly the two facts behind the bug: the `response` frame sits
+OUTSIDE the event loop, and the loop keeps the streamed text so a cut-off stream still has
+something to return.
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import ast
 import asyncio
+import contextlib
 import os
 import sys
-import tempfile
 import time
+from tempfile import mkdtemp
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-dispatch-"))
+os.environ.setdefault('NAOTA_STATE_DIR', mkdtemp(prefix='naota-dispatch-'))
 
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-except Exception:
-    pass
+with contextlib.suppress(Exception):
+    sys.stdout.reconfigure(encoding='utf-8')
 
 import channel_context  # noqa: E402
 import main  # noqa: E402
 
-_fails = []
+BRAIN = mkdtemp(prefix='naota-dispatch-brain-')
+REAL_COLLECT_TURN_FILES = channel_context.collect_turn_files  # bug 9 needs the real filter
+COMPACT_SECONDS = 0.15
+failures = []
 
 
-def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(f"{'ok  ' if passed else 'FAIL'} {label}")
+    if not passed:
+        failures.append(label)
 
 
-BRAIN = tempfile.mkdtemp(prefix="naota-dispatch-brain-")
-_THAT = channel_context.collect_turn_files      # bản THẬT (lỗi 9 cần chạy bộ lọc thật)
+def _answers(value):
+    """A store method that ignores its arguments and gives back `value`."""
+    return lambda self, *args, **kwargs: value
 
 
-class KhoGia:
+class MemoryStore:
+    """Sessions and messages held in plain Python objects, just what _tg_answer reaches for."""
+
+    archive_stale = _answers(0)
+    auto_title = _answers(None)
+    set_cli_session_id = set_codex_thread_id = clear_codex_thread_id = _answers(None)
+
     def __init__(self):
         self.sessions, self.messages = {}, []
 
-    def get_or_create(self, session_id, *, brain, engine, model):
-        sid = session_id or f"sid-{len(self.sessions) + 1}"
-        row = self.sessions.setdefault(sid, {"id": sid, "msg_count": 0})
-        row.update({"engine": engine, "updated_at": time.time()})
+    def _next_id(self):
+        return f'sid-{len(self.sessions) + 1}'
+
+    def _refresh(self, sid):
+        entry = self.sessions.setdefault(sid, {'id': sid, 'msg_count': 0})
+        entry['updated_at'] = time.time()
+        return entry
+
+    def get_or_create(self, session_id, **opts):
+        sid = session_id or self._next_id()
+        self._refresh(sid)['engine'] = opts['engine']
         return sid
 
-    def create_session(self, *, brain=None, engine=None, model=None, channel="web", **kw):
-        # Vỏ Telegram xoay phiên nên nó mở phiên MỚI qua đường này, không còn
-        # đi qua get_or_create(None, ...) nữa.
-        sid = f"sid-{len(self.sessions) + 1}"
-        self.sessions[sid] = {"id": sid, "engine": engine, "channel": channel,
-                              "updated_at": time.time(), "msg_count": 0}
+    def create_session(self, *, engine=None, channel='web', **_):
+        # Telegram rotates sessions, so a fresh one comes from here, not get_or_create(None, ...).
+        sid = self._next_id()
+        self.sessions[sid] = dict(
+            id=sid, engine=engine, channel=channel, updated_at=time.time(), msg_count=0
+        )
         return sid
-
-    def archive_stale(self, channel, before_ts):
-        return 0
 
     def get_session(self, sid):
         return self.sessions.get(sid)
 
     def get_messages(self, sid):
-        return [{"role": r, "content": c} for s, r, c in self.messages if s == sid]
+        return [dict(role=r, content=c) for owner, r, c in self.messages if owner == sid]
 
     def append_message(self, sid, role, content, tool_calls=None):
-        self.messages.append((sid, role, content))
-        row = self.sessions.setdefault(sid, {"id": sid, "msg_count": 0})
-        row["msg_count"] = row.get("msg_count", 0) + 1
-        row["updated_at"] = time.time()
+        self.messages += [(sid, role, content)]
+        entry = self._refresh(sid)
+        entry['msg_count'] = entry.get('msg_count', 0) + 1
         return len(self.messages)
 
-    def auto_title(self, sid, first_user_message):
-        return None
 
-    def set_cli_session_id(self, sid, v):
-        pass
-
-    def set_codex_thread_id(self, sid, v):
-        pass
-
-    def clear_codex_thread_id(self, sid):
-        pass
+async def _awaitable_nothing(*args, **kwargs):
+    """Stands in for any coroutine whose result _tg_answer ignores."""
 
 
-def lap_gia(prov, kind, key, model, *, that_collect=False):
-    """Thay phụ thuộc ngoài của _tg_answer bằng bản giả. Trả (kho, usage)."""
-    kho, usage = KhoGia(), []
-    main.get_store = lambda: kho
-    main._chat_provider = lambda mcfg: (prov, kind, key, model)
-    main._reasoning_level = lambda mcfg: "off"
-    main._tg_brain = lambda chat_id: BRAIN
-    main._brain_root = lambda b: BRAIN
-    main.build_system_prompt = lambda b: "SYS"
-    main._apply_mcp = lambda cli, mode="full", brain=None: None
-    main._apply_codex_hub = lambda ccli, root: None
+def stub_dependencies(provider, kind, key, model, *, real_collect=False):
+    """Point every outside dependency of _tg_answer at a fake. Returns (store, usage rows)."""
+    store, usage = MemoryStore(), []
+    fakes = {
+        'get_store': lambda: store,
+        '_chat_provider': lambda mcfg: (provider, kind, key, model),
+        '_reasoning_level': lambda mcfg: 'off',
+        '_tg_brain': lambda chat_id: BRAIN,
+        '_brain_root': lambda brain: BRAIN,
+        'build_system_prompt': lambda brain: 'SYS',
+        '_apply_mcp': lambda cli, mode='full', brain=None: None,
+        '_apply_codex_hub': lambda ccli, root: None,
+        'log_conversation': lambda brain, user, reply: None,
+        '_schedule_cancel_action': _awaitable_nothing,
+    }
+    for name, fake in fakes.items():
+        setattr(main, name, fake)
     main.openai_oauth.write_codex_auth = lambda: None
-    main.usage_store.record = lambda *a, **k: usage.append(a)
-    main.log_conversation = lambda brain, u, j: None
-    main.channel_context.collect_turn_files = _THAT if that_collect else (lambda *a, **k: [])
-
-    async def _khong_lich(message, brain):
-        return None
-    main._schedule_cancel_action = _khong_lich
-
-    async def _enqueue(brain, conv_sid, user, assistant):
-        return None
-    main.learn_feature.enqueue = _enqueue
-    return kho, usage
+    main.usage_store.record = lambda *args, **kwargs: usage.append(args)
+    main.learn_feature.enqueue = _awaitable_nothing
+    main.channel_context.collect_turn_files = (
+        REAL_COLLECT_TURN_FILES if real_collect else (lambda *args, **kwargs: [])
+    )
+    return store, usage
 
 
-def chay(text, chat="1"):
-    return asyncio.run(main._tg_answer(text, {"chat_id": chat}))
+def stub_codex(provider_model):
+    fakes = stub_dependencies('openai-oauth', 'oauth', '', provider_model)
+    main._codex_safe_model = lambda requested: 'gpt-5.5'
+    return fakes
 
 
-def loi_text(kq):
-    return kq.get("text") if isinstance(kq, dict) else str(kq)
+def reset_tg(codex=None):
+    """Forget every Telegram session; with `codex`, seed chat '1' with that engine."""
+    main._TG_SESS.clear()
+    if codex is not None:
+        empty = dict.fromkeys(('cli', 'or', 'last', 'brain'))
+        main._TG_SESS['1'] = empty | {'codex': codex, 'sent': set()}
 
 
-# ================================================================
-# (3) Codex resume hỏng -> dựng lại ngữ cảnh từ kho phiên
-# ================================================================
-class CodexResumeHong:
-    """Lần query đầu (đang resume) chết vì rollout mất; lần sau phải chạy được."""
-
-    def __init__(self, **kw):
-        self.cwd = kw.get("cwd")
-        self.model = kw.get("model")
-        self.instructions = kw.get("instructions")
-        self.session_id = "thread-cu"      # phiên đã có thread -> lượt này là resume
-        self.extra_config = []
-        self.prompts = []
-
-    def is_available(self):
-        return True
-
-    async def query(self, prompt):
-        self.prompts.append(prompt)
-        if self.session_id:
-            yield {"type": "error", "content": "Codex: rollout not found",
-                   "resume_failed": True}
-            return
-        yield {"type": "text", "content": "Đã khôi phục, doanh thu 250k."}
-        yield {"type": "final", "content": "Đã khôi phục, doanh thu 250k.",
-               "session_id": "thread-moi", "tokens_in": 10, "tokens_out": 5}
+def ask(text, chat='1'):
+    return asyncio.run(main._tg_answer(text, {'chat_id': chat}))
 
 
-kho, usage = lap_gia("openai-oauth", "oauth", "", "gpt-5.5")
-main._codex_safe_model = lambda m: "gpt-5.5"
-main._TG_SESS.clear()
-_cx = CodexResumeHong(cwd=BRAIN, model="gpt-5.5", instructions="SYS")
-main._TG_SESS["1"] = {"cli": None, "codex": _cx, "or": None,
-                      "last": None, "sent": set(), "brain": None}
-kho.messages.append(("sid-1", "user", "câu hỏi cũ"))
-kho.messages.append(("sid-1", "assistant", "câu trả lời cũ"))
-main._TG_SESS["1"]["sid"] = "sid-1"
-kho.sessions["sid-1"] = {"id": "sid-1"}
-
-kq3 = chay("doanh thu hôm nay?")
-check("(3) resume hỏng: vẫn ra được câu trả lời, không bỏ cuộc",
-      "250k" in (loi_text(kq3) or ""))
-check("(3) resume hỏng: có thử lại lần hai", len(_cx.prompts) == 2)
-check("(3) resume hỏng: lần hai mang theo ngữ cảnh dựng từ kho phiên",
-      len(_cx.prompts) == 2 and "KHÔI PHỤC NGỮ CẢNH" in _cx.prompts[1]
-      and "câu trả lời cũ" in _cx.prompts[1])
+def reply_text(result):
+    return result.get('text') if isinstance(result, dict) else str(result)
 
 
-# ================================================================
-# (4) Model bị ép về bản hợp lệ thì phải GHI LẠI và BÁO cho user
-# ================================================================
-class CodexOk:
-    def __init__(self, **kw):
-        self.cwd = kw.get("cwd")
-        self.model = kw.get("model")
-        self.instructions = kw.get("instructions")
-        self.session_id = None
-        self.extra_config = []
-        self.prompts = []
-        self.tools = []
+def final_event(content, session_id, tokens, **extra):
+    tokens_in, tokens_out = tokens
+    event = dict(type='final', content=content, session_id=session_id)
+    event.update(tokens_in=tokens_in, tokens_out=tokens_out, **extra)
+    return event
+
+
+class FakeCodex:
+    """Plays the role of CodexCLI. `script(engine)` returns the events one query yields."""
+
+    def __init__(self, script, thread=None, **kw):
+        self.cwd, self.model = kw.get('cwd'), kw.get('model')
+        self.instructions = kw.get('instructions')
+        self.session_id = thread
+        self.extra_config, self.prompts, self.tools = [], [], []
+        self._script = script
 
     def is_available(self):
-        return True
+        return callable(self._script)
 
     async def query(self, prompt):
-        self.prompts.append(prompt)
-        for ev in self.tools:
-            yield ev
-        yield {"type": "final", "content": "Xong.", "session_id": "thread-1",
-               "tokens_in": 1, "tokens_out": 1}
+        self.prompts += [prompt]
+        for event in self._script(self):
+            yield event
 
 
-kho, usage = lap_gia("openai-oauth", "oauth", "", "gpt-4o")
-main._codex_safe_model = lambda m: "gpt-5.5"
-main.CodexCLI = lambda **kw: CodexOk(**kw)
-main._TG_SESS.clear()
-_ghi = []
-main._set_main_model = lambda s, p, m: _ghi.append((p, m))
-main.cfgmod.write_settings = lambda s: _ghi.append(("write", None))
-
-kq4 = chay("chào")
-t4 = loi_text(kq4) or ""
-check("(4) model không hợp lệ: GHI LẠI model đã ép vào Settings",
-      any(g[0] == "openai-oauth" and g[1] == "gpt-5.5" for g in _ghi) and ("write", None) in _ghi)
-check("(4) model không hợp lệ: BÁO cho user là đã đổi", "gpt-4o" in t4 and "gpt-5.5" in t4)
-check("(4) vẫn giữ nguyên câu trả lời thật", "Xong." in t4)
+def resume_then_recover(engine):
+    # While a thread is attached the resume dies (rollout gone); a fresh start then works.
+    if engine.session_id:
+        return [{'type': 'error', 'content': 'Codex: rollout not found', 'resume_failed': True}]
+    answer = 'Đã khôi phục, doanh thu 250k.'
+    return [{'type': 'text', 'content': answer}, final_event(answer, 'thread-moi', (10, 5))]
 
 
-# ================================================================
-# (5) Lỗi giữa lượt KHÔNG được huỷ cả lượt nếu luồng còn hồi phục
-# ================================================================
-class CLIChapChon:
-    def __init__(self, **kw):
-        self.system_prompt, self.model, self.session_id = "", None, None
+def tools_then_done(engine):
+    return [*engine.tools, final_event('Xong.', 'thread-1', (1, 1))]
+
+
+def codex_engine(script=tools_then_done, thread=None):
+    return FakeCodex(script, thread, cwd=BRAIN, model='gpt-5.5', instructions='SYS')
+
+
+class FakeClaude:
+    """Plays the role of the Claude engine, replaying the events `events()` returns."""
+
+    def __init__(self, events, **kw):
+        self.system_prompt = ''
+        self.model = self.session_id = None
+        self._events = events
 
     def reset_session(self):
         self.session_id = None
 
     async def query(self, prompt):
-        yield {"type": "error", "content": "một tool lỗi vặt"}
-        yield {"type": "text", "content": "Doanh thu 250k."}
-        yield {"type": "final", "content": "Doanh thu 250k.",
-               "session_id": "s1", "tokens_in": 5, "tokens_out": 5, "cost_usd": 0.001}
+        for event in self._events():
+            yield event
 
 
-kho, usage = lap_gia("anthropic-cli", "cli", "", "opus")
-main.claude_engine = lambda **kw: CLIChapChon(**kw)
-main._TG_SESS.clear()
-kq5 = chay("doanh thu?")
-t5 = loi_text(kq5) or ""
-check("(5) lỗi giữa lượt: KHÔNG nuốt mất câu trả lời", "250k" in t5)
-check("(5) lỗi giữa lượt: vẫn nói cho user biết là có lỗi", "một tool lỗi vặt" in t5)
-check("(5) lỗi giữa lượt: vẫn ghi Mức dùng", len(usage) == 1)
-
-# Lỗi mà KHÔNG có chữ nào thì vẫn phải báo lỗi như cũ.
+def claude_hiccup():
+    # A small tool error in the middle, then a perfectly good answer.
+    return [
+        {'type': 'error', 'content': 'một tool lỗi vặt'},
+        {'type': 'text', 'content': 'Doanh thu 250k.'},
+        final_event('Doanh thu 250k.', 's1', (5, 5), cost_usd=0.001),
+    ]
 
 
-class CLIChetHan:
-    def __init__(self, **kw):
-        self.system_prompt, self.model, self.session_id = "", None, None
-
-    def reset_session(self):
-        self.session_id = None
-
-    async def query(self, prompt):
-        yield {"type": "error", "content": "hết hạn đăng nhập"}
+def claude_signed_out():
+    # Only an error, so there is no text to rescue.
+    return [{'type': 'error', 'content': 'hết hạn đăng nhập'}]
 
 
-kho, usage = lap_gia("anthropic-cli", "cli", "", "opus")
-main.claude_engine = lambda **kw: CLIChetHan(**kw)
-main._TG_SESS.clear()
-kq5b = chay("doanh thu?")
-check("(5) lỗi mà không có chữ nào: vẫn báo lỗi",
-      "hết hạn đăng nhập" in loi_text(kq5b) and not isinstance(kq5b, dict))
+def use_claude(events):
+    main.claude_engine = lambda **kw: FakeClaude(events, **kw)
 
 
-# ================================================================
-# (6) compact_mem phải chạy NỀN, không chặn câu trả lời
-# ================================================================
-kho, usage = lap_gia("openrouter", "api", "sk-x", "x/y")
-main._TG_SESS.clear()
-_nen = {"xong": False}
+# (3) A broken Codex resume rebuilds context from the session store.
+def check_resume_failure_recovers():
+    store, _ = stub_codex('gpt-5.5')
+    codex = codex_engine(resume_then_recover, thread='thread-cu')
+    reset_tg(codex)
+    store.messages += [('sid-1', 'user', 'câu hỏi cũ'), ('sid-1', 'assistant', 'câu trả lời cũ')]
+    main._TG_SESS['1']['sid'] = 'sid-1'
+    store.sessions['sid-1'] = {'id': 'sid-1'}
+
+    answer = reply_text(ask('doanh thu hôm nay?')) or ''
+    sent = codex.prompts
+    check('(3) failed resume: still produces an answer', '250k' in answer)
+    check('(3) failed resume: a second attempt is made', len(sent) == 2)
+    retry = sent[1] if len(sent) == 2 else ''
+    check(
+        '(3) failed resume: the retry carries context rebuilt from the store',
+        'KHÔI PHỤC NGỮ CẢNH' in retry and 'câu trả lời cũ' in retry,
+    )
 
 
-async def _api_gia(prov, key, model, messages, reasoning="off", brain=None,
-                   force_lazy=False, mode="full", **kw):   # owner_sid, owner_chat, coding_row
-    async def _gen():
-        yield {"type": "text", "content": "Trả lời nhanh."}
-        yield {"type": "usage", "input": 10, "output": 5}
-    return _gen()
+# (4) A model forced to a valid one must be SAVED and the user TOLD.
+def check_forced_model_is_saved_and_announced():
+    stub_codex('gpt-4o')
+    main.CodexCLI = lambda **kw: FakeCodex(tools_then_done, **kw)
+    reset_tg()
+    saved = []
+    main._set_main_model = lambda settings, provider, model: saved.append((provider, model))
+    main.cfgmod.write_settings = lambda settings: saved.append(('write', None))
+
+    text = reply_text(ask('chào')) or ''
+    check(
+        '(4) invalid model: the forced model is WRITTEN to Settings',
+        ('openai-oauth', 'gpt-5.5') in saved and ('write', None) in saved,
+    )
+    check(
+        '(4) invalid model: the user is TOLD it changed',
+        all(name in text for name in ('gpt-4o', 'gpt-5.5')),
+    )
+    check('(4) the real answer is kept as is', 'Xong.' in text)
 
 
-async def _compact_cham(msgs, prov, key, model, streamer):
-    await asyncio.sleep(0.15)
-    _nen["xong"] = True
-    return list(msgs) + [{"role": "system", "content": "TÓM TẮT"}]
+# (5) An error mid-turn must NOT cancel the turn while the stream can still recover.
+def check_mid_turn_error_is_not_fatal():
+    _, usage = stub_dependencies('anthropic-cli', 'cli', '', 'opus')
+    use_claude(claude_hiccup)
+    reset_tg()
+    text = reply_text(ask('doanh thu?')) or ''
+    check('(5) mid-turn error: the answer is NOT swallowed', '250k' in text)
+    check('(5) mid-turn error: the user still hears about the error', 'một tool lỗi vặt' in text)
+    check('(5) mid-turn error: usage is still recorded', len(usage) == 1)
+
+    # With no text at all the error must still come back as a plain error, as before.
+    stub_dependencies('anthropic-cli', 'cli', '', 'opus')
+    use_claude(claude_signed_out)
+    reset_tg()
+    outcome = ask('doanh thu?')
+    check(
+        '(5) error without any text: still reported as an error',
+        'hết hạn đăng nhập' in reply_text(outcome) and not isinstance(outcome, dict),
+    )
 
 
-main._api_stream_mcp = _api_gia
-main.compaction.compact_mem = _compact_cham
+# (6) compact_mem runs in the BACKGROUND and does not hold the answer back.
+def check_compaction_runs_in_background():
+    stub_dependencies('openrouter', 'api', 'sk-x', 'x/y')
+    reset_tg()
+    finished = []
+
+    async def fake_api_stream(*args, **kwargs):
+        async def stream():
+            yield {'type': 'text', 'content': 'Trả lời nhanh.'}
+            yield {'type': 'usage', 'input': 10, 'output': 5}
+
+        return stream()
+
+    async def slow_compact(history, *rest, **options):
+        await asyncio.sleep(COMPACT_SECONDS)
+        finished.append(True)
+        return [*history, {'role': 'system', 'content': 'TÓM TẮT'}]
+
+    main._api_stream_mcp = fake_api_stream
+    main.compaction.compact_mem = slow_compact
+
+    async def turn():
+        reply = await main._tg_answer('tổng kết', {'chat_id': '1'})
+        early = bool(finished)
+        await asyncio.sleep(0.4)  # give the background task time to end
+        return reply, early, bool(finished)
+
+    reply, early, late = asyncio.run(turn())
+    check(
+        '(6) the user is answered BEFORE compaction ends (request path not blocked)',
+        early is False,
+    )
+    check('(6) compaction still runs to the end in the background', late is True)
+    check('(6) the answer itself is unaffected', 'Trả lời nhanh.' in (reply_text(reply) or ''))
+    history = main._TG_SESS['1']['or'] or []
+    check(
+        '(6) the compacted result is applied to the session history',
+        'TÓM TẮT' in [msg.get('content') for msg in history],
+    )
 
 
-async def _do_6():
-    kq = await main._tg_answer("tổng kết", {"chat_id": "1"})
-    som = _nen["xong"]              # lúc user đã có câu trả lời, nén xong chưa?
-    await asyncio.sleep(0.4)        # nhường cho task nền chạy nốt
-    return kq, som, _nen["xong"]
+# (9) Files Codex writes get attached without being named in the answer.
+def check_path_harvesting():
+    harvest = getattr(channel_context, 'candidate_paths_from_tool', None)
+    check('(9) a helper collects paths from a tool call payload', callable(harvest))
+    if not callable(harvest):
+        return
+    patch = {'type': 'file_change', 'changes': [{'path': '/a/b/note.md', 'kind': 'add'}]}
+    check("(9) harvest: path inside a patch's 'changes'", '/a/b/note.md' in harvest(patch))
+    call = {'type': 'function_call', 'arguments': '{"file_path": "D:\\\\x\\\\y.png"}'}
+    check(
+        "(9) harvest: path inside 'arguments' given as a JSON string",
+        'D:\\x\\y.png' in harvest(call),
+    )
+    copy = {'type': 'command_execution', 'command': 'cp tmp.png attachments/anh.png'}
+    check(
+        '(9) harvest: relative path inside a shell command',
+        any(found.endswith('attachments/anh.png') for found in harvest(copy)),
+    )
+    listing = {'type': 'command_execution', 'command': 'ls -la'}
+    check('(9) harvest: a payload without paths gives nothing', harvest(listing) == [])
+    check(
+        '(9) harvest: junk payloads do not crash',
+        all(harvest(junk) == [] for junk in (None, 'abc')),
+    )
 
 
-kq6, som6, sau6 = asyncio.run(_do_6())
-check("(6) trả lời user TRƯỚC khi nén xong (không chặn đường request)", som6 is False)
-check("(6) nhưng việc nén vẫn chạy tới nơi ở nền", sau6 is True)
-check("(6) câu trả lời không bị ảnh hưởng", "Trả lời nhanh." in (loi_text(kq6) or ""))
-check("(6) kết quả nén được áp vào lịch sử phiên",
-      any((m.get("content") == "TÓM TẮT") for m in (main._TG_SESS["1"]["or"] or [])))
+def check_codex_written_file_is_attached():
+    # End to end: Codex writes a REAL file during the turn and never names it in its answer.
+    stub_dependencies('openai-oauth', 'oauth', '', 'gpt-5.5', real_collect=True)
+    main._codex_safe_model = lambda requested: 'gpt-5.5'
+    reset_tg()
+    report = os.path.join(BRAIN, 'bao-cao-thang-6.md')
+    with open(report, 'w', encoding='utf-8') as out:
+        out.write('# Báo cáo\n')
+    stamp = time.time()
+    os.utime(report, (stamp, stamp))
+    codex = codex_engine()
+    change = {'type': 'file_change', 'changes': [{'path': report, 'kind': 'update'}]}
+    codex.tools.append({'type': 'tool_call', 'name': 'apply_patch', 'item': change})
+    main.CodexCLI = lambda **kw: codex
+    result = ask('viết báo cáo giúp anh')
+    attached = (result.get('files') or []) if isinstance(result, dict) else None
+    check(
+        '(9) a file Codex just wrote is attached even though the answer never names it',
+        attached is not None
+        and os.path.normcase(report) in [os.path.normcase(item) for item in attached],
+    )
 
 
-# ================================================================
-# (9) File Codex ghi ra phải được đính kèm, không cần nhắc trong câu trả lời
-# ================================================================
-check("(9) có hàm gom đường dẫn từ payload tool call",
-      callable(getattr(channel_context, "candidate_paths_from_tool", None)))
-
-if callable(getattr(channel_context, "candidate_paths_from_tool", None)):
-    gom = channel_context.candidate_paths_from_tool
-    check("(9) gom: lấy path trong trường 'changes' của bản vá",
-          "/a/b/note.md" in gom({"type": "file_change",
-                                 "changes": [{"path": "/a/b/note.md", "kind": "add"}]}))
-    check("(9) gom: lấy path trong 'arguments' dạng chuỗi JSON",
-          "D:\\x\\y.png" in gom({"type": "function_call",
-                                 "arguments": '{"file_path": "D:\\\\x\\\\y.png"}'}))
-    check("(9) gom: lấy path tương đối trong lệnh shell",
-          any(p.endswith("attachments/anh.png")
-              for p in gom({"type": "command_execution",
-                            "command": "cp tmp.png attachments/anh.png"})))
-    check("(9) gom: payload không có path thì trả rỗng",
-          gom({"type": "command_execution", "command": "ls -la"}) == [])
-    check("(9) gom: payload rác không nổ", gom(None) == [] and gom("abc") == [])
-
-# Đầu-cuối: Codex ghi một file THẬT trong lượt, không nhắc tên nó trong câu trả lời.
-kho, usage = lap_gia("openai-oauth", "oauth", "", "gpt-5.5", that_collect=True)
-main._codex_safe_model = lambda m: "gpt-5.5"
-main._TG_SESS.clear()
-_f9 = os.path.join(BRAIN, "bao-cao-thang-6.md")
-with open(_f9, "w", encoding="utf-8") as fh:
-    fh.write("# Báo cáo\n")
-os.utime(_f9, (time.time(), time.time()))
-_cx9 = CodexOk(cwd=BRAIN, model="gpt-5.5", instructions="SYS")
-_cx9.tools = [{"type": "tool_call", "name": "apply_patch",
-               "item": {"type": "file_change",
-                        "changes": [{"path": _f9, "kind": "update"}]}}]
-main.CodexCLI = lambda **kw: _cx9
-kq9 = chay("viết báo cáo giúp anh")
-check("(9) file Codex vừa ghi được tự đính kèm dù không nhắc trong câu trả lời",
-      isinstance(kq9, dict) and any(os.path.normcase(p) == os.path.normcase(_f9)
-                                    for p in (kq9.get("files") or [])))
-
-# Bản vá trên chỉ có tác dụng thật nếu CodexCLI CHỊU đẩy payload thô lên. Nó nằm trong một
-# async generator có spawn tiến trình nên không gọi thẳng được; soi bằng AST.
-_cc = ast.parse((SERVER / "claude_cli.py").read_text(encoding="utf-8", errors="replace"))
-_yields = [n for n in ast.walk(_cc) if isinstance(n, ast.Yield) and isinstance(n.value, ast.Dict)]
+def constant_keys(node):
+    return {key.value for key in node.keys if isinstance(key, ast.Constant)}
 
 
-def _khoa(d):
-    return {k.value for k in d.keys if isinstance(k, ast.Constant)}
+def has_type(node, wanted):
+    def is_const(item, value=None):
+        return isinstance(item, ast.Constant) and (value is None or item.value == value)
+
+    return any(
+        is_const(key, 'type') and is_const(val) and val.value == wanted
+        for key, val in zip(node.keys, node.values)
+    )
 
 
-def _la(d, ten):
-    for k, v in zip(d.keys, d.values):
-        if isinstance(k, ast.Constant) and k.value == "type" \
-                and isinstance(v, ast.Constant) and v.value == ten:
-            return True
-    return False
+def check_codex_cli_forwards_raw_items():
+    # The fix above works only if CodexCLI really passes the raw payload on. That happens inside an
+    # async generator that spawns a process, so it is read from the AST instead of being called.
+    tree = ast.parse((SERVER / 'claude_cli.py').read_text(encoding='utf-8', errors='replace'))
+    dicts = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Yield) and isinstance(node.value, ast.Dict)
+    ]
+
+    def forwards(kind):
+        return any(has_type(d, kind) and 'item' in constant_keys(d) for d in dicts)
+
+    check('(9) CodexCLI attaches the raw payload to tool_call events', forwards('tool_call'))
+    check(
+        '(9) CodexCLI also forwards unknown items (e.g. a file patch) so the caller can find paths',
+        forwards('item'),
+    )
 
 
-check("(9) CodexCLI đính payload thô vào sự kiện tool_call",
-      any(_la(y.value, "tool_call") and "item" in _khoa(y.value) for y in _yields))
-check("(9) CodexCLI cũng đẩy item lạ (vd bản vá file) lên cho caller moi đường dẫn",
-      any(_la(y.value, "item") and "item" in _khoa(y.value) for y in _yields))
+# (10) Switching to Claude and back must NOT resume the old Codex thread.
+def check_provider_switch_drops_codex_thread():
+    stub_codex('gpt-5.5')
+    codex = codex_engine()
+    main.CodexCLI = lambda **kw: codex
+    reset_tg()
+    ask('lượt codex')
+    codex.session_id = 'thread-1'  # Codex now holds a thread for this session
+
+    # ... then the user moves to Claude and goes on talking.
+    stub_dependencies('anthropic-cli', 'cli', '', 'opus')
+    use_claude(claude_hiccup)
+    ask('lượt claude chen vào')
+
+    engine = main._TG_SESS.get('1', {}).get('codex')
+    check(
+        '(10) a Claude turn in between clears the Codex thread link',
+        not (engine and getattr(main._TG_SESS['1']['codex'], 'session_id', None)),
+    )
 
 
-# ================================================================
-# (10) Đổi provider sang Claude rồi quay lại: KHÔNG resume luồng Codex cũ
-# ================================================================
-kho, usage = lap_gia("openai-oauth", "oauth", "", "gpt-5.5")
-main._codex_safe_model = lambda m: "gpt-5.5"
-_cx10 = CodexOk(cwd=BRAIN, model="gpt-5.5", instructions="SYS")
-main.CodexCLI = lambda **kw: _cx10
-main._TG_SESS.clear()
-chay("lượt codex")
-_cx10.session_id = "thread-1"        # Codex đã mở thread cho phiên này
-
-# ... giờ user đổi sang Claude và nói chuyện tiếp
-lap_gia("anthropic-cli", "cli", "", "opus")
-main.claude_engine = lambda **kw: CLIChapChon(**kw)
-chay("lượt claude chen vào")
-
-check("(10) lượt Claude chen vào -> liên kết thread Codex bị xoá",
-      not (main._TG_SESS.get("1", {}).get("codex")
-           and getattr(main._TG_SESS["1"]["codex"], "session_id", None))
-      )
+# (8) Dashboard: the `response` frame must not live inside the event loop.
+def is_claude_query_loop(node):
+    """`async for ... in cli.query(...)`, or `claude_warm.query(cli, ...)` (the same turn served
+    by a warm process)."""
+    call = node.iter if isinstance(node, ast.AsyncFor) else None
+    func = call.func if isinstance(call, ast.Call) else None
+    if not (
+        isinstance(func, ast.Attribute)
+        and func.attr == 'query'
+        and isinstance(func.value, ast.Name)
+    ):
+        return False
+    owner, first = func.value.id, (call.args or [None])[0]
+    warm_on_cli = isinstance(first, ast.Name) and first.id == 'cli'
+    return owner == 'cli' or (owner == 'claude_warm' and warm_on_cli)
 
 
-# ================================================================
-# (8) Dashboard: khung `response` không được nằm trong vòng lặp sự kiện
-# ================================================================
-tree = ast.parse((SERVER / "main.py").read_text(encoding="utf-8", errors="replace"))
-do_turn = next((n for n in ast.walk(tree)
-                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "_do_turn"), None)
-check("(8) tìm thấy _do_turn", do_turn is not None)
+def turn_engine_body(tree):
+    """`_do_turn` plus the module-level helpers from `class _TurnFrames` up to `_chat_socket`.
 
-if do_turn is not None:
-    # `cli.query(...)`, or `claude_warm.query(cli, ...)` (the same turn on a warm process).
-    vong = [n for n in ast.walk(do_turn)
-            if isinstance(n, ast.AsyncFor) and isinstance(n.iter, ast.Call)
-            and isinstance(n.iter.func, ast.Attribute) and n.iter.func.attr == "query"
-            and isinstance(n.iter.func.value, ast.Name)
-            and (n.iter.func.value.id == "cli"
-                 or (n.iter.func.value.id == "claude_warm" and n.iter.args
-                     and isinstance(n.iter.args[0], ast.Name) and n.iter.args[0].id == "cli"))]
-    check("(8) tìm thấy vòng lặp sự kiện của nhánh Claude", len(vong) == 1)
-    if len(vong) == 1:
-        chuoi = [n.value for n in ast.walk(vong[0])
-                 if isinstance(n, ast.Constant) and isinstance(n.value, str)]
-        check("(8) khung `response` KHÔNG nằm trong vòng lặp (không có `final` vẫn phải có `response`)",
-              "response" not in chuoi)
-        # Luồng đứt giữa chừng thì `final` không tới - phải còn phần đã stream mà trả.
-        cong_don = [n for n in ast.walk(vong[0])
-                    if isinstance(n, ast.AugAssign) and isinstance(n.op, ast.Add)]
-        check("(8) vòng lặp có tích luỹ phần text đã stream để làm phương án dự phòng",
-              len(cong_don) >= 1)
-    n_resp = sum(1 for n in ast.walk(do_turn)
-                 if isinstance(n, ast.Constant) and n.value == "response")
-    check("(8) mỗi nhánh engine vẫn gửi đúng khung response của nó", n_resp >= 4)
+    `_do_turn` builds a `_ChatTurn` for `_run_chat_turn`, whose pieces live at module level, so
+    they are walked together as one body. None when `_do_turn` is missing."""
+    found = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == '_do_turn'
+    ]
+    if not found:
+        return None
 
-print()
-if _fails:
-    print(f"FAIL {len(_fails)} test: " + ", ".join(_fails))
-    sys.exit(1)
-print("TẤT CẢ PASS")
+    def line_of(kind, name):
+        return next(n.lineno for n in tree.body if isinstance(n, kind) and n.name == name)
+
+    start = line_of(ast.ClassDef, '_TurnFrames')
+    stop = line_of(ast.AsyncFunctionDef, '_chat_socket')
+    helpers = [n for n in tree.body if start <= n.lineno < stop]
+    return ast.Module(body=found[:1] + helpers, type_ignores=[])
+
+
+def check_dashboard_response_frame():
+    tree = ast.parse((SERVER / 'main.py').read_text(encoding='utf-8', errors='replace'))
+    body = turn_engine_body(tree)
+    check('(8) _do_turn is found', body is not None)
+    if body is None:
+        return
+    loops = list(filter(is_claude_query_loop, ast.walk(body)))
+    check("(8) the Claude branch's event loop is found", len(loops) == 1)
+    if len(loops) == 1:
+        inside = list(ast.walk(loops[0]))
+        texts = {
+            n.value for n in inside if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        }
+        check(
+            '(8) the `response` frame is NOT inside the loop (no `final` still yields `response`)',
+            'response' not in texts,
+        )
+        # A stream that breaks off never sends `final`, so the streamed part must be kept.
+        sums = [n for n in inside if isinstance(n, ast.AugAssign) and isinstance(n.op, ast.Add)]
+        check('(8) the loop accumulates streamed text as a fallback', bool(sums))
+    frames = [n for n in ast.walk(body) if isinstance(n, ast.Constant) and n.value == 'response']
+    check('(8) every engine branch still sends its own response frame', len(frames) >= 4)
+
+
+for scenario in (
+    check_resume_failure_recovers,
+    check_forced_model_is_saved_and_announced,
+    check_mid_turn_error_is_not_fatal,
+    check_compaction_runs_in_background,
+    check_path_harvesting,
+    check_codex_written_file_is_attached,
+    check_codex_cli_forwards_raw_items,
+    check_provider_switch_drops_codex_thread,
+    check_dashboard_response_frame,
+):
+    scenario()
+
+if failures:
+    print(f'\nFAIL {len(failures)} test: ' + ', '.join(failures))
+    raise SystemExit(1)
+print('\nTẤT CẢ PASS')

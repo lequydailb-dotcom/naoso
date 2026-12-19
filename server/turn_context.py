@@ -1,268 +1,374 @@
-"""Who is talking in the current turn, for tool hooks (the `turn` key of pre/post_tool_call).
+"""The identity behind the current turn, as tool hooks see it (the `turn` key of
+pre/post_tool_call).
 
-Before this module a hook only saw `tool_name, args, mode, vault_root`. A plugin wrapping an MCP
-that answers each person with their OWN permissions (a shop app where every staff member sees
-only their own work) had no way to tell which person a chatbot turn was answering: the model
-only sees "[Display name] text", and a display name is not an identity anyone can trust.
+Hooks used to get only `tool_name, args, mode, vault_root`. That left a plugin around an MCP
+which serves each person under their OWN permissions (say a shop app where each staff member
+sees only their own work) unable to know whom a chatbot turn was answering: the model reads
+"[Display name] text", and a display name proves nothing.
 
-The `turn` dict (a fresh copy per read, so one hook cannot edit what the next one sees):
+Shape of `turn` (every read hands out a fresh copy, so one hook cannot change what the next
+one gets):
 
-    {"kenh": str, "sender_id": str, "chat_type": "private" | "group", "chat_id": str,
-     "la_chu": bool}
+    kenh: str, sender_id: str, chat_type: "private" or "group", chat_id: str, la_chu: bool
 
-    kenh       channel of the turn: "zalo_personal", "telegram", "zalo", "dashboard", "cli"...
-    sender_id  platform id of the person who sent THIS message, "" when unknown. In a group it
-               is still the sender, never the group.
-    chat_type  "group" or "private"
-    chat_id    the conversation (the group id in a group). Not a person.
-    la_chu     True on the owner's own surfaces (dashboard, admin channels). Always False for a
-               dedicated bot, whatever its permission level: a bot answers other people.
+    kenh       the turn's channel: "zalo_personal", "telegram", "zalo", "dashboard", "cli"...
+    sender_id  platform id of whoever sent THIS message, "" if unknown. Inside a group it is
+               still that person, never the group.
+    chat_type  "private" unless the platform reports a group, supergroup or channel
+    chat_id    the conversation (in a group, the group id). Never a person.
+    la_chu     True on the owner's own surfaces (dashboard, admin channels). A dedicated bot
+               always gets False whatever its permission level, since it serves other people.
 
-Resonance A1 adds three keys, filled by the host only for a dashboard chat turn:
+Resonance A1 keys, which the host fills only on a dashboard chat turn:
 
-    session_id  the stored chat session of the turn, "" elsewhere
-    message_id  id of the user's message in that session, 0 when unknown
-    agent       {"key", "slug", "config_version"} when the session is a chat with an assistant
-                registered in the Resonance registry, else None. Resolved by the host from the
-                stored session row and the registry, never from anything the model says.
+    session_id  stored chat session of the turn, "" anywhere else
+    message_id  id of the user's message in that session, 0 if unknown
+    agent       a dict of key, slug and config_version when the session is a chat with an
+                assistant listed in the Resonance registry, otherwise None. The host works it out from the
+                stored session row and the registry, never from model output.
 
-Adds `team_gate`: the id of the tool gate of a Team Work/Help step (team_gate.py), "" elsewhere. Set by the
-team runner, never from model output; the hub uses it to let one approved outside action through.
+`team_gate`: id of the tool gate for a Team Work/Help step (team_gate.py), "" otherwise. Set by
+the team runner, never by the model; the hub uses it to pass one approved outside action.
 
-Adds `job`: "kanban:<task id>" while a Kanban worker runs, "" elsewhere. Set by the task runner, never from
-model output; once_ledger.py keys its once-only record of outside actions on it.
+`job`: "kanban:<task id>" while a Kanban worker runs, "" otherwise. Set by the task runner,
+never by the model; once_ledger.py keys its once-only record of outside actions on it.
 
-No turn at all (loops, engines that cannot carry the key yet) -> `turn` is
-None. A hook that needs an identity must read None as "nobody", never as "the owner".
+Without any turn (loops, engines that cannot pass the key yet) `turn` is None. A hook that
+needs an identity has to treat None as "nobody", never as "the owner".
 
-Two transports, one source of truth:
-  - In-process engines (the API engines, plugin tools inside the Claude SDK) call hub routes in
-    the turn's own asyncio context, so the hook reads the ContextVar directly.
-  - CLI engines (Claude Code, Codex) call the hub over HTTP from a child process, i.e. from a
-    different request context. The turn issues an opaque random key (`issue_key`), the engine
-    sends it as the `X-Naota-Turn` header, and the hub maps it back (`resolve_key`). The header
-    carries no identity of its own: a forged, stale or missing key resolves to None, and a key
-    dies with the turn that issued it.
+One source of truth, two ways in:
+  - In-process engines (the API engines, plugin tools inside the Claude SDK) reach hub routes
+    within the turn's own asyncio context, so hooks read the ContextVar as is.
+  - CLI engines (Claude Code, Codex) reach the hub over HTTP from a child process, outside that
+    context. The turn hands out an opaque random key (`issue_key`), the engine sends it in the
+    `X-Naota-Turn` header and the hub looks it up (`resolve_key`). The header holds no identity
+    itself: a forged, expired or absent key gives None, and a key ends with its turn.
 """
-from __future__ import annotations
 
+import contextlib
 import contextvars
 import re
 import secrets
 import threading
 import time
-from typing import Optional
+from dataclasses import dataclass, field
 
-HEADER = "X-Naota-Turn"
-# Codex takes per-process header overrides through `-c`. No quotes around the header name, same
-# reason as mcp_hub.CODEX_VAULT_KEY (Codex keeps the quotes and the header becomes invalid).
-CODEX_HEADER_KEY = "mcp_servers.naota.http_headers." + HEADER
+HEADER = 'X-Naota-Turn'
+# Codex accepts per-process header overrides via `-c`. The header name stays unquoted, as in
+# mcp_hub.CODEX_VAULT_KEY: Codex would keep the quotes and send an invalid header.
+CODEX_HEADER_KEY = 'mcp_servers.naota.http_headers.' + HEADER
 
-# Safety net only: a key is dropped when its turn ends (`reset`). This bounds the table if a turn
-# is killed without reaching its `finally`. Long enough for a slow tool (the CLI tool timeout is
-# one hour).
+# Only a backstop: `reset` drops a key when its turn ends; this caps the table should a turn die
+# before its `finally`. Sized for a slow tool (the CLI tool timeout is one hour).
 _KEY_TTL_S = 6 * 3600
 
-_GROUP_TYPES = frozenset({"group", "supergroup", "channel"})
+_GROUP_TYPES = frozenset({'group', 'supergroup', 'channel'})
 
+EXECUTION_FIELDS = (
+    'team_id',
+    'task_id',
+    'step_id',
+    'turn_id',
+    'execution_id',
+    'attempt',
+    'role',
+    'purpose',
+    'job_revision',
+    'cli_session_id',
+    'cli_session_new',
+)
+IMPROVEMENT_EXECUTION_FIELDS = (
+    'experiment_id',
+    'trial_id',
+    'case_id',
+    'variant',
+    'repeat',
+    'attempt',
+    'execution_id',
+    'role',
+    'purpose',
+    'learning_origin',
+    'cli_session_id',
+    'cli_session_new',
+)
 
-class _Binding:
-    # `alive` goes False in `reset`. Tasks spawned during a turn copy the context, so they still
-    # hold this binding after the turn ends; a dead binding must read as "no turn" there, and
-    # must not mint a fresh key for a turn that is over.
-    __slots__ = ("turn", "keys", "alive")
-
-    def __init__(self, turn: dict):
-        self.turn = turn
-        self.keys: list = []
-        self.alive = True
-
-
-class Token:
-    """What `bind` returns. Hand it back to `reset` in a `finally`."""
-    __slots__ = ("_cv", "_binding")
-
-    def __init__(self, cv_token, binding: Optional[_Binding]):
-        self._cv = cv_token
-        self._binding = binding
-
-
-_CURRENT: contextvars.ContextVar[Optional[_Binding]] = contextvars.ContextVar(
-    "naota_turn_context", default=None)
-_KEYS: dict = {}          # key -> (turn dict, expires_at)
-_LOCK = threading.Lock()  # CLI engines build argv from worker threads too
-
-
-def make(kenh, sender_id="", chat_type="", chat_id="", la_chu=False, *, session_id="", message_id=0,
-         agent=None, authority_seq=None, provider="", team_gate="", job="", execution=None) -> dict:
-    """`authority_seq` (Resonance A4): ảnh chụp thứ tự quyền do HOST đọc trước khi engine chạy; None khi lượt không
-    thuộc trợ lý nào. `provider`: engine của lượt, để hồ sơ bản nộp ghi đúng khả năng engine.
-    `team_gate`: id cổng công cụ của một bước việc nhóm (team_gate.py), "" ngoài bước đó."""
-    return {
-        "kenh": str(kenh or "").strip(),
-        "sender_id": str(sender_id or "").strip(),
-        "chat_type": "group" if str(chat_type or "").strip().lower() in _GROUP_TYPES else "private",
-        "chat_id": str(chat_id or "").strip(),
-        "la_chu": bool(la_chu),
-        "session_id": str(session_id or "").strip(),
-        "message_id": _int(message_id),
-        "agent": _agent(agent),
-        "authority_seq": None if authority_seq is None else int(authority_seq),
-        "provider": str(provider or "").strip(),
-        "team_gate": str(team_gate or "").strip(),
-        "job": str(job or "").strip(),
-        "execution": execution_metadata(execution),
+_SHORT_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}')
+_SESSION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}')
+_SESSION_KEYS = frozenset({'cli_session_id', 'cli_session_new'})
+_OPERATION_KEYS = frozenset(
+    {
+        'experiment_id',
+        'operation_id',
+        'attempt',
+        'execution_id',
+        'role',
+        'purpose',
+        'learning_origin',
     }
+)
+_OPERATION_PURPOSE = {
+    'improver': 'improve_propose',
+    'semantic_reviewer': 'improve_evaluate',
+    'composer': 'improve_compose',
+}
+_TRIAL_ORIGINS = ('trial', 'compose', 'qualification')
+_TRIAL_COUNT_MAX = 1_000_000
 
 
-def _int(v) -> int:
-    try:
-        return max(0, int(v or 0))
-    except (TypeError, ValueError):
-        return 0
+@dataclass(slots=True, eq=False)
+class _Binding:
+    """One bound turn. `alive` turns False in `reset`: tasks started during the turn copy the
+    context and keep this object afterwards, so a dead binding must read as no turn there and
+    must never mint a key for a turn already over."""
+
+    turn: dict
+    keys: list = field(default_factory=list)
+    alive: bool = True
 
 
-def _agent(a) -> Optional[dict]:
-    if not isinstance(a, dict) or not str(a.get("key") or "").strip():
+@dataclass(slots=True, eq=False)
+class Token:
+    """Returned by `bind`; give it back to `reset` inside a `finally`."""
+
+    _cv: contextvars.Token
+    _binding: _Binding | None
+
+
+_CURRENT: contextvars.ContextVar[_Binding | None] = contextvars.ContextVar(
+    'naota_turn_context', default=None
+)
+# key -> (turn dict, expiry time)
+_KEYS: dict = {}
+# CLI engines also build their argv on worker threads.
+_LOCK = threading.Lock()
+
+
+def _text(raw) -> str:
+    return str(raw or '').strip()
+
+
+def _count(raw) -> int:
+    """A non-negative int, 0 for anything that is not a number."""
+    number = 0
+    with contextlib.suppress(TypeError, ValueError):
+        number = int(raw or 0)
+    return max(0, number)
+
+
+def _agent(raw) -> dict | None:
+    """The assistant of a turn, or None without a usable key."""
+    named = isinstance(raw, dict) and bool(_text(raw.get('key')))
+    if not named:
         return None
-    return {"key": str(a["key"]).strip(), "slug": str(a.get("slug") or "").strip(),
-            "config_version": _int(a.get("config_version"))}
+    return dict(
+        key=str(raw['key']).strip(),
+        slug=_text(raw.get('slug')),
+        config_version=_count(raw.get('config_version')),
+    )
 
 
-def _copy(turn: dict) -> dict:
-    """Copy one level deeper than dict(): `agent` is a nested dict, and a hook must not be able to
-    edit what the next reader (the goal tool, another hook) sees."""
-    out = dict(turn)
-    if isinstance(out.get("agent"), dict):
-        out["agent"] = dict(out["agent"])
-    if isinstance(out.get("execution"), dict):
-        out["execution"] = dict(out["execution"])
-    return out
+def make(
+    kenh,
+    sender_id='',
+    chat_type='',
+    chat_id='',
+    la_chu=False,
+    *,
+    session_id='',
+    message_id=0,
+    agent=None,
+    authority_seq=None,
+    provider='',
+    team_gate='',
+    job='',
+    execution=None,
+) -> dict:
+    """Build a turn dict. `authority_seq` (Resonance A4) is the permission order the HOST read
+    before the engine started, None when the turn belongs to no assistant. `provider` is the
+    turn's engine, so a submission's record names what that engine can do. `team_gate` is the
+    tool gate id of a team step (team_gate.py), "" outside one."""
+    kind = _text(chat_type).lower()
+    return dict(
+        kenh=_text(kenh),
+        sender_id=_text(sender_id),
+        chat_type='group' if kind in _GROUP_TYPES else 'private',
+        chat_id=_text(chat_id),
+        la_chu=bool(la_chu),
+        session_id=_text(session_id),
+        message_id=_count(message_id),
+        agent=_agent(agent),
+        authority_seq=int(authority_seq) if authority_seq is not None else None,
+        provider=_text(provider),
+        team_gate=_text(team_gate),
+        job=_text(job),
+        execution=execution_metadata(execution),
+    )
 
 
-EXECUTION_FIELDS = ("team_id", "task_id", "step_id", "turn_id", "execution_id", "attempt", "role",
-                    "purpose", "job_revision", "cli_session_id", "cli_session_new")
-IMPROVEMENT_EXECUTION_FIELDS = ("experiment_id", "trial_id", "case_id", "variant", "repeat", "attempt",
-                                "execution_id", "role", "purpose", "learning_origin", "cli_session_id", "cli_session_new")
+def _copy(turn: dict) -> dict[str, object]:
+    """A copy one level deeper than dict(): `agent` and `execution` are nested dicts, and no
+    hook may change what the next reader (the goal tool, another hook) gets."""
+    clone = dict(turn)
+    for nested in ('agent', 'execution'):
+        if isinstance(clone.get(nested), dict):
+            clone[nested] = dict(clone[nested])
+    return clone
 
 
-def execution_metadata(value) -> Optional[dict]:
-    """Allow only host identifiers, never prompts or credentials, into usage telemetry."""
-    if not isinstance(value, dict):
-        return None
-    if "operation_id" in value:
-        required = {"experiment_id", "operation_id", "attempt", "execution_id", "role", "purpose", "learning_origin"}
-        if not required <= set(value) or set(value) - required - {"cli_session_id", "cli_session_new"}:
-            return None
-        for key in ("experiment_id", "operation_id"):
-            if not isinstance(value[key], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", value[key]):
-                return None
-        purposes = {"improver": "improve_propose", "semantic_reviewer": "improve_evaluate", "composer": "improve_compose"}
-        if (type(value["role"]) is not str or value["role"] not in purposes
-                or value["purpose"] != purposes[value["role"]] or value["learning_origin"] != "compose"
-                or value["execution_id"] != "improvement_operation:" + value["operation_id"]
-                or type(value["attempt"]) is not int or value["attempt"] not in (1, 2)):
-            return None
-        sid = value.get("cli_session_id")
-        if sid is not None and (not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}", sid)):
-            return None
-        if "cli_session_new" in value and (type(value["cli_session_new"]) is not bool or not sid):
-            return None
-        return dict(value)
-    if value.get("experiment_id") or value.get("trial_id"):
-        if value.get("team_id"):
-            return None
-        for key in ("experiment_id", "trial_id", "case_id", "variant"):
-            identifier = value.get(key)
-            if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", identifier):
-                return None
-        if (value.get("execution_id") != "improvement_trial:" + value["trial_id"]
-                or value.get("role") != "solver" or value.get("purpose") != "improve_probe"
-                or value.get("learning_origin") not in ("trial", "compose", "qualification")
-                or any(type(value.get(key)) is not int or not 1 <= value[key] <= 1_000_000 for key in ("repeat", "attempt"))):
-            return None
-        sid = value.get("cli_session_id")
-        if sid is not None and (not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}", sid)):
-            return None
-        if "cli_session_new" in value and (type(value["cli_session_new"]) is not bool or not sid):
-            return None
-        return {key: value[key] for key in IMPROVEMENT_EXECUTION_FIELDS if key in value}
-    if not value.get("team_id"):
-        return None
-    return {key: value.get(key) for key in EXECUTION_FIELDS if key in value}
+def _is_id(pattern: re.Pattern, raw) -> bool:
+    return isinstance(raw, str) and pattern.fullmatch(raw) is not None
 
 
-def from_meta(kenh, meta, la_chu: bool) -> dict:
-    """Turn from a channel message `meta` (the dict every poller builds: user_id, chat_id,
-    chat_type). `user_id` is the sender, so a group message names the person, not the group.
-
-    A `member_join` event is not a message: its "sender" is the newcomer, who wrote nothing, and
-    the turn runs on group history anyone in the group could have written. Acting as the
-    newcomer would let a member plant a request and then add a manager to run it with the
-    manager's rights, so a join turn names nobody (`sender_id` "")."""
-    m = meta or {}
-    sender = "" if m.get("member_join") else m.get("user_id")
-    return make(kenh, sender, m.get("chat_type"), m.get("chat_id"), la_chu)
+def _session_ok(meta: dict) -> bool:
+    """The optional CLI session fields: an id of the right shape, and a bool "new" flag that
+    only comes with an id."""
+    session = meta.get('cli_session_id')
+    if session is not None and not _is_id(_SESSION_ID, session):
+        return False
+    return 'cli_session_new' not in meta or (
+        type(meta['cli_session_new']) is bool and bool(session)
+    )
 
 
-def bind(turn: Optional[dict]) -> Token:
-    """Make `turn` the current turn until `reset`. `None` binds "no turn" on purpose: the hub
-    does that for a request without a valid key, so it never inherits an ambient turn."""
-    b = _Binding(_copy(turn)) if turn else None
-    return Token(_CURRENT.set(b), b)
+def _operation_ok(meta: dict) -> bool:
+    """Metadata of one improvement operation (improver, reviewer or composer turn)."""
+    present = set(meta)
+    if not _OPERATION_KEYS <= present or present - _OPERATION_KEYS - _SESSION_KEYS:
+        return False
+    if not (_is_id(_SHORT_ID, meta['experiment_id']) and _is_id(_SHORT_ID, meta['operation_id'])):
+        return False
+    role = meta['role']
+    return (
+        type(role) is str
+        and role in _OPERATION_PURPOSE
+        and meta['purpose'] == _OPERATION_PURPOSE[role]
+        and meta['learning_origin'] == 'compose'
+        and meta['execution_id'] == 'improvement_operation:' + meta['operation_id']
+        and type(meta['attempt']) is int
+        and meta['attempt'] in (1, 2)
+        and _session_ok(meta)
+    )
+
+
+def _bounded_count(raw) -> bool:
+    return type(raw) is int and 1 <= raw <= _TRIAL_COUNT_MAX
+
+
+def _trial_ok(meta: dict) -> bool:
+    """Metadata of one solver run inside an improvement trial."""
+    if meta.get('team_id'):
+        return False
+    names = ('experiment_id', 'trial_id', 'case_id', 'variant')
+    if not all(_is_id(_SHORT_ID, meta.get(name)) for name in names):
+        return False
+    return (
+        meta.get('execution_id') == 'improvement_trial:' + meta['trial_id']
+        and meta.get('role') == 'solver'
+        and meta.get('purpose') == 'improve_probe'
+        and meta.get('learning_origin') in _TRIAL_ORIGINS
+        and _bounded_count(meta.get('repeat'))
+        and _bounded_count(meta.get('attempt'))
+        and _session_ok(meta)
+    )
+
+
+def _subset(meta: dict, names) -> dict:
+    return {name: meta.get(name) for name in names if name in meta}
+
+
+def execution_metadata(value) -> dict | None:
+    """Let only host identifiers into usage telemetry, never prompts or credentials."""
+    allowed = None
+    if isinstance(value, dict):
+        if 'operation_id' in value:
+            allowed = dict(value) if _operation_ok(value) else None
+        elif value.get('experiment_id') or value.get('trial_id'):
+            allowed = _subset(value, IMPROVEMENT_EXECUTION_FIELDS) if _trial_ok(value) else None
+        elif value.get('team_id'):
+            allowed = _subset(value, EXECUTION_FIELDS)
+    return allowed
+
+
+def from_meta(kenh, meta, la_chu: bool) -> dict[str, object]:
+    """A turn from the `meta` of a channel message (the dict each poller builds: user_id,
+    chat_id, chat_type). `user_id` is the sender, so a group message names a person.
+
+    A `member_join` event is no message: its "sender" is the newcomer, who wrote nothing, while
+    the turn runs over group history any member could have written. Acting as the newcomer
+    would let a member plant a request and then add a manager to carry it out with the
+    manager's rights, so a join turn names nobody: its `sender_id` stays empty."""
+    fields = meta or {}
+    who = '' if fields.get('member_join') else fields.get('user_id')
+    return make(kenh, who, fields.get('chat_type'), fields.get('chat_id'), la_chu)
+
+
+def bind(turn: dict | None) -> Token:
+    """Make `turn` current until `reset`. Binding None means "no turn" on purpose: the hub does
+    it for a request lacking a valid key, so it never picks up a surrounding turn."""
+    binding = _Binding(_copy(turn)) if turn else None
+    return Token(_CURRENT.set(binding), binding)
+
+
+def _forget_keys(keys) -> None:
+    with _LOCK:
+        for key in keys:
+            _KEYS.pop(key, None)
 
 
 def reset(token: Token) -> None:
-    """Undo `bind` and kill every key this binding issued, so a CLI child process still running
-    after the turn (a background command) can no longer act as that person."""
-    b = token._binding
-    if b is not None:
-        b.alive = False
-        if b.keys:
-            with _LOCK:
-                for k in b.keys:
-                    _KEYS.pop(k, None)
-    _CURRENT.reset(token._cv)
+    """Undo `bind` and revoke every key the binding handed out, so a CLI child still running
+    after the turn, such as a background command, can no longer act as that person."""
+    binding, saved = token._binding, token._cv
+    if binding is not None:
+        binding.alive = False
+        if binding.keys:
+            _forget_keys(list(binding.keys))
+    _CURRENT.reset(saved)
 
 
-def current() -> Optional[dict]:
-    b = _CURRENT.get()
-    return _copy(b.turn) if b is not None and b.alive else None
+def _live_binding() -> _Binding | None:
+    binding = _CURRENT.get()
+    return binding if binding is not None and binding.alive else None
 
 
-def issue_key() -> Optional[str]:
-    """Opaque key for the current turn, for an engine that reaches the hub over HTTP. One key per
-    turn (reused if the engine queries twice, e.g. a resume retry). None when there is no turn,
-    and then the engine sends no header at all."""
-    b = _CURRENT.get()
-    if b is None or not b.alive:
+def current() -> dict | None:
+    binding = _live_binding()
+    return None if binding is None else _copy(binding.turn)
+
+
+def issue_key() -> str | None:
+    """An opaque key for the current turn, for engines reaching the hub over HTTP. A turn gets
+    one key, reused when the engine asks again (a resume retry, say). None without a turn, in
+    which case the engine sends no header."""
+    binding = _live_binding()
+    if binding is None:
         return None
-    if b.keys:
-        return b.keys[0]
-    key = secrets.token_urlsafe(24)
-    now = time.time()
-    with _LOCK:
-        for k in [k for k, (_, exp) in _KEYS.items() if exp < now]:
-            _KEYS.pop(k, None)
-        _KEYS[key] = (_copy(b.turn), now + _KEY_TTL_S)
-    b.keys.append(key)
-    return key
+    if not binding.keys:
+        fresh = secrets.token_urlsafe(24)
+        moment = time.time()
+        snapshot = (_copy(binding.turn), moment + _KEY_TTL_S)
+        with _LOCK:
+            # Sweep keys of turns that died without reaching `reset`.
+            for old in [old for old, (_turn, until) in _KEYS.items() if until < moment]:
+                del _KEYS[old]
+            _KEYS[fresh] = snapshot
+        binding.keys.append(fresh)
+    return binding.keys[0]
 
 
-def resolve_key(key) -> Optional[dict]:
-    """The turn behind a key from the `X-Naota-Turn` header, or None for anything not issued by
-    a live turn in THIS process."""
-    k = str(key or "").strip()
-    if not k:
-        return None
-    with _LOCK:
-        ent = _KEYS.get(k)
-    if ent is None or ent[1] < time.time():
-        return None
-    return _copy(ent[0])
+def resolve_key(key) -> dict | None:
+    """The turn behind an `X-Naota-Turn` key, or None for anything a live turn of THIS process
+    did not issue."""
+    wanted = _text(key)
+    entry = None
+    if wanted:
+        with _LOCK:
+            entry = _KEYS.get(wanted)
+    alive = entry is not None and entry[1] >= time.time()
+    return _copy(entry[0]) if alive else None
 
 
-def codex_override() -> Optional[str]:
-    """`-c` value carrying the current turn's key to a Codex process, or None without a turn."""
-    key = issue_key()
-    return f'{CODEX_HEADER_KEY}="{key}"' if key else None
+def codex_override() -> str | None:
+    """The `-c` value passing the current turn's key to a Codex process, None without a turn."""
+    issued = issue_key()
+    return None if issued is None else f'{CODEX_HEADER_KEY}="{issued}"'

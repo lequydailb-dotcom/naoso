@@ -1,166 +1,208 @@
-/* Sự kiện "đã xem" của tin trợ lý.
+/* "Seen" events for assistant messages.
 
-   Tin CỦA TRỢ LÝ nằm trong khung nhìn ≥ 1,5 giây trong lúc tab đang hiển thị thì báo POST /seen {context_ref,
-   message_ids, session_id?} một lần (gom lô). Chỉ hai loại phần tử, không theo dõi gì khác:
-   - chat nhóm: `.tm-msg-agent[data-mid]` trong khung `[data-seen-team]` (teams.js), ngữ cảnh `team:<id>`;
-   - chat riêng: bong bóng trả lời `.msg-naota[data-mid][data-sid]` (chat-reactions.js), ngữ cảnh `session:<mã phiên>`.
-     Máy chủ chỉ ghi tin của trợ lý trong phiên `agent:<slug>`; phiên không phải của trợ lý (trang Trò chuyện chính) trả
-     `agent: false` và trang thôi gửi cho phiên đó.
+   An assistant message that stays in view for at least 1.5 seconds while the tab is visible is
+   reported once, in batches, with POST /seen {context_ref, message_ids, session_id?}. Exactly two
+   kinds of element are watched, nothing else:
+   - team chat: `.tm-msg-agent[data-mid]` inside a `[data-seen-team]` frame (teams.js), context
+     `team:<id>`;
+   - private chat: the reply bubble `.msg-naota[data-mid][data-sid]` (chat-reactions.js), context
+     `session:<session id>`. The server only records assistant messages of `agent:<slug>`
+     sessions; any other session (the main Chat page) answers `agent: false` and the page stops
+     reporting it.
 
-   `createTracker` thuần (đồng hồ, hẹn giờ, hàm gửi đều tiêm vào) để test chạy dưới node với đồng hồ giả; `start` nối nó
-   với IntersectionObserver + visibilitychange + MutationObserver trong trình duyệt. */
+   `createTracker` is pure (clock, timers and sender are injected) so node can test it with a fake
+   clock; `start` wires it to IntersectionObserver, visibilitychange and MutationObserver. */
 (function () {
-  "use strict";
+	'use strict';
 
-  var DWELL_MS = 1500;
-  var FLUSH_MS = 2000;
-  var MAX_BATCH = 50;
+	const DWELL_MS = 1500;
+	const FLUSH_MS = 2000;
+	const MAX_BATCH = 50;
+	const SELECTOR = '.tm-msg-agent[data-mid], .msg-naota[data-mid][data-sid]';
 
-  function createTracker(o) {
-    var opt = o || {};
-    var setT = opt.setTimeout || setTimeout, clearT = opt.clearTimeout || clearTimeout;
-    var post = opt.post;   // (ctx, ids, sessionId) -> Promise<{agent}>
-    var visible = opt.visible !== false;
-    var inView = {};       // key -> {ctx, mid, sid, timer}
-    var sent = {};         // key -> true (đã báo, không báo lại)
-    var muted = {};        // ctx -> true (máy chủ nói không phải ngữ cảnh của trợ lý)
-    var queue = {};        // ctx -> {sid, ids: []}
-    var flushTimer = null;
+	const keyFor = (ctx, mid) => ctx + '#' + mid;
 
-    function keyOf(ctx, mid) { return ctx + "#" + mid; }
+	/** Split one context's ids into POST-sized jobs. */
+	const jobsFor = (ctx, batch) =>
+		Array.from({ length: Math.ceil(batch.ids.length / MAX_BATCH) }, (_, n) => ({
+			ctx: ctx,
+			sid: batch.sid,
+			ids: batch.ids.slice(n * MAX_BATCH, (n + 1) * MAX_BATCH),
+		}));
 
-    function arm(k) {
-      var it = inView[k];
-      if (!it || it.timer || !visible || sent[k] || muted[it.ctx]) return;
-      it.timer = setT(function () {
-        it.timer = null;
-        if (!visible || !inView[k] || sent[k]) return;
-        sent[k] = true;
-        var q = queue[it.ctx] || (queue[it.ctx] = { sid: it.sid || "", ids: [] });
-        q.ids.push(it.mid);
-        if (!flushTimer) flushTimer = setT(flush, FLUSH_MS);
-      }, DWELL_MS);
-    }
+	function createTracker(options) {
+		const opts = options || {};
+		const schedule = opts.setTimeout || setTimeout;
+		const cancel = opts.clearTimeout || clearTimeout;
+		const send = opts.post; // (ctx, ids, sessionId) -> Promise<{agent}>
+		let tabVisible = opts.visible !== false;
+		const watching = new Map(); // key -> {ctx, mid, sid, timer}
+		const reported = new Set(); // keys already reported, never sent again
+		const silenced = new Set(); // contexts the server said are not an assistant's
+		const pending = new Map(); // ctx -> {sid, ids}
+		let flushTimer = null;
 
-    function disarm(k) {
-      var it = inView[k];
-      if (it && it.timer) { clearT(it.timer); it.timer = null; }
-    }
+		const queueFor = (entry) =>
+			pending.get(entry.ctx) ||
+			pending.set(entry.ctx, { sid: entry.sid || '', ids: [] }).get(entry.ctx);
 
-    function enter(ctx, mid, sid) {
-      if (!ctx || mid == null || muted[ctx]) return;
-      var k = keyOf(ctx, Number(mid));
-      if (sent[k]) return;
-      if (!inView[k]) inView[k] = { ctx: ctx, mid: Number(mid), sid: sid || "", timer: null };
-      arm(k);
-    }
+		/** The dwell time has passed: report the message if it is still in view on a shown tab. */
+		const dwelled = (key, entry) => {
+			entry.timer = null;
+			if (!tabVisible || !watching.has(key) || reported.has(key)) return;
+			reported.add(key);
+			queueFor(entry).ids.push(entry.mid);
+			flushTimer = flushTimer || schedule(flush, FLUSH_MS);
+		};
 
-    function leave(ctx, mid) {
-      var k = keyOf(ctx, Number(mid));
-      disarm(k);
-      delete inView[k];
-    }
+		const startDwell = (key) => {
+			const entry = watching.get(key);
+			const blocked =
+				!entry || entry.timer || !tabVisible || reported.has(key) || silenced.has(entry.ctx);
+			if (!blocked) entry.timer = schedule(() => dwelled(key, entry), DWELL_MS);
+		};
 
-    function setVisible(v) {
-      visible = !!v;
-      Object.keys(inView).forEach(function (k) { if (visible) arm(k); else disarm(k); });
-    }
+		const stopDwell = (key) => {
+			const entry = watching.get(key);
+			if (!entry || !entry.timer) return;
+			cancel(entry.timer);
+			entry.timer = null;
+		};
 
-    function flush() {
-      flushTimer = null;
-      var jobs = [];
-      Object.keys(queue).forEach(function (ctx) {
-        var q = queue[ctx];
-        delete queue[ctx];
-        for (var i = 0; i < q.ids.length; i += MAX_BATCH) jobs.push({ ctx: ctx, sid: q.sid, ids: q.ids.slice(i, i + MAX_BATCH) });
-      });
-      return Promise.all(jobs.map(function (j) {
-        if (!post) return null;
-        return Promise.resolve(post(j.ctx, j.ids, j.sid)).then(function (res) {
-          if (res && res.agent === false) muted[j.ctx] = true;
-        }, function () {
-          // Lỗi mạng: cho phép báo lại ở lần thấy sau (không mất sự kiện, không gửi dồn).
-          j.ids.forEach(function (mid) { delete sent[keyOf(j.ctx, mid)]; });
-        });
-      }));
-    }
+		const enter = (ctx, mid, sid) => {
+			if (!ctx || mid == null || silenced.has(ctx)) return;
+			const id = Number(mid);
+			const key = keyFor(ctx, id);
+			if (reported.has(key)) return;
+			if (!watching.has(key)) watching.set(key, { ctx: ctx, mid: id, sid: sid || '', timer: null });
+			startDwell(key);
+		};
 
-    return { enter: enter, leave: leave, setVisible: setVisible, flush: flush,
-      state: function () { return { inView: Object.keys(inView), sent: Object.keys(sent), muted: Object.keys(muted),
-        queued: JSON.parse(JSON.stringify(queue)) }; } };
-  }
+		const leave = (ctx, mid) => {
+			const key = keyFor(ctx, Number(mid));
+			stopDwell(key);
+			watching.delete(key);
+		};
 
-  /* Ngữ cảnh của một phần tử (null: không theo dõi). */
-  function contextOf(el) {
-    if (!el || !el.getAttribute) return null;
-    var mid = el.getAttribute("data-mid");
-    if (!mid) return null;
-    if (el.classList && el.classList.contains("tm-msg-agent")) {
-      var box = el.closest ? el.closest("[data-seen-team]") : null;
-      var team = box && box.getAttribute("data-seen-team");
-      return team ? { ctx: "team:" + team, mid: Number(mid), sid: "" } : null;
-    }
-    if (el.classList && el.classList.contains("msg-naota")) {
-      var sid = el.getAttribute("data-sid");
-      return sid ? { ctx: "session:" + sid, mid: Number(mid), sid: sid } : null;
-    }
-    return null;
-  }
+		const setVisible = (value) => {
+			tabVisible = Boolean(value);
+			const toggle = tabVisible ? startDwell : stopDwell;
+			Array.from(watching.keys()).forEach(toggle);
+		};
 
-  var SELECTOR = ".tm-msg-agent[data-mid], .msg-naota[data-mid][data-sid]";
+		// A network error lets the next sighting report again: nothing lost, nothing piled up.
+		const forgetJob = (job) => job.ids.forEach((mid) => reported.delete(keyFor(job.ctx, mid)));
+		const noteReply = (job, reply) => {
+			if (reply && reply.agent === false) silenced.add(job.ctx);
+		};
+		const deliver = (job) =>
+			send
+				? Promise.resolve(send(job.ctx, job.ids, job.sid)).then(
+						(reply) => noteReply(job, reply),
+						() => forgetJob(job),
+					)
+				: null;
 
-  function start() {
-    if (typeof window === "undefined" || typeof IntersectionObserver === "undefined" || window.__naotaSeen) return null;
-    var tr = createTracker({
-      visible: document.visibilityState === "visible",
-      post: function (ctx, ids, sid) {
-        var body = { context_ref: ctx, message_ids: ids };
-        if (sid) body.session_id = sid;
-        return fetch("/seen", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body) }).then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); });
-      }
-    });
-    var watched = typeof WeakSet !== "undefined" ? new WeakSet() : null;
-    var io = new IntersectionObserver(function (entries) {
-      entries.forEach(function (e) {
-        var c = contextOf(e.target);
-        if (!c) return;
-        if (e.isIntersecting && e.intersectionRatio >= 0.5) tr.enter(c.ctx, c.mid, c.sid);
-        else tr.leave(c.ctx, c.mid);
-      });
-    }, { threshold: [0, 0.5, 1] });
-    function scan(root) {
-      var list = root && root.querySelectorAll ? root.querySelectorAll(SELECTOR) : [];
-      Array.prototype.forEach.call(list, function (el) {
-        if (watched && watched.has(el)) return;
-        if (watched) watched.add(el);
-        io.observe(el);
-      });
-    }
-    document.addEventListener("visibilitychange", function () { tr.setVisible(document.visibilityState === "visible"); });
-    var mo = new MutationObserver(function (muts) {
-      for (var i = 0; i < muts.length; i++) {
-        var m = muts[i];
-        if (m.type === "attributes") { scan(m.target.parentNode || m.target); continue; }
-        Array.prototype.forEach.call(m.addedNodes || [], function (n) {
-          if (n.nodeType !== 1) return;
-          if (n.matches && n.matches(SELECTOR)) { if (!watched || !watched.has(n)) { if (watched) watched.add(n); io.observe(n); } }
-          scan(n);
-        });
-      }
-    });
-    mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-mid"] });
-    scan(document.body);
-    window.__naotaSeen = tr;
-    return tr;
-  }
+		const flush = () => {
+			flushTimer = null;
+			const jobs = Array.from(pending, ([ctx, batch]) => jobsFor(ctx, batch)).flat();
+			pending.clear();
+			return Promise.all(jobs.map(deliver));
+		};
 
-  var out = { createTracker: createTracker, contextOf: contextOf, start: start, DWELL_MS: DWELL_MS, FLUSH_MS: FLUSH_MS,
-    SELECTOR: SELECTOR };
-  if (typeof window !== "undefined") {
-    window.NaotaSeen = out;
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
-    else start();
-  }
-  if (typeof module !== "undefined" && module.exports) module.exports = out;
+		const state = () => ({
+			inView: Array.from(watching.keys()),
+			sent: Array.from(reported),
+			muted: Array.from(silenced),
+			queued: JSON.parse(JSON.stringify(Object.fromEntries(pending))),
+		});
+
+		return { enter, leave, setVisible, flush, state };
+	}
+
+	/* The tracking context of one element, or null when it is not watched. */
+	const contextOf = (el) => {
+		const raw = el && el.getAttribute ? el.getAttribute('data-mid') : null;
+		const has = (name) => Boolean(raw && el.classList && el.classList.contains(name));
+		const mid = Number(raw);
+		const frame = has('tm-msg-agent') && el.closest ? el.closest('[data-seen-team]') : null;
+		const team = frame && frame.getAttribute('data-seen-team');
+		if (has('tm-msg-agent')) return team ? { ctx: 'team:' + team, mid: mid, sid: '' } : null;
+		const sid = has('msg-naota') ? el.getAttribute('data-sid') : null;
+		return sid ? { ctx: 'session:' + sid, mid: mid, sid: sid } : null;
+	};
+
+	const postSeen = (ctx, ids, sid) => {
+		const payload = { context_ref: ctx, message_ids: ids };
+		if (sid) payload.session_id = sid;
+		const request = {
+			method: 'POST',
+			credentials: 'same-origin',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(payload),
+		};
+		const read = (res) => (res.ok ? res.json() : Promise.reject(new Error(String(res.status))));
+		return fetch('/seen', request).then(read);
+	};
+
+	const start = () => {
+		const unsupported =
+			typeof window === 'undefined' || typeof IntersectionObserver === 'undefined';
+		if (unsupported || window.__naotaSeen) return null;
+		const tracker = createTracker({
+			visible: document.visibilityState === 'visible',
+			post: postSeen,
+		});
+		const observed = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+
+		const onIntersect = (entries) =>
+			entries.forEach((entry) => {
+				const where = contextOf(entry.target);
+				const shown = entry.isIntersecting && entry.intersectionRatio >= 0.5;
+				if (where && shown) tracker.enter(where.ctx, where.mid, where.sid);
+				else if (where) tracker.leave(where.ctx, where.mid);
+			});
+		const viewport = new IntersectionObserver(onIntersect, { threshold: [0, 0.5, 1] });
+
+		const observe = (el) => {
+			if (observed && observed.has(el)) return;
+			if (observed) observed.add(el);
+			viewport.observe(el);
+		};
+
+		const watchTree = (root) =>
+			root && root.querySelectorAll && root.querySelectorAll(SELECTOR).forEach(observe);
+
+		const onAdded = (node) => {
+			if (node.nodeType !== 1) return;
+			if (node.matches && node.matches(SELECTOR)) observe(node);
+			watchTree(node);
+		};
+		const onMutations = (records) =>
+			records.forEach((change) =>
+				change.type === 'attributes'
+					? watchTree(change.target.parentNode || change.target)
+					: Array.from(change.addedNodes || []).forEach(onAdded),
+			);
+
+		const syncVisibility = () => tracker.setVisible(document.visibilityState === 'visible');
+		document.addEventListener('visibilitychange', syncVisibility);
+		new MutationObserver(onMutations).observe(document.body, {
+			childList: true,
+			subtree: true,
+			attributes: true,
+			attributeFilter: ['data-mid'],
+		});
+		watchTree(document.body);
+		window.__naotaSeen = tracker;
+		return tracker;
+	};
+
+	const exported = { createTracker, contextOf, start, DWELL_MS, FLUSH_MS, SELECTOR };
+	if (typeof window !== 'undefined') {
+		window.NaotaSeen = exported;
+		if (document.readyState !== 'loading') start();
+		else document.addEventListener('DOMContentLoaded', start);
+	}
+	if (typeof module !== 'undefined' && module.exports) module.exports = exported;
 })();

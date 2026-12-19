@@ -1,132 +1,181 @@
-"""A mismatched or missing .secret_key must never WIPE the secrets saved in settings.json.
+"""A wrong or missing .secret_key must never ERASE the secrets kept in settings.json.
 
     python tests/run.py khoa_lech_khong_xoa_secret      (no network)
 
-Secrets (API keys, the ChatGPT login, the Telegram token...) are stored encrypted with STATE_DIR/.secret_key. When that key does
-not match (volume recreated, key file lost or copied from another machine), read_settings() decrypts them to "". Any
-write_settings() of that dict then wrote "" over the encrypted blobs, and putting the right key back no longer helped: every
-connection had to be entered again.
+Secrets (API keys, the ChatGPT sign-in, the Telegram token and so on) are encrypted
+with STATE_DIR/.secret_key. If that key is not the one they were sealed with (a
+recreated volume, a lost key file, a key copied from another machine),
+read_settings() hands them back as "". Saving that dict with write_settings() used
+to put "" over the encrypted values, so bringing the right key back no longer
+helped and every connection had to be typed in again.
 
-Once, nothing wrote settings at startup, so restoring the key was enough. Then the admin password from the environment
-rewrote settings once at boot on most Hostinger installs, which turned a transient key problem into permanent loss
-("lost the model connections from the previous version") and made the risk concrete.
+At first nothing saved settings during startup, so restoring the key was enough.
+Later, the admin password from the environment caused one settings write at boot
+on most Hostinger installs. That turned a passing key problem into permanent loss
+("lost the model connections from the previous version").
 
-Contract: when writing, a secret whose OLD value is an encrypted blob this machine cannot decrypt is kept as it is if the new
-value is empty or missing. With the right key, clearing a secret still clears it.
+The rule: on save, if a secret's OLD value is an encrypted value this machine
+cannot open and the new value is empty or absent, the old value stays. With the
+correct key, clearing a secret still clears it.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import json
 import os
 import sys
 import tempfile
 
-os.environ["NAOTA_STATE_DIR"] = tempfile.mkdtemp(prefix="naota-khoalech-")
-os.environ.pop("NAOTA_ADMIN_PASSWORD", None)
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-khoalech-')
+os.environ.pop('NAOTA_ADMIN_PASSWORD', None)
 try:
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
 import config as c  # noqa: E402
 import secrets_store as ss  # noqa: E402
-
-fails = []
-
-
-def check(name, cond, them=""):
-    print(("ok   " if cond else "FAIL ") + name + (("  [" + str(them)[:300] + "]") if them and not cond else ""))
-    if not cond:
-        fails.append(name)
-
-
-def raw():
-    return json.loads(c.SETTINGS_PATH.read_text(encoding="utf-8"))
-
-
-def use_key(key: bytes):
-    """Swap the machine key, as a recreated volume or a copied state folder would."""
-    ss._KEY_PATH.write_bytes(key)
-    ss._fernet = None
-    c._SETTINGS_CACHE["sig"] = None
-
-
 from cryptography.fernet import Fernet  # noqa: E402
 
-KEY_A, KEY_B = Fernet.generate_key(), Fernet.generate_key()
-use_key(KEY_A)
-cfg = c.read_settings()
-cfg.setdefault("model", {})
-cfg["model"]["openrouter_key"] = "sk-or-REAL"
-cfg["model"]["openai_oauth"] = {"access_token": "AT-REAL", "refresh_token": "RT-REAL", "id_token": "ID-REAL"}
-cfg.setdefault("telegram", {})["token"] = "123:TG-REAL"
-cfg.setdefault("packs", {}).setdefault("tokens", {})["git.example.com"] = "PACK-REAL"
-c.write_settings(cfg)
-r = raw()
-check("(setup) secrets are stored encrypted", r["model"]["openrouter_key"].startswith("enc:")
-      and r["telegram"]["token"].startswith("enc:") and r["packs"]["tokens"]["git.example.com"].startswith("enc:"))
-before = json.dumps(r, sort_keys=True)
+failed_checks = []
+PACK_HOST = 'git.example.com'
 
-# ---- 1. key mismatch: reading gives "", writing must NOT wipe ----
-use_key(KEY_B)
-cfg = c.read_settings()
-check("with the wrong key the secrets read as empty (the trigger)", cfg["model"]["openrouter_key"] == ""
-      and cfg["telegram"]["token"] == "")
-cfg.setdefault("ui", {})["theme"] = "dark"       # an ordinary save of some unrelated setting
-c.write_settings(cfg)
-r = raw()
-check("an unrelated save with the wrong key keeps every encrypted secret",
-      r["model"]["openrouter_key"] == json.loads(before)["model"]["openrouter_key"]
-      and r["model"]["openai_oauth"]["refresh_token"] == json.loads(before)["model"]["openai_oauth"]["refresh_token"]
-      and r["telegram"]["token"] == json.loads(before)["telegram"]["token"], r["model"])
-check("keys under a wildcard path (packs.tokens.*) are kept too",
-      r["packs"]["tokens"]["git.example.com"] == json.loads(before)["packs"]["tokens"]["git.example.com"])
-check("the unrelated change itself is saved", r["ui"]["theme"] == "dark")
 
-cfg = c.read_settings()
-cfg["model"].pop("openai_oauth", None)           # a code path that dropped the block entirely
-c.write_settings(cfg)
-check("a secret block dropped while the key is wrong is kept too",
-      raw()["model"].get("openai_oauth", {}).get("access_token", "").startswith("enc:"))
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += '  [' + str(detail)[:300] + ']'
+    print(line)
+    if not passed:
+        failed_checks.append(label)
 
-# ---- 2. the startup write under a wrong key ----
-os.environ["NAOTA_ADMIN_PASSWORD"] = "env-pass-123"
+
+def stored_on_disk():
+    """settings.json exactly as written, secrets still encrypted."""
+    return json.loads(c.SETTINGS_PATH.read_text(encoding='utf-8'))
+
+
+def switch_machine_key(key):
+    """Replace the machine key the way a new volume or a copied state folder would."""
+    ss._KEY_PATH.write_bytes(key)
+    ss._fernet = None
+    c._SETTINGS_CACHE['sig'] = None
+
+
+original_key = Fernet.generate_key()
+foreign_key = Fernet.generate_key()
+
+# Seed settings with real secrets under the original key.
+switch_machine_key(original_key)
+settings = c.read_settings()
+model = settings.setdefault('model', {})
+model['openrouter_key'] = 'sk-or-REAL'
+model['openai_oauth'] = {
+    'access_token': 'AT-REAL',
+    'refresh_token': 'RT-REAL',
+    'id_token': 'ID-REAL',
+}
+settings.setdefault('telegram', {})['token'] = '123:TG-REAL'
+settings.setdefault('packs', {}).setdefault('tokens', {})[PACK_HOST] = 'PACK-REAL'
+c.write_settings(settings)
+on_disk = stored_on_disk()
+check(
+    '(setup) secrets are stored encrypted',
+    on_disk['model']['openrouter_key'].startswith('enc:')
+    and on_disk['telegram']['token'].startswith('enc:')
+    and on_disk['packs']['tokens'][PACK_HOST].startswith('enc:'),
+)
+sealed = json.loads(json.dumps(on_disk, sort_keys=True))
+
+# ---- 1. Wrong key: reads come back empty, and a save must NOT erase anything ----
+switch_machine_key(foreign_key)
+settings = c.read_settings()
+check(
+    'with the wrong key the secrets read as empty (the trigger)',
+    settings['model']['openrouter_key'] == '' and settings['telegram']['token'] == '',
+)
+settings.setdefault('ui', {})['theme'] = 'dark'  # an everyday save of something unrelated
+c.write_settings(settings)
+on_disk = stored_on_disk()
+check(
+    'an unrelated save with the wrong key keeps every encrypted secret',
+    on_disk['model']['openrouter_key'] == sealed['model']['openrouter_key']
+    and on_disk['model']['openai_oauth']['refresh_token']
+    == sealed['model']['openai_oauth']['refresh_token']
+    and on_disk['telegram']['token'] == sealed['telegram']['token'],
+    on_disk['model'],
+)
+check(
+    'keys under a wildcard path (packs.tokens.*) are kept too',
+    on_disk['packs']['tokens'][PACK_HOST] == sealed['packs']['tokens'][PACK_HOST],
+)
+check('the unrelated change itself is saved', on_disk['ui']['theme'] == 'dark')
+
+settings = c.read_settings()
+settings['model'].pop('openai_oauth', None)  # some code path drops the whole block
+c.write_settings(settings)
+check(
+    'a secret block dropped while the key is wrong is kept too',
+    stored_on_disk()['model'].get('openai_oauth', {}).get('access_token', '').startswith('enc:'),
+)
+
+# ---- 2. The boot-time write while the key is wrong ----
+os.environ['NAOTA_ADMIN_PASSWORD'] = 'env-pass-123'
 c.provision_admin_from_env()
-os.environ.pop("NAOTA_ADMIN_PASSWORD", None)
-r = raw()
-check("the boot-time admin write with a wrong key keeps the secrets",
-      r["model"]["openrouter_key"].startswith("enc:") and r["telegram"]["token"].startswith("enc:"))
+os.environ.pop('NAOTA_ADMIN_PASSWORD', None)
+on_disk = stored_on_disk()
+check(
+    'the boot-time admin write with a wrong key keeps the secrets',
+    on_disk['model']['openrouter_key'].startswith('enc:')
+    and on_disk['telegram']['token'].startswith('enc:'),
+)
 
-# ---- 3. the right key comes back: everything is there ----
-use_key(KEY_A)
-cfg = c.read_settings()
-check("restoring the right key brings every connection back",
-      cfg["model"]["openrouter_key"] == "sk-or-REAL" and cfg["model"]["openai_oauth"]["refresh_token"] == "RT-REAL"
-      and cfg["telegram"]["token"] == "123:TG-REAL" and cfg["packs"]["tokens"]["git.example.com"] == "PACK-REAL", cfg["model"])
+# ---- 3. The right key is back: every secret reads again ----
+switch_machine_key(original_key)
+settings = c.read_settings()
+check(
+    'restoring the right key brings every connection back',
+    settings['model']['openrouter_key'] == 'sk-or-REAL'
+    and settings['model']['openai_oauth']['refresh_token'] == 'RT-REAL'
+    and settings['telegram']['token'] == '123:TG-REAL'
+    and settings['packs']['tokens'][PACK_HOST] == 'PACK-REAL',
+    settings['model'],
+)
 
-# ---- 4. with the right key, the owner can still clear or change a secret ----
-cfg["model"]["openrouter_key"] = ""
-cfg["telegram"]["token"] = "456:NEW"
-c.write_settings(cfg)
-cfg = c.read_settings()
-check("with the right key, clearing a secret clears it", cfg["model"]["openrouter_key"] == "")
-check("with the right key, changing a secret changes it", cfg["telegram"]["token"] == "456:NEW")
+# ---- 4. With the right key the owner can still clear or change a secret ----
+settings['model']['openrouter_key'] = ''
+settings['telegram']['token'] = '456:NEW'
+c.write_settings(settings)
+settings = c.read_settings()
+check('with the right key, clearing a secret clears it', settings['model']['openrouter_key'] == '')
+check(
+    'with the right key, changing a secret changes it', settings['telegram']['token'] == '456:NEW'
+)
 
-# ---- 5. with a wrong key, a NEW value typed by the owner still wins ----
-use_key(KEY_B)
-cfg = c.read_settings()
-cfg["model"]["groq_api_key"] = "gsk-NEW"
-cfg["telegram"]["token"] = "789:RETYPED"
-c.write_settings(cfg)
-use_key(KEY_B)
-cfg = c.read_settings()
-check("a key typed again under the new machine key is saved and readable",
-      cfg["model"]["groq_api_key"] == "gsk-NEW" and cfg["telegram"]["token"] == "789:RETYPED")
+# ---- 5. With a wrong key, a NEW value the owner types still wins ----
+switch_machine_key(foreign_key)
+settings = c.read_settings()
+settings['model']['groq_api_key'] = 'gsk-NEW'
+settings['telegram']['token'] = '789:RETYPED'
+c.write_settings(settings)
+switch_machine_key(foreign_key)
+settings = c.read_settings()
+check(
+    'a key typed again under the new machine key is saved and readable',
+    settings['model']['groq_api_key'] == 'gsk-NEW'
+    and settings['telegram']['token'] == '789:RETYPED',
+)
 
-src = (SERVER / "config.py").read_text(encoding="utf-8")
-check("no em dash in config.py or this test", chr(0x2014) not in src and chr(0x2014) not in open(__file__, encoding="utf-8").read())
+EM_DASH = chr(0x2014)
+config_source = (SERVER / 'config.py').read_text(encoding='utf-8')
+with open(__file__, encoding='utf-8') as this_file:
+    own_source = this_file.read()
+check(
+    'no em dash in config.py or this test',
+    EM_DASH not in config_source and EM_DASH not in own_source,
+)
 
 print()
-if fails:
-    print(f"{len(fails)} FAILED: " + ", ".join(fails))
+if failed_checks:
+    print(f'{len(failed_checks)} FAILED: ' + ', '.join(failed_checks))
     sys.exit(1)
-print("All khoa_lech_khong_xoa_secret tests passed.")
+print('All khoa_lech_khong_xoa_secret tests passed.')

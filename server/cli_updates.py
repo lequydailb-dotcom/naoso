@@ -1,60 +1,87 @@
-"""One look at both plan CLIs for the Models page: installed version, newest on npm, and whether to update now.
+"""Version report for the two plan CLIs shown on the Models page.
 
-The Models page asks `GET /cli/updates` each time it opens. For Claude Code and Codex it answers which version runs,
-which one npm calls `latest`, whether the card can update it, and the switch. When the switch is on and npm has a newer
-version, the page-open check starts the update itself (server side, in the background), so a new model is there the
-moment the owner looks for it, not up to a day later when the daily run comes round.
+Each time the Models page opens it calls `GET /cli/updates`. For Claude Code and for Codex the reply
+tells the page what version is installed, what npm tags as `latest`, whether this card is allowed to
+run an update, and where the auto-update switch stands. If the switch is on and npm is ahead, that
+same page-open check kicks off the update on the server in the background, so a fresh model shows up
+as soon as the owner goes looking instead of waiting for the next daily pass.
 
-`auto_due` keeps that from turning into a loop: one try per new version, and not again within a few minutes.
-"""
-from __future__ import annotations
+`auto_due` is the brake that stops this from repeating: a single attempt per release, and a cool-down
+of several minutes between attempts."""
 
 import time
 
-import claude_cli
-import claude_update
-import codex_update
-import deploy_info
-import npm_latest
+import claude_cli as cli_finder
+import claude_update as claude_updater
+import codex_update as codex_updater
+import deploy_info as deployment
+import npm_latest as npm_registry
 
-RECENT_TRY_S = 10 * 60
+RECENT_TRY_S = 600
 
 
 def newer(installed: str, latest: str) -> bool:
-    """npm has a version above the installed one. Unknown on either side = no."""
-    return bool(installed and latest) and claude_update.older_than(installed, latest)
+    """True when npm offers something above what is installed; a blank on either side counts as no."""
+    if installed and latest:
+        return bool(claude_updater.older_than(installed, latest))
+    return False
 
 
 def auto_due(info: dict, state: dict, now: float | None = None) -> bool:
-    """Whether the page-open check should update this CLI now.
+    """Decide whether opening the page should start an update of this CLI right now.
 
-    Only when the switch is on, the card can update, npm has a newer version, no try ran in the last few minutes, and
-    the last try did not already aim at this very version (a `claude update` on the stable channel stays a step behind
-    npm's `latest`; a machine with no write access fails every time: either way once per release is enough)."""
-    now = time.time() if now is None else now
-    if not (info.get("auto") and info.get("can_update") and info.get("newer")):
-        return False
-    if now - float(state.get("ts") or 0) < RECENT_TRY_S:
-        return False
-    return not (state.get("for_latest") and state.get("for_latest") == info.get("latest"))
+    Every condition must hold: the switch is on, the card may update, npm is ahead, the previous
+    attempt is older than the cool-down, and that attempt was not already chasing this same release.
+    The last rule matters because `claude update` on the stable channel can trail npm's `latest`, and a
+    machine without write access fails each time; one attempt per release covers both cases.
+    """
+    current = time.time() if now is None else now
+    ready = info.get('auto') and info.get('can_update') and info.get('newer')
+    cooled_down = bool(ready) and current - float(state.get('ts') or 0) >= RECENT_TRY_S
+    target = state.get('for_latest')
+    already_tried = bool(target) and target == info.get('latest')
+    return cooled_down and not already_tried
 
 
 def claude_info(fresh: bool = False) -> dict:
-    cli = claude_cli.find_claude_cli()
-    docker = deploy_info.deploy_mode() == "docker"
-    installed = claude_update.cli_version(cli) if cli else ""
-    latest = npm_latest.latest(claude_update.NPM_PACKAGE, fresh=fresh) if cli else ""
-    return {"found": bool(cli), "installed": installed, "latest": latest, "newer": newer(installed, latest),
-            "can_update": bool(cli) and not docker, "docker": docker,
-            "auto": claude_update.bat(), "auto_env_off": claude_update.env_off(),
-            "last": claude_update.doc_trang_thai()}
+    binary = cli_finder.find_claude_cli()
+    in_docker = deployment.deploy_mode() == 'docker'
+    if binary:
+        have = claude_updater.cli_version(binary)
+        npm_tag = npm_registry.latest(claude_updater.NPM_PACKAGE, fresh=fresh)
+    else:
+        have, npm_tag = '', ''
+    report = {
+        'found': bool(binary),
+        'installed': have,
+        'latest': npm_tag,
+        'newer': newer(have, npm_tag),
+        'can_update': bool(binary) and not in_docker,
+        'docker': in_docker,
+    }
+    report['auto'] = claude_updater.bat()
+    report['auto_env_off'] = claude_updater.env_off()
+    report['last'] = claude_updater.doc_trang_thai()
+    return report
 
 
 def codex_info(fresh: bool = False) -> dict:
-    cli = claude_cli.find_codex_cli()
-    installed = codex_update.installed_version(cli) if cli else ""
-    latest = codex_update.latest(fresh=fresh) if cli else ""
-    return {"found": bool(cli), "installed": installed, "latest": latest, "newer": newer(installed, latest),
-            "can_update": bool(cli), "docker": deploy_info.deploy_mode() == "docker",
-            "auto": codex_update.enabled(), "auto_env_off": codex_update.env_off(),
-            "manual": codex_update.manual_command(cli) if cli else "", "last": codex_update.read_state()}
+    binary = cli_finder.find_codex_cli()
+    if binary:
+        have = codex_updater.installed_version(binary)
+        npm_tag = codex_updater.latest(fresh=fresh)
+    else:
+        have, npm_tag = '', ''
+    report = {
+        'found': bool(binary),
+        'installed': have,
+        'latest': npm_tag,
+        'newer': newer(have, npm_tag),
+        'can_update': bool(binary),
+        'docker': deployment.deploy_mode() == 'docker',
+    }
+    report['auto'] = codex_updater.enabled()
+    report['auto_env_off'] = codex_updater.env_off()
+    report['manual'] = codex_updater.manual_command(binary) if binary else ''
+    report['last'] = codex_updater.read_state()
+    return report

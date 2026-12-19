@@ -1,384 +1,541 @@
-/* composer-dictate.js - the main chat's "record, it becomes text" mic.
+/* composer-dictate.js: the main chat's dictation mic ("speak, get text").
 
-   The composer has two separate voice buttons, like Codex and ChatGPT: the sound-wave
-   button (#voiceBtn) stays the live voice chat, and a new mic (#dictBtn) only records. While recording, the button row
-   turns into a bar: X drops the recording, a meter shows the mic level, a timer runs, the square stops and leaves the
-   text in the box to edit, and the send button stops and sends in one press. Nothing is sent by itself.
+   Like Codex and ChatGPT the composer carries two voice buttons. The sound-wave button (#voiceBtn)
+   remains the live voice chat; the mic (#dictBtn) only records. During a recording the button row
+   becomes a bar: X throws the recording away, a meter shows the mic level, a timer counts, the
+   square stops and leaves the text in the box for editing, and the send button stops and sends in a
+   single press. Nothing is ever sent on its own.
 
-   The speech work is dictate.js (Web Speech live text, Groq Whisper on stop when the server has an upload ear); this
-   file only draws the composer around it. fmtTime and levelOf are pure so node tests can run them.
+   The speech work lives in dictate.js (Web Speech for live text, Groq Whisper on stop when the
+   server has an upload ear). This file only draws the composer around it. fmtTime, levelOf,
+   waveLevel and enterSendsFrom are pure so node tests can call them.
 
-   Phone (iPhone) bug: the first recording worked, after that X and stop did nothing and
-   the timer ran on. The trap: stop focused the text box, so the keyboard came up; the next press of the mic made the
-   still focused box read-only, iOS dropped the keyboard but kept the focus and left the page slid up, and on that slid
-   page iOS hit-tests a fixed layer away from where it draws it: a tap on X or stop landed on the box instead (the
-   "AutoFill" bubble that appeared). On a touch screen the box now gives up focus while recording (and
-   cannot take it back), stop no longer pops the keyboard, and mobile-chat.js slides the page back once the keyboard
-   is down even when something is still focused.
+   History worth keeping in mind:
 
-   Enter while recording ("bật mic ghi âm thành chữ thì ấn Enter phải gửi luôn, không cần ấn tắt"):
-   it stops and sends in one press, like the send button. Pressing the mic moves the focus to the mic, and the bar then
-   hides that button, so the focus fell back to the page: Enter landed on <body> and the old check (only the text box)
-   ignored it, leaving stop as the only way out. Enter now sends from the text box, the page itself or the composer
-   buttons; X and stop, when reached with Tab, keep their own meaning, and another field elsewhere keeps its Enter.
+   - iPhone: the first recording worked, later ones did not (X and stop ignored, the timer kept
+     going). Stop used to focus the text box, raising the keyboard; the next mic press made that
+     still-focused box read-only, iOS lowered the keyboard yet kept focus and left the page shifted
+     up, and on a shifted page iOS hit-tests a fixed layer away from where it paints it, so taps on
+     X or stop hit the box (the "AutoFill" bubble). Now, on touch screens, the box gives up focus
+     while recording and cannot regain it, stop no longer raises the keyboard, and mobile-chat.js
+     moves the page back once the keyboard is down even if something keeps focus.
 
-   2026-11-05: the words appear only after the recording ends, like a voice memo (owner, same day: "no need to copy the
-   text onto the screen as I speak; press it like a recorder, then the text comes out"). While recording the box keeps
-   what was typed before; the heard text is held in S.heard and written once, when the run is idle (stop, send, or the
-   5-minute limit). X still drops everything.
+   - Enter while recording stops and sends at once, like the send button (owner: "bật mic ghi âm
+     thành chữ thì ấn Enter phải gửi luôn, không cần ấn tắt"). Pressing the mic focuses the mic and
+     the bar then hides it, so focus drops to the page and Enter arrives on <body>; the old check
+     only looked at the text box. Enter now sends from the box, from the page or from the composer's
+     buttons. X and stop reached with Tab keep their own meaning; other fields keep their Enter.
 
-   A computer gets the faded live bubble back. While the owner speaks, the words show in a faded dashed
-   bubble at the foot of the chat (app.js nhapGiong, the same bubble the voice chat uses), so the owner can see the
-   recognizer is hearing. The box still stays still until the recording ends. A phone gets no bubble: Android phones
-   resend the whole sentence on every result, and the bubble repeated it. Tablets count as computers here.
+   - 2026-11-05: words appear when the recording ends, like a voice memo (owner: "no need to copy
+     the text onto the screen as I speak; press it like a recorder, then the text comes out"). The
+     box keeps what was typed before; the heard text waits in state.heard and is written once the
+     run is idle (stop, send or the 5-minute limit). X still throws everything away.
 
-   Later: the bubble is gone. In an older version the words appeared right in the chat box, not up
-   above like an answer. A computer writes them into the box while speaking again; when the recording ends the main
-   brain rewrites the whole sentence in context (dictate.js polish, server/transcript_fix.py) and THAT sentence lands
-   in the box, or is sent when Send or Enter ended the recording. A phone still gets the text only at the end.
+   - A faded live bubble at the foot of the chat was tried on computers and later removed. Today a
+     computer writes the words into the box while the owner speaks; when the recording ends the main
+     brain rewrites the whole sentence in context (dictate.js polish, server/transcript_fix.py) and
+     that sentence lands in the box, or is sent when Send or Enter ended the recording. A phone only
+     gets the text at the end (Android resends the whole sentence on every result). Tablets count
+     as computers here.
 
-   2026-11-08: a hidden tab no longer stops the recording (see dictate.js for how the background is handled).
+   - 2026-11-08: hiding the tab no longer stops the recording (dictate.js handles the background).
 
-   The wave always moves while a phone hears. A phone with no ear runs the browser's recognizer alone and may not open a second mic capture for the meter, so
-   there was no level to draw and the wave stayed a flat dotted line. With no analyser the bars now follow the
-   recognizer's own events (dictate.js onHeard): they rise while it hears sound or hands back words and fall when it
-   reports silence, so a wave that never moves means the phone is not hearing at all. waveLevel is pure for node tests. */
+   - The wave always moves while a phone hears. A phone without an ear runs only the browser's
+     recognizer and may refuse a second mic capture for the meter, which left the wave flat. Without
+     an analyser the bars now follow the recognizer's own events (dictate.js onHeard): up while it
+     hears sound or returns words, down when it reports silence. A wave that never moves therefore
+     means the phone hears nothing. */
 (function () {
-  "use strict";
+	'use strict';
 
-  var MAX_SECONDS = 300;   // a voice note, not a meeting recorder: stop by itself after 5 minutes
+	// A voice note, not a meeting recorder: the recording ends itself after five minutes.
+	var MAX_SECONDS = 300;
+	// The recognizer counts as hearing for this long after its last result.
+	var RESULT_GLOW_MS = 700;
 
-  function fmtTime(sec) {
-    sec = Math.max(0, Math.floor(Number(sec) || 0));
-    var s = sec % 60;
-    return Math.floor(sec / 60) + ":" + (s < 10 ? "0" : "") + s;
-  }
+	function fmtTime(seconds) {
+		var whole = Math.max(0, Math.floor(Number(seconds) || 0));
+		var rest = whole % 60;
+		return Math.floor(whole / 60) + ':' + String(rest).padStart(2, '0');
+	}
 
-  // Loudness of one time-domain frame (bytes, 128 = silence) as 0..1. The square root lifts quiet speech so it still
-  // draws a visible bar, and the floor keeps room hiss flat.
-  function levelOf(bytes) {
-    if (!bytes || !bytes.length) return 0;
-    var sum = 0;
-    for (var i = 0; i < bytes.length; i++) { var x = (bytes[i] - 128) / 128; sum += x * x; }
-    var v = Math.sqrt(Math.sqrt(sum / bytes.length)) * 1.6 - 0.12;
-    return v < 0 ? 0 : v > 1 ? 1 : v;
-  }
+	// How loud one time-domain frame is (bytes centred on 128) on a 0..1 scale. Two square roots lift
+	// quiet speech into a visible bar; the offset keeps room hiss at zero.
+	function levelOf(frame) {
+		var count = frame ? frame.length : 0;
+		if (!count) return 0;
+		var energy = 0;
+		for (var i = 0; i < count; i++) {
+			var sample = (frame[i] - 128) / 128;
+			energy += sample * sample;
+		}
+		var level = Math.sqrt(Math.sqrt(energy / count)) * 1.6 - 0.12;
+		return Math.min(1, Math.max(0, level));
+	}
 
-  // Whether Enter pressed on `target` while recording means "stop and send". `ids` names the composer's own elements
-  // ({ input, cancel, stop }), `card` is the composer card. Pure apart from DOM reads, so node tests can run it.
-  function enterSendsFrom(target, ids, card) {
-    if (!target) return true;
-    var id = target.id || "";
-    if (id && id === ids.input) return true;
-    if (id && (id === ids.cancel || id === ids.stop)) return false;
-    var tag = String(target.tagName || "").toUpperCase();
-    if (tag === "BODY" || tag === "HTML") return true;
-    if (card && card.contains && card.contains(target)) return true;
-    return false;
-  }
+	// Does Enter on `target` during a recording mean "stop and send"? `ids` holds the composer's own
+	// element ids ({ input, cancel, stop }) and `card` is the composer card. Only reads the DOM.
+	function enterSendsFrom(el, ids, composer) {
+		if (!el) return true;
+		var id = el.id || '';
+		if (id) {
+			if (id === ids.input) return true;
+			if (id === ids.cancel || id === ids.stop) return false;
+		}
+		var tag = String(el.tagName || '').toUpperCase();
+		if (tag === 'BODY' || tag === 'HTML') return true;
+		return !!(composer && composer.contains && composer.contains(el));
+	}
 
-  // One bar of the wave when there is no mic stream to measure: from the recognizer's events, not the mic.
-  // `voice` the recognizer says it hears sound now, `since` ms since its last result. A soft wobble, never random, so
-  // the same moment always draws the same bar.
-  function waveLevel(voice, since, now) {
-    var on = voice || (since >= 0 && since < 700);
-    if (!on) return 0;
-    var wobble = Math.abs(Math.sin(now / 97)) * 0.45 + Math.abs(Math.sin(now / 41)) * 0.25;
-    return Math.min(1, 0.3 + wobble);
-  }
+	// One wave bar when no mic stream can be measured, driven by the recognizer's events. `voice`: it
+	// reports sound right now; `since`: ms since its last result. The wobble is a fixed function of
+	// time, so the same moment always gives the same bar.
+	function waveLevel(soundNow, sinceResult, now) {
+		var hearing = soundNow || (sinceResult >= 0 && sinceResult < RESULT_GLOW_MS);
+		if (!hearing) return 0;
+		var slow = Math.abs(Math.sin(now / 97));
+		var fast = Math.abs(Math.sin(now / 41));
+		return Math.min(1, 0.3 + slow * 0.45 + fast * 0.25);
+	}
 
-  var pure = { fmtTime: fmtTime, levelOf: levelOf, waveLevel: waveLevel, enterSendsFrom: enterSendsFrom,
-    MAX_SECONDS: MAX_SECONDS };
-  if (typeof module !== "undefined" && module.exports) module.exports = pure;
-  if (typeof document === "undefined") return;
-  window.NaotaComposerDictate = pure;
+	var helpers = {
+		fmtTime: fmtTime,
+		levelOf: levelOf,
+		waveLevel: waveLevel,
+		enterSendsFrom: enterSendsFrom,
+		MAX_SECONDS: MAX_SECONDS,
+	};
+	if (typeof module !== 'undefined' && module.exports) module.exports = helpers;
+	if (typeof document === 'undefined') return;
+	window.NaotaComposerDictate = helpers;
 
-  function tw(k) { return window.t ? window.t(k) : k; }
-  // A finger, not a mouse: no Shift+Enter, an on-screen keyboard that comes up with focus.
-  function touch() {
-    try { return !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches); } catch (e) { return false; }
-  }
-  // Drop the focus of the text box so iOS puts the keyboard away and the page settles before the bar is used.
-  function letGo(inp) {
-    if (inp && touch() && document.activeElement === inp) { try { inp.blur(); } catch (e) {} }
-  }
-  function $(id) { return document.getElementById(id); }
+	var byId = (id) => document.getElementById(id);
+	var translate = (key) => (window.t ? window.t(key) : key);
+	var COMPOSER_IDS = { input: 'chatInput', cancel: 'dictCancel', stop: 'dictStop' };
 
-  // The last messages of the main chat, for the rewrite's context.
-  function chatContext() {
-    var D = window.NaotaDictate;
-    return D && D.recentMessages ? D.recentMessages($("chatArea"), ".msg-user:not(.msg-nhap-giong) .utext, .msg-naota > .bubble", 4) : [];
-  }
+	// A finger rather than a mouse: no Shift+Enter, and an on-screen keyboard that follows focus.
+	function isTouch() {
+		try {
+			return !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+		} catch (err) {
+			return false;
+		}
+	}
 
-  // state: "idle" | "listening" | "transcribing"
-  var S = { dict: null, state: "idle", base: "", heard: "", sendAfter: false, startedAt: 0, clock: null,
-    ctx: null, src: null, analyser: null, buf: null, raf: 0, levels: [], lastPush: 0, voice: false, resultAt: 0 };
+	// Take focus off the text box so iOS lowers the keyboard and the page settles before the bar is used.
+	function releaseFocus(box) {
+		if (!box || !isTouch() || document.activeElement !== box) return;
+		try {
+			box.blur();
+		} catch (err) {}
+	}
 
-  function note(key) {
-    try { if (window.NaotaNoteFlash) window.NaotaNoteFlash(tw(key)); } catch (e) {}
-  }
+	var USER_AND_REPLY = '.msg-user:not(.msg-nhap-giong) .utext, .msg-naota > .bubble';
 
-  function inCall() {
-    var v = $("voiceBtn");
-    return !!(v && (v.classList.contains("handsfree") || v.classList.contains("in-call")));
-  }
+	// The latest messages of the main chat, given to the rewrite as context.
+	function chatContext() {
+		var engine = window.NaotaDictate;
+		if (!engine || !engine.recentMessages) return [];
+		return engine.recentMessages(byId('chatArea'), USER_AND_REPLY, 4);
+	}
 
-  function writeInput(value) {
-    var inp = $("chatInput");
-    if (!inp) return;
-    inp.value = value;
-    // app.js grows the box and shows the send button on "input".
-    inp.dispatchEvent(new Event("input", { bubbles: true }));
-    inp.scrollTop = inp.scrollHeight;
-  }
+	// phase: "idle" | "listening" | "transcribing"
+	var state = {
+		session: null,
+		phase: 'idle',
+		base: '',
+		heard: '',
+		sendAfter: false,
+		startedAt: 0,
+		timer: null,
+		audio: null,
+		source: null,
+		analyser: null,
+		samples: null,
+		frame: 0,
+		levels: [],
+		lastPush: 0,
+		voice: false,
+		resultAt: 0,
+	};
 
-  // ───────────── level meter ─────────────
+	function flash(key) {
+		try {
+			if (window.NaotaNoteFlash) window.NaotaNoteFlash(translate(key));
+		} catch (err) {}
+	}
 
-  function onStream(stream) {
-    stopMeter();
-    if (!stream) return;
-    try {
-      var AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      if (!S.ctx) S.ctx = new AC();
-      // iOS also reports "interrupted" after another app took the audio: any state but running needs a resume.
-      if (S.ctx.state !== "running" && S.ctx.resume) S.ctx.resume();
-      S.src = S.ctx.createMediaStreamSource(stream);
-      S.analyser = S.ctx.createAnalyser();
-      S.analyser.fftSize = 512;
-      S.buf = new Uint8Array(S.analyser.fftSize);
-      S.src.connect(S.analyser);
-    } catch (e) { S.src = null; S.analyser = null; }
-  }
+	function voiceChatActive() {
+		var voiceButton = byId('voiceBtn');
+		if (!voiceButton) return false;
+		var classes = voiceButton.classList;
+		return classes.contains('handsfree') || classes.contains('in-call');
+	}
 
-  function stopMeter() {
-    try { if (S.src) S.src.disconnect(); } catch (e) {}
-    S.src = null; S.analyser = null;
-  }
+	function setBoxText(value) {
+		var box = byId('chatInput');
+		if (!box) return;
+		box.value = value;
+		// app.js resizes the box and reveals the send button on "input".
+		box.dispatchEvent(new Event('input', { bubbles: true }));
+		box.scrollTop = box.scrollHeight;
+	}
 
-  function draw(now) {
-    S.raf = 0;
-    if (S.state !== "listening") return;
-    var cv = $("dictWave");
-    if (cv && cv.clientWidth) {
-      if (now - S.lastPush > 70) {
-        if (S.analyser) {
-          S.analyser.getByteTimeDomainData(S.buf);
-          S.levels.push(levelOf(S.buf));
-        } else {
-          // No mic stream (a phone on the browser's recognizer): the recognizer's own events move the wave.
-          S.levels.push(waveLevel(S.voice, S.resultAt ? Date.now() - S.resultAt : -1, now));
-        }
-        S.lastPush = now;
-      }
-      var dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight || 28;
-      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
-        cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
-      }
-      var g = cv.getContext("2d");
-      g.setTransform(dpr, 0, 0, dpr, 0, 0);
-      g.clearRect(0, 0, w, h);
-      g.fillStyle = getComputedStyle(cv).color;
-      var step = 5, slots = Math.floor(w / step);
-      if (S.levels.length > slots) S.levels.splice(0, S.levels.length - slots);
-      var empty = slots - S.levels.length;
-      for (var i = 0; i < slots; i++) {
-        var lv = i < empty ? 0 : S.levels[i - empty];
-        var bh = Math.max(2, lv * (h - 2));
-        g.globalAlpha = lv > 0 ? 1 : 0.45;
-        g.fillRect(i * step + 1.5, (h - bh) / 2, 2, bh);
-      }
-      g.globalAlpha = 1;
-    }
-    S.raf = requestAnimationFrame(draw);
-  }
+	// Level meter
 
-  // ───────────── clock ─────────────
+	function wakeAudio() {
+		var AudioCtor = window.AudioContext || window.webkitAudioContext;
+		if (!AudioCtor) return false;
+		if (!state.audio) state.audio = new AudioCtor();
+		// iOS also says "interrupted" after another app took the audio: anything but running needs resume.
+		if (state.audio.state !== 'running' && state.audio.resume) state.audio.resume();
+		return true;
+	}
 
-  function tick() {
-    var sec = (Date.now() - S.startedAt) / 1000;
-    var el = $("dictTime");
-    if (el) el.textContent = fmtTime(sec);
-    if (sec >= MAX_SECONDS && S.dict && S.state === "listening") S.dict.stop();
-  }
+	function connectMeter(stream) {
+		var analyser = state.audio.createAnalyser();
+		analyser.fftSize = 512;
+		state.source = state.audio.createMediaStreamSource(stream);
+		state.analyser = analyser;
+		state.samples = new Uint8Array(analyser.fftSize);
+		state.source.connect(analyser);
+	}
 
-  function stopClock() {
-    if (S.clock) clearInterval(S.clock);
-    S.clock = null;
-    if (S.raf) cancelAnimationFrame(S.raf);
-    S.raf = 0;
-  }
+	function attachStream(stream) {
+		detachMeter();
+		try {
+			if (stream && wakeAudio()) connectMeter(stream);
+		} catch (err) {
+			state.source = null;
+			state.analyser = null;
+		}
+	}
 
-  // ───────────── states ─────────────
+	function detachMeter() {
+		try {
+			if (state.source) state.source.disconnect();
+		} catch (err) {}
+		state.source = null;
+		state.analyser = null;
+	}
 
-  function drawState(st) {
-    var card = $("hudVoice"), inp = $("chatInput"), busy = $("dictBusy"), stopB = $("dictStop"), btn = $("dictBtn");
-    var on = st !== "idle";
-    if (card) {
-      card.classList.toggle("dictating", on);
-      card.classList.toggle("dict-busy-on", st === "transcribing");
-    }
-    if (busy) busy.hidden = st !== "transcribing";
-    if (stopB) stopB.disabled = st === "transcribing";
-    if (btn) btn.setAttribute("aria-pressed", on ? "true" : "false");
-    // The words arrive by themselves; typing at the same time would be overwritten by the next result.
-    if (inp) inp.readOnly = on;
-    if (st === "listening" && !S.clock) {
-      S.startedAt = Date.now();
-      tick();
-      S.clock = setInterval(tick, 250);
-      if (!S.raf) S.raf = requestAnimationFrame(draw);
-    }
-    if (st !== "listening") stopClock();
-    if (!on) stopMeter();
-  }
+	function pushLevel(now) {
+		if (state.analyser) {
+			state.analyser.getByteTimeDomainData(state.samples);
+			state.levels.push(levelOf(state.samples));
+		} else {
+			// No mic stream (a phone on the browser's recognizer): its own events move the wave.
+			var since = state.resultAt ? Date.now() - state.resultAt : -1;
+			state.levels.push(waveLevel(state.voice, since, now));
+		}
+		state.lastPush = now;
+	}
 
-  // Browser speech hears one language only, so a Vietnamese sentence with English words comes out wrong. Only an ear
-  // (a model listening to the audio again) fixes that; say once per page how to get one when the machine has none.
-  var earTipShown = false;
-  // off. Ordinary users never set Groq up, so a tip pointing at an API key is noise.
-  var EAR_TIP = false;
-  function earTip(D, inp) {
-    if (!EAR_TIP || earTipShown || !D || !D.ear || D.ear() !== "" || !inp || inp.value === S.base) return;
-    earTipShown = true;
-    note("dict.no_ear");
-  }
+	var BAR_STEP = 5;
 
-  function finished() {
-    var inp = $("chatInput"), send = S.sendAfter, D = window.NaotaDictate;
-    S.dict = null;
-    S.sendAfter = false;
-    // The rewritten sentence (or the words as heard when the rewrite failed) lands now, in one piece.
-    var words = S.heard;
-    S.heard = "";
-    if (words && D) writeInput(D.joinText(S.base, words));
-    earTip(D, inp);
-    if (!inp) return;
-    inp.readOnly = false;
-    if (send && inp.value.trim()) {
-      var b = $("sendBtn");
-      if (b && !b.disabled) { b.click(); return; }
-    }
-    // A phone keeps the keyboard down: it would cover the text and start the trap described at the top. One tap on the
-    // box brings it up when the owner wants to edit.
-    if (touch()) return;
-    try { inp.focus(); var n = inp.value.length; inp.setSelectionRange(n, n); } catch (e) {}
-  }
+	function paintWave(canvas) {
+		var ratio = window.devicePixelRatio || 1;
+		var width = canvas.clientWidth;
+		var height = canvas.clientHeight || 28;
+		var pixelWidth = Math.round(width * ratio);
+		var pixelHeight = Math.round(height * ratio);
+		if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+			canvas.width = pixelWidth;
+			canvas.height = pixelHeight;
+		}
+		var pen = canvas.getContext('2d');
+		pen.setTransform(ratio, 0, 0, ratio, 0, 0);
+		pen.clearRect(0, 0, width, height);
+		pen.fillStyle = getComputedStyle(canvas).color;
+		var slots = Math.floor(width / BAR_STEP);
+		var levels = state.levels;
+		if (levels.length > slots) levels.splice(0, levels.length - slots);
+		var blank = slots - levels.length;
+		for (var slot = 0; slot < slots; slot++) {
+			var level = slot < blank ? 0 : levels[slot - blank];
+			var barHeight = Math.max(2, level * (height - 2));
+			pen.globalAlpha = level > 0 ? 1 : 0.45;
+			pen.fillRect(slot * BAR_STEP + 1.5, (height - barHeight) / 2, 2, barHeight);
+		}
+		pen.globalAlpha = 1;
+	}
 
-  function start() {
-    var D = window.NaotaDictate;
-    if (!D) { note("dict.unsupported"); return; }
-    if (S.state !== "idle") return;
-    if (inCall()) { note("dict.in_call"); return; }
-    var inp = $("chatInput");
-    letGo(inp);
-    S.base = inp ? inp.value : "";
-    S.heard = "";
-    S.sendAfter = false;
-    S.levels = [];
-    S.voice = false;
-    S.resultAt = 0;
-    var live = !(D.isPhoneUA && D.isPhoneUA());
-    S.dict = D.create({
-      // A computer shows the words in the box while speaking; the final (rewritten) text is written by finished().
-      onText: function (text, final) {
-        if (S.state === "idle") return;
-        S.heard = String(text || "");
-        if (!final && live && S.state === "listening") writeInput(D.joinText(S.base, S.heard));
-      },
-      context: chatContext,
-      onHeard: function (kind) {
-        if (kind === "result") S.resultAt = Date.now();
-        else S.voice = kind === "sound";
-      },
-      // The open chat: a partner's chat (or one pinned to a model) is heard by that model's vendor.
-      session: function () { return window.NaotaChatApi && window.NaotaChatApi.sid ? window.NaotaChatApi.sid() : ""; },
-      onState: function (st) {
-        var was = S.state;
-        S.state = st;
-        drawState(st);
-        if (st === "idle" && was !== "idle") finished();
-      },
-      onError: function (code) {
-        // Safari on an iPhone has no padlock in the address bar; say where its mic switch really is.
-        var ios = D.isIOS && D.isIOS();
-        note(code === "denied" ? (ios ? "dict.denied_ios" : "dict.denied")
-          : code === "service" ? (ios ? "dict.service_ios" : "dict.service") : code === "unsupported" ? "dict.unsupported"
-          : code === "nothing" ? (D.nothingKey ? D.nothingKey() : "dict.nothing") : "dict.failed");
-      },
-      onStream: onStream
-    });
-    // iOS only lets an AudioContext run when it is made inside the press; the mic stream arrives a moment later,
-    // outside it, and a context made then stays suspended (a flat meter). Make or wake it here.
-    try {
-      var AC = window.AudioContext || window.webkitAudioContext;
-      if (AC && !S.ctx) S.ctx = new AC();
-      if (S.ctx && S.ctx.state !== "running" && S.ctx.resume) S.ctx.resume();
-    } catch (e) {}
-    // Show the bar at once; the mic and the ear answer a moment later.
-    S.state = "listening";
-    drawState("listening");
-    S.dict.start();
-  }
+	function animate(now) {
+		state.frame = 0;
+		if (state.phase !== 'listening') return;
+		var canvas = byId('dictWave');
+		if (canvas && canvas.clientWidth) {
+			if (now - state.lastPush > 70) pushLevel(now);
+			paintWave(canvas);
+		}
+		state.frame = requestAnimationFrame(animate);
+	}
 
-  function stop() { if (S.dict && S.state === "listening") S.dict.stop(); }
+	// Timer
 
-  function sendNow() {
-    if (!S.dict) return;
-    S.sendAfter = true;
-    if (S.state === "listening") S.dict.stop();
-  }
+	function onTick() {
+		var elapsed = (Date.now() - state.startedAt) / 1000;
+		var clock = byId('dictTime');
+		if (clock) clock.textContent = fmtTime(elapsed);
+		var overTime = elapsed >= MAX_SECONDS;
+		if (overTime && state.session && state.phase === 'listening') state.session.stop();
+	}
 
-  function cancel() {
-    if (!S.dict) return;
-    var base = S.base;
-    S.sendAfter = false;
-    S.heard = "";
-    writeInput(base);
-    S.dict.cancel();
-    writeInput(base);
-  }
+	function startTimers() {
+		state.startedAt = Date.now();
+		onTick();
+		state.timer = setInterval(onTick, 250);
+		if (!state.frame) state.frame = requestAnimationFrame(animate);
+	}
 
-  function init() {
-    var card = $("hudVoice"), btn = $("dictBtn");
-    if (!card || !btn) return;
-    btn.addEventListener("click", function () { if (S.state === "idle") start(); else stop(); });
-    // While recording the box only shows the words; on a phone a tap must not focus it again (keyboard, AutoFill).
-    var inp = $("chatInput");
-    if (inp) inp.addEventListener("focus", function () { if (S.state !== "idle") letGo(inp); });
-    var c = $("dictCancel"), s = $("dictStop");
-    if (c) c.addEventListener("click", cancel);
-    if (s) s.addEventListener("click", stop);
-    // Send while recording: stop, wait for the final text, then send it. Captured on the card so app.js's own send
-    // handler never sees a half-heard sentence.
-    card.addEventListener("click", function (e) {
-      if (S.state === "idle") return;
-      var t = e.target && e.target.closest ? e.target.closest("#sendBtn") : null;
-      if (!t) return;
-      e.preventDefault(); e.stopPropagation();
-      sendNow();
-    }, true);
-    // Enter stops and sends at once, Esc drops the recording (and does not stop a running answer, which is what Esc
-    // does otherwise).
-    window.addEventListener("keydown", function (e) {
-      if (S.state === "idle") return;
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancel(); return; }
-      // Enter follows the chat's own rule (NaotaActs.enterSends): a phone's Enter stays a new line here too.
-      var sends = window.NaotaActs ? window.NaotaActs.enterSends(e, false) : e.key === "Enter" && !e.shiftKey;
-      // Not only from the text box: the focus usually sits on the page (see the note at the top).
-      if (sends && enterSendsFrom(e.target, { input: "chatInput", cancel: "dictCancel", stop: "dictStop" }, card)) {
-        e.preventDefault(); e.stopPropagation(); sendNow();
-      }
-    }, true);
-    // switching tab or app no longer stops the recording (owner: Alt Tab cut it off). It keeps going in
-    // the background; dictate.js picks up whatever the browser cut when the page comes back. Here only the level meter
-    // wakes up again: iOS suspends its AudioContext while the page is away.
-    document.addEventListener("visibilitychange", function () {
-      if (document.hidden || S.state !== "listening" || !S.ctx) return;
-      try { if (S.ctx.state !== "running" && S.ctx.resume) S.ctx.resume(); } catch (e) {}
-    });
-  }
+	function stopTimers() {
+		if (state.timer) clearInterval(state.timer);
+		state.timer = null;
+		if (state.frame) cancelAnimationFrame(state.frame);
+		state.frame = 0;
+	}
 
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
-  else init();
+	// Phases
+
+	function showPhase(phase) {
+		var active = phase !== 'idle';
+		var transcribing = phase === 'transcribing';
+		var composer = byId('hudVoice');
+		if (composer) composer.classList.toggle('dictating', active);
+		if (composer) composer.classList.toggle('dict-busy-on', transcribing);
+		var spinner = byId('dictBusy');
+		if (spinner) spinner.hidden = !transcribing;
+		var stopButton = byId('dictStop');
+		if (stopButton) stopButton.disabled = transcribing;
+		var micButton = byId('dictBtn');
+		if (micButton) micButton.setAttribute('aria-pressed', active ? 'true' : 'false');
+		// The words fill in by themselves; anything typed now would be overwritten by the next result.
+		var box = byId('chatInput');
+		if (box) box.readOnly = active;
+		if (phase !== 'listening') stopTimers();
+		else if (!state.timer) startTimers();
+		if (!active) detachMeter();
+	}
+
+	// Browser speech hears one language, so a Vietnamese sentence with English words comes out wrong;
+	// only an ear (a model listening to the audio again) fixes it. The tip that says how to get one
+	// is switched off: ordinary users never set Groq up, and a hint about an API key is just noise.
+	var SHOW_EAR_TIP = false;
+	var earTipDone = false;
+	function maybeEarTip(engine, box) {
+		if (!SHOW_EAR_TIP || earTipDone) return;
+		if (!engine || !engine.ear || engine.ear() !== '') return;
+		if (!box || box.value === state.base) return;
+		earTipDone = true;
+		flash('dict.no_ear');
+	}
+
+	function placeCaretAtEnd(box) {
+		try {
+			box.focus();
+			var end = box.value.length;
+			box.setSelectionRange(end, end);
+		} catch (err) {}
+	}
+
+	function onFinished() {
+		var box = byId('chatInput');
+		var shouldSend = state.sendAfter;
+		var engine = window.NaotaDictate;
+		state.session = null;
+		state.sendAfter = false;
+		// The rewritten sentence (or the raw words when the rewrite failed) arrives now, in one piece.
+		var words = state.heard;
+		state.heard = '';
+		if (words && engine) setBoxText(engine.joinText(state.base, words));
+		maybeEarTip(engine, box);
+		if (!box) return;
+		box.readOnly = false;
+		if (shouldSend && box.value.trim()) {
+			var sendButton = byId('sendBtn');
+			if (sendButton && !sendButton.disabled) {
+				sendButton.click();
+				return;
+			}
+		}
+		// A phone leaves the keyboard down: it would hide the text and reopen the trap described above.
+		// One tap on the box raises it when the owner wants to edit.
+		if (!isTouch()) placeCaretAtEnd(box);
+	}
+
+	function errorKey(engine, code) {
+		// Safari on an iPhone has no padlock in the address bar, so point at its real mic switch.
+		var ios = !!(engine.isIOS && engine.isIOS());
+		switch (code) {
+			case 'denied':
+				return ios ? 'dict.denied_ios' : 'dict.denied';
+			case 'service':
+				return ios ? 'dict.service_ios' : 'dict.service';
+			case 'unsupported':
+				return 'dict.unsupported';
+			case 'nothing':
+				return engine.nothingKey ? engine.nothingKey() : 'dict.nothing';
+			default:
+				return 'dict.failed';
+		}
+	}
+
+	function openChatSession() {
+		var chatApi = window.NaotaChatApi;
+		return chatApi && chatApi.sid ? chatApi.sid() : '';
+	}
+
+	function startRecording() {
+		var engine = window.NaotaDictate;
+		if (!engine) {
+			flash('dict.unsupported');
+			return;
+		}
+		if (state.phase !== 'idle') return;
+		if (voiceChatActive()) {
+			flash('dict.in_call');
+			return;
+		}
+		var box = byId('chatInput');
+		releaseFocus(box);
+		Object.assign(state, {
+			base: box ? box.value : '',
+			heard: '',
+			sendAfter: false,
+			levels: [],
+			voice: false,
+			resultAt: 0,
+		});
+		var writesLive = !(engine.isPhoneUA && engine.isPhoneUA());
+		state.session = engine.create({
+			// A computer shows the words in the box as they come; onFinished writes the final text.
+			onText: (text, final) => {
+				if (state.phase === 'idle') return;
+				state.heard = String(text || '');
+				var showNow = writesLive && !final && state.phase === 'listening';
+				if (showNow) setBoxText(engine.joinText(state.base, state.heard));
+			},
+			context: chatContext,
+			onHeard: (kind) => {
+				if (kind === 'result') state.resultAt = Date.now();
+				else state.voice = kind === 'sound';
+			},
+			// The open chat: a partner's chat, or one pinned to a model, is transcribed by that vendor.
+			session: openChatSession,
+			onState: (phase) => {
+				var previous = state.phase;
+				state.phase = phase;
+				showPhase(phase);
+				if (phase === 'idle' && previous !== 'idle') onFinished();
+			},
+			onError: (code) => flash(errorKey(engine, code)),
+			onStream: attachStream,
+		});
+		// iOS runs an AudioContext only when it is created inside the press. The mic stream arrives a
+		// moment later, outside it, and a context made then stays suspended (a flat meter), so create
+		// or wake it here.
+		try {
+			wakeAudio();
+		} catch (err) {}
+		// Show the bar immediately; the mic and the ear respond a moment later.
+		state.phase = 'listening';
+		showPhase('listening');
+		state.session.start();
+	}
+
+	function stopRecording() {
+		if (state.session && state.phase === 'listening') state.session.stop();
+	}
+
+	function stopAndSend() {
+		if (!state.session) return;
+		state.sendAfter = true;
+		if (state.phase === 'listening') state.session.stop();
+	}
+
+	function discardRecording() {
+		if (!state.session) return;
+		var original = state.base;
+		state.sendAfter = false;
+		state.heard = '';
+		setBoxText(original);
+		state.session.cancel();
+		setBoxText(original);
+	}
+
+	function swallow(event) {
+		event.preventDefault();
+		event.stopPropagation();
+	}
+
+	function bindComposer() {
+		var card = byId('hudVoice');
+		var micButton = byId('dictBtn');
+		if (!card || !micButton) return;
+		micButton.addEventListener('click', () => {
+			if (state.phase === 'idle') startRecording();
+			else stopRecording();
+		});
+		// While recording the box only displays words; on a phone a tap must not refocus it (keyboard,
+		// AutoFill).
+		var box = byId('chatInput');
+		if (box) {
+			box.addEventListener('focus', () => {
+				if (state.phase !== 'idle') releaseFocus(box);
+			});
+		}
+		var cancelButton = byId('dictCancel');
+		if (cancelButton) cancelButton.addEventListener('click', discardRecording);
+		var stopButton = byId('dictStop');
+		if (stopButton) stopButton.addEventListener('click', stopRecording);
+		// Send during a recording: stop, wait for the final text, then send it. Caught on the card in
+		// the capture phase so app.js's own send handler never sees a half-heard sentence.
+		card.addEventListener(
+			'click',
+			(event) => {
+				if (state.phase === 'idle') return;
+				var target = event.target;
+				var hit = target && target.closest ? target.closest('#sendBtn') : null;
+				if (!hit) return;
+				swallow(event);
+				stopAndSend();
+			},
+			true,
+		);
+		// Enter stops and sends at once. Esc throws the recording away (and, unlike usual, does not stop
+		// a running answer).
+		window.addEventListener(
+			'keydown',
+			(event) => {
+				if (state.phase === 'idle') return;
+				if (event.key === 'Escape') {
+					swallow(event);
+					discardRecording();
+					return;
+				}
+				// Enter obeys the chat's own rule (NaotaActs.enterSends): on a phone it stays a new line.
+				var acts = window.NaotaActs;
+				var sends = acts ? acts.enterSends(event, false) : event.key === 'Enter' && !event.shiftKey;
+				// Not only from the text box: focus usually rests on the page (see the notes above).
+				if (sends && enterSendsFrom(event.target, COMPOSER_IDS, card)) {
+					swallow(event);
+					stopAndSend();
+				}
+			},
+			true,
+		);
+		// Switching tab or app no longer ends the recording (owner: Alt Tab cut it off). It goes on in
+		// the background and dictate.js recovers whatever the browser dropped once the page returns.
+		// Only the meter needs a nudge here: iOS suspends its AudioContext while the page is away.
+		document.addEventListener('visibilitychange', () => {
+			if (document.hidden || state.phase !== 'listening' || !state.audio) return;
+			try {
+				if (state.audio.state !== 'running' && state.audio.resume) state.audio.resume();
+			} catch (err) {}
+		});
+	}
+
+	if (document.readyState === 'loading')
+		document.addEventListener('DOMContentLoaded', bindComposer);
+	else bindComposer();
 })();

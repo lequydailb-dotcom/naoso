@@ -891,10 +891,10 @@ body.in-console .graph-stats { display: none; }
 
 /* Auth + Settings overlays */
 .auth-modal { max-width: 360px; width: 90%; }
-/* Naota's own sign-in fields sit in <form class="cred-form">, so a password manager keeps them apart from every other
+/* NAOSO's own sign-in fields sit in <form class="cred-form">, so a password manager keeps them apart from every other
    box on the page instead of offering the saved password on a search box. display: contents keeps the layout. */
 .cred-form { display: contents; }
-/* Keys and tokens are masked text rather than type="password", so the saved Naota password is never filled into them
+/* Keys and tokens are masked text rather than type="password", so the saved NAOSO password is never filled into them
 . data-secret="shown" is the eye button's reveal. Trade-off: screen readers read the value. */
 input[data-secret]:not([data-secret="shown"]) { -webkit-text-security: disc; }
 input[data-secret]::placeholder { -webkit-text-security: none; }
@@ -3275,7 +3275,7 @@ a.nt-mt-open .ic { width: 17px; height: 17px; }
 a.nt-fcode { text-decoration: none; }
 a.nt-fcode code { cursor: pointer; transition: color .12s; }
 a.nt-fcode:hover code { color: var(--accent-ink); text-decoration: underline; }
-code.nt-appcode { cursor: help; }   /* Naota app code (/app/...): not a Brain file, the note sits in the tooltip */
+code.nt-appcode { cursor: help; }   /* NAOSO app code (/app/...): not a Brain file, the note sits in the tooltip */
 
 /* The artifact trong luong chat */
 .nt-art { display: flex; align-items: center; gap: 10px; margin: 8px 0; padding: 10px 12px;
@@ -5449,8 +5449,13 @@ div.info-body > * { margin: 0; font-size: inherit; }
    with the phone's own callout. Beats the no-selection rule above (html.mp-holding *) on specificity. */
 .mp-layer.is-free .mp-lift { pointer-events: auto; }
 .mp-layer.is-free .mp-lift, .mp-layer.is-free .mp-lift * { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+/* As wide as its words, up to the screen less a margin (560px on a wide screen). A box placed at left: 50% is otherwise never wider than
+   half the screen, so a sentence wrapped into a narrow column and the round corners cut its first and last lines. One
+   line is still a pill (20px is half its height); more lines get the same corners. */
 .mp-toast { position: fixed; left: 50%; bottom: calc(96px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%);
-  z-index: 3300; padding: 8px 16px; border-radius: 999px; background: rgba(20, 20, 20, .86); color: #fff; font-size: 15px;
+  z-index: 3300; box-sizing: border-box; width: max-content; max-width: min(calc(100vw - 32px), 560px); padding: 8px 16px;
+  border-radius: 20px; background: rgba(20, 20, 20, .92); color: #fff; font-size: 15px; line-height: 1.4; text-align: center;
+  text-wrap: balance;
   pointer-events: none; animation: mp-fade .15s ease; }
 @keyframes mp-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes mp-pop { from { opacity: 0; transform: translateY(8px) scale(.9); } to { opacity: 1; transform: none; } }
@@ -5475,6 +5480,9 @@ select option, select optgroup { background-color: var(--bg2); color: var(--text
 /* Facebook Messenger card on the Connections page */
 .msc .msc-list { display: flex; flex-direction: column; gap: 10px; margin: 10px 0 12px; max-width: 760px; }
 .msc .msc-new { max-width: 760px; margin-bottom: 12px; }
+/* Search in the connected Pages dialog: fixed above the scrolling list; 16px so a phone does not zoom in. */
+.msc-q { flex: none; font-size: 16px; min-width: 0; box-sizing: border-box; }
+.msc-acc[hidden], .msc-none[hidden] { display: none; }
 .msc-form-head { display: flex; align-items: center; gap: 8px; font-size: 16px; margin-bottom: 8px; }
 .msc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
 .msc-field label { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; color: var(--text2); margin-bottom: 4px; }
@@ -5939,6 +5947,9 @@ a.cp-mi.gh-more-conn { text-decoration: none; color: inherit; }
 .msc-app { display: inline-flex; line-height: 0; }
 .msc-app.soon { opacity: .38; filter: grayscale(.6); }
 .msc-acc .lv-actions .msc-del { color: var(--danger-ink, #b3261e); border-color: color-mix(in srgb, var(--danger-ink, #b3261e) 40%, transparent); }
+/* Card actions as icon buttons: 44px squares, the name in the tooltip. */
+.msc-acts .msc-ib { width: 44px; height: 44px; padding: 0; justify-content: center; font-size: 20px; }
+.msc-acts .msc-ib .ic { width: 20px; height: 20px; }
 /* Instagram on the Meta card */
 .msc-ig-tick { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; font-size: 15px; cursor: pointer; }
 .msc-ig-tick input { width: 20px; height: 20px; }

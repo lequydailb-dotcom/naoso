@@ -1,198 +1,299 @@
-/* ui-actions.js - dashboard NHẬN lệnh từ tool naota_ui và trả kết quả (Voice V1, spec mục 6).
+/* ui-actions.js - phía trình duyệt của tool naota_ui (Voice V1, spec mục 6).
 
-   Server bắn frame {"type":"ui_action","id","action","target","session_id"} qua /ws khi model
-   gọi tool naota_ui. File này: kiểm lại target (không tin server tuyệt đối vì đây là bên thực
-   hiện), chạy bằng đúng những hàm dashboard đã có (NaotaNav.go, NaotaOpenVaultPath,
-   NaotaTasks.show), rồi gửi {"action":"ui_result","id","ok","detail"} về để tool trả lời model
-   ngay trong lượt.
+   Khi model gọi naota_ui, server đẩy xuống /ws một frame
+   {"type":"ui_action","id","action","target","session_id"}. Ở đây ta:
+   1. kiểm lại target (trình duyệt là bên làm thật, nên không tin server mù quáng);
+   2. làm việc đó bằng các hàm dashboard có sẵn (NaotaNav, NaotaOpenVaultPath, NaotaTasks...);
+   3. trả {"action":"ui_result","id","ok","detail"} để tool trả lời model ngay trong lượt.
 
-   Tab đang xem phiên KHÁC với session_id trong frame thì trả `skipped=true` (server bỏ qua,
-   chờ tab đúng phiên). Không có session_id thì mọi tab đều làm.
+   Frame ghi session_id của phiên khác với phiên tab này đang xem thì trả skipped=true để
+   server chờ tab đúng phiên. Frame không ghi session_id thì tab nào cũng làm.
 
-   Phần kiểm (validate) tách thuần để test bằng node. Ghi chú: KHÔNG dùng ký tự em dash. */
+   validate() là hàm thuần, test node nạp thẳng file này để gọi. */
 (function () {
-  "use strict";
+	'use strict';
 
-  // Cùng danh sách với RAIL_ITEMS trong console.js và PAGES trong plugin naota-ui.
-  var PAGES = ["home", "chat", "settings", "workspace", "teams", "skills", "chatbots", "conversations", "files",
-               "terminal", "coding", "browser", "tasks", "webhooks", "learn", "office", "models", "channels", "mcp", "plugins",
-               "packs", "logs", "account", "usage", "logins", "pet", "share"];
-  // Nhóm trên thanh bên (accordion). Cùng danh sách với RAIL_GROUPS trong console.js và GROUPS
-  // trong plugin naota-ui. Mở một NHÓM khác với mở một TRANG: người dùng hay muốn bung phần
-  // đang gập lại để nhìn xem có gì, chứ chưa chọn trang nào.
-  // "code" left the rail (Terminal now sits in nang_cao); an old "code" still opens nang_cao.
-  var GROUPS = ["bo_nao", "nang_luc", "viec", "ket_noi", "nang_cao", "he_thong"];
-  var ACTIONS = ["open_page", "open_file", "open_task", "scroll", "open_group", "sidebar"];
-  // Phạm vi cuộn. Cùng danh sách với SCROLL_TARGETS trong server/ui_targets.py. `top`/`bottom` để
-  // TRANG NÀY tự chọn (xem khungCuonTrang): người nói "cuộn xuống" muốn cuộn thứ họ đang nhìn, mà chỉ
-  // trình duyệt mới biết đang có trang nội dung nào mở và nó có cuộn được không.
-  var SCROLLS = ["top", "bottom", "page_top", "page_bottom", "chat_top", "chat_bottom"];
+	// Trùng danh sách RAIL_ITEMS (console.js) và PAGES (server/ui_targets.py).
+	const PAGES = [
+		'home',
+		'chat',
+		'settings',
+		'workspace',
+		'teams',
+		'skills',
+		'chatbots',
+		'conversations',
+		'files',
+		'terminal',
+		'coding',
+		'browser',
+		'tasks',
+		'webhooks',
+		'learn',
+		'office',
+		'models',
+		'channels',
+		'mcp',
+		'plugins',
+		'packs',
+		'logs',
+		'account',
+		'usage',
+		'logins',
+		'pet',
+		'share',
+	];
+	// Nhóm gập/mở trên thanh bên, trùng RAIL_GROUPS (console.js) và GROUPS (ui_targets.py).
+	// Mở nhóm là để người dùng nhìn bên trong có gì, chưa phải chọn trang.
+	const GROUPS = ['bo_nao', 'nang_luc', 'viec', 'ket_noi', 'nang_cao', 'he_thong'];
+	const ACTIONS = ['open_page', 'open_file', 'open_task', 'scroll', 'open_group', 'sidebar'];
+	// Trùng SCROLL_TARGETS (ui_targets.py). `top`/`bottom` để trình duyệt tự chọn khung: chỉ nó
+	// biết lúc này đang mở trang nào và trang đó có cuộn được không.
+	const SCROLLS = ['top', 'bottom', 'page_top', 'page_bottom', 'chat_top', 'chat_bottom'];
 
-  // Hàm rào dịch. validate() chạy cả dưới node (test_ui_actions.js require thẳng file này), nơi
-  // `window` CHƯA KHAI BÁO: đọc thẳng là ReferenceError, nên phải hỏi bằng typeof. Ngoài trình
-  // duyệt thì tra vi.json để câu báo lỗi vẫn là chữ đọc được chứ không phải mã khoá.
-  // `detail`/`error` ở đây quay về model qua tool naota_ui, theo cùng ngôn ngữ giao diện như
-  // mấy câu ui.scroll_* bên dưới.
-  function tw(k, v) {
-    if (typeof window !== "undefined" && window.t) return window.t(k, v);
-    var s = k;
-    try { s = require("./i18n/vi.json")[k] || k; } catch (e) { /* không có require */ }
-    return String(s).replace(/\{(\w+)\}/g, function (m, ten) {
-      return (v && v[ten] != null) ? String(v[ten]) : m;
-    });
-  }
+	// Tên cũ vẫn còn trong lệnh đã lưu hay trong trí nhớ model.
+	const OLD_PAGE_IDS = { kanban: 'tasks', selfimprove: 'tasks' };
+	const OLD_GROUP_IDS = { code: 'nang_cao' };
 
-  function validate(frame) {
-    frame = frame || {};
-    var action = String(frame.action || "");
-    var target = String(frame.target || "").trim();
-    if (ACTIONS.indexOf(action) < 0) return { ok: false, error: tw("ui.err_action", { action: action }) };
-    if (action === "open_page") {
-      // Kanban and Scheduled became the Tasks page; an old id from a model or a saved command still opens it.
-      if (target === "kanban" || target === "selfimprove") target = "tasks";
-      if (PAGES.indexOf(target) < 0) return { ok: false, error: tw("ui.err_page", { page: target }) };
-    } else if (action === "open_file") {
-      var p = target.replace(/\\/g, "/");
-      if (!p) return { ok: false, error: tw("ui.err_no_path") };
-      if (p.charAt(0) === "/" || p.charAt(0) === "~" || /^[a-zA-Z]:/.test(p) || /^[a-z]+:\/\//i.test(p)
-          || p.split("/").indexOf("..") >= 0) {
-        return { ok: false, error: tw("ui.err_path_relative") };
-      }
-      target = p.replace(/^\.\//, "");
-    } else if (action === "open_task") {
-      if (!target || !/^[\w.\-:]+$/.test(target)) return { ok: false, error: tw("ui.err_task_id") };
-    } else if (action === "scroll") {
-      if (SCROLLS.indexOf(target) < 0) return { ok: false, error: tw("ui.err_scroll", { list: SCROLLS.join(", ") }) };
-    } else if (action === "open_group") {
-      if (target === "code") target = "nang_cao";
-      if (GROUPS.indexOf(target) < 0) return { ok: false, error: tw("ui.err_group", { group: target }) };
-    } else if (action === "sidebar") {
-      if (target !== "open" && target !== "close") return { ok: false, error: tw("ui.err_sidebar") };
-    }
-    return { ok: true, action: action, target: target };
-  }
+	// Hàm rào dịch. Dưới node không có biến `window` (đọc thẳng là ReferenceError) nên phải hỏi
+	// bằng typeof; khi đó tra vi.json để câu lỗi gửi về model vẫn là chữ thật, không phải mã khoá.
+	function tw(key, vars) {
+		if (typeof window !== 'undefined' && window.t) return window.t(key, vars);
+		let text = key;
+		// Trình duyệt cũ không có window.t lẫn require: giữ nguyên mã khoá.
+		try {
+			text = require('./i18n/vi.json')[key] || key;
+		} catch {}
+		return String(text).replace(/\{(\w+)\}/g, (hole, name) =>
+			vars && vars[name] != null ? String(vars[name]) : hole,
+		);
+	}
 
-  if (typeof module !== "undefined" && module.exports) module.exports = { validate: validate, PAGES: PAGES, GROUPS: GROUPS, SCROLLS: SCROLLS };
-  if (typeof document === "undefined") return;   // node: chỉ lấy hàm thuần
+	const reject = (error) => ({ ok: false, error: error });
 
-  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+	// Đường dẫn phải nằm trong bộ não: không gốc tuyệt đối, không ổ đĩa, không scheme, không "..".
+	const isRelativeVaultPath = (path) =>
+		!/^[/~]/.test(path) &&
+		!/^[a-zA-Z]:/.test(path) &&
+		!/^[a-z]+:\/\//i.test(path) &&
+		!path.split('/').includes('..');
 
-  function cuonDuoc(el) {
-    if (!el || el.scrollHeight - el.clientHeight <= 4) return false;
-    var oy = "";
-    try { oy = window.getComputedStyle(el).overflowY; } catch (e) { oy = "auto"; }
-    return oy === "auto" || oy === "scroll" || oy === "overlay";
-  }
+	// Trả lỗi (đối tượng) hoặc target đã chuẩn hoá (chuỗi).
+	const CHECKERS = {
+		open_page(target) {
+			const page = OLD_PAGE_IDS[target] || target;
+			return PAGES.includes(page) ? page : reject(tw('ui.err_page', { page: page }));
+		},
+		open_file(target) {
+			const path = target.replace(/\\/g, '/');
+			if (!path) return reject(tw('ui.err_no_path'));
+			if (!isRelativeVaultPath(path)) return reject(tw('ui.err_path_relative'));
+			return path.replace(/^\.\//, '');
+		},
+		open_task(target) {
+			return /^[\w.\-:]+$/.test(target) ? target : reject(tw('ui.err_task_id'));
+		},
+		scroll(target) {
+			return SCROLLS.includes(target)
+				? target
+				: reject(tw('ui.err_scroll', { list: SCROLLS.join(', ') }));
+		},
+		open_group(target) {
+			const group = OLD_GROUP_IDS[target] || target;
+			return GROUPS.includes(group) ? group : reject(tw('ui.err_group', { group: group }));
+		},
+		sidebar(target) {
+			return target === 'open' || target === 'close' ? target : reject(tw('ui.err_sidebar'));
+		},
+	};
 
-  /* Khung cuộn của TRANG NỘI DUNG đang mở, hoặc null khi đang ở cockpit / trang không có gì
-     để cuộn. Đây là chỗ sửa BUG-001: trước đây "cuộn xuống" luôn nhắm #chatArea nên đứng ở
-     trang Tự học hay Việc định kỳ thì danh sách đứng im.
+	function validate(frame) {
+		const input = frame || {};
+		const action = String(input.action || '');
+		if (!ACTIONS.includes(action)) return reject(tw('ui.err_action', { action: action }));
+		const checked = CHECKERS[action](String(input.target || '').trim());
+		if (typeof checked !== 'string') return checked;
+		return { ok: true, action: action, target: checked };
+	}
 
-     #cviewBody là khung cuộn mặc định của mọi trang. Vài trang dán sát mép (.cview-flush:
-     Terminal, trình sửa file) tắt cuộn ở đó và tự cuộn bên trong, nên phải tìm tiếp con cháu
-     nào cuộn được và lấy cái CAO NHẤT (khung chính, không phải một danh sách nhỏ trong góc). */
-  function khungCuonTrang() {
-    var cview = document.getElementById("cview");
-    if (!cview || !cview.getClientRects().length) return null;    // cockpit: cview đang ẩn
-    var body = document.getElementById("cviewBody");
-    if (cuonDuoc(body)) return body;
-    var goc = body || cview, tot = null;
-    var con = goc.querySelectorAll("*");
-    for (var i = 0; i < con.length; i++) {
-      if (!cuonDuoc(con[i]) || !con[i].getClientRects().length) continue;
-      if (!tot || con[i].clientHeight > tot.clientHeight) tot = con[i];
-    }
-    return tot;
-  }
+	if (typeof module !== 'undefined' && module.exports) {
+		module.exports = { validate: validate, PAGES: PAGES, GROUPS: GROUPS, SCROLLS: SCROLLS };
+	}
+	// Dưới node chỉ cần phần kiểm ở trên.
+	if (typeof document === 'undefined') return;
 
-  async function execute(v) {
-    if (v.action === "open_page") {
-      if (window.NaotaNav && typeof window.NaotaNav.go === "function") { window.NaotaNav.go(v.target); return { ok: true, detail: "" }; }
-      return { ok: false, detail: tw("ui.err_nav_not_ready") };
-    }
-    if (v.action === "open_file") {
-      if (typeof window.NaotaOpenVaultPath === "function") { window.NaotaOpenVaultPath(v.target); return { ok: true, detail: "" }; }
-      if (typeof window.NaotaEditFile === "function") { window.NaotaEditFile(v.target); return { ok: true, detail: "" }; }
-      return { ok: false, detail: tw("ui.err_opener_not_ready") };
-    }
-    if (v.action === "open_task") {
-      if (window.NaotaNav && typeof window.NaotaNav.go === "function") window.NaotaNav.go("tasks");
-      // Kanban jobs live on the Tasks page (tasks.js, lazy). Wait up to ~3 s for it to load its data.
-      for (var i = 0; i < 30; i++) {
-        var nv = window.NaotaTasks;
-        if (nv && typeof nv.ready === "function" && nv.ready()) {
-          var shown = false;
-          try { shown = await nv.show(v.target); } catch (e) {}
-          return shown ? { ok: true, detail: "" } : { ok: false, detail: tw("ui.err_task_missing") };
-        }
-        await sleep(100);
-      }
-      return { ok: false, detail: tw("ui.err_kanban_slow") };
-    }
-    if (v.action === "open_group") {
-      if (window.NaotaNav && typeof window.NaotaNav.openGroup === "function") {
-        return window.NaotaNav.openGroup(v.target)
-          ? { ok: true, detail: "" } : { ok: false, detail: tw("ui.err_group_missing") };
-      }
-      return { ok: false, detail: tw("ui.err_nav_not_ready") };
-    }
-    if (v.action === "sidebar") {
-      if (window.NaotaNav && typeof window.NaotaNav.setCollapsed === "function") {
-        window.NaotaNav.setCollapsed(v.target === "close");
-        return { ok: true, detail: "" };
-      }
-      return { ok: false, detail: tw("ui.err_nav_not_ready") };
-    }
-    if (v.action === "scroll") {
-      var len = v.target.indexOf("top") >= 0;
-      var pham_vi = v.target.indexOf("page") === 0 ? "page" : (v.target.indexOf("chat") === 0 ? "chat" : "auto");
-      var chat = document.getElementById("chatArea");
-      var el = null, ten = "";
-      if (pham_vi !== "chat") {
-        el = khungCuonTrang();
-        // Trang "Trò chuyện" bê thẳng #chatArea vào khung nội dung (chat-zoom.js), nên khung
-        // cuộn của trang CHÍNH LÀ khung chat: gọi tên cho đúng thứ vừa cuộn.
-        ten = el && el === chat ? tw("ui.scroll_chat") : tw("ui.scroll_page");
-      }
-      if (!el && pham_vi !== "page") {
-        el = chat;
-        ten = tw("ui.scroll_chat");
-        if (el && !cuonDuoc(el)) { el = null; ten = ""; }
-      }
-      if (!el) {
-        if (pham_vi === "page") return { ok: false, detail: tw("ui.scroll_no_page") };
-        // Không khung nào cuộn được (màn hẹp, cả trang là một dải dọc): cuộn chính tài liệu.
-        window.scrollTo({ top: len ? 0 : document.body.scrollHeight, behavior: "smooth" });
-        return { ok: true, detail: tw("ui.scroll_window") };
-      }
-      try { el.scrollTo({ top: len ? 0 : el.scrollHeight, behavior: "smooth" }); }
-      catch (e) { el.scrollTop = len ? 0 : el.scrollHeight; }
-      return { ok: true, detail: ten };
-    }
-    return { ok: false, detail: tw("ui.err_unsupported") };
-  }
+	const wait = (ms) => new Promise((resume) => setTimeout(resume, ms));
+	const done = (detail) => ({ ok: true, detail: detail || '' });
+	const failed = (detail) => ({ ok: false, detail: detail });
 
-  function send(obj) {
-    try { if (typeof window.NaotaWsSend === "function") window.NaotaWsSend(obj); } catch (e) {}
-  }
+	// Một hàm của NaotaNav đã gắn đúng `this`, hoặc null khi trang chưa dựng xong thanh điều hướng.
+	const navFn = (name) => {
+		const nav = window.NaotaNav;
+		return nav && typeof nav[name] === 'function' ? nav[name].bind(nav) : null;
+	};
 
-  function currentSid() {
-    try { return (window.NaotaSessions && window.NaotaSessions.current()) || ""; } catch (e) { return ""; }
-  }
+	function canScroll(node) {
+		if (!node || node.scrollHeight - node.clientHeight <= 4) return false;
+		let overflow;
+		try {
+			overflow = window.getComputedStyle(node).overflowY;
+		} catch (e) {
+			overflow = 'auto';
+		}
+		return ['auto', 'scroll', 'overlay'].includes(overflow);
+	}
 
-  async function handle(frame) {
-    frame = frame || {};
-    var id = String(frame.id || "");
-    if (!id) return;
-    var want = String(frame.session_id || "");
-    if (want && want !== currentSid()) { send({ action: "ui_result", id: id, ok: false, skipped: true, detail: "" }); return; }
-    var v = validate(frame);
-    if (!v.ok) { send({ action: "ui_result", id: id, ok: false, detail: v.error }); return; }
-    var r;
-    try { r = await execute(v); } catch (e) { r = { ok: false, detail: String(e && e.message || e) }; }
-    send({ action: "ui_result", id: id, ok: !!r.ok, detail: r.detail || "" });
-    try { if (window.NaotaUiActions && typeof window.NaotaUiActions.onDone === "function") window.NaotaUiActions.onDone(v, r); } catch (e) {}
-  }
+	/* Khung cuộn của trang nội dung đang mở, null khi đang ở cockpit hay trang không cuộn được.
+	   (BUG-001: trước kia "cuộn xuống" luôn nhắm #chatArea, nên ở trang Tự học hay Việc định kỳ
+	   danh sách đứng im.) Mặc định là #cviewBody. Trang dán sát mép (.cview-flush: Terminal,
+	   trình sửa file) tắt cuộn ở đó và cuộn bên trong, nên ta lấy khung con cuộn được cao nhất,
+	   tức khung chính, không phải một danh sách nhỏ. */
+	function pageScroller() {
+		const view = document.getElementById('cview');
+		if (!view || view.getClientRects().length === 0) return null;
+		const body = document.getElementById('cviewBody');
+		if (canScroll(body)) return body;
+		let tallest = null;
+		for (const node of (body || view).querySelectorAll('*')) {
+			if (!canScroll(node) || node.getClientRects().length === 0) continue;
+			if (tallest === null || node.clientHeight > tallest.clientHeight) tallest = node;
+		}
+		return tallest;
+	}
 
-  window.NaotaUiActions = { validate: validate, handle: handle, PAGES: PAGES, GROUPS: GROUPS, onDone: null };
+	// Chọn khung cần cuộn theo phạm vi: trả [khung, tên hiện cho model] hoặc [null, ''].
+	function pickScroller(scope) {
+		const chatArea = document.getElementById('chatArea');
+		if (scope !== 'chat') {
+			const page = pageScroller();
+			// Trang "Trò chuyện" đặt chính #chatArea vào khung nội dung (chat-zoom.js), nên khung
+			// vừa tìm có thể chính là khung chat: gọi đúng tên của nó.
+			if (page) return [page, tw(page === chatArea ? 'ui.scroll_chat' : 'ui.scroll_page')];
+		}
+		if (scope !== 'page' && canScroll(chatArea)) return [chatArea, tw('ui.scroll_chat')];
+		return [null, ''];
+	}
+
+	function scrollTo(target) {
+		const toTop = target.includes('top');
+		let scope = 'auto';
+		if (target.startsWith('page')) scope = 'page';
+		else if (target.startsWith('chat')) scope = 'chat';
+		const [box, label] = pickScroller(scope);
+		if (!box) {
+			if (scope === 'page') return failed(tw('ui.scroll_no_page'));
+			// Không khung nào cuộn được (màn hẹp, cả trang một dải dọc): cuộn chính tài liệu.
+			const y = toTop ? 0 : document.body.scrollHeight;
+			window.scrollTo({ top: y, behavior: 'smooth' });
+			return done(tw('ui.scroll_window'));
+		}
+		const y = toTop ? 0 : box.scrollHeight;
+		try {
+			box.scrollTo({ top: y, behavior: 'smooth' });
+		} catch (e) {
+			box.scrollTop = y;
+		}
+		return done(label);
+	}
+
+	async function openTask(id) {
+		const go = navFn('go');
+		if (go) go('tasks');
+		// Việc Kanban nằm ở trang Nhiệm vụ (tasks.js nạp lười): chờ nó có dữ liệu, tối đa ~3 giây.
+		for (let tries = 0; tries < 30; tries++) {
+			const board = window.NaotaTasks;
+			if (board && typeof board.ready === 'function' && board.ready()) {
+				// show() ném lỗi thì coi như không thấy việc đó.
+				let found = false;
+				try {
+					found = await board.show(id);
+				} catch {}
+				return found ? done() : failed(tw('ui.err_task_missing'));
+			}
+			await wait(100);
+		}
+		return failed(tw('ui.err_kanban_slow'));
+	}
+
+	const RUNNERS = {
+		open_page(target) {
+			const go = navFn('go');
+			if (!go) return failed(tw('ui.err_nav_not_ready'));
+			go(target);
+			return done();
+		},
+		open_file(target) {
+			const opener = [window.NaotaOpenVaultPath, window.NaotaEditFile].find(
+				(fn) => typeof fn === 'function',
+			);
+			if (!opener) return failed(tw('ui.err_opener_not_ready'));
+			opener.call(window, target);
+			return done();
+		},
+		open_task: openTask,
+		open_group(target) {
+			const openGroup = navFn('openGroup');
+			if (!openGroup) return failed(tw('ui.err_nav_not_ready'));
+			return openGroup(target) ? done() : failed(tw('ui.err_group_missing'));
+		},
+		sidebar(target) {
+			const setCollapsed = navFn('setCollapsed');
+			if (!setCollapsed) return failed(tw('ui.err_nav_not_ready'));
+			setCollapsed(target === 'close');
+			return done();
+		},
+		scroll: scrollTo,
+	};
+
+	const execute = async (command) =>
+		Object.hasOwn(RUNNERS, command.action)
+			? RUNNERS[command.action](command.target)
+			: failed(tw('ui.err_unsupported'));
+
+	// Socket đang đóng thì bỏ qua: server sẽ hết giờ chờ và tự báo.
+	function reply(payload) {
+		try {
+			if (typeof window.NaotaWsSend === 'function') window.NaotaWsSend(payload);
+		} catch {}
+	}
+
+	function viewingSession() {
+		try {
+			return (window.NaotaSessions && window.NaotaSessions.current()) || '';
+		} catch (e) {
+			return '';
+		}
+	}
+
+	async function handle(frame) {
+		const input = frame || {};
+		const id = String(input.id || '');
+		if (!id) return;
+		const forSession = String(input.session_id || '');
+		if (forSession && forSession !== viewingSession())
+			return reply({ action: 'ui_result', id: id, ok: false, skipped: true, detail: '' });
+		const command = validate(input);
+		if (!command.ok)
+			return reply({ action: 'ui_result', id: id, ok: false, detail: command.error });
+		let outcome;
+		try {
+			outcome = await execute(command);
+		} catch (e) {
+			outcome = { ok: false, detail: String((e && e.message) || e) };
+		}
+		reply({ action: 'ui_result', id: id, ok: Boolean(outcome.ok), detail: outcome.detail || '' });
+		// Lỗi của người nghe onDone không được làm hỏng kết quả đã gửi.
+		try {
+			const hooks = window.NaotaUiActions;
+			if (hooks && typeof hooks.onDone === 'function') hooks.onDone(command, outcome);
+		} catch {}
+	}
+
+	window.NaotaUiActions = {
+		validate: validate,
+		handle: handle,
+		PAGES: PAGES,
+		GROUPS: GROUPS,
+		onDone: null,
+	};
 })();

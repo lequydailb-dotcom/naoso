@@ -1,76 +1,94 @@
-"""docker-compose.hostinger.yml stays small enough for hPanel's compose editor.
+"""Keep docker-compose.hostinger.yml within what hPanel's compose editor will deploy.
 
-Run: python tests/run.py hostinger_compose_size
+Run with: python tests/run.py hostinger_compose_size
 
-Owner report 2026-11-14: hPanel's compose editor refused to Deploy, even after a one-line edit,
-because the file had grown to 33,167 characters against a limit of 32,768. The `guard` service
-(0.557.1) had added a full inline copy of docker/guard.py with all its docstrings and comments.
+History, all from owner reports:
+- 2026-11-14: Deploy was refused, even after changing one line. The file had reached 33,167
+  characters while hPanel stops at 32,768, because the `guard` service (0.557.1) embedded the whole
+  of docker/guard.py, docstrings and comments included. A trimmed copy (tools/sync_guard.py) fixed
+  it.
+- 2026-11-21: the Hostinger link broke again although docker-compose.yml deployed. At 28,386
+  characters the file looked fine, yet JSON with non-ASCII escaped turned it into 35,485, since
+  each Vietnamese letter becomes six characters. Comments went English and pure ASCII.
+- Later: an installer adding a domain saw the same error on a 23,847-character file. Base64,
+  another usual way to ship a file in a request, adds a third (31,796), so a small edit was
+  enough to cross the line. Comments were trimmed again.
 
-The fix inlines a compact copy (tools/sync_guard.py). This test keeps the file under the limit
-with room left for the installer's own edits in that editor (a domain in the Traefik labels, a
-port, a name). Hostinger does not publish what it measures, so every plausible way of counting must
-fit: characters, UTF-8 bytes, and the text once it is encoded for transport.
+Hostinger never says how it counts, so the file must pass every likely measure: characters,
+UTF-8 bytes, both JSON flavours and base64 (also with the CRLF line ends a browser text box may
+send), each with spare room for the installer's own edits (a domain in the Traefik labels, a
+port, a name).
 
-Owner report 2026-11-21: the Hostinger link failed again while docker-compose.yml deployed fine.
-The file was 28,386 characters then, under the limit, but 35,485 once JSON-encoded: an encoder
-that escapes non-ASCII writes every Vietnamese letter as six characters. The comments are now
-English and ASCII only, and this test also counts the encoded forms.
-
-Later an installer setting up a domain hit the same message with the 23,847-character
-file. Base64, another common way to carry a file in a request, makes it a third longer (31,796), so
-a short edit crossed the limit. The comments were cut again, and this test counts base64 as well,
-also with CRLF line ends as a browser's text box may send them.
-
-Over budget? Shorten comments in docker-compose.hostinger.yml (the long explanations belong in
-docs/dev/hostinger-compose.md or in docker/guard.py), never the settings themselves.
+If this fails, shorten the comments in docker-compose.hostinger.yml (long explanations live in
+docs/dev/hostinger-compose.md or docker/guard.py). Never remove settings to make room.
 """
+
 from _paths import ROOT  # noqa: E402,F401
 import base64
 import json
 import sys
 
-FAIL = []
+failed_checks = []
 
 
-def check(label, ok):
-    print(("PASS" if ok else "FAIL") + ": " + label)
-    if not ok:
-        FAIL.append(label)
+def check(label, passed):
+    print(f'{"PASS" if passed else "FAIL"}: {label}')
+    if not passed:
+        failed_checks.append(label)
 
 
-HPANEL_LIMIT = 32768           # characters hPanel's compose editor accepts before it blocks Deploy
-EDIT_ROOM = 2048               # kept free for what the installer types into that editor
+HPANEL_LIMIT = 32768  # hPanel blocks Deploy once the editor holds more characters than this
+EDIT_ROOM = 2048  # headroom for whatever the installer types in that editor
 BUDGET = HPANEL_LIMIT - EDIT_ROOM
+ROOM_NOTE = f"leaves {EDIT_ROOM} for the installer's edits"
 
-text = (ROOT / "docker-compose.hostinger.yml").read_text(encoding="utf-8")
-chars, size = len(text), len(text.encode("utf-8"))
-print(f"docker-compose.hostinger.yml: {chars} characters, {size} bytes (budget {BUDGET})")
-check(f"under hPanel's {HPANEL_LIMIT} characters", chars <= HPANEL_LIMIT)
-check(f"under {HPANEL_LIMIT} bytes too", size <= HPANEL_LIMIT)
-check(f"leaves {EDIT_ROOM} for the installer's edits, counted in characters", chars <= BUDGET)
-check(f"leaves {EDIT_ROOM} for the installer's edits, counted in bytes", size <= BUDGET)
+compose = (ROOT / 'docker-compose.hostinger.yml').read_text(encoding='utf-8')
+char_count = len(compose)
+byte_count = len(compose.encode('utf-8'))
+print(
+    f'docker-compose.hostinger.yml: {char_count} characters, {byte_count} bytes (budget {BUDGET})'
+)
+check(f"within hPanel's {HPANEL_LIMIT} characters", char_count <= HPANEL_LIMIT)
+check(f'within {HPANEL_LIMIT} bytes as well', byte_count <= HPANEL_LIMIT)
+check(f'{ROOM_NOTE}, counted in characters', char_count <= BUDGET)
+check(f'{ROOM_NOTE}, counted in bytes', byte_count <= BUDGET)
 
-# Encoded for transport. JSON as JavaScript writes it keeps non-ASCII; as PHP writes it by default,
-# non-ASCII becomes \uXXXX and every "/" becomes "\/". The quotes around the string are not counted.
-js_json = len(json.dumps(text, ensure_ascii=False)) - 2
-php_json = len(json.dumps(text, ensure_ascii=True)) - 2 + text.count("/")
-print(f"JSON-encoded: {js_json} (non-ASCII kept), {php_json} (non-ASCII and slashes escaped)")
-check(f"leaves {EDIT_ROOM} for the installer's edits, JSON-encoded", js_json <= BUDGET)
-check(f"leaves {EDIT_ROOM} for the installer's edits, JSON-encoded with non-ASCII and slashes escaped",
-      php_json <= BUDGET)
-# Base64: four characters for every three bytes, with the line ends a browser's text box may turn into CRLF.
-b64 = len(base64.b64encode(text.encode("utf-8")))
-b64_crlf = len(base64.b64encode(text.replace("\n", "\r\n").encode("utf-8")))
-print(f"base64: {b64}, with CRLF line ends: {b64_crlf}")
-check(f"leaves {EDIT_ROOM} for the installer's edits, base64-encoded", b64 <= BUDGET)
-check(f"leaves {EDIT_ROOM} for the installer's edits, base64-encoded with CRLF line ends", b64_crlf <= BUDGET)
-non_ascii = sorted({c for c in text if ord(c) > 127})
-check("ASCII only (an escaped non-ASCII character costs six)", not non_ascii)
-if non_ascii:
-    print("non-ASCII characters:", "".join(non_ascii[:40]))
 
-if FAIL:
-    print("\nFAILED:", ", ".join(FAIL))
+def json_length(text, escape_non_ascii):
+    """Length of the JSON string body (outer quotes dropped).
+
+    A JavaScript encoder keeps non-ASCII as is. PHP's default turns non-ASCII into \\uXXXX and
+    also writes every "/" as "\\/", so that case adds one character per slash.
+    """
+    body = len(json.dumps(text, ensure_ascii=escape_non_ascii)) - 2
+    return body + text.count('/') if escape_non_ascii else body
+
+
+js_length = json_length(compose, escape_non_ascii=False)
+php_length = json_length(compose, escape_non_ascii=True)
+print(f'JSON-encoded: {js_length} (non-ASCII kept), {php_length} (non-ASCII and slashes escaped)')
+check(f'{ROOM_NOTE}, JSON-encoded', js_length <= BUDGET)
+check(f'{ROOM_NOTE}, JSON-encoded with non-ASCII and slashes escaped', php_length <= BUDGET)
+
+
+def base64_length(text):
+    """Base64 spends four characters on every three bytes."""
+    return len(base64.b64encode(text.encode('utf-8')))
+
+
+plain_b64 = base64_length(compose)
+crlf_b64 = base64_length(compose.replace('\n', '\r\n'))
+print(f'base64: {plain_b64}, with CRLF line ends: {crlf_b64}')
+check(f'{ROOM_NOTE}, base64-encoded', plain_b64 <= BUDGET)
+check(f'{ROOM_NOTE}, base64-encoded with CRLF line ends', crlf_b64 <= BUDGET)
+
+wide_chars = sorted({ch for ch in compose if ord(ch) > 127})
+check('pure ASCII (each escaped non-ASCII character costs six)', not wide_chars)
+if wide_chars:
+    print('non-ASCII characters:', ''.join(wide_chars[:40]))
+
+if failed_checks:
+    print('\nFAILED:', ', '.join(failed_checks))
     print("Shorten comments in docker-compose.hostinger.yml; see this file's docstring.")
     sys.exit(1)
-print("\nOK - test_hostinger_compose_size: all passed")
+print('\nOK - test_hostinger_compose_size: all passed')

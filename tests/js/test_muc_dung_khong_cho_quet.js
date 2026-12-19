@@ -1,59 +1,83 @@
-/* Trang Mức dùng KHÔNG được đứng chờ quét log mới vẽ.
+/*
+ * The Usage page must NOT wait for the log scan before drawing.
+ *
+ *   node tests/js/test_muc_dung_khong_cho_quet.js
+ *
+ * Reported: the Usage page lagged on every visit, stuck on "Đang dựng chỉ số token...".
+ *
+ * Measured on a real machine: `~/.claude/projects` held 651 files, 602 MB, and a full scan took
+ * 27 SECONDS. render() called load(true), that is `/usage/summary?refresh=1`, so not one row was
+ * drawn until the scan finished, although the previous figures were already in the index.
+ *
+ * The contract after the fix, pinned here:
+ *   - render() draws straight away from the current index: load(false), not load(true);
+ *   - only then is a background scan started through `/usage/refresh`;
+ *   - a scan that changed nothing does not redraw (no pointless flicker);
+ *   - a user who has left the page meanwhile does not get it drawn over what they are viewing.
+ * CI only has node, so the contract is checked in the source.
+ */
+const fs = require('fs');
+const path = require('path');
 
-       node tests/js/test_muc_dung_khong_cho_quet.js
+const usageSource = fs.readFileSync(
+  path.join(__dirname, '..', '..', 'dashboard', 'usage.js'),
+  'utf8',
+);
 
-   Lỗi đã gặp: "trang mức dùng mỗi lần vào cũng rất lag", trang đứng
-   ở chữ "Đang dựng chỉ số token...".
+const failures = [];
+function check(label, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${label}`);
+  if (!passed) failures.push(label);
+}
 
-   Đo được trên một máy thật: `~/.claude/projects` có 651 file và 602 MB, quét đầy đủ mất 27
-   GIÂY. Mà `render()` gọi `load(true)`, tức `/usage/summary?refresh=1`, tức CHỜ quét xong mới
-   vẽ dòng nào - trong khi số liệu cũ đã nằm sẵn trong chỉ số, chẳng việc gì phải giấu đi.
+// The body of an indented function, from right after its opening line to its closing brace.
+function bodyAfter(openingLine) {
+  const afterOpening = usageSource.split(openingLine)[1] || '';
+  return afterOpening.split('\n\t}')[0];
+}
 
-   Hợp đồng sau khi sửa, và đây là thứ file này khoá lại:
-     - render() vẽ ngay bằng chỉ số đang có: `load(false)`, KHÔNG phải `load(true)`.
-     - rồi mới đi quét ở nền qua `/usage/refresh`.
-     - quét xong mà KHÔNG động tới gì thì đừng vẽ lại (tránh nháy trang vô cớ).
-     - người dùng rời trang giữa chừng thì đừng vẽ đè lên trang họ đang xem.
+// Every render() check looks inside render() only.
+const renderBody = bodyAfter('function render(el) {');
+check('render() was found', renderBody.length > 0);
 
-   CI chỉ có node nên file này khoá phần hợp đồng đọc được từ mã nguồn. */
-const fs = require("fs");
-const path = require("path");
+// 1. Draw now, scan later.
+check(
+  'CANARY: render() draws from the current index (fetchAndPaint(false))',
+  /\bfetchAndPaint\(false\)/.test(renderBody),
+);
+check(
+  'CANARY: render() no longer waits for a scan (fetchAndPaint(true))',
+  !/\bfetchAndPaint\(true\)/.test(renderBody),
+);
+check('CANARY: a background scan is started', /scanInBackground\(/.test(renderBody));
 
-const ROOT = path.join(__dirname, "..", "..");
-const SRC = fs.readFileSync(path.join(ROOT, "dashboard", "usage.js"), "utf8");
+// 2. The background scan behaves.
+const scanBody = bodyAfter('function scanInBackground(el) {');
+check('the background scan has its own function', scanBody.length > 0);
+check('CANARY: it goes through /usage/refresh', /fetch\('\/usage\/refresh'/.test(scanBody));
+check(
+  'CANARY: it does not draw over a page the user has left',
+  /const stillHere = el\.isConnected && view\.root === el;/.test(scanBody) &&
+    /if \(stillHere && /.test(scanBody),
+);
+check('CANARY: nothing changed means no redraw', /scanChangedAnything\(/.test(scanBody));
+const changeSignals = [/claude_files/, /codex_files/, /api_events/, /quet_lai/];
+check(
+  'the change test looks at all three sources and the rescan flag',
+  changeSignals.every((signal) => signal.test(usageSource)),
+);
 
-const fails = [];
-const check = (name, cond) => { console.log((cond ? "ok   " : "FAIL ") + name); if (!cond) fails.push(name); };
+// 3. load() still sends refresh explicitly. It builds `&refresh=` from its argument; if that
+// argument were dropped the server would default to refresh=1 and the page would wait again,
+// a regression nobody would notice.
+check(
+  'CANARY: fetchAndPaint() sends an explicit refresh value to the server',
+  /'&refresh=' \+\s*\(rescan \? 1 : 0\)/.test(usageSource),
+);
 
-// Thân hàm render() - mọi phép thử dưới đây soi đúng trong đó, không lẫn sang chỗ khác.
-const render = (SRC.split("function render(el) {")[1] || "").split("\n  }")[0];
-check("tìm thấy hàm render()", render.length > 0);
-
-// ============================================================
-// 1. Vẽ ngay, không chờ quét
-// ============================================================
-check("CANARY: render() vẽ bằng chỉ số đang có (load(false))", /\bload\(false\)/.test(render));
-check("CANARY: render() KHÔNG còn chờ quét xong mới vẽ (load(true))", !/\bload\(true\)/.test(render));
-check("CANARY: và có đi quét ở nền", /quetNen\(/.test(render));
-
-// ============================================================
-// 2. Quét nền phải lành
-// ============================================================
-const quet = (SRC.split("function quetNen(el) {")[1] || "").split("\n  }")[0];
-check("có hàm quét nền riêng", quet.length > 0);
-check("CANARY: quét nền đi đường /usage/refresh", /fetch\("\/usage\/refresh"/.test(quet));
-check("CANARY: rời trang giữa chừng thì không vẽ đè", /el\.isConnected/.test(quet) && /state\.el !== el/.test(quet));
-check("CANARY: không động tới gì thì không vẽ lại", /_co_thay_doi\(/.test(quet));
-check("cờ báo có thay đổi nhìn đủ cả ba nguồn + lượt quét lại",
-  /claude_files/.test(SRC) && /codex_files/.test(SRC) && /api_events/.test(SRC) && /quet_lai/.test(SRC));
-
-// ============================================================
-// 3. Đường gọi số liệu vẫn phải nói rõ refresh=0
-// ============================================================
-// load() ghép `&refresh=` từ tham số, nên nếu ai đó lỡ bỏ tham số đi thì server lấy mặc định
-// refresh=1 và trang lại đứng chờ y như cũ - lỗi quay lại mà không ai thấy.
-check("CANARY: load() vẫn gửi refresh tường minh lên server", /&refresh=" \+ \(doRefresh \? 1 : 0\)/.test(SRC));
-
-console.log("");
-if (fails.length) { console.log("THẤT BẠI " + fails.length + ": " + fails.join(", ")); process.exit(1); }
-console.log("OK - test_muc_dung_khong_cho_quet: tất cả pass");
+console.log('');
+if (failures.length) {
+  console.log(`THẤT BẠI ${failures.length}: ${failures.join(', ')}`);
+  process.exit(1);
+}
+console.log('OK - test_muc_dung_khong_cho_quet: tất cả pass');

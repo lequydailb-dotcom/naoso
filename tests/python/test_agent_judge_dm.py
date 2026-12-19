@@ -1,21 +1,31 @@
-"""T3 phần J: bộ phán xử ở chat riêng và tin chủ động (thiết kế 7.3, 7.4, 9; GOAL 12 ca 20).
+"""T3 part J: the judge in the private chat and for proactive messages (design 7.3, 7.4, 9;
+GOAL 12 case 20).
 
     python tests/run.py agent_judge_dm -v
 
-Kho SQLite tạm thật, engine phán xử GIẢ.
-- Câu hỏi trực tiếp của chủ ở chat riêng KHÔNG BAO GIỜ qua phán xử: đường chat riêng của host chỉ gỡ chờ, không gọi model.
-- Tin chủ động: speak / wait / silent theo điểm và ngưỡng; lỗi engine, hết giờ, JSON sai, engine chưa sẵn sàng: không gửi,
-  lý do ghi lại, dòng sổ lượt chốt đúng (hoàn khi chưa tới model). Không mất gì: người gọi giữ bản nháp và lý do của mình.
-- Lượt phán xử ở chat riêng hỏi `agent_daily_calls` (phần L, qua bộ chuyển `try_spend`) trước khi giữ chỗ; hết hạn mức thì
-  `waiting_quota`, không gọi engine.
-- Chờ: tin mới của chủ gỡ chờ, tạo lý do `wait_unblocked`, xét lại đúng một lần, `speak` thì gọi người gửi đã đăng ký;
-  hết 30 phút thì im có lý do hay một câu hỏi lại (khi có người gửi).
+Real temp SQLite stores, a FAKE judge engine.
+- A direct question from the owner in the private chat NEVER goes through the judge: the host's
+  private chat path only releases waits and calls no model.
+- Proactive message: speak / wait / silent from score against threshold. Engine error, timeout,
+  bad JSON or an engine that is not ready: nothing is sent, the reason is kept and the ledger row
+  closes correctly (refunded when the model was never reached). Nothing is lost: the caller keeps
+  its draft and reason.
+- A private chat judge turn asks `agent_daily_calls` (part L, through the `try_spend` adapter)
+  before reserving a slot; with the quota used up it is `waiting_quota` and the engine is not
+  called.
+- Waiting: a new owner message releases the wait, records a `wait_unblocked` reason and rejudges
+  exactly once; `speak` calls the registered sender. After 30 minutes it goes silent with a
+  reason, or asks one follow-up question when a sender exists.
 """
+
 import asyncio
 import json
 import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
 
-os.environ.pop("NAOTA_RESONANCE_CALL_CEILING", None)
+os.environ.pop('NAOTA_RESONANCE_CALL_CEILING', None)
 
 from _judge_world import TEMP, check, finish  # noqa: E402
 import agent_judge as AJ  # noqa: E402
@@ -23,181 +33,346 @@ import agent_judge_store as AJS  # noqa: E402
 import agent_ledger as AL  # noqa: E402
 import resonance_store as RS  # noqa: E402
 
+START_CLOCK = 1_800_000_000.0
+DEFAULT_DRAFT = 'Hôm nay doanh thu giảm 20%, anh xem chưa?'
 
-class Eng:
-    def __init__(self):
-        self.prompts = []
-        self.reply = json.dumps({"verdict": "silent", "score": 0.1, "reason": "thừa"})
-        self.exc = None
-        self.delay = 0.0
-        self.unavailable = False
+
+def judge_reply(verdict, score, reason, **extra):
+    return json.dumps({'verdict': verdict, 'score': score, 'reason': reason, **extra})
+
+
+@dataclass(eq=False)
+class ScriptedEngine:
+    """Judge engine double: replies with `reply`, or misbehaves on request."""
+
+    prompts: list = field(default_factory=list)
+    reply: str = judge_reply('silent', 0.1, 'thừa')
+    error: object = None
+    delay: float = 0.0
+    unavailable: bool = False
 
     async def ask(self, prompt, purpose, started):
         if self.unavailable:
-            raise AJ.EngineUnavailable("x")
+            raise AJ.EngineUnavailable('x')
         started()
         self.prompts.append(prompt)
         if self.delay:
             await asyncio.sleep(self.delay)
-        if self.exc:
-            raise self.exc
+        if self.error:
+            raise self.error
         return self.reply
 
 
-_n = [0]
+@dataclass(eq=False)
+class Rig:
+    """One judge wired to its own fresh stores, plus handles on everything the checks read."""
+
+    judge: object
+    engine: ScriptedEngine
+    key: str
+    clock: list
+    spent: list
+    ledger: object
+    wake: object
+    store: object
+
+    @property
+    def dm(self):
+        return f'dm:{self.key}'
+
+    def proactive(self, draft=DEFAULT_DRAFT, source='scan:1'):
+        return asyncio.run(
+            self.judge.judge_proactive(
+                agent_key=self.key,
+                context_ref=self.dm,
+                draft=draft,
+                source_event=source,
+                origin='scan',
+            )
+        )
+
+    def release_on(self, kind):
+        return self.judge.release_waits(self.dm, {'kind': kind})
+
+    def rejudge(self, items):
+        return asyncio.run(self.judge.process_released(items))
+
+    def judge_rows(self):
+        return [r for r in self.ledger.rows() if r['purpose'] == 'judge_batch']
 
 
-def make(spend=None, enabled=True):
-    _n[0] += 1
-    d = TEMP / f"dm-{_n[0]}"
-    d.mkdir()
-    gs = RS.GoalStore(d / "resonance.sqlite3")
-    owner = RS.Principal("owner", "owner", str(d))
-    ag = gs.agent_register(owner, "viet")
+rigs_built = [0]
+
+
+def new_rig(spend=None, enabled=True):
+    rigs_built[0] += 1
+    home = TEMP / f'dm-{rigs_built[0]}'
+    home.mkdir()
+    goals = RS.GoalStore(home / 'resonance.sqlite3')
+    owner = RS.Principal('owner', 'owner', str(home))
+    agent = goals.agent_register(owner, 'viet')
     if enabled:
-        ag = gs.agent_set_enabled(owner, "viet", True)
-    eng = Eng()
-    now = [1_800_000_000.0]
+        agent = goals.agent_set_enabled(owner, 'viet', True)
+    engine = ScriptedEngine()
+    clock = [START_CLOCK]
     spent = []
 
     def try_spend(key, purpose):
         spent.append((key, purpose))
-        return spend(key, purpose) if spend else (True, "")
-    js = AJS.JudgeStore(d / "agent_judge.sqlite3")
-    led = AL.CallLedger(gs)
-    wake = AL.WakeReasons(gs)
-    j = AJ.Judge(store=js, ledger=lambda: led, wake=lambda: wake, ask=AJ.mark_test_fake(eng.ask), clock=lambda: now[0],
-                 resonance_on=lambda k: True, try_spend=try_spend, timeout_s=1.0,
-                 history=lambda ctx: [{"who": "Chủ", "text": f"tin của {ctx}"}],
-                 agent_meta=lambda k: {"name": "Việt", "role_text": "Trợ lý bán hàng"})
-    return j, eng, ag["agent_key"], now, spent, led, wake, js
+        if spend:
+            return spend(key, purpose)
+        return (True, '')
+
+    store = AJS.JudgeStore(home / 'agent_judge.sqlite3')
+    ledger = AL.CallLedger(goals)
+    wake = AL.WakeReasons(goals)
+    judge = AJ.Judge(
+        store=store,
+        ledger=lambda: ledger,
+        wake=lambda: wake,
+        ask=AJ.mark_test_fake(engine.ask),
+        clock=lambda: clock[0],
+        resonance_on=lambda k: True,
+        try_spend=try_spend,
+        timeout_s=1.0,
+        history=lambda ctx: [{'who': 'Chủ', 'text': f'tin của {ctx}'}],
+        agent_meta=lambda k: {'name': 'Việt', 'role_text': 'Trợ lý bán hàng'},
+    )
+    return Rig(judge, engine, agent['agent_key'], clock, spent, ledger, wake, store)
 
 
-def run(c):
-    return asyncio.run(c)
+def is_silent_with(decision, code):
+    return decision['verdict'] == 'silent' and decision['silence_code'] == code
 
 
-def proactive(j, key, draft="Hôm nay doanh thu giảm 20%, anh xem chưa?", src="scan:1"):
-    return run(j.judge_proactive(agent_key=key, context_ref=f"dm:{key}", draft=draft, source_event=src, origin="scan"))
+def speak_wait_silent():
+    rig = new_rig()
+    rig.engine.reply = judge_reply('speak', 0.9, 'dữ kiện mới')
+    decision = rig.proactive()
+    check(
+        'speak: điểm >= ngưỡng thì nói',
+        (decision['verdict'], decision['score'], decision['threshold']) == ('speak', 0.9, 0.6),
+        decision,
+    )
+    contract = {
+        'decision_id',
+        'verdict',
+        'score',
+        'threshold',
+        'reason',
+        'wait_until',
+        'ask_clarify',
+    }
+    check('khuôn Decision theo hợp đồng', contract <= set(decision))
+    first_prompt = rig.engine.prompts[0]
+    check(
+        'prompt chỉ có lịch sử của đúng ngữ cảnh dm:<agent>',
+        f'tin của {rig.dm}' in first_prompt and 'team:' not in first_prompt,
+    )
+    rows = rig.judge_rows()
+    check(
+        'chat riêng: một dòng sổ lượt judge_batch có agent_key, obligation 0, ok',
+        len(rows) == 1
+        and (rows[0]['agent_key'], rows[0]['context_ref']) == (rig.key, rig.dm)
+        and rows[0]['obligation'] == 0
+        and rows[0]['status'] == 'ok',
+        rows,
+    )
+    check(
+        'chat riêng: hỏi agent_daily_calls (try_spend) trước khi giữ chỗ',
+        rig.spent == [(rig.key, 'proactive_judge')],
+        rig.spent,
+    )
+    rig.engine.reply = judge_reply('speak', 0.5, 'ít giá trị')
+    decision = rig.proactive(source='scan:2')
+    check(
+        'speak dưới ngưỡng: silent/below_threshold',
+        is_silent_with(decision, 'below_threshold'),
+        decision,
+    )
+    rig.engine.reply = judge_reply('silent', 0.2, 'thừa')
+    decision = rig.proactive(source='scan:3')
+    check('silent: không gửi', is_silent_with(decision, 'model_silent'), decision)
 
 
-# ═════ speak / wait / silent ═════
-j, eng, key, now, spent, led, wake, js = make()
-eng.reply = json.dumps({"verdict": "speak", "score": 0.9, "reason": "dữ kiện mới"})
-d = proactive(j, key)
-check("speak: điểm >= ngưỡng thì nói", d["verdict"] == "speak" and d["score"] == 0.9 and d["threshold"] == 0.6, d)
-check("khuôn Decision theo hợp đồng", {"decision_id", "verdict", "score", "threshold", "reason", "wait_until",
-                                       "ask_clarify"} <= set(d))
-check("prompt chỉ có lịch sử của đúng ngữ cảnh dm:<agent>", f"tin của dm:{key}" in eng.prompts[0]
-      and "team:" not in eng.prompts[0])
-row = [r for r in led.rows() if r["purpose"] == "judge_batch"]
-check("chat riêng: một dòng sổ lượt judge_batch có agent_key, obligation 0, ok",
-      len(row) == 1 and row[0]["agent_key"] == key and row[0]["context_ref"] == f"dm:{key}" and row[0]["obligation"] == 0
-      and row[0]["status"] == "ok", row)
-check("chat riêng: hỏi agent_daily_calls (try_spend) trước khi giữ chỗ", spent == [(key, "proactive_judge")], spent)
-eng.reply = json.dumps({"verdict": "speak", "score": 0.5, "reason": "ít giá trị"})
-d = proactive(j, key, src="scan:2")
-check("speak dưới ngưỡng: silent/below_threshold", d["verdict"] == "silent" and d["silence_code"] == "below_threshold", d)
-eng.reply = json.dumps({"verdict": "silent", "score": 0.2, "reason": "thừa"})
-d = proactive(j, key, src="scan:3")
-check("silent: không gửi", d["verdict"] == "silent" and d["silence_code"] == "model_silent", d)
+ENGINE_FAILURES = (
+    ('timeout', 'delay', 3.0, 'timeout', 'error'),
+    ('bad-json', 'reply', 'nên gửi nhé', 'bad_json', 'ok'),
+    ('engine-error', 'error', RuntimeError('x'), 'policy_error', 'error'),
+    ('unavailable', 'unavailable', True, 'engine_unavailable', 'refunded'),
+)
 
-# ═════ lỗi: không gửi, có lý do ═════
-for label, setup, code, status in (
-        ("timeout", lambda e: setattr(e, "delay", 3.0), "timeout", "error"),
-        ("bad-json", lambda e: setattr(e, "reply", "nên gửi nhé"), "bad_json", "ok"),
-        ("engine-error", lambda e: setattr(e, "exc", RuntimeError("x")), "policy_error", "error"),
-        ("unavailable", lambda e: setattr(e, "unavailable", True), "engine_unavailable", "refunded")):
-    j, eng, key, now, spent, led, wake, js = make()
-    setup(eng)
-    d = proactive(j, key)
-    check(f"{label}: silent/{code}, không gửi", d["verdict"] == "silent" and d["silence_code"] == code, d)
-    rows = [r for r in led.rows() if r["purpose"] == "judge_batch"]
-    check(f"{label}: dòng sổ lượt {status}", rows and rows[0]["status"] == status, rows)
-    check(f"{label}: quyết định im vẫn nằm trong lịch sử (không mất dấu)", j.decisions(key)[0]["decision_id"] == d["decision_id"])
 
-j, eng, key, now, spent, led, wake, js = make(spend=lambda k, p: (False, "hết lượt hôm nay"))
-d = proactive(j, key)
-check("hết agent_daily_calls: silent/waiting_quota, không gọi engine, không dòng sổ lượt",
-      d["silence_code"] == "waiting_quota" and eng.prompts == [] and led.rows() == [], d)
+def failures_send_nothing():
+    for label, attribute, value, code, status in ENGINE_FAILURES:
+        rig = new_rig()
+        setattr(rig.engine, attribute, value)
+        decision = rig.proactive()
+        check(f'{label}: silent/{code}, không gửi', is_silent_with(decision, code), decision)
+        rows = rig.judge_rows()
+        check(f'{label}: dòng sổ lượt {status}', rows and rows[0]['status'] == status, rows)
+        check(
+            f'{label}: quyết định im vẫn nằm trong lịch sử (không mất dấu)',
+            rig.judge.decisions(rig.key)[0]['decision_id'] == decision['decision_id'],
+        )
 
-# ═════ chờ, gỡ chờ, xét lại một lần ═════
-j, eng, key, now, spent, led, wake, js = make()
-sent = []
-j.register_sender(lambda dec, payload, mode: sent.append((dec["verdict"], payload.get("draft"), mode)))
-eng.reply = json.dumps({"verdict": "wait", "score": 0.7, "reason": "chủ đang bận", "wait_for": ["owner_message"]})
-d = proactive(j, key, draft="Bản nháp A")
-w = js.waits_of(key)
-check("wait: ghi lần chờ (tối đa 30 phút, điều kiện tin mới của chủ)", d["verdict"] == "wait" and len(w) == 1
-      and w[0]["until_kinds"] == ["owner_message"] and abs(w[0]["until_ts"] - now[0] - 1800) < 1, w)
-now[0] += 60
-check("sự kiện khác loại không gỡ chờ", j.release_waits(f"dm:{key}", {"kind": "speaker_done"}) == [])
-items = j.release_waits(f"dm:{key}", {"kind": "owner_message"})
-check("tin mới của chủ gỡ chờ và tạo lý do wait_unblocked", len(items) == 1 and items[0]["reason_id"]
-      and wake.get(items[0]["reason_id"])["code"] == "wait_unblocked", items)
-check("gỡ lần hai không có gì (CAS một lần)", j.release_waits(f"dm:{key}", {"kind": "owner_message"}) == [])
-eng.reply = json.dumps({"verdict": "speak", "score": 0.8, "reason": "giờ hợp lý"})
-got = run(j.process_released(items))
-check("xét lại: speak thì gọi người gửi đã đăng ký với đúng bản nháp", sent == [("speak", "Bản nháp A", "send")], sent)
-check("xét lại dùng đúng dòng sổ của lý do (wr:<id>), lý do served",
-      wake.get(items[0]["reason_id"])["status"] == "served"
-      and any(r["reason_ref"] == f"wr:{items[0]['reason_id']}" and r["status"] == "ok" for r in led.rows()), led.rows())
-check("lần chờ chuyển rejudged", js.get_wait(w[0]["id"])["status"] == "rejudged")
-check("xét lại hỏi agent_daily_calls với loại wait_unblocked", (key, "wait_unblocked") in spent, spent)
+    rig = new_rig(spend=lambda k, p: (False, 'hết lượt hôm nay'))
+    decision = rig.proactive()
+    check(
+        'hết agent_daily_calls: silent/waiting_quota, không gọi engine, không dòng sổ lượt',
+        decision['silence_code'] == 'waiting_quota'
+        and rig.engine.prompts == []
+        and rig.ledger.rows() == [],
+        decision,
+    )
 
-j, eng, key, now, spent, led, wake, js = make()
-eng.reply = json.dumps({"verdict": "wait", "score": 0.7, "reason": "đợi", "wait_for": ["owner_message"]})
-proactive(j, key, src="scan:w2")
-now[0] += 5
-items = j.release_waits(f"dm:{key}", {"kind": "owner_message"})
-got = run(j.process_released(items))
-check("xét lại lại chọn wait: im/rejudge_limit (một lần xét lại mỗi tin gốc)",
-      got and got[0]["silence_code"] == "rejudge_limit", got)
 
-j, eng, key, now, spent, led, wake, js = make()
-sent = []
-j.register_sender(lambda dec, payload, mode: sent.append((mode, payload.get("ask_clarify"))))
-eng.reply = json.dumps({"verdict": "wait", "score": 0.6, "reason": "thiếu số liệu", "wait_for": ["owner_message"],
-                        "ask_clarify": "Anh muốn so với tuần trước hay tháng trước?"})
-proactive(j, key, src="scan:w3")
-now[0] += 1801
-items = j.tick()
-check("quá 30 phút: lần chờ hết hạn ở vòng tick", len(items) == 1 and items[0]["action"] == "expired", items)
-got = run(j.process_released(items))
-check("hết hạn có ask_clarify và có người gửi: một câu hỏi lại", sent == [("ask_clarify",
-                                                                           "Anh muốn so với tuần trước hay tháng trước?")]
-      and got[0]["kind"] == "clarify", (sent, got))
+def owner_message_releases_and_rejudges_once():
+    rig = new_rig()
+    delivered = []
+    rig.judge.register_sender(
+        lambda dec, payload, mode: delivered.append((dec['verdict'], payload.get('draft'), mode))
+    )
+    rig.engine.reply = judge_reply('wait', 0.7, 'chủ đang bận', wait_for=['owner_message'])
+    decision = rig.proactive(draft='Bản nháp A')
+    waits = rig.store.waits_of(rig.key)
+    check(
+        'wait: ghi lần chờ (tối đa 30 phút, điều kiện tin mới của chủ)',
+        decision['verdict'] == 'wait'
+        and len(waits) == 1
+        and waits[0]['until_kinds'] == ['owner_message']
+        and abs(waits[0]['until_ts'] - rig.clock[0] - 1800) < 1,
+        waits,
+    )
+    rig.clock[0] += 60
+    check('sự kiện khác loại không gỡ chờ', rig.release_on('speaker_done') == [])
+    released = rig.release_on('owner_message')
+    check(
+        'tin mới của chủ gỡ chờ và tạo lý do wait_unblocked',
+        len(released) == 1
+        and released[0]['reason_id']
+        and rig.wake.get(released[0]['reason_id'])['code'] == 'wait_unblocked',
+        released,
+    )
+    check('gỡ lần hai không có gì (CAS một lần)', rig.release_on('owner_message') == [])
+    rig.engine.reply = judge_reply('speak', 0.8, 'giờ hợp lý')
+    rig.rejudge(released)
+    check(
+        'xét lại: speak thì gọi người gửi đã đăng ký với đúng bản nháp',
+        delivered == [('speak', 'Bản nháp A', 'send')],
+        delivered,
+    )
+    reason_id = released[0]['reason_id']
+    check(
+        'xét lại dùng đúng dòng sổ của lý do (wr:<id>), lý do served',
+        rig.wake.get(reason_id)['status'] == 'served'
+        and any(
+            r['reason_ref'] == f'wr:{reason_id}' and r['status'] == 'ok' for r in rig.ledger.rows()
+        ),
+        rig.ledger.rows(),
+    )
+    check('lần chờ chuyển rejudged', rig.store.get_wait(waits[0]['id'])['status'] == 'rejudged')
+    check(
+        'xét lại hỏi agent_daily_calls với loại wait_unblocked',
+        (rig.key, 'wait_unblocked') in rig.spent,
+        rig.spent,
+    )
 
-j, eng, key, now, spent, led, wake, js = make()
-eng.reply = json.dumps({"verdict": "wait", "score": 0.6, "reason": "đợi"})
-proactive(j, key, src="scan:w4")
-now[0] += 1801
-got = run(j.process_released(j.tick()))
-check("hết hạn không câu hỏi lại: im/wait_expired có lý do", got and got[0]["silence_code"] == "wait_expired", got)
 
-j, eng, key, now, spent, led, wake, js = make()
-eng.reply = json.dumps({"verdict": "wait", "score": 0.7, "reason": "đợi", "wait_for": ["owner_message"]})
-proactive(j, key, src="scan:w5")
-now[0] += 5
-items = j.release_waits(f"dm:{key}", {"kind": "owner_message"})
-eng.reply = json.dumps({"verdict": "speak", "score": 0.9, "reason": "ok"})
-got = run(j.process_released(items))
-d2 = j.decisions(key)
-check("không ai đăng ký người gửi: speak sau xét lại được ghi lại thành im/no_sender (không giả là đã gửi)",
-      any(x["silence_code"] == "no_sender" for x in d2), d2)
+def rejudge_choosing_wait_again_is_capped():
+    rig = new_rig()
+    rig.engine.reply = judge_reply('wait', 0.7, 'đợi', wait_for=['owner_message'])
+    rig.proactive(source='scan:w2')
+    rig.clock[0] += 5
+    outcome = rig.rejudge(rig.release_on('owner_message'))
+    check(
+        'xét lại lại chọn wait: im/rejudge_limit (một lần xét lại mỗi tin gốc)',
+        outcome and outcome[0]['silence_code'] == 'rejudge_limit',
+        outcome,
+    )
 
-# ═════ đường chat riêng của host: câu hỏi trực tiếp không qua phán xử ═════
-import re  # noqa: E402
-from pathlib import Path  # noqa: E402
 
-main_src = (Path(__file__).resolve().parents[2] / "server" / "main.py").read_text(encoding="utf-8")
-hook = main_src[main_src.index("def _judge_dm_owner_message"):]
-hook = hook[:hook.index("\n\n\n")]
-check("hook chat riêng của host chỉ GỠ CHỜ (release_waits), không gọi judge_proactive hay model",
-      "release_waits" in hook and "judge_proactive" not in hook and "ask(" not in hook)
-ws_part = main_src[main_src.index("_judge_dm_owner_message(brain, _persona[1], conv_sid)") - 400:]
-ws_part = ws_part[:2000]
-check("lượt chat riêng của chủ vẫn dựng prompt và trả lời như cũ (không có cổng phán xử chen vào)",
-      "judge_proactive" not in ws_part and re.search(r"_legacy_system_prompt", ws_part))
+def expiry_with_follow_up_question():
+    question = 'Anh muốn so với tuần trước hay tháng trước?'
+    rig = new_rig()
+    delivered = []
+    rig.judge.register_sender(
+        lambda dec, payload, mode: delivered.append((mode, payload.get('ask_clarify')))
+    )
+    rig.engine.reply = judge_reply(
+        'wait', 0.6, 'thiếu số liệu', wait_for=['owner_message'], ask_clarify=question
+    )
+    rig.proactive(source='scan:w3')
+    rig.clock[0] += 1801
+    expired = rig.judge.tick()
+    check(
+        'quá 30 phút: lần chờ hết hạn ở vòng tick',
+        len(expired) == 1 and expired[0]['action'] == 'expired',
+        expired,
+    )
+    outcome = rig.rejudge(expired)
+    check(
+        'hết hạn có ask_clarify và có người gửi: một câu hỏi lại',
+        delivered == [('ask_clarify', question)] and outcome[0]['kind'] == 'clarify',
+        (delivered, outcome),
+    )
 
+
+def expiry_without_question():
+    rig = new_rig()
+    rig.engine.reply = judge_reply('wait', 0.6, 'đợi')
+    rig.proactive(source='scan:w4')
+    rig.clock[0] += 1801
+    outcome = rig.rejudge(rig.judge.tick())
+    check(
+        'hết hạn không câu hỏi lại: im/wait_expired có lý do',
+        outcome and outcome[0]['silence_code'] == 'wait_expired',
+        outcome,
+    )
+
+
+def speak_without_sender_is_recorded_silent():
+    rig = new_rig()
+    rig.engine.reply = judge_reply('wait', 0.7, 'đợi', wait_for=['owner_message'])
+    rig.proactive(source='scan:w5')
+    rig.clock[0] += 5
+    released = rig.release_on('owner_message')
+    rig.engine.reply = judge_reply('speak', 0.9, 'ok')
+    rig.rejudge(released)
+    history = rig.judge.decisions(rig.key)
+    check(
+        'không ai đăng ký người gửi: speak sau xét lại được ghi lại thành im/no_sender (không giả là đã gửi)',
+        any(d['silence_code'] == 'no_sender' for d in history),
+        history,
+    )
+
+
+def host_private_chat_skips_the_judge():
+    """The host's private chat path: a direct question never goes through the judge."""
+    source = (Path(__file__).resolve().parents[2] / 'server' / 'main.py').read_text(
+        encoding='utf-8'
+    )
+    hook = source[source.index('def _judge_dm_owner_message') :]
+    hook = hook[: hook.index('\n\n\n')]
+    check(
+        'hook chat riêng của host chỉ GỠ CHỜ (release_waits), không gọi judge_proactive hay model',
+        'release_waits' in hook and 'judge_proactive' not in hook and 'ask(' not in hook,
+    )
+    call_site = source.index('_judge_dm_owner_message(t.brain, t.persona[1], t.sid)')
+    around_turn = source[call_site - 400 :][:2000]
+    check(
+        'lượt chat riêng của chủ vẫn dựng prompt và trả lời như cũ (không có cổng phán xử chen vào)',
+        'judge_proactive' not in around_turn
+        and re.search(r'await _turn_run_engine\(t\)', around_turn),
+    )
+
+
+speak_wait_silent()
+failures_send_nothing()
+owner_message_releases_and_rejudges_once()
+rejudge_choosing_wait_again_is_capped()
+expiry_with_follow_up_question()
+expiry_without_question()
+speak_without_sender_is_recorded_silent()
+host_private_chat_skips_the_judge()
 finish()

@@ -1,146 +1,215 @@
-/* Mic không được TỰ chép tiếng động trong phòng thành tin nhắn của người dùng.
+/* The mic must never turn room noise into a message from the user on its own.
 
        node tests/js/test_mic_khong_tu_gui.js
 
-   Lỗi đã gặp: trong khung chat hiện ra một câu anh KHÔNG hề gõ, nội dung như
-   lời bài hát nghe nhầm, nằm ở bong bóng bên phải (tức là tin của NGƯỜI DÙNG). Câu hỏi đi
-   kèm: "Naota có tự nhập liệu vào chat được không?".
+   The incident: a sentence the owner never typed showed up in chat, reading like misheard song
+   lyrics, in the right-hand bubble (a USER message). The question that came with it was "can
+   NAOSO type into the chat by itself?".
 
-   Câu trả lời của code: server KHÔNG bao giờ ghi được tin vai "user" - mọi kết quả việc nền
-   đẩy về đều là "assistant". Chỗ duy nhất sinh ra tin của người dùng là dashboard, và ngoài
-   ba đường bấm tay (Enter, nút gửi, nút thử lại) còn MỘT đường tự động: lớp giọng nói nghe
-   xong là gọi thẳng sendMessage(), không hỏi lại. Nên mic mở ngoài ý muốn = tin nhắn ma.
+   What the code says: the server cannot write a "user" message; everything background work
+   pushes back is "assistant". User messages come only from the dashboard, and besides the three
+   manual paths (Enter, send button, retry) there is ONE automatic path: the voice layer calls
+   sendMessage() as soon as it has heard something, with no confirmation. So a mic that opens
+   by accident means a ghost message.
 
-   Hai đường mở mic ngoài ý muốn đã bịt, test này giữ cho chúng không mở lại:
-     1. Đua trạng thái ở stopListening: bấm rồi thả Space thật nhanh thì onstart chưa chạy,
-        isListening còn false, lệnh dừng rơi vào hư không -> mic kẹt mở, onend còn tự khởi
-        động lại, và 1.5 giây im lặng sau khi nghe được gì đó là tự gửi.
-     2. Barge-in rình suốt đời trang: micStream không bao giờ được đóng, nên mỗi lần Naota đọc
-        thành tiếng là bộ rình ngắt lời chạy, và một tiếng động đủ to sẽ TỰ mở mic. */
-const fs = require("fs");
-const path = require("path");
+   Two accidental ways to open the mic were closed, and this file keeps them closed:
+     - A race in stopListening: press and release Space very fast and onstart has not fired yet,
+       isListening is still false, the stop is lost, the mic stays open, onend restarts it, and
+       1.5 s of silence after any sound sends a message.
+     - A barge-in monitor that lived as long as the page: micStream was never closed, so each time
+       NAOSO spoke aloud the interrupt detector ran and a loud enough noise opened the mic. */
+const fs = require('fs');
+const path = require('path');
 
-const root = path.join(__dirname, "..", "..");
-const read = (p) => fs.readFileSync(path.join(root, p), "utf8");
-const voice = read("dashboard/voice.js");
-const app = read("dashboard/app.js");
-const html = read("dashboard/index.html");
-const server = read("server/main.py");
+const REPO = path.join(__dirname, '..', '..');
+const readRepoFile = (relative) => fs.readFileSync(path.join(REPO, relative), 'utf8');
+const voiceSource = readRepoFile('dashboard/voice.js');
+const appSource = readRepoFile('dashboard/app.js');
+const indexHtml = readRepoFile('dashboard/index.html');
+const serverSource = readRepoFile('server/main.py');
 
-let fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? "ok   " : "FAIL ") + name + (cond || extra === undefined ? "" : "  [" + extra + "]"));
-  if (!cond) fails.push(name);
+const failed = [];
+function check(label, passed, detail) {
+  const suffix = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failed.push(label);
 }
 
-// ---- 1. Đua trạng thái: lệnh dừng tới trước khi phiên kịp mở ----
-check("startListening đánh dấu _starting trước khi gọi recognition.start()",
-  /this\._starting = true;\s*\n\s*this\.recognition\.start\(\);/.test(voice));
-// Opening-state and deferred-stop behavior execute in test_voice_capture_lifecycle.js.
-check("stopListening ghi nợ khi phiên đang mở dở",
-  /else if \(this\._starting\) \{[\s\S]{0,400}this\._stopPending = true;/.test(voice));
-check("onstart trả nợ: abort ngay, không báo onStart",
-  /if \(this\._stopPending\) \{[\s\S]{0,400}this\.userStopped = true;[\s\S]{0,200}abort\(\)[\s\S]{0,60}return;/.test(voice));
-check("start() ném InvalidStateError thì GIỮ cờ _starting (phiên cũ vẫn sắp mở)",
-  /if \(!e \|\| e\.name !== "InvalidStateError"\) this\._starting = false;/.test(voice));
-check("onstart hạ cờ _starting", /onstart = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice));
-check("onend hạ cờ _starting", /onend = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice));
-check("onerror hạ cờ _starting", /onerror = \(event\) => \{\s*\n\s*this\._starting = false;/.test(voice));
+const countMatches = (text, pattern) => (text.match(pattern) || []).length;
 
-// ---- 2. Barge-in chỉ rình khi người dùng ĐANG nói chuyện bằng giọng ----
-// Bản cũ suy: "_resumeAfterTTS chỉ bật trong _muteRecognition, mà chỗ đó đòi isListening ===
-// true, vậy cờ ấy đúng bằng đang-nói-chuyện-bằng-giọng". SUY SAI, và nó khoá luôn cái sai vào
-// test: trong hội thoại rảnh tay, nói xong là đồng hồ im lặng ĐÓNG mic trước khi câu trả lời
-// kịp đọc, nên tới lượt đọc thì isListening đã false, _muteRecognition thoát ngay và cờ không
-// bao giờ bật. Ngắt lời vì thế chưa từng chạy một lần nào (đã thử thật).
-// Chốt đúng là cờ `handsFree` do app.js đồng bộ. Ý ĐỊNH của mục này giữ nguyên: rảnh tay tắt
-// thì Naota đọc trong im lặng, không được tự nghe rồi biến tiếng TV thành tin nhắn.
-check("_startBargeMonitor thoát sớm khi KHÔNG trong cuộc nói chuyện bằng giọng",
-  /_startBargeMonitor\(\) \{[\s\S]{0,1800}if \(!this\._resumeAfterTTS && !this\.handsFree\) return;/.test(voice));
-check("app.js đồng bộ handsFree sang voice.js (và tắt ngay khi mic hỏng)",
-  /voice\.handsFree = handsFree && voiceMode !== "live";/.test(app)
-  && /function tatRanhTay\(\) \{[\s\S]{0,700}voice\.handsFree = false;/.test(app));
-// TTS abort during opening/listening is covered by test_voice_capture_lifecycle.js.
+// Section 1: a stop that arrives before the session has finished opening.
+// The runtime side (opening state, deferred stop) is exercised in test_voice_capture_lifecycle.js;
+// here each source pattern is checked on its own.
+const startRacePatterns = [
+  [
+    'startListening đánh dấu _starting trước khi gọi recognition.start()',
+    /this\._starting = true;\s*\n\s*this\.recognition\.start\(\);/,
+  ],
+  [
+    'stopListening ghi nợ khi phiên đang mở dở',
+    /if \(this\._starting\) this\._stopPending = true;/,
+  ],
+  [
+    'onstart trả nợ: abort ngay, không báo onStart',
+    /if \(this\._stopPending\) \{[\s\S]{0,400}this\.userStopped = true;[\s\S]{0,200}abort\(\)[\s\S]{0,60}return;/,
+  ],
+  [
+    'start() ném InvalidStateError thì GIỮ cờ _starting (phiên cũ vẫn sắp mở)',
+    /if \(!e \|\| e\.name !== 'InvalidStateError'\) this\._starting = false;/,
+  ],
+  ['onstart hạ cờ _starting', /_onRecognizerStart\(\) \{\s*\n\s*this\._starting = false;/],
+  ['onend hạ cờ _starting', /_onRecognizerEnd\(\) \{\s*\n\s*this\._starting = false;/],
+  ['onerror hạ cờ _starting', /_onRecognizerError\(event\) \{\s*\n\s*this\._starting = false;/],
+];
+for (const [label, pattern] of startRacePatterns) check(label, pattern.test(voiceSource));
 
-// ---- 3. CANARY: mic vẫn là đường TỰ GỬI, nên hai chốt trên phải còn ----
-// Không đổi hành vi này (rảnh tay và bấm-giữ-Space đều cần gửi ngay), chỉ ghi lại cho rõ:
-// hễ ai bỏ chốt ở mục 1-2 thì tin nhắn ma quay lại ngay.
-check("onTranscript vẫn gửi thẳng, không qua bước xác nhận",
-  /onTranscript: \(text\) => \{[\s\S]{0,200}if \(text\) sendMessage\(text\);/.test(app));
-// Chỗ thứ 5 là sendMessage TỰ GỌI LẠI CHÍNH NÓ sau khi file đính kèm tải lên
-// xong - cùng một lượt Enter của người dùng bị hoãn, không phải một đường gửi mới.
-// Chỗ thứ 6 cùng kiểu HOÃN chứ không phải đường mới: người dùng nói chen ngang lúc
-// Naota đang trả lời thì phải dừng lượt cũ trước, mà server chỉ nhận tin mới khi job cũ đã
-// dừng hẳn, nên câu ấy được gửi lại khi `turn_done` về (guiTinCho).
-// Chỗ thứ 7 VẪN là hoãn: mất WebSocket thì câu được giữ lại rồi gửi khi nối lại
-// (guiTinDutMang). Trước đó chỗ này vứt tin lặng lẽ - trên iPhone là câu nói bốc hơi.
-// Chỗ thứ 10 VẪN là hoãn: trong cuộc gọi, câu nói lúc Naota đang trả lời không dừng
-// lượt cũ nữa mà xếp hàng, gửi khi lượt xong và loa đọc xong (guiCauChoLuot).
-const goiGui = (app.match(/(?<!function )\bsendMessage\(/g) || []).length;
-// nút "Gửi lại câu này" nhường chỗ cho nút Tua lại, vốn chỉ đưa câu hỏi về ô nhập, không tự gửi: bớt một chỗ.
-// thêm một chỗ HOÃN, không phải đường mới: câu người dùng vừa nói cho ChatGPT Live lúc nó hết lượt
-// được gửi qua đường Cơ bản (chuyenSangCoBan), thay vì mất. Chỉ chạy khi máy chủ báo hết lượt (code quota/use_basic).
-// 19/11/2026: thêm một chỗ HOÃN nữa, không phải đường mới: tin có "/ten" giữa câu mà trang chưa biết (skill, agent,
-// workflow vừa cài) thì nạp lại danh sách một lần rồi mới gửi chính tin đó.
-check("có 12 chỗ gọi sendMessage (giọng nói, Enter, nút gửi, sau khi tải file xong, sau khi dừng lượt cũ, sau khi nối lại mạng, sau khi mở agent/workflow, adaptive commit, câu chờ lượt trong cuộc gọi, bấm Nghe cuộc gọi hẹn giờ, câu dở khi Live hết lượt, sau khi nạp lại danh sách lệnh /)",
-  goiGui === 12, goiGui);
-check("chỗ thứ 12 nằm TRONG sendMessage, chỉ chạy sau khi nạp lại danh sách lệnh, và chỉ một lần",
-  /window\.NaotaSlash\.coLenhLa\(msg\)[\s\S]{0,250}_lenhMoi: true[\s\S]{0,100}sendMessage\(msg, o\);/.test(app));
-check("chỗ thứ 11 chỉ gửi câu đã nói dở, khi chuyển đường Cơ bản",
-  /function chuyenSangCoBan\(cauDangNoi = ""[\s\S]{0,500}if \(cauDangNoi\) sendMessage\(cauDangNoi\);/.test(app));
-// Chỗ thứ 11 KHÔNG phải mic tự gửi: người dùng bấm Nghe trên thẻ cuộc gọi hẹn giờ, đường giọng cơ bản
-// gửi câu mở đầu nhờ Naota đọc nhắc hẹn (goiDenTheoLich, test_incoming_call_0203.js).
-// Reconnect sends and cancellation across chats execute in test_voice_app_session.js.
-check("chỗ thứ 5 nằm TRONG sendMessage và chỉ chạy sau Promise.all của file đang tải",
-  /Promise\.all\(dangTai\.map\(a => a\.xong[\s\S]{0,300}sendMessage\(text, opts\);/.test(app));
-check("chỗ thứ 6 là tin hoãn, chỉ gửi sau khi lượt cũ đã dừng",
-  /function guiTinCho\(\) \{[\s\S]{0,550}if \(t\) sendMessage\(t,opts\);/.test(app)
-  && /if \(isActive && _tinChoLuot\) guiTinCho\(\);/.test(app));
+// Section 2: barge-in listens only while the user is actually in a voice conversation.
+// An earlier version reasoned that _resumeAfterTTS is set only inside _muteRecognition, which
+// requires isListening, so the flag meant "talking by voice". That was wrong and the test froze
+// the mistake: in hands-free mode the silence timer closes the mic before the reply is read
+// aloud, so isListening is already false, _muteRecognition bails out and the flag never turns on.
+// Interrupting therefore never worked once (tried for real). The right gate is `handsFree`,
+// kept in sync by app.js. The intent stands: with hands-free off NAOSO reads silently and must not
+// listen in and turn the TV into a message.
+check(
+  '_startBargeMonitor thoát sớm khi KHÔNG trong cuộc nói chuyện bằng giọng',
+  /_startBargeMonitor\(\) \{[\s\S]{0,1800}if \(!this\._resumeAfterTTS && !this\.handsFree\) return;/.test(
+    voiceSource,
+  ),
+);
+check(
+  'app.js đồng bộ handsFree sang voice.js (và tắt ngay khi mic hỏng)',
+  /voice\.handsFree = talkMode && callMode !== 'live';/.test(appSource) &&
+    /function stopHandsFree\(\) \{[\s\S]{0,700}voice\.handsFree = false;/.test(appSource),
+);
+// Aborting speech playback while opening or listening is covered by test_voice_capture_lifecycle.js.
 
-// ---- 4. Server không tự nhập liệu: việc nền luôn là tin của Naota ----
-check("push_to_chat ghi vai assistant, không bao giờ là user",
-  /def push_to_chat[\s\S]{0,1900}append_message\(sid, "assistant", clean\)/.test(server));
-// Năm chỗ ghi vai "user": bốn đường nhập liệu và một thao tác duyệt quy trình.
-// Bốn đường nhập liệu là: WebSocket của dashboard,
-// tin nhắn đến từ Telegram/Zalo (phiên riêng theo chat_id), và HAI chỗ trong phiên nghe nói
-// thẳng `/ws/voice-live` (Voice V2): chữ người dùng gõ vào phiên Live, và bản ghi CUỐI
-// của câu họ vừa NÓI do nhà cung cấp trả về - đó là giọng thật của họ, không phải máy tự nhập.
-// Con số này nhích lên là có đường mới đẻ ra tin của người dùng - phải đọc lại xem nó đến từ
-// đâu trước khi sửa test.
-// A write may run in a worker thread, `asyncio.to_thread(store.append_message, sid,
-// "user", ...)`: the same write, so both spellings count.
-const GHI_USER = /append_message(?:\(|, )[^)]*"user"/g;
-const ghiUser = (server.match(GHI_USER) || []).length;
-// Sau đó thêm chỗ thứ sáu: lượt nối tiếp sau khi việc chạy nền xong (_start_followup_turn)
-// ghi tin mở lượt, có đánh dấu "[Việc chạy nền đã xong]", để mở lại hội thoại vẫn hiểu vì sao
-// Naota tự nói tiếp. Không phải chữ của mic nên không đụng luật "mic không tự gửi".
-// thêm chỗ thứ bảy: tin GÕ thêm trong lúc lượt đang chạy (action "steer", steer_inbox.py), ghi ngay khi tới để
-// lịch sử đúng thứ tự. Người dùng tự gõ và bấm gửi, không phải mic tự gửi.
-// adds the eighth: a message typed on a chat channel (Telegram, Zalo...) while a turn runs is written to the
-// session when that turn reads it (steer_inbox sink in _tg_answer). Typed and sent by the owner, never the mic.
-// adds the ninth, inside voice_live_ws: a message with files TYPED in the chat during a Live call (the "ask"
-// frame) is stored there instead of by an ordinary chat turn. Typed and sent by the owner, never the mic.
-// adds the tenth, main._gate_luu_luot: a Naota Gate note (chat_bridge.ghi_chep) in which ChatGPT or Claude
-// records what the OWNER said in that outside chat. It carries the Gate block naming its source, and no engine runs on
-// it. Written by an outside AI the owner connected and allowed (Draft or Full level), never the mic.
-check("chỉ 10 chỗ ghi vai user (web + bot + 3 Live + duyệt quy trình + nối tiếp việc nền + gửi thêm lúc đang chạy, web và kênh + ghi chép Naota Gate)", ghiUser === 10, ghiUser);
-check("chỗ thứ sáu nằm TRONG _start_followup_turn",
-  /async def _start_followup_turn[\s\S]{0,1600}store\.append_message\(conv_sid, "user", text\)/.test(server));
-const approvalBody = server.slice(server.indexOf('if action == "wf_resume":'), server.indexOf('if action == "resume_now":'));
-check("đường ghi thứ năm chỉ thuộc thao tác duyệt quy trình",
-  (approvalBody.match(GHI_USER) || []).length === 1
-  && approvalBody.includes('store.append_message(_sid, "user", _msg)'));
-const liveBody = (server.match(/async def voice_live_ws\([\s\S]*?\n@app\./) || [""])[0];
-check("ba chỗ nằm TRONG voice_live_ws (gõ chữ, câu đã nói, tin có file)", (liveBody.match(GHI_USER) || []).length === 3);
+// Section 3 (canary): the mic is still a send-without-asking path, so the guards above matter.
+// Hands-free and hold-Space both need instant sending, so this stays; the check documents that
+// removing a guard from sections 1-2 brings the ghost messages straight back.
+check(
+  'onTranscript vẫn gửi thẳng, không qua bước xác nhận',
+  /onTranscript: \(txt\) => \{[\s\S]{0,200}if \(txt\) sendMessage\(txt\);/.test(appSource),
+);
 
-// ---- 5. cache-bust ----
-const v = (f) => Number((html.match(new RegExp(f.replace(/\./g, "\\.") + "\\?v=(\\d+)")) || [])[1] || 0);
-check("voice.js đã bump ?v= (>= 16)", v("voice.js") >= 16, v("voice.js"));
+// Every sendMessage call site in app.js, and why each extra one is a deferral of a send the
+// user already made rather than a new automatic path:
+//   - after attachments finish uploading, sendMessage calls itself again (the same Enter);
+//   - speaking over a running reply stops that turn first, and the server accepts the new
+//     message only once the old job has fully stopped, so it goes out on `turn_done` (guiTinCho);
+//   - with the WebSocket down the sentence is held and sent on reconnect (guiTinDutMang); it used
+//     to be dropped silently, which on iPhone meant a vanished sentence;
+//   - in a call, speech during a reply is queued and sent once the turn and its audio end
+//     (guiCauChoLuot);
+//   - the old "send this again" button gave way to Rewind, which only refills the input box;
+//   - when ChatGPT Live runs out of quota, the half-said sentence is sent through the Basic path
+//     (chuyenSangCoBan), only on the server's quota/use_basic signal;
+//   - since 2026-11-19, a message with an unknown "/name" mid-sentence (freshly installed skill,
+//     agent or workflow) reloads the command list once and then sends that same message.
+const sendCallSites = countMatches(appSource, /(?<!function )\bsendMessage\(/g);
+check(
+  'có 12 chỗ gọi sendMessage (giọng nói, Enter, nút gửi, sau khi tải file xong, sau khi dừng lượt cũ, sau khi nối lại mạng, sau khi mở agent/workflow, adaptive commit, câu chờ lượt trong cuộc gọi, bấm Nghe cuộc gọi hẹn giờ, câu dở khi Live hết lượt, sau khi nạp lại danh sách lệnh /)',
+  sendCallSites === 12,
+  sendCallSites,
+);
+check(
+  'chỗ thứ 12 nằm TRONG sendMessage, chỉ chạy sau khi nạp lại danh sách lệnh, và chỉ một lần',
+  /window\.NaotaSlash\.coLenhLa\(note\)[\s\S]{0,250}_lenhMoi: true[\s\S]{0,100}sendMessage\(note, opt2\);/.test(
+    appSource,
+  ),
+);
+check(
+  'chỗ thứ 11 chỉ gửi câu đã nói dở, khi chuyển đường Cơ bản',
+  /function fallBackToStandard\(spokenSoFar = ''[\s\S]{0,500}if \(spokenSoFar\) sendMessage\(spokenSoFar\);/.test(
+    appSource,
+  ),
+);
+// Pressing Listen on a scheduled-call card is a user tap, not the mic: the basic voice path sends
+// the opening line so NAOSO reads the reminder (goiDenTheoLich, test_incoming_call_0203.js).
+// Reconnect sends and cancelling across chats run for real in test_voice_app_session.js.
+check(
+  'chỗ thứ 5 nằm TRONG sendMessage và chỉ chạy sau Promise.all của file đang tải',
+  /Promise\.all\(stillUploading\.map\(\(item\) => item\.xong[\s\S]{0,300}sendMessage\(txt, options\);/.test(appSource),
+);
+check(
+  'chỗ thứ 6 là tin hoãn, chỉ gửi sau khi lượt cũ đã dừng',
+  /function flushFiller\(\) \{[\s\S]{0,550}if \(run\) sendMessage\(run, options\);/.test(appSource) &&
+    /if \(isViewed && queuedFiller\) flushFiller\(\);/.test(appSource),
+);
+
+// Section 4: the server never types for the user; background results are NAOSO's messages.
+check(
+  'push_to_chat ghi vai assistant, không bao giờ là user',
+  /def push_to_chat[\s\S]{0,1900}append_message\(target, "assistant", body, \*\*extra\)/.test(
+    serverSource,
+  ),
+);
+
+// Places in main.py that write a "user" message. Calls through a worker thread,
+// `asyncio.to_thread(store.append_message, sid, "user", ...)`, are the same write and count too.
+// The list, and why none of them is the mic typing on its own:
+//   - the dashboard WebSocket;
+//   - an incoming Telegram/Zalo message (its own session per chat_id);
+//   - two inside `/ws/voice-live` (Voice V2): text typed into the Live session, and the provider's
+//     final transcript of what the user SAID, which is their own voice;
+//   - approving a workflow step (wf_resume);
+//   - the follow-up turn after background work (_start_followup_turn), tagged
+//     "[Việc chạy nền đã xong]" so a reopened chat shows why NAOSO kept talking;
+//   - a message typed while a turn runs (action "steer", steer_inbox.py), written on arrival so
+//     history keeps its order;
+//   - the same from a chat channel, written when the running turn reads it (steer_inbox sink in
+//     _tg_answer);
+//   - a message with files typed during a Live call (the "ask" frame in voice_live_ws);
+//   - a NAOSO Gate note (main._gate_luu_luot, chat_bridge.ghi_chep) where ChatGPT or Claude record
+//     what the owner said in that outside chat; it carries the Gate block naming its source, no
+//     engine runs on it, and only an outside AI the owner connected and allowed can write it.
+// If this count goes up, a new source of user messages exists: find where it comes from before
+// touching the test.
+const USER_WRITE = /append_message(?:\(|, )[^)]*"user"/g;
+const userWrites = countMatches(serverSource, USER_WRITE);
+check(
+  'chỉ 10 chỗ ghi vai user (web + bot + 3 Live + duyệt quy trình + nối tiếp việc nền + gửi thêm lúc đang chạy, web và kênh + ghi chép NAOSO Gate)',
+  userWrites === 10,
+  userWrites,
+);
+check(
+  'chỗ thứ sáu nằm TRONG _start_followup_turn',
+  /async def _start_followup_turn[\s\S]{0,1600}store\.append_message\(conv_sid, "user", text\)/.test(
+    serverSource,
+  ),
+);
+const workflowApproval = serverSource.slice(
+  serverSource.indexOf('if action == "wf_resume":'),
+  serverSource.indexOf('if action == "resume_now":'),
+);
+check(
+  'đường ghi thứ năm chỉ thuộc thao tác duyệt quy trình',
+  countMatches(workflowApproval, USER_WRITE) === 1 &&
+    workflowApproval.includes('store.append_message(chat_sid, "user", approval)'),
+);
+const liveHandler = (serverSource.match(/async def voice_live_ws\([\s\S]*?\n@app\./) || [''])[0];
+check(
+  'ba chỗ nằm TRONG voice_live_ws (gõ chữ, câu đã nói, tin có file)',
+  countMatches(liveHandler, USER_WRITE) === 3,
+);
+
+// Section 5: the page must load the new voice.js, not a cached one.
+function cacheVersion(fileName) {
+  const pattern = new RegExp(fileName.replace(/\./g, '\\.') + '\\?v=(\\d+)');
+  return Number((indexHtml.match(pattern) || [])[1] || 0);
+}
+check('voice.js đã bump ?v= (>= 16)', cacheVersion('voice.js') >= 16, cacheVersion('voice.js'));
 
 console.log();
-check("slash only sends after opening the selected session", /if \(\!opened\) return;[\s\S]{0,150}if \(_slash.message\) sendMessage\(_slash.message\)/.test(app));
-if (fails.length) {
-  console.log("THAT BAI " + fails.length + ": " + fails.join(", "));
+check(
+  'slash only sends after opening the selected session',
+  /if \(\!didOpen\) return;[\s\S]{0,150}if \(slashInfo.message\) sendMessage\(slashInfo.message\)/.test(
+    appSource,
+  ),
+);
+
+if (failed.length) {
+  console.log('THAT BAI ' + failed.length + ': ' + failed.join(', '));
   process.exit(1);
 }
-console.log("OK - test_mic_khong_tu_gui: tat ca pass");
+console.log('OK - test_mic_khong_tu_gui: tat ca pass');

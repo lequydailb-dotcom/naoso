@@ -27,7 +27,7 @@
 # ASCII only: Windows PowerShell 5.1 reads a file without BOM in the ANSI codepage.
 # ============================================================
 param(
-  [string]$Dir = (Join-Path $env:USERPROFILE "Naota"),
+  [string]$Dir = (Join-Path $env:USERPROFILE "NAOSO"),
   [string]$Repo = "https://github.com/vuongtex/naota.git",
   [string]$Branch = "main",
   [string]$LogFile = "",

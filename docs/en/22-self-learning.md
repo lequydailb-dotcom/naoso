@@ -115,6 +115,8 @@ Naota **learns only while you are chatting**; no timer starts a batch (since 12/
 
 A turn Naota opens by itself (the follow-up after background work, a rerun when the plan resets) is learned with the conversation but starts no batch. A batch that could not run because another was running starts as soon as that one ends. After Stop, or a batch that failed, nothing runs on by itself; what is left waits for your next message. The queue is saved to disk, so pressing Update or a restart loses nothing that was waiting.
 
+A turn Naota opens by itself (the follow-up after background work, a rerun when the plan resets) is learned with the conversation but starts no batch. A batch that could not run because another was running starts as soon as that one ends. After Stop, or a batch that failed, nothing runs on by itself; what is left waits for your next message. The queue is saved to disk, so pressing Update or a restart loses nothing that was waiting.
+
 **NAOSO tunes when a batch starts.** When most recent batches learned nothing (common when you ask one or two quick questions), NAOSO Core raises the number of turns a batch needs, up to 4; when batches are useful again it lowers it. Turns below the bar stay queued and are learned with the next ones. Each adjustment leaves a notice in the bell with its reason.
 
 **Tell NAOSO how to learn.** Say it in chat, for example "do not turn each day's revenue into a memory" or "only remember decisions that are settled". NAOSO Core keeps it as a lesson, and every learning batch reads it before deciding what to write. Ask NAOSO for "NAOSO Core's lessons" to review or revoke them. A memory NAOSO learned by itself that you ask it to forget counts as a learning mistake, and the next batch runs one model stronger.

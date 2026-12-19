@@ -1,12 +1,14 @@
-"""
-OAuth 2.1 cho remote MCP server (chuẩn MCP Authorization) - NAOSO TỰ giữ token,
-mọi engine dùng chung, KHÔNG cần mở terminal gõ /mcp như trước.
-Luồng: discovery (RFC 9728 / .well-known) → DCR (RFC 7591, nếu server hỗ trợ)
-→ authorize PKCE S256 → callback → token → tự refresh.
+"""OAuth 2.1 sign-in for remote MCP servers (the MCP Authorization spec).
 
-Store: STATE_DIR/.oauth_mcp.json - token mã hoá qua secrets_store.
-Không import mcp_client/mcp_hub (tránh vòng import).
+NAOSO keeps the tokens itself, so every engine shares one sign-in and nobody has to open a terminal and
+type /mcp any more. The flow: discovery (RFC 9728 and the .well-known documents), dynamic client
+registration (RFC 7591) when the server offers it, an authorize step with PKCE S256, the callback, the
+token exchange, then automatic refresh.
+
+Saved state lives in STATE_DIR/.oauth_mcp.json, tokens encrypted through secrets_store. This module must
+not import mcp_client or mcp_hub: they import it, and the reverse would be a cycle.
 """
+
 import asyncio
 import base64
 import hashlib
@@ -27,341 +29,454 @@ import localefmt
 import secrets_store
 from config import STATE_DIR
 
-_STORE_PATH = STATE_DIR / ".oauth_mcp.json"
-_pending = {}    # state -> {conn_id, verifier, token_endpoint, client_id, redirect_uri, ts}
-_PENDING_TTL = 600
+_STORE_PATH = STATE_DIR / '.oauth_mcp.json'
+# state -> what the callback needs to finish that sign-in (connection, verifier, endpoints, client, ...)
+_sign_ins_in_flight: dict = {}
+_IN_FLIGHT_SECONDS = 600
 
 
 def _load():
+    """Every saved sign-in keyed by connection id; {} when the file is missing or unreadable."""
     try:
-        if _STORE_PATH.exists():
-            return json.loads(_STORE_PATH.read_text(encoding="utf-8"))
+        text = _STORE_PATH.read_text(encoding='utf-8') if _STORE_PATH.exists() else ''
+        return json.loads(text) if text else {}
     except Exception:
-        pass
-    return {}
+        return {}
 
 
 def _save(d):
-    _STORE_PATH.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    _STORE_PATH.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding='utf-8')
+
+
+def _keep_entry(conn_id, ent):
+    """Write one connection's entry back into a freshly read store."""
+    saved = _load()
+    saved[conn_id] = ent
+    _save(saved)
 
 
 def _conn(conn_id):
-    return next((c for c in mcp_store.resolved(enabled_only=False) if c["id"] == conn_id), None)
+    for candidate in mcp_store.resolved(enabled_only=False):
+        if candidate['id'] == conn_id:
+            return candidate
+    return None
 
 
-# ─────────────────────── Scope đã được cấp (chống "xanh mà thiếu quyền") ───────────────────────
-# Vì sao tồn tại: Google cấp token theo TỪNG scope, và mỗi tool của server MCP chỉ nhận một
-# danh sách scope nhất định. Token thiếu một scope vẫn đăng nhập xanh, tools/list vẫn chạy,
-# validate cũng có thể xanh (list_calendars chỉ cần scope danh sách lịch) - nhưng đúng tool cần
-# scope đó thì Google trả ACCESS_TOKEN_SCOPE_INSUFFICIENT. Trước đây NAOSO không lưu scope thật
-# nên không phân biệt nổi "chưa đăng nhập" với "đăng nhập rồi mà thiếu quyền", và người dùng xoá
-# đi cài lại mãi vẫn dính vì bản thân danh sách scope NAOSO xin mới là chỗ sai.
-_SCOPE_ALIAS = {   # xin bằng tên ngắn, Google trả về dạng URL đầy đủ
-    "email": "https://www.googleapis.com/auth/userinfo.email",
-    "profile": "https://www.googleapis.com/auth/userinfo.profile",
+# ---- scopes actually granted (so "green but missing a permission" can be told apart) -------------
+# Google grants a token scope by scope, and each tool of an MCP server accepts only certain scopes. A
+# token missing one still signs in green, tools/list still works and even the connection test can pass
+# (listing calendars needs only the calendar-list scope), yet the one tool that needs the missing scope
+# gets ACCESS_TOKEN_SCOPE_INSUFFICIENT. Without the real granted list, "not signed in" and "signed in
+# without that permission" looked the same, and owners deleted and re-added the connection in vain
+# when the scope list NAOSO asked for was the actual mistake.
+# Short names NAOSO asks with, and the full URL form Google reports back.
+_SCOPE_ALIAS = {
+    'email': 'https://www.googleapis.com/auth/userinfo.email',
+    'profile': 'https://www.googleapis.com/auth/userinfo.profile',
 }
-_IDENTITY_SCOPES = {"openid", "https://www.googleapis.com/auth/userinfo.email",
-                    "https://www.googleapis.com/auth/userinfo.profile"}
+_IDENTITY_SCOPES = {
+    'openid',
+    'https://www.googleapis.com/auth/userinfo.email',
+    'https://www.googleapis.com/auth/userinfo.profile',
+}
 
 
-def _norm_scope(s):
-    s = (s or "").strip()
-    return _SCOPE_ALIAS.get(s, s)
+def _full_scope_name(scope):
+    trimmed = (scope or '').strip()
+    return _SCOPE_ALIAS.get(trimmed, trimmed)
 
 
 def required_scopes(conn_id):
-    """Scope catalog đang xin cho connection này (đã chuẩn hoá tên)."""
-    conn = _conn(conn_id) or {}
-    auth = (conn.get("connector") or {}).get("auth") or {}
-    return [_norm_scope(s) for s in (auth.get("scopes") or []) if str(s).strip()]
+    """The catalog scopes this connection asks for, with names normalised."""
+    auth = ((_conn(conn_id) or {}).get('connector') or {}).get('auth') or {}
+    return [_full_scope_name(s) for s in (auth.get('scopes') or []) if str(s).strip()]
 
 
 def granted_scopes(conn_id):
-    """Scope nhà cung cấp THẬT SỰ cấp, đọc từ token response. [] nghĩa là CHƯA BIẾT
-    (token lưu trước bản này, hoặc nhà cung cấp không trả trường scope - vd Meta)."""
-    ent = _load().get(conn_id) or {}
-    return [_norm_scope(s) for s in str(ent.get("scopes") or "").split() if s.strip()]
+    """The scopes the provider REALLY granted, read from the token reply.
+
+    [] means UNKNOWN: a token saved before this was recorded, or a provider that sends no scope field
+    (Meta, for one).
+    """
+    granted = str((_load().get(conn_id) or {}).get('scopes') or '')
+    return [_full_scope_name(s) for s in granted.split() if s.strip()]
 
 
 def scope_report(conn_id):
-    """{known, granted, required, missing}. missing = scope catalog xin mà token không có.
-    known=False → missing RỖNG: không biết thì không đoán bừa là thiếu (thà bỏ sót còn hơn
-    bắt user đăng nhập lại vô cớ). Scope định danh (openid/email) không tính vào missing vì
-    chúng chỉ để lấy tên tài khoản, không tool nào chết vì thiếu chúng."""
+    """{known, granted, required, missing}; missing = catalog scopes the token lacks.
+
+    With known=False, missing stays EMPTY: when we cannot tell, we do not guess a gap (better to miss one
+    than to send the owner through a pointless new sign-in). Identity scopes (openid, email) never count
+    as missing, since they only fetch the account name and no tool fails without them.
+    """
     granted = granted_scopes(conn_id)
     required = required_scopes(conn_id)
     if not granted:
-        return {"known": False, "granted": [], "required": required, "missing": []}
-    have = set(granted)
-    return {"known": True, "granted": granted, "required": required,
-            "missing": [s for s in required if s not in have and s not in _IDENTITY_SCOPES]}
+        return {'known': False, 'granted': [], 'required': required, 'missing': []}
+    held = set(granted)
+    lacking = [s for s in required if s not in held and s not in _IDENTITY_SCOPES]
+    return {'known': True, 'granted': granted, 'required': required, 'missing': lacking}
 
 
 def short_scopes(scopes):
-    """Rút gọn scope cho thông báo người đọc: bỏ tiền tố googleapis dài ngoằng."""
-    return [str(s).replace("https://www.googleapis.com/auth/", "") for s in (scopes or [])]
+    """Scopes shortened for a message to a person: the long googleapis prefix is dropped."""
+    prefix = 'https://www.googleapis.com/auth/'
+    return [str(scope).replace(prefix, '') for scope in (scopes or [])]
 
 
-# ─────────────────────── Facebook / Meta (BYO app → Graph API) ───────────────────────
-# Meta KHÁC OAuth chuẩn: (1) đổi code→token bằng GET (không grant_type), client_secret BẮT BUỘC,
-# KHÔNG PKCE ở luồng classic; (2) KHÔNG cấp refresh_token - token dài hạn ~60 ngày lấy bằng
-# grant_type=fb_exchange_token; (3) miễn HTTP chỉ cho host 'localhost' (không phải 127.0.0.1).
-def _meta_localhost(uri):
-    """Ép host redirect về 'localhost' (Meta chỉ miễn HTTP cho localhost, chặn 127.0.0.1)."""
-    return (uri or "").replace("://127.0.0.1", "://localhost")
+# ---- Facebook / Meta (the owner's own app, Graph API) -------------------------------------------
+# Meta does not follow standard OAuth: the code is exchanged with a GET and no grant_type, the client
+# secret is REQUIRED and the classic flow has no PKCE; there is no refresh token, a long-lived token
+# (about 60 days) comes from grant_type=fb_exchange_token instead; and plain HTTP is allowed only for the
+# host name 'localhost', never 127.0.0.1.
+def _meta_redirect(uri):
+    """Point the callback at 'localhost', the only host Meta lets use plain HTTP."""
+    return (uri or '').replace('://127.0.0.1', '://localhost')
 
 
-def _meta_token_error(tk, redirect_uri=""):
-    e = (tk or {}).get("error") or {}
-    msg = e.get("message") or (json.dumps(tk, ensure_ascii=False)[:200] if tk
-                               else localefmt.chu("không rõ", "unknown"))
-    rd = redirect_uri or "http://localhost:7777/connect/oauth/callback"
+def _meta_refusal(tk, redirect_uri=''):
+    problem = (tk or {}).get('error') or {}
+    if problem.get('message'):
+        msg = problem.get('message')
+    elif tk:
+        msg = json.dumps(tk, ensure_ascii=False)[:200]
+    else:
+        msg = localefmt.chu('không rõ', 'unknown')
+    rd = redirect_uri or 'http://localhost:7777/connect/oauth/callback'
     return localefmt.chu(
         f"Facebook từ chối: {msg}. Kiểm tra: (1) 'Valid OAuth Redirect URIs' trong app khớp CHÍNH XÁC "
         f"{rd} (dùng 'localhost' KHÔNG phải 127.0.0.1); (2) App đang ở Development Mode và bạn là "
-        f"Admin/Developer/Tester của app; (3) App ID + App Secret dán đúng.",
+        f'Admin/Developer/Tester của app; (3) App ID + App Secret dán đúng.',
         f"Facebook refused: {msg}. Check: (1) 'Valid OAuth Redirect URIs' in the app matches EXACTLY "
         f"{rd} (use 'localhost', NOT 127.0.0.1); (2) the app is in Development Mode and you are an "
-        f"Admin/Developer/Tester of the app; (3) the App ID + App Secret are pasted correctly.")
+        f'Admin/Developer/Tester of the app; (3) the App ID + App Secret are pasted correctly.',
+    )
 
 
-async def _meta_longlive_detail(token_endpoint, client_id, client_secret, token):
-    """Short-lived token (~1-2 h) to a long-lived one (~60 days) via fb_exchange_token.
-    Returns (token dict, "") or (None, Meta's reason) so a failed exchange can be shown, not hidden."""
+async def _meta_long_lived(token_endpoint, client_id, client_secret, token):
+    """Swap a short-lived token (1 to 2 hours) for a long-lived one (about 60 days) via fb_exchange_token.
+
+    Returns (token dict, '') or (None, Meta's reason), so a failed swap can be shown instead of hidden.
+    """
     if not (token_endpoint and client_id and client_secret and token):
-        return None, localefmt.chu("thiếu App ID, App secret hoặc mã", "App ID, App secret or token missing")
+        missing = localefmt.chu(
+            'thiếu App ID, App secret hoặc mã', 'App ID, App secret or token missing'
+        )
+        return None, missing
+    exchange = {
+        'grant_type': 'fb_exchange_token',
+        'client_id': client_id,
+        'client_secret': client_secret,
+        'fb_exchange_token': token,
+    }
     try:
         async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.get(token_endpoint, params={
-                "grant_type": "fb_exchange_token", "client_id": client_id,
-                "client_secret": client_secret, "fb_exchange_token": token})
-        d = r.json()
-        if isinstance(d, dict) and d.get("access_token"):
-            return d, ""
-        e = (d or {}).get("error") if isinstance(d, dict) else None
-        reason = (e or {}).get("message") if isinstance(e, dict) else ""
-        return None, str(reason or json.dumps(d, ensure_ascii=False)[:200])
+            r = await client.get(token_endpoint, params=exchange)
+        reply = r.json()
+        if isinstance(reply, dict) and reply.get('access_token'):
+            return reply, ''
+        problem = (reply or {}).get('error') if isinstance(reply, dict) else None
+        reason = problem.get('message') if isinstance(problem, dict) else ''
+        return None, str(reason or json.dumps(reply, ensure_ascii=False)[:200])
     except Exception as e:
-        print(f"[oauth meta longlive] {e}", file=sys.stderr)
-        return None, f"{type(e).__name__}: {e}"
+        print(f'[oauth meta longlive] {e}', file=sys.stderr)
+        return None, f'{type(e).__name__}: {e}'
 
 
 async def _meta_longlive(token_endpoint, client_id, client_secret, token):
-    """Same exchange, token dict or None (the silent renewal in `_refresh`)."""
-    d, _ = await _meta_longlive_detail(token_endpoint, client_id, client_secret, token)
-    return d
+    """The same swap returning only the token dict or None (used by the silent renewal in `_refresh`)."""
+    reply, _reason = await _meta_long_lived(token_endpoint, client_id, client_secret, token)
+    return reply
 
 
-def _prm_candidates(url):
-    """RFC 9728 well-known URIs of a protected resource: the path-inserted one first, then the root one."""
-    p = urllib.parse.urlparse(url)
-    if p.scheme not in ("http", "https") or not p.netloc:
+# ---- discovery ----------------------------------------------------------------------------------
+
+_RESOURCE_WELL_KNOWN = '/.well-known/oauth-protected-resource'
+_AS_WELL_KNOWN = '/.well-known/oauth-authorization-server'
+_OIDC_WELL_KNOWN = '/.well-known/openid-configuration'
+
+
+def _resource_metadata_urls(url):
+    """RFC 9728 well-known addresses of a protected resource: the path-inserted one first, then the root."""
+    parts = urllib.parse.urlparse(url)
+    if parts.scheme not in ('http', 'https') or not parts.netloc:
         return []
-    origin = f"{p.scheme}://{p.netloc}"
-    path = p.path.rstrip("/")
-    return ([origin + "/.well-known/oauth-protected-resource" + path] if path else []) + \
-        [origin + "/.well-known/oauth-protected-resource"]
+    origin = f'{parts.scheme}://{parts.netloc}'
+    path = parts.path.rstrip('/')
+    tried = [origin + _RESOURCE_WELL_KNOWN + path] if path else []
+    return tried + [origin + _RESOURCE_WELL_KNOWN]
 
 
-async def _protected_resource(client, metadata_url, **get_kw):
-    """(issuer, scopes_supported, resource) from protected resource metadata, or None when there is none. The issuer is
-    "" when the metadata names no authorization server. `get_kw` goes to the request (the cross-host hint passes
-    follow_redirects=False)."""
+async def _read_resource_metadata(client, metadata_url, **get_kw):
+    """(issuer, scopes_supported, resource) from protected resource metadata, or None when there is none.
+
+    The issuer is '' when the document names no authorization server. `get_kw` is passed to the request
+    (the cross-host hint passes follow_redirects=False).
+    """
     r = await client.get(metadata_url, **get_kw)
     if r.status_code != 200:
         return None
-    rm = r.json()
-    if not isinstance(rm, dict):
+    doc = r.json()
+    if not isinstance(doc, dict):
         return None
-    servers = rm.get("authorization_servers") or []
-    prm_scopes = [str(x) for x in (rm.get("scopes_supported") or []) if str(x).strip()]
-    # the canonical resource identifier (RFC 9728) can differ from the transport URL
-    # (Spacemail: server https://mcp.spacemail.com/mcp, resource https://mcp.spacemail.com/).
-    return (str(servers[0]) if servers else ""), prm_scopes, str(rm.get("resource") or "").strip()
+    servers = doc.get('authorization_servers') or []
+    scopes = [str(s) for s in (doc.get('scopes_supported') or []) if str(s).strip()]
+    # The canonical resource id (RFC 9728) can differ from the transport URL (Spacemail serves
+    # https://mcp.spacemail.com/mcp but names https://mcp.spacemail.com/ as the resource).
+    issuer = str(servers[0]) if servers else ''
+    return issuer, scopes, str(doc.get('resource') or '').strip()
 
 
-_RESOLVE_TIMEOUT = 10                              # seconds for the address lookup of a cross-host hint
-_DEFAULT_PORTS = {"https": 443, "http": 80}
+_RESOLVE_TIMEOUT = 10  # seconds allowed to look up the addresses of a cross-host hint
+_DEFAULT_PORTS = {'https': 443, 'http': 80}
 
 
 async def _resolve(host):
-    """Addresses `host` resolves to (a seam for tests)."""
+    """Addresses `host` resolves to (kept separate so tests can replace it)."""
     infos = await asyncio.get_running_loop().getaddrinfo(host, 443)
-    return {str(i[4][0]) for i in infos}
+    return {str(info[4][0]) for info in infos}
 
 
 def _is_public_address(addr):
-    """True for a global unicast address. A NAT64 address is judged by the IPv4 address it carries."""
-    return ip_safety.is_public_ip(addr)   # also sees through 6to4, IPv4-compatible and local-use NAT64
+    """True for a global unicast address; a NAT64 address is judged by the IPv4 address inside it."""
+    # ip_safety also looks through 6to4, IPv4-compatible and local-use NAT64 forms.
+    return ip_safety.is_public_ip(addr)
+
+
+def _is_ip_literal(host):
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 async def _public_https_url(url):
-    """True when `url` is https on the default port, names an ASCII DNS host (no IP literal, no userinfo) and every
-    address the host resolves to is public. Guards the fetch of a `resource_metadata` hint on another host (#1343).
-    https rules out the plain-http metadata and loopback services an SSRF goes for, and the certificate is checked
-    against the name in the hint; the address check covers an internal host with a real certificate. The issuer
-    metadata `_discover` fetches next is not checked here (that request predates this change)."""
+    """True when `url` is https on the default port, names an ASCII DNS host (no IP literal, no user info)
+    and every address that host resolves to is public.
+
+    This guards fetching a `resource_metadata` hint that lives on another host (#1343). Requiring https
+    rules out the plain-http metadata and loopback services an SSRF aims at, and the certificate is
+    checked against the hinted name; the address check covers an internal host holding a real
+    certificate. The issuer metadata `_discover` fetches afterwards is not checked here (that request is
+    older than this guard).
+    """
     try:
-        p = urllib.parse.urlsplit(str(url or ""))
-        host = p.hostname or ""
-        if p.scheme != "https" or not host or not host.isascii() or p.username is not None or p.password is not None:
+        parts = urllib.parse.urlsplit(str(url or ''))
+        host = parts.hostname or ''
+        if parts.scheme != 'https' or not host or not host.isascii():
             return False
-        if p.port not in (None, 443):
+        if parts.username is not None or parts.password is not None:
             return False
-        try:
-            ipaddress.ip_address(host)
+        if parts.port not in (None, 443) or _is_ip_literal(host):
             return False
-        except ValueError:
-            pass
-        addrs = await asyncio.wait_for(_resolve(host), _RESOLVE_TIMEOUT)
-        return bool(addrs) and all(_is_public_address(a) for a in addrs)
+        addresses = await asyncio.wait_for(_resolve(host), _RESOLVE_TIMEOUT)
+        return bool(addresses) and all(_is_public_address(a) for a in addresses)
     except Exception:
         return False
 
 
-def _same_origin(a, b):
-    """Scheme, host and port of two URLs match, default ports filled in."""
+def _origins_match(a, b):
+    """Scheme, host and port of two URLs are equal, with default ports filled in."""
     try:
-        x, y = urllib.parse.urlsplit(str(a or "")), urllib.parse.urlsplit(str(b or ""))
-        return (bool(x.scheme) and x.scheme == y.scheme and bool(x.hostname) and x.hostname == y.hostname
-                and (x.port or _DEFAULT_PORTS.get(x.scheme)) == (y.port or _DEFAULT_PORTS.get(y.scheme)))
+        left = urllib.parse.urlsplit(str(a or ''))
+        right = urllib.parse.urlsplit(str(b or ''))
+        if not left.scheme or left.scheme != right.scheme:
+            return False
+        if not left.hostname or left.hostname != right.hostname:
+            return False
+        left_port = left.port or _DEFAULT_PORTS.get(left.scheme)
+        return left_port == (right.port or _DEFAULT_PORTS.get(right.scheme))
     except ValueError:
         return False
 
 
-def _same_resource(a, b):
-    """RFC 9728 section 3.3: metadata reached through a `resource_metadata` hint is used only when its `resource` is the
-    URL the client called. Scheme and host compare case-insensitively, one trailing slash is ignored, path parameters
-    and query must match, the fragment is ignored."""
+def _names_resource(a, b):
+    """RFC 9728 section 3.3: metadata reached through a `resource_metadata` hint counts only when its
+    `resource` is the URL the client called.
+
+    Scheme and host compare without case, one trailing slash is ignored, path parameters and query must
+    be equal, the fragment does not matter.
+    """
     try:
-        x, y = urllib.parse.urlsplit(str(a or "").strip()), urllib.parse.urlsplit(str(b or "").strip())
+        left = urllib.parse.urlsplit(str(a or '').strip())
+        right = urllib.parse.urlsplit(str(b or '').strip())
     except ValueError:
         return False
-    if not (x.scheme and x.netloc and y.scheme and y.netloc):
+    if not (left.scheme and left.netloc and right.scheme and right.netloc):
         return False
 
-    def bare(path):
-        return path[:-1] if path.endswith("/") else path
-    return ((x.scheme.lower(), x.netloc.lower(), bare(x.path), x.query)
-            == (y.scheme.lower(), y.netloc.lower(), bare(y.path), y.query))
+    def comparable(parts):
+        path = parts.path[:-1] if parts.path.endswith('/') else parts.path
+        return parts.scheme.lower(), parts.netloc.lower(), path, parts.query
+
+    return comparable(left) == comparable(right)
+
+
+def _initialize_request():
+    return {
+        'jsonrpc': '2.0',
+        'id': 1,
+        'method': 'initialize',
+        'params': {
+            'protocolVersion': '2025-06-18',
+            'capabilities': {},
+            'clientInfo': {'name': 'naota', 'version': '1.0'},
+        },
+    }
+
+
+def _metadata_hint(challenge):
+    """The `resource_metadata` value in a WWW-Authenticate header (the last one wins), or ''."""
+    hint = ''
+    for piece in challenge.split(','):
+        if 'resource_metadata' in piece:
+            hint = piece.split('=', 1)[-1].strip().strip('"')
+    return hint
+
+
+async def _metadata_from_hint(client, reply, url, hint):
+    """Resource metadata named by the server's hint, under the SSRF rules (#1343); None when unusable.
+
+    A hint on the MCP url's own host is fetched as is. A hint on another host is fetched only under the
+    guards of the second branch.
+    """
+    hinted = urllib.parse.urlparse(hint)
+    called = urllib.parse.urlparse(url)
+    if hinted.scheme in ('http', 'https') and hinted.netloc == called.netloc:
+        return await _read_resource_metadata(client, hint)
+    if called.scheme != 'https' or not _origins_match(getattr(reply, 'url', ''), url):
+        return None
+    if not await _public_https_url(hint):
+        return None
+    # impact.com serves MCP on mcp.impact.com and its metadata on app.impact.com, so every candidate on
+    # the MCP host is a 404 and the card claimed there was no OAuth. RFC 9728 allows another host and
+    # makes the `resource` value the check: the metadata counts only when it names the URL called. The
+    # 401 must come from the URL the owner typed (a redirect elsewhere does not get to choose the sign-in
+    # server), and the hint is fetched without redirects so it cannot bounce to an unchecked host.
+    found = await _read_resource_metadata(client, hint, follow_redirects=False)
+    if found and _names_resource(found[2], url):
+        return found
+    return None
+
+
+def _authorization_metadata_urls(base):
+    """.well-known candidates for one issuer or URL.
+
+    For an issuer WITH a path (Meta: https://mcp.facebook.com/ads) RFC 8414 puts the document between
+    host and path (/.well-known/oauth-authorization-server/ads), so that form goes first; the form with
+    the suffix after the path stays as a fallback because some servers publish it that way.
+    """
+    parts = urllib.parse.urlparse(base)
+    origin = f'{parts.scheme}://{parts.netloc}'
+    path = parts.path.rstrip('/')
+    if not path:
+        return [origin + _AS_WELL_KNOWN, origin + _OIDC_WELL_KNOWN]
+    inserted = [origin + _AS_WELL_KNOWN + path, origin + _OIDC_WELL_KNOWN + path]
+    return inserted + [origin + path + _AS_WELL_KNOWN, origin + path + _OIDC_WELL_KNOWN]
 
 
 async def _discover(url):
-    """Tìm authorization server metadata cho 1 MCP url. Trả dict metadata hoặc None."""
+    """Authorization server metadata for one MCP url, as a dict, or None."""
     async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
         issuer = None
-        www_scope, prm_scopes, prm_resource = "", [], ""
+        www_scope, prm_scopes, prm_resource = '', [], ''
         try:
-            r = await client.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                                             "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                                                        "clientInfo": {"name": "naota", "version": "1.0"}}},
-                                  headers={"Accept": "application/json, text/event-stream"})
-            www = r.headers.get("www-authenticate") or ""
-            m = None
-            for part in www.split(","):
-                if "resource_metadata" in part:
-                    m = part.split("=", 1)[-1].strip().strip('"')
-            # scope="..." trong WWW-Authenticate: phạm vi máy chủ MCP nói nó CẦN (chuẩn MCP, ưu tiên số một).
-            ms = re.search(r'scope="([^"]*)"', www)
-            if ms:
-                www_scope = ms.group(1).strip()
-            # SSRF: a metadata URL the server hands back is fetched as is only on the MCP url's own host. A hint on
-            # another host is fetched only under the guards of the branch below (#1343).
-            if m:
-                mp = urllib.parse.urlparse(m)
-                up = urllib.parse.urlparse(url)
-                if mp.scheme in ("http", "https") and mp.netloc == up.netloc:
-                    prm = await _protected_resource(client, m)
-                    if prm:
-                        issuer, prm_scopes, prm_resource = prm
-                        issuer = issuer or None
-                elif (up.scheme == "https" and _same_origin(getattr(r, "url", ""), url)
-                      and await _public_https_url(m)):
-                    # #1343: the hint may name another host. impact.com serves MCP on mcp.impact.com and its metadata
-                    # on app.impact.com, so every candidate on the MCP host is a 404 and the card said there was no
-                    # OAuth. RFC 9728 allows this and makes the `resource` value the check: the metadata is used only
-                    # when it names the URL called. The 401 must come from the URL the owner typed (a redirect to
-                    # another host does not get to pick the sign-in server), and the hint is fetched without
-                    # redirects, so it cannot bounce to a host never checked.
-                    prm = await _protected_resource(client, m, follow_redirects=False)
-                    if prm and _same_resource(prm[2], url):
-                        issuer, prm_scopes, prm_resource = prm
-                        issuer = issuer or None
+            reply = await client.post(
+                url,
+                json=_initialize_request(),
+                headers={'Accept': 'application/json, text/event-stream'},
+            )
+            challenge = reply.headers.get('www-authenticate') or ''
+            hint = _metadata_hint(challenge)
+            # scope="..." in WWW-Authenticate is what the MCP server says it NEEDS (MCP spec: first choice).
+            asked = re.search(r'scope="([^"]*)"', challenge)
+            if asked:
+                www_scope = asked.group(1).strip()
+            if hint:
+                found = await _metadata_from_hint(client, reply, url, hint)
+                if found:
+                    issuer, prm_scopes, prm_resource = found
+                    issuer = issuer or None
         except Exception:
             pass
         if not issuer:
-            # No `resource_metadata` hint (CapCut answers `initialize` with 200 and no WWW-Authenticate), or the hint
-            # failed: probe the RFC 9728 well-known URIs, as the MCP auth spec (2025-06-18) tells clients to.
-            # Built from the MCP url itself, so the request stays on the origin the owner typed in (same SSRF rule).
-            for cand in _prm_candidates(url):
+            # No hint (CapCut answers `initialize` with 200 and no WWW-Authenticate) or a hint that failed:
+            # probe the RFC 9728 well-known addresses, as the MCP auth spec (2025-06-18) asks of clients.
+            # They are built from the MCP url itself, so the request stays on the origin the owner typed.
+            for candidate in _resource_metadata_urls(url):
                 try:
-                    prm = await _protected_resource(client, cand)
+                    found = await _read_resource_metadata(client, candidate)
                 except Exception:
                     continue
-                if prm and prm[0]:
-                    issuer, prm_scopes, prm_resource = prm
+                if found and found[0]:
+                    issuer, prm_scopes, prm_resource = found
                     break
-        def _wk(base):
-            """Ứng viên .well-known cho 1 issuer/URL. Issuer CÓ PATH (vd Meta
-            https://mcp.facebook.com/ads) thì RFC 8414 đặt metadata dạng CHÈN GIỮA
-            host và path (/.well-known/oauth-authorization-server/ads) - thử trước;
-            giữ dạng NỐI ĐUÔI làm fallback vì một số server đặt kiểu đó."""
-            b = urllib.parse.urlparse(base)
-            o = f"{b.scheme}://{b.netloc}"
-            path = b.path.rstrip("/")
-            if not path:
-                return [o + "/.well-known/oauth-authorization-server",
-                        o + "/.well-known/openid-configuration"]
-            return [o + "/.well-known/oauth-authorization-server" + path,
-                    o + "/.well-known/openid-configuration" + path,
-                    o + path + "/.well-known/oauth-authorization-server",
-                    o + path + "/.well-known/openid-configuration"]
-
-        candidates = []
-        if issuer:
-            candidates += _wk(issuer)
-        p = urllib.parse.urlparse(url)
-        origin = f"{p.scheme}://{p.netloc}"
-        candidates += _wk(url)          # metadata treo theo path của chính MCP url (không issuer)
-        candidates += [origin + "/.well-known/oauth-authorization-server",
-                       origin + "/.well-known/openid-configuration"]
-        seen = set()
-        candidates = [c for c in candidates if not (c in seen or seen.add(c))]
-        for c in candidates:
+        parts = urllib.parse.urlparse(url)
+        origin = f'{parts.scheme}://{parts.netloc}'
+        candidates = _authorization_metadata_urls(issuer) if issuer else []
+        # Then metadata hanging off the MCP url's own path (no issuer), then the bare origin.
+        candidates += _authorization_metadata_urls(url)
+        candidates += [origin + _AS_WELL_KNOWN, origin + _OIDC_WELL_KNOWN]
+        for candidate in dict.fromkeys(candidates):
             try:
-                r = await client.get(c)
-                if r.status_code == 200:
-                    md = r.json()
-                    if md.get("authorization_endpoint") and md.get("token_endpoint"):
-                        md["_www_scope"], md["_prm_scopes"] = www_scope, prm_scopes
-                        md["_prm_resource"] = prm_resource
-                        return md
+                r = await client.get(candidate)
+                if r.status_code != 200:
+                    continue
+                md = r.json()
+                if md.get('authorization_endpoint') and md.get('token_endpoint'):
+                    md['_www_scope'], md['_prm_scopes'] = www_scope, prm_scopes
+                    md['_prm_resource'] = prm_resource
+                    return md
             except Exception:
                 continue
     return None
 
 
-# Chọn phạm vi (scope) cho nhánh DISCOVERY. Trước đây NAOSO xin NGUYÊN danh sách `scopes_supported` của máy chủ
-# đăng nhập, tức mọi phạm vi máy đó BIẾT, không phải phạm vi ứng dụng được phép xin. Higgsfield đăng nhập qua Clerk: danh sách
-# có `private_metadata`, ứng dụng tự đăng ký (DCR) không được xin, Clerk trả invalid_scope và không kết nối được. Thứ tự theo chuẩn MCP: scope trong WWW-Authenticate của máy chủ MCP, rồi `scopes_supported` của protected
-# resource metadata (RFC 9728), cuối cùng mới tới danh sách của máy chủ đăng nhập. Phạm vi nhà cung cấp đã từ chối một lần
-# (`blocked_scopes`, ghi lúc nhận invalid_scope) bị bỏ ở mọi nguồn; `scope_omit` = không gửi scope nào.
-# #1343: a connection set to read-only (`perm` "readonly") does not ask for the write scope the menu offers (impact.com:
-# `mcp:read`, `mcp:write`), so the provider itself refuses writes; the hub's tool-name check stays the main guard.
-# Two rules drop a scope at read-only, and only when a scope other than a sign-in one (openid, profile, email,
-# offline_access) is left, so a server whose only working scope is a write one still signs in:
-#   1. its last segment is a write verb (`write`, `trade`, `manage`, `admin`, `delete`, `send`, `publish`, `transfer`,
-#      `withdraw`). Telegram Wallet's MCP offers `perps.trade` next to `perps.readonly`; ending in "write" alone let the
-#      trading scope through on a read-only connection.
-#   2. it shares a prefix with a read-marked scope (`perps.readonly` next to `perps.execute`): the provider named the
-#      read flavour of that family, so the other members are its write side.
-# Scopes outside both rules (`repo`, `Mail.ReadWrite`, `rewrite_rules`) are kept: guessing wrong would break a tool.
-# Raising the connection above read-only later needs a new sign-in for the write scope; nothing flags that yet.
+# ---- which scopes to ask for on the discovery path ----------------------------------------------
+# NAOSO used to ask for the sign-in server's whole `scopes_supported`, which lists every scope that
+# server KNOWS, not the scopes an app may request. Higgsfield signs in through Clerk, whose list holds
+# `private_metadata`; a self-registered (DCR) app may not ask for it, Clerk answered invalid_scope and the
+# connection never worked. The MCP spec order is: the scope in the MCP server's WWW-Authenticate, then
+# `scopes_supported` of the protected resource metadata (RFC 9728), and only then the sign-in server's
+# list. A scope the provider refused once (`blocked_scopes`, recorded on invalid_scope) is dropped from
+# every source; `scope_omit` means send no scope at all.
+# #1343: a connection set to read-only (`perm` "readonly") does not ask for the write scope the menu
+# offers (impact.com: `mcp:read`, `mcp:write`), so the provider itself refuses writes; the hub's check on
+# tool names stays the main guard. At read-only two rules drop a scope, and only while a scope other than
+# a sign-in one (openid, profile, email, offline_access) remains, so a server whose only working scope is
+# a write one can still sign in:
+#   1. its last segment is a write verb (write, trade, manage, admin, delete, send, publish, transfer,
+#      withdraw). Telegram Wallet's MCP offers `perps.trade` next to `perps.readonly`; matching only
+#      "write" let the trading scope through on a read-only connection.
+#   2. it shares a prefix with a read-marked scope (`perps.readonly` beside `perps.execute`): the
+#      provider named the read flavour of that family, so the others are its write side.
+# Scopes outside both rules (`repo`, `Mail.ReadWrite`, `rewrite_rules`) stay: a wrong guess would break
+# a tool. Raising the connection above read-only later needs a new sign-in for the write scope, which
+# nothing points out yet.
 _WRITE_SCOPE = re.compile(
-    r"(?:^|[:._/])(?:write|trade|trading|manage|admin|delete|send|publish|transfer|withdraw)$", re.IGNORECASE)
-_READ_SCOPE = re.compile(r"(?:^|[:._/])(?:read|readonly|read_only|read-only)$", re.IGNORECASE)
-_SCOPE_TAIL = re.compile(r"[:._/][^:._/]*$")
-_SIGN_IN_SCOPES = {"openid", "profile", "email", "offline_access"}   # sign-in only, no tool works with these alone
+    r'(?:^|[:._/])(?:write|trade|trading|manage|admin|delete|send|publish|transfer|withdraw)$',
+    re.IGNORECASE,
+)
+_READ_SCOPE = re.compile(r'(?:^|[:._/])(?:read|readonly|read_only|read-only)$', re.IGNORECASE)
+_SCOPE_TAIL = re.compile(r'[:._/][^:._/]*$')
+# Sign-in only: no tool works with these alone.
+_SIGN_IN_SCOPES = {'openid', 'profile', 'email', 'offline_access'}
+
+
+
+
+def _read_side(picked):
+    """The scopes kept for a read-only connection (rules in the comment above)."""
+    read_families = {_scope_family(s) for s in picked if _READ_SCOPE.search(s)} - {''}
+    kept = []
+    for scope in picked:
+        if _WRITE_SCOPE.search(scope):
+            continue
+        reads = bool(_READ_SCOPE.search(scope)) or scope.lower() in _SIGN_IN_SCOPES
+        if reads or _scope_family(scope) not in read_families:
+            kept.append(scope)
+    return kept
 
 
 def _scope_family(scope):
@@ -371,58 +486,160 @@ def _scope_family(scope):
 
 def _pick_scopes(md, ent, perm=None):
     ent = ent or {}
-    if ent.get("scope_omit"):
+    if ent.get('scope_omit'):
         return []
-    blocked = {str(x) for x in (ent.get("blocked_scopes") or [])}
-    for source in (str(md.get("_www_scope") or "").split(), md.get("_prm_scopes") or [], md.get("scopes_supported") or []):
-        if source:
-            picked = [str(x) for x in source if str(x).strip() and str(x) not in blocked]
-            if perm == "readonly":
-                read_families = {_scope_family(x) for x in picked if _READ_SCOPE.search(x)} - {""}
-                read_only = [x for x in picked if not _WRITE_SCOPE.search(x)
-                             and (_READ_SCOPE.search(x) or x.lower() in _SIGN_IN_SCOPES
-                                  or _scope_family(x) not in read_families)]
-                if any(x.lower() not in _SIGN_IN_SCOPES for x in read_only):
-                    return read_only
-            return picked
+    blocked = {str(s) for s in (ent.get('blocked_scopes') or [])}
+    sources = (
+        str(md.get('_www_scope') or '').split(),
+        md.get('_prm_scopes') or [],
+        md.get('scopes_supported') or [],
+    )
+    for source in sources:
+        if not source:
+            continue
+        picked = [str(s) for s in source if str(s).strip() and str(s) not in blocked]
+        if perm == 'readonly':
+            narrowed = _read_side(picked)
+            if any(s.lower() not in _SIGN_IN_SCOPES for s in narrowed):
+                return narrowed
+        return picked
     return []
 
 
-def canonical_resource(url, prm_resource=""):
+def _with_slash(path):
+    return path if path.endswith('/') else (path or '') + '/'
+
+
+def canonical_resource(url, prm_resource=''):
     """RFC 8707 `resource` for an MCP server.
 
-    The official MCP SDK sends the `resource` its protected-resource metadata (RFC 9728) declares, not the transport URL.
-    Spacemail serves https://mcp.spacemail.com/mcp but declares https://mcp.spacemail.com/, and its authorization server
-    answers invalid_target to the transport URL. The declared value is used only when it covers the MCP URL the owner
-    entered, the same check the SDK makes (same scheme and host, the URL's path under the declared path); anything else
-    falls back to the URL itself, so a server cannot point the grant at another site."""
-    url = str(url or "")
-    prm_resource = str(prm_resource or "").strip()
-    if not prm_resource:
+    The official MCP SDK sends the `resource` its protected-resource metadata (RFC 9728) declares, not
+    the transport URL. Spacemail serves https://mcp.spacemail.com/mcp but declares
+    https://mcp.spacemail.com/, and its authorization server answers invalid_target to the transport URL.
+    The declared value is used only when it covers the MCP URL the owner entered, the same check the SDK
+    makes (same scheme and host, the URL's path under the declared path); anything else falls back to
+    the URL itself, so a server cannot aim the grant at another site.
+    """
+    url = str(url or '')
+    declared = str(prm_resource or '').strip()
+    if not declared:
         return url
     try:
-        a, r = urllib.parse.urlparse(url), urllib.parse.urlparse(prm_resource)
+        called, named = urllib.parse.urlparse(url), urllib.parse.urlparse(declared)
     except Exception:
         return url
-    if r.scheme not in ("http", "https") or r.scheme != a.scheme or r.netloc.lower() != a.netloc.lower():
+    if named.scheme not in ('http', 'https') or named.scheme != called.scheme:
         return url
-    rp = r.path if r.path.endswith("/") else (r.path or "") + "/"
-    ap = a.path if a.path.endswith("/") else (a.path or "") + "/"
-    if not ap.startswith(rp):
+    if named.netloc.lower() != called.netloc.lower():
         return url
-    return urllib.parse.urlunparse(r._replace(fragment=""))
+    if not _with_slash(called.path).startswith(_with_slash(named.path)):
+        return url
+    return urllib.parse.urlunparse(named._replace(fragment=''))
 
 
-def _dcr_redirect_mismatch(reg, redirect_uri):
-    """True when a registration answer lists its callbacks and NAOSO's is not among them.
+# ---- client registration and callback addresses -------------------------------------------------
 
-    Some providers answer DCR with a shared, pre-registered client (Spacemail: client_id "starlight.mcp") whose
-    allowlist does not hold the callback NAOSO asked for. Their sign-in page then fails with a generic error and never
-    returns to NAOSO, so the only honest place to say so is here, before sending the owner there."""
-    uris = (reg or {}).get("redirect_uris")
-    if not isinstance(uris, list) or not uris:
+
+def _callback_not_listed(reg, redirect_uri):
+    """True when a registration reply lists its callbacks and NAOSO's is not one of them.
+
+    Some providers answer DCR with a shared, pre-registered client (Spacemail: client_id
+    "starlight.mcp") whose allowlist lacks the callback NAOSO asked for. Their sign-in page then fails with
+    a vague error and never comes back to NAOSO, so this is the only honest place to say so, before the
+    owner is sent there.
+    """
+    listed = (reg or {}).get('redirect_uris')
+    if not isinstance(listed, list) or not listed:
         return False
-    return str(redirect_uri) not in {str(u) for u in uris}
+    return str(redirect_uri) not in {str(u) for u in listed}
+
+
+
+
+def _reaches_loopback(redirect_uri, loop) -> bool:
+    """A browser whose own callback is `redirect_uri` also reaches the loopback callback `loop`, because it
+    runs on the NAOSO machine at the same port.
+
+    A dashboard reached through a tunnel on another port (ssh -L 8080:localhost:7777) is loopback too,
+    but nothing answers on 127.0.0.1:7777 there, so it still needs the paste box.
+    """
+    if not is_loopback(redirect_uri) or not is_loopback(loop):
+        return False
+    try:
+        mine = urllib.parse.urlsplit(str(redirect_uri)).port or 80
+        theirs = urllib.parse.urlsplit(str(loop)).port or 80
+    except ValueError:
+        return False
+    return mine == theirs
+
+
+
+
+def _refusal_is_about_callback(error: str, detail: str) -> bool:
+    """A DCR refusal aimed at the callback address itself, not at NAOSO registering at all."""
+    if str(error or '').lower() == 'invalid_redirect_uri':
+        return True
+    return 'redirect' in str(detail or '').lower()
+
+
+async def _register_client(endpoint, redirect_uri):
+    """Register NAOSO once as a client (RFC 7591 dynamic registration) with `redirect_uri` as callback.
+
+    Returns (client_id, error, error_description, mismatch); client_id is '' when refused.
+    """
+    request = {
+        'client_name': 'NAOSO',
+        'redirect_uris': [redirect_uri],
+        'grant_types': ['authorization_code', 'refresh_token'],
+        'response_types': ['code'],
+        'token_endpoint_auth_method': 'none',
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.post(endpoint, json=request)
+    except Exception as e:
+        print(f'[oauth dcr] {e}', file=sys.stderr)
+        return '', '', '', False
+    try:
+        answer = r.json()
+    except Exception:
+        answer = None
+    if not isinstance(answer, dict):
+        answer = {}
+    if r.status_code not in (200, 201):
+        refusal = str(answer.get('error') or '')
+        return '', refusal, str(answer.get('error_description') or ''), False
+    if _callback_not_listed(answer, redirect_uri):
+        return '', '', '', True
+    return str(answer.get('client_id') or ''), '', '', False
+
+
+def _keyed_alternatives(conn) -> list:
+    """Names of the other cards of the same service that sign in without a browser (a key or JWT pasted
+    in), found through the catalog `group` both cards share (the two Webcake Landing cards: "webcake")."""
+    connector = (conn or {}).get('connector') or {}
+    group = str(connector.get('group') or '').strip()
+    if not group:
+        return []
+    try:
+        import mcp_catalog
+
+        cards = mcp_catalog.load().values()
+    except Exception:
+        return []
+    names = []
+    for card in cards:
+        if card.get('group') != group or card.get('id') == connector.get('id'):
+            continue
+        if str((card.get('auth') or {}).get('type') or '').lower() == 'oauth':
+            continue
+        names.append(str(card.get('name') or card.get('id')))
+    return names
+
+
+
+
+_QUOTED_NAME = re.compile(r'[\'"`]([A-Za-z0-9_.:/-]+)[\'"`]')
 
 
 def is_loopback(uri) -> bool:
@@ -463,6 +680,18 @@ def loopback_redirect() -> str:
 def _redirect_refused(error: str, detail: str) -> bool:
     """A DCR refusal about the callback address itself, not about NAOSO registering at all."""
     return str(error or "").lower() == "invalid_redirect_uri" or "redirect" in str(detail or "").lower()
+
+
+def _dcr_redirect_mismatch(reg, redirect_uri):
+    """True when a registration answer lists its callbacks and NAOSO's is not among them.
+
+    Some providers answer DCR with a shared, pre-registered client (Spacemail: client_id "starlight.mcp") whose
+    allowlist does not hold the callback NAOSO asked for. Their sign-in page then fails with a generic error and never
+    returns to NAOSO, so the only honest place to say so is here, before sending the owner there."""
+    uris = (reg or {}).get("redirect_uris")
+    if not isinstance(uris, list) or not uris:
+        return False
+    return str(redirect_uri) not in {str(u) for u in uris}
 
 
 async def _register(endpoint, redirect_uri):
@@ -508,7 +737,7 @@ def _other_ways(conn) -> list:
 
 
 def _sign_in_refused(conn, redirect_uri, redirect_refused, detail):
-    """What to tell the owner when the server registers no client for Naota. Meta Ads is named only for Meta Ads:
+    """What to tell the owner when the server registers no client for NAOSO Meta Ads is named only for Meta Ads:
     before #2289 every connector was told Meta was rolling out its beta, Webcake included."""
     if redirect_refused:
         msg = localefmt.chu(
@@ -541,157 +770,237 @@ def _sign_in_refused(conn, redirect_uri, redirect_refused, detail):
 
 
 def _scope_bi_tu_choi(desc):
-    """Tên phạm vi trong lời báo invalid_scope, vd Clerk: "... not allowed to request scope 'private_metadata'"."""
-    return [x for x in re.findall(r"""['"`]([A-Za-z0-9_.:/-]+)['"`]""", str(desc or "")) if x.lower() != "scope"]
+    """Scope names quoted in an invalid_scope message, e.g. Clerk's "... not allowed to request scope
+    'private_metadata'"."""
+    return [name for name in _QUOTED_NAME.findall(str(desc or '')) if name.lower() != 'scope']
 
 
-_SCOPE_THU_LAI = 2   # tự bỏ phạm vi bị từ chối rồi mở lại trang đăng nhập tối đa ngần ấy lần, tránh vòng lặp
+# How many times a refused scope is dropped and the sign-in page reopened, so this cannot loop.
+_SCOPE_RETRIES = 2
+
+
+# ---- starting a sign-in -------------------------------------------------------------------------
+
+
+def _error(vi, en):
+    return {'ok': False, 'error': localefmt.chu(vi, en)}
+
+
+def _declared_plan(conn_id, auth, redirect_uri):
+    """Plan for a connector whose catalog entry declares authorize_url and token_url (Google, Slack...),
+    using the client the owner created at the provider. Returns (plan, None) or (None, error reply)."""
+    creds = mcp_store.connection_secrets(conn_id)
+    client_id = (creds.get('client_id') or '').strip()
+    client_secret = creds.get('client_secret') or ''
+    if not client_id:
+        return None, _error(
+            'Chưa có Client ID. Dán Client ID + Client Secret bạn tạo '
+            'ở nhà cung cấp (Google Cloud / Slack app) rồi bấm Kết nối lại.',
+            'No Client ID yet. Paste the Client ID + Client Secret you created '
+            'at the provider (Google Cloud / Slack app), then press Connect again.',
+        )
+    # `auth.resource` (RFC 8707): some providers with a pre-registered client still bind the token to a
+    # fixed resource that is NOT the transport URL (Asana V2: server /v2/mcp, resource /v2). It cannot be
+    # discovered, so the catalog declares it; authorize, code exchange and refresh all send that value.
+    resource = str(auth.get('resource') or '').strip()
+    plan = {
+        'authorize_endpoint': auth['authorize_url'],
+        'token_endpoint': auth['token_url'],
+        'client_id': client_id,
+        'client_secret': client_secret,
+        'scopes': auth.get('scopes') or [],
+        # The parameter carrying scopes and its separator differ by vendor: Google uses `scope` with
+        # spaces (the default), Slack uses `user_scope` with commas (a user token).
+        'scope_param': auth.get('scope_param') or 'scope',
+        'scope_sep': auth.get('scope_sep') or ' ',
+        'extra_params': dict(auth.get('authorize_params') or {}),
+        'resource': resource,
+        'add_resource': bool(resource),
+        'provider': (auth.get('provider') or '').strip().lower(),
+        'redirect_uri': redirect_uri,
+        'paste': False,
+    }
+    return plan, None
+
+
+async def _discovered_plan(conn, ent, redirect_uri):
+    """Plan from discovery plus dynamic registration, the standard MCP way (Meta, for one). Updates `ent`
+    when a loopback client is registered. Returns (plan, None) or (None, error reply)."""
+    if not conn.get('url'):
+        return None, _error('Kết nối không có URL', 'The connection has no URL')
+    md = await _discover(conn['url'])
+    if not md:
+        return None, _error(
+            'Server này không khai OAuth chuẩn MCP (không tìm thấy '
+            '.well-known metadata). Dùng API key nếu nhà cung cấp có.',
+            'This server does not declare standard MCP OAuth (no '
+            '.well-known metadata found). Use an API key if the provider offers one.',
+        )
+    authorize_endpoint = md['authorization_endpoint']
+    token_endpoint = md['token_endpoint']
+    client_id = ent.get('client_id', '')
+    # The provider sends the browser to a loopback address NAOSO does not serve here, so the owner
+    # pastes that page's address into NAOSO to finish (see loopback_redirect).
+    paste = False
+    refusal_detail = ''  # the server's error_description when DCR is refused, quoted to the owner
+    not_listed = False
+    callback_refused = False
+    if client_id and ent.get('loopback_redirect'):
+        # A client registered for the loopback callback only ever receives its code there.
+        paste = not _reaches_loopback(redirect_uri, ent['loopback_redirect'])
+        redirect_uri = ent['loopback_redirect']
+    registration = md.get('registration_endpoint')
+    if not client_id and registration:
+        client_id, refusal, refusal_detail, not_listed = await _register_client(
+            registration, redirect_uri
+        )
+        ent.pop('loopback_redirect', None)
+        refused = not client_id and not not_listed
+        callback_refused = refused and _refusal_is_about_callback(refusal, refusal_detail)
+        if callback_refused and not is_loopback(redirect_uri):
+            loop = loopback_redirect()
+            loop_id, _, loop_detail, _ = await _register_client(registration, loop)
+            if loop_id:
+                client_id, redirect_uri, paste, callback_refused = loop_id, loop, True, False
+                ent['loopback_redirect'] = loop
+            else:
+                refusal_detail = loop_detail or refusal_detail
+    if not_listed:
+        return None, _error(
+            'Nhà cung cấp trả về một ứng dụng đăng nhập dùng chung không chấp nhận địa chỉ quay về của NAOSO ('
+            + redirect_uri
+            + '). Trang đăng nhập của họ sẽ báo lỗi dù bạn nhập đúng mật khẩu, nên đừng thử lại '
+            'mật khẩu. Đây là giới hạn phía nhà cung cấp: cần họ cho tự đăng ký đúng địa chỉ này. Trong lúc chờ, '
+            'dùng API key hoặc cách kết nối khác nếu nhà cung cấp có.',
+            "The provider answered with a shared sign-in app that does not accept NAOSO's return address ("
+            + redirect_uri
+            + '). Their sign-in page will fail even with the right password, so retrying the '
+            'password will not help. This is a provider-side limit: they need to allow registering this address. '
+            'Meanwhile, use an API key or another way to connect if the provider offers one.',
+        )
+    if not client_id:
+        # The MCP server accepts only pre-approved apps and has registration (DCR) turned off. For Meta
+        # Ads this is a limited beta (an allowlist of clients such as ChatGPT, Claude, Perplexity): not a
+        # fault on the owner's machine, and a hand-typed client_id would not pass the resource server
+        # either. Say so plainly.
+        refused_text = _sign_in_refused(conn, redirect_uri, callback_refused, refusal_detail)
+        return None, {'ok': False, 'error': refused_text}
+    plan = {
+        'authorize_endpoint': authorize_endpoint,
+        'token_endpoint': token_endpoint,
+        'client_id': client_id,
+        'client_secret': '',
+        'scopes': _pick_scopes(md, ent, conn.get('perm')),
+        'scope_param': 'scope',
+        'scope_sep': ' ',
+        'extra_params': {},
+        'resource': canonical_resource(conn['url'], md.get('_prm_resource')),
+        'add_resource': True,
+        'provider': '',
+        'redirect_uri': redirect_uri,
+        'paste': paste,
+    }
+    return plan, None
+
+
+def _forget_stale_sign_ins(now):
+    stale = [
+        s for s, entry in _sign_ins_in_flight.items() if now - entry['ts'] > _IN_FLIGHT_SECONDS
+    ]
+    for state in stale:
+        _sign_ins_in_flight.pop(state, None)
 
 
 async def start_auth(conn_id, redirect_uri, _retry=0, after=None):
-    """Bắt đầu OAuth cho 1 connection. Trả {ok, url?} hoặc {ok:False, error}.
+    """Start the OAuth sign-in of one connection. Returns {ok, url?} or {ok: False, error}.
 
-    2 nhánh:
-    - EXPLICIT (connector.auth khai authorize_url + token_url, vd Google): dùng cấu hình khai
-      sẵn + client_id/secret user tự tạo (BYO). Dành cho provider KHÔNG hỗ trợ DCR như Google.
-    - DISCOVERY (còn lại, vd Meta): tự tìm metadata + tự đăng ký client (DCR) như chuẩn MCP.
+    Two paths:
+    - DECLARED (connector.auth names authorize_url and token_url, e.g. Google): the declared settings plus
+      a client_id and secret the owner created (bring your own). For providers without DCR, like Google.
+    - DISCOVERY (everything else, e.g. Meta): find the metadata and register a client (DCR) the MCP way.
 
-    `after`: what the callback does once the token is in, `{"enable": bool, "chat": "web:<sid>", "brain": str}`. A
-    sign-in link sent in chat carries it, so the connection switches itself on and the chat that asked hears back."""
+    `after` says what the callback does once the token is in: `{"enable": bool, "chat": "web:<sid>",
+    "brain": str}`. A sign-in link sent in chat carries it, so the connection switches itself on and the
+    chat that asked hears back.
+    """
     conn = _conn(conn_id)
     if not conn:
-        return {"ok": False, "error": localefmt.chu("Kết nối không tồn tại", "Connection does not exist")}
-    auth = (conn.get("connector") or {}).get("auth") or {}
-    store = _load()
-    ent = store.get(conn_id) or {}
-    explicit = bool(auth.get("authorize_url") and auth.get("token_url"))
-    # The provider sends the browser back to a loopback address NAOSO does not serve here: the owner pastes the
-    # address of that page into NAOSO to finish (see loopback_redirect).
-    paste = False
-
-    if explicit:
-        creds = mcp_store.connection_secrets(conn_id)
-        client_id = (creds.get("client_id") or "").strip()
-        client_secret = creds.get("client_secret") or ""
-        if not client_id:
-            return {"ok": False, "error": localefmt.chu(
-                "Chưa có Client ID. Dán Client ID + Client Secret bạn tạo "
-                "ở nhà cung cấp (Google Cloud / Slack app) rồi bấm Kết nối lại.",
-                "No Client ID yet. Paste the Client ID + Client Secret you created "
-                "at the provider (Google Cloud / Slack app), then press Connect again.")}
-        authorize_endpoint = auth["authorize_url"]
-        token_endpoint = auth["token_url"]
-        scopes = auth.get("scopes") or []
-        # Tên param mang scope + dấu ngăn khác nhau theo hãng: Google dùng scope + dấu cách (mặc định),
-        # Slack dùng user_scope + dấu phẩy (token người dùng).
-        scope_param = auth.get("scope_param") or "scope"
-        scope_sep = auth.get("scope_sep") or " "
-        extra_params = dict(auth.get("authorize_params") or {})
-        # `auth.resource` (RFC 8707): some providers with a pre-registered client still bind the token to a fixed
-        # resource that is NOT the transport URL (Asana V2: server /v2/mcp, resource /v2). Declared in the catalog
-        # because it cannot be discovered here; authorize, code exchange and refresh all send the same value.
-        resource = str(auth.get("resource") or "").strip()
-        add_resource = bool(resource)
-        provider = (auth.get("provider") or "").strip().lower()
+        return _error('Kết nối không tồn tại', 'Connection does not exist')
+    auth = (conn.get('connector') or {}).get('auth') or {}
+    saved = _load()
+    ent = saved.get(conn_id) or {}
+    declared = bool(auth.get('authorize_url') and auth.get('token_url'))
+    if declared:
+        plan, refusal = _declared_plan(conn_id, auth, redirect_uri)
     else:
-        if not conn.get("url"):
-            return {"ok": False, "error": localefmt.chu("Kết nối không có URL", "The connection has no URL")}
-        md = await _discover(conn["url"])
-        if not md:
-            return {"ok": False, "error": localefmt.chu(
-                "Server này không khai OAuth chuẩn MCP (không tìm thấy "
-                ".well-known metadata). Dùng API key nếu nhà cung cấp có.",
-                "This server does not declare standard MCP OAuth (no "
-                ".well-known metadata found). Use an API key if the provider offers one.")}
-        authorize_endpoint = md["authorization_endpoint"]
-        token_endpoint = md["token_endpoint"]
-        client_id = ent.get("client_id", "")
-        client_secret = ""
-        dcr_detail = ""      # error_description máy chủ trả về khi DCR bị từ chối (để báo minh bạch)
-        dcr_mismatch = False
-        redirect_refused = False
-        if client_id and ent.get("loopback_redirect"):
-            # A client registered for the loopback callback only ever gets its code there.
-            paste = not _lands_here(redirect_uri, ent["loopback_redirect"])
-            redirect_uri = ent["loopback_redirect"]
-        if not client_id and md.get("registration_endpoint"):
-            client_id, dcr_error, dcr_detail, dcr_mismatch = await _register(md["registration_endpoint"], redirect_uri)
-            ent.pop("loopback_redirect", None)
-            redirect_refused = not client_id and not dcr_mismatch and _redirect_refused(dcr_error, dcr_detail)
-            if redirect_refused and not is_loopback(redirect_uri):
-                loop = loopback_redirect()
-                loop_id, _, loop_detail, _ = await _register(md["registration_endpoint"], loop)
-                if loop_id:
-                    client_id, redirect_uri, paste, redirect_refused = loop_id, loop, True, False
-                    ent["loopback_redirect"] = loop
-                else:
-                    dcr_detail = loop_detail or dcr_detail
-        if dcr_mismatch:
-            return {"ok": False, "error": localefmt.chu(
-                "Nhà cung cấp trả về một ứng dụng đăng nhập dùng chung không chấp nhận địa chỉ quay về của NAOSO ("
-                + redirect_uri + "). Trang đăng nhập của họ sẽ báo lỗi dù bạn nhập đúng mật khẩu, nên đừng thử lại "
-                "mật khẩu. Đây là giới hạn phía nhà cung cấp: cần họ cho tự đăng ký đúng địa chỉ này. Trong lúc chờ, "
-                "dùng API key hoặc cách kết nối khác nếu nhà cung cấp có.",
-                "The provider answered with a shared sign-in app that does not accept NAOSO's return address ("
-                + redirect_uri + "). Their sign-in page will fail even with the right password, so retrying the "
-                "password will not help. This is a provider-side limit: they need to allow registering this address. "
-                "Meanwhile, use an API key or another way to connect if the provider offers one.")}
-        if not client_id:
-            # Máy chủ MCP chỉ nhận ứng dụng được cấp phép sẵn + tắt tự đăng ký (DCR). Với Meta Ads
-            # đây là beta giới hạn (allowlist client như ChatGPT/Claude/Perplexity) - không phải lỗi
-            # máy user, và dán client_id thủ công cũng không qua được resource server. Báo trung thực.
-            return {"ok": False, "error": _sign_in_refused(conn, redirect_uri, redirect_refused, dcr_detail)}
-        scopes = _pick_scopes(md, ent, conn.get("perm"))
-        scope_param, scope_sep = "scope", " "
-        extra_params = {}
-        add_resource = True
-        resource = canonical_resource(conn["url"], md.get("_prm_resource"))
-        provider = ""
+        plan, refusal = await _discovered_plan(conn, ent, redirect_uri)
+    if refusal:
+        return refusal
 
-    is_meta = provider == "meta"
-    if is_meta:
-        redirect_uri = _meta_localhost(redirect_uri)   # Meta chỉ miễn HTTP cho 'localhost'
+    provider = plan['provider']
+    is_meta = provider == 'meta'
+    redirect_uri = _meta_redirect(plan['redirect_uri']) if is_meta else plan['redirect_uri']
     verifier = _secrets.token_urlsafe(48)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    digest = hashlib.sha256(verifier.encode()).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b'=').decode()
     state = _secrets.token_urlsafe(24)
     now = time.time()
-    for k in [k for k, v in _pending.items() if now - v["ts"] > _PENDING_TTL]:
-        _pending.pop(k, None)
-    _pending[state] = {"conn_id": conn_id, "verifier": verifier, "token_endpoint": token_endpoint,
-                       "client_id": client_id, "client_secret": client_secret,
-                       "redirect_uri": redirect_uri, "provider": provider, "ts": now,
-                       "discovery": not explicit, "retry": _retry, "resource": resource,
-                       "after": dict(after or {})}
-    q = {"response_type": "code", "client_id": client_id, "redirect_uri": redirect_uri, "state": state}
-    if not is_meta:                   # Meta classic flow KHÔNG dùng PKCE (client_secret đủ)
-        q["code_challenge"] = challenge
-        q["code_challenge_method"] = "S256"
+    _forget_stale_sign_ins(now)
+    _sign_ins_in_flight[state] = {
+        'conn_id': conn_id,
+        'verifier': verifier,
+        'token_endpoint': plan['token_endpoint'],
+        'client_id': plan['client_id'],
+        'client_secret': plan['client_secret'],
+        'redirect_uri': redirect_uri,
+        'provider': provider,
+        'ts': now,
+        'discovery': not declared,
+        'retry': _retry,
+        'resource': plan['resource'],
+        'after': dict(after or {}),
+    }
+    query = {
+        'response_type': 'code',
+        'client_id': plan['client_id'],
+        'redirect_uri': redirect_uri,
+        'state': state,
+    }
     if is_meta:
-        # Đã cấp quyền một lần rồi thì Facebook đi đường tắt "Tiếp tục với tên X" và KHÔNG hiện
-        # lại màn "Chọn nội dung bạn cho phép" - tức là không tick thêm được Trang/tài khoản mới.
-        # auth_type=rerequest là cách Meta khai để ép hiện lại đầy đủ hộp thoại quyền.
+        # Once permission was granted, Facebook takes the "Continue as X" shortcut and does NOT show the
+        # "choose what you allow" screen again, so new Pages or accounts cannot be ticked. auth_type=
+        # rerequest is Meta's documented way to force the full permission dialog back.
         # https://developers.facebook.com/docs/facebook-login/guides/advanced/manual-flow/
-        q["auth_type"] = "rerequest"
-    if scopes:
-        q[scope_param] = scope_sep.join(scopes)
-    if add_resource:
-        q["resource"] = resource      # RFC 8707 - server bỏ qua nếu không dùng; giá trị chuẩn ở canonical_resource
-    q.update(extra_params)            # vd Google: access_type=offline, prompt=consent (để có refresh_token)
-    ent.update(client_id=client_id, token_endpoint=token_endpoint, provider=provider)
-    if resource:
-        ent["resource"] = resource    # the token and refresh requests name the same resource (MCP authorization spec)
+        query['auth_type'] = 'rerequest'
     else:
-        ent.pop("resource", None)
-    store[conn_id] = ent
-    _save(store)
-    out = {"ok": True, "url": authorize_endpoint + "?" + urllib.parse.urlencode(q)}
-    if paste:
-        out["paste"] = True
-    return out
+        # Meta's classic flow uses no PKCE (the client secret is enough); everyone else gets S256.
+        query['code_challenge'] = challenge
+        query['code_challenge_method'] = 'S256'
+    if plan['scopes']:
+        query[plan['scope_param']] = plan['scope_sep'].join(plan['scopes'])
+    if plan['add_resource']:
+        # RFC 8707; a server that does not use it ignores it. The value comes from canonical_resource.
+        query['resource'] = plan['resource']
+    # e.g. Google: access_type=offline and prompt=consent, so a refresh token comes back.
+    query.update(plan['extra_params'])
+    ent.update(
+        client_id=plan['client_id'], token_endpoint=plan['token_endpoint'], provider=provider
+    )
+    if plan['resource']:
+        # The token and refresh requests name the same resource (MCP authorization spec).
+        ent['resource'] = plan['resource']
+    else:
+        ent.pop('resource', None)
+    saved[conn_id] = ent
+    _save(saved)
+    reply = {'ok': True, 'url': plan['authorize_endpoint'] + '?' + urllib.parse.urlencode(query)}
+    if plan['paste']:
+        reply['paste'] = True
+    return reply
 
 
-# A self-added (custom) connection that answers 401 is usually an OAuth server: the form and the chat tool both used to
-# stop at "check your key". These two pieces let both offer the sign-in instead.
+# A self-added (custom) connection answering 401 is usually an OAuth server, yet the form and the chat
+# tool both used to stop at "check your key". These two pieces let both offer the sign-in instead.
 async def offers_sign_in(url):
     """True when the MCP `url` publishes OAuth metadata NAOSO can sign in with (mcp_probe)."""
     try:
@@ -700,375 +1009,468 @@ async def offers_sign_in(url):
         return False
 
 
-_UNAUTHORIZED = re.compile(r"\b401\b|unauthori[sz]ed", re.IGNORECASE)
+_UNAUTHORIZED = re.compile(r'\b401\b|unauthori[sz]ed', re.IGNORECASE)
 
 
 def looks_unauthorized(error):
-    """True when a connection test failed because the server wants credentials (HTTP 401)."""
-    return bool(_UNAUTHORIZED.search(str(error or "")))
+    """Did a connection test fail because the server asks for credentials (an HTTP 401)?"""
+    return _UNAUTHORIZED.search(str(error or '')) is not None
 
 
 async def begin_custom_sign_in(conn_id, redirect_uri, after=None):
-    """Switch a self-added connection to OAuth and return start_auth's answer ({ok, url} or {ok: False, error}).
+    """Switch a self-added connection to OAuth and return start_auth's answer ({ok, url} or {ok: False,
+    error}).
 
-    On failure the connection goes back to header auth unless it already holds a token, so the owner's URL and headers
-    stay as typed and the edit form opens again (same rule as /connect/oauth/start)."""
+    On failure the connection returns to header auth unless it already holds a token, so the owner's URL
+    and headers stay as typed and the edit form opens again (same rule as /connect/oauth/start).
+    """
     conn = mcp_store.get_connection(conn_id) or {}
     if not conn:
-        return {"ok": False, "error": localefmt.chu("Kết nối không tồn tại", "Connection does not exist")}
-    previous = conn.get("auth") or "header"
-    mcp_store.update_connection(conn_id, {"auth": "oauth"})
-    res = await start_auth(conn_id, redirect_uri, after=after)
-    if not res.get("ok") and not status(conn_id).get("connected"):
-        mcp_store.update_connection(conn_id, {"auth": previous if previous != "oauth" else "header"})
-    return res
+        return _error('Kết nối không tồn tại', 'Connection does not exist')
+    earlier = conn.get('auth') or 'header'
+    mcp_store.update_connection(conn_id, {'auth': 'oauth'})
+    answer = await start_auth(conn_id, redirect_uri, after=after)
+    if not answer.get('ok') and not status(conn_id).get('connected'):
+        mcp_store.update_connection(conn_id, {'auth': 'header' if earlier == 'oauth' else earlier})
+    return answer
 
 
-# A self-added (custom) connection that answers 401 is usually an OAuth server: the form and the chat tool both used to
-# stop at "check your key". These two pieces let both offer the sign-in instead.
-async def offers_sign_in(url):
-    """True when the MCP `url` publishes OAuth metadata NAOSO can sign in with (mcp_probe)."""
+# ---- finishing a sign-in ------------------------------------------------------------------------
+
+
+def _email_in_id_token(idt):
+    """The email inside the id_token (a JWT) Google returns when the scopes include openid and email, used
+    to name the account. Only the visible payload is read; the signature needs no check because the token
+    came straight over TLS."""
     try:
-        return bool(await _discover(url))
+        payload = (idt or '').split('.')[1]
+        payload += '=' * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode()))
+        return claims.get('email') or ''
     except Exception:
-        return False
-
-
-_UNAUTHORIZED = re.compile(r"\b401\b|unauthori[sz]ed", re.IGNORECASE)
-
-
-def looks_unauthorized(error):
-    """True when a connection test failed because the server wants credentials (HTTP 401)."""
-    return bool(_UNAUTHORIZED.search(str(error or "")))
-
-
-async def begin_custom_sign_in(conn_id, redirect_uri, after=None):
-    """Switch a self-added connection to OAuth and return start_auth's answer ({ok, url} or {ok: False, error}).
-
-    On failure the connection goes back to header auth unless it already holds a token, so the owner's URL and headers
-    stay as typed and the edit form opens again (same rule as /connect/oauth/start)."""
-    conn = mcp_store.get_connection(conn_id) or {}
-    if not conn:
-        return {"ok": False, "error": localefmt.chu("Kết nối không tồn tại", "Connection does not exist")}
-    previous = conn.get("auth") or "header"
-    mcp_store.update_connection(conn_id, {"auth": "oauth"})
-    res = await start_auth(conn_id, redirect_uri, after=after)
-    if not res.get("ok") and not status(conn_id).get("connected"):
-        mcp_store.update_connection(conn_id, {"auth": previous if previous != "oauth" else "header"})
-    return res
-
-
-def _email_from_id_token(idt):
-    """Bóc email từ id_token (JWT) Google trả về khi scope có openid+email - để tự đặt tên
-    tài khoản. Chỉ đọc payload hiển thị, không cần verify chữ ký (token lấy trực tiếp qua TLS)."""
-    try:
-        payload = (idt or "").split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        data = json.loads(base64.urlsafe_b64decode(payload.encode()))
-        return data.get("email") or ""
-    except Exception:
-        return ""
+        return ''
 
 
 def parse_return_address(text):
-    """(state, code, error, error_description) from the address the owner pasted after a loopback sign-in: the whole
-    URL from the address bar, or only its query string."""
-    t = str(text or "").strip()
-    if "://" in t or t.startswith("/"):
-        t = urllib.parse.urlsplit(t).query
-    params = urllib.parse.parse_qs(t.lstrip("?"))
-
-    def one(k):
-        return str((params.get(k) or [""])[0]).strip()
-    return one("state"), one("code"), one("error"), one("error_description")
+    """(state, code, error, error_description) from the address the owner pasted after a loopback sign-in:
+    the whole URL from the address bar, or only its query string."""
+    pasted = str(text or '').strip()
+    if '://' in pasted or pasted.startswith('/'):
+        pasted = urllib.parse.urlsplit(pasted).query
+    params = urllib.parse.parse_qs(pasted.lstrip('?'))
+    values = []
+    for name in ('state', 'code', 'error', 'error_description'):
+        values.append(str((params.get(name) or [''])[0]).strip())
+    return tuple(values)
 
 
 def awaits_paste(state) -> bool:
-    """A sign-in started here whose provider returns to the loopback address (`loopback_redirect`) and has not
-    finished. Only such a sign-in can be finished from a pasted address."""
-    p = _pending.get(str(state or ""))
-    return bool(p and is_loopback(p.get("redirect_uri")))
+    """A sign-in started here whose provider returns to the loopback address (`loopback_redirect`) and
+    which has not finished. Only such a sign-in can be completed from a pasted address."""
+    pending = _sign_ins_in_flight.get(str(state or ''))
+    return bool(pending and is_loopback(pending.get('redirect_uri')))
 
 
-async def handle_callback(state, code, error="", error_description=""):
-    p = _pending.pop(state or "", None)
-    if not p:
-        return {"ok": False, "error": localefmt.chu("Phiên OAuth không hợp lệ hoặc đã hết hạn - thử lại từ đầu",
-                                                    "The OAuth session is invalid or has expired - start again")}
+async def _retry_without_refused_scope(pending, error_description):
+    """invalid_scope on the discovery path: remember what was refused and start again. Returns the reply
+    to give, or None when no retry happened."""
+    conn_id = pending['conn_id']
+    saved = _load()
+    ent = saved.get(conn_id) or {}
+    refused = _scope_bi_tu_choi(error_description)
+    if refused:
+        earlier = list(ent.get('blocked_scopes') or [])
+        ent['blocked_scopes'] = earlier + [s for s in refused if s not in earlier]
+    else:
+        # Which scope was wrong is unknown: retry asking for no scope at all.
+        ent['scope_omit'] = True
+    saved[conn_id] = ent
+    _save(saved)
+    again = await start_auth(
+        conn_id,
+        pending['redirect_uri'],
+        _retry=pending.get('retry', 0) + 1,
+        after=pending.get('after'),
+    )
+    if again.get('ok'):
+        return {'ok': False, 'retry_url': again['url'], 'conn_id': conn_id}
+    return None
+
+
+async def _exchange_with_meta(pending, code):
+    """(token, None) or (None, error reply). Facebook swaps the code with a GET, no grant_type and no
+    PKCE, and needs the client secret."""
+    secret = pending.get('client_secret', '')
+    swap = {
+        'client_id': pending['client_id'],
+        'client_secret': secret,
+        'redirect_uri': pending['redirect_uri'],
+        'code': code,
+    }
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.get(pending['token_endpoint'], params=swap)
+    short = r.json()
+    if not (isinstance(short, dict) and short.get('access_token')):
+        return None, {'ok': False, 'error': _meta_refusal(short, pending['redirect_uri'])}
+    # Move to the ~60-day token at once. A short-lived one lasts 1 to 2 hours and the Page tokens read with
+    # it die with it, so quietly keeping it made Page tools fail hours later with "Session has expired".
+    # Refuse the sign-in with Meta's own reason instead.
+    long_lived, why = await _meta_long_lived(
+        pending['token_endpoint'], pending['client_id'], secret, short['access_token']
+    )
+    if not long_lived:
+        return None, _error(
+            f'Facebook không cấp mã dài hạn ({why}). Mã ngắn hạn chỉ dùng được 1-2 giờ nên NAOSO không '
+            f'lưu nó. Kiểm tra App secret khớp đúng app, rồi bấm Kết nối lại.',
+            f'Facebook did not issue a long-lived token ({why}). A short-lived one lasts only 1-2 hours, so '
+            f'NAOSO does not keep it. Check the App secret belongs to this app, then press Connect again.',
+        )
+    return long_lived, None
+
+
+async def _exchange_code(pending, code):
+    """(token, None) or (None, error reply) for a standard authorization_code exchange with PKCE."""
+    form = {
+        'grant_type': 'authorization_code',
+        'code': code,
+        'redirect_uri': pending['redirect_uri'],
+        'client_id': pending['client_id'],
+        'code_verifier': pending['verifier'],
+    }
+    if pending.get('client_secret'):
+        # A confidential client (a Google Web app, say) needs its secret to swap the code.
+        form['client_secret'] = pending['client_secret']
+    if pending.get('resource'):
+        form['resource'] = pending['resource']
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.post(
+            pending['token_endpoint'], data=form, headers={'Accept': 'application/json'}
+        )
+    token = r.json()
+    if 'access_token' not in token:
+        failed = localefmt.chu('Đổi code thất bại: ', 'Code exchange failed: ')
+        return None, {'ok': False, 'error': failed + json.dumps(token, ensure_ascii=False)[:200]}
+    return token, None
+
+
+async def handle_callback(state, code, error='', error_description=''):
+    pending = _sign_ins_in_flight.pop(state or '', None)
+    if not pending:
+        return _error(
+            'Phiên OAuth không hợp lệ hoặc đã hết hạn - thử lại từ đầu',
+            'The OAuth session is invalid or has expired - start again',
+        )
+    conn_id = pending['conn_id']
     if error:
-        # Nhà cung cấp báo lỗi ngay ở bước xin quyền: KHÔNG có code để đổi. Trước đây NAOSO vẫn đem chuỗi rỗng đi đổi
-        # và chỉ hiện "invalid_grant", che mất lỗi thật.
-        if error == "invalid_scope" and p.get("discovery") and p.get("retry", 0) < _SCOPE_THU_LAI:
-            store = _load()
-            ent = store.get(p["conn_id"]) or {}
-            bad = _scope_bi_tu_choi(error_description)
-            if bad:
-                cu = list(ent.get("blocked_scopes") or [])
-                ent["blocked_scopes"] = cu + [x for x in bad if x not in cu]
-            else:
-                ent["scope_omit"] = True   # không biết phạm vi nào sai: thử lại không xin phạm vi nào
-            store[p["conn_id"]] = ent
-            _save(store)
-            again = await start_auth(p["conn_id"], p["redirect_uri"], _retry=p.get("retry", 0) + 1,
-                                     after=p.get("after"))
-            if again.get("ok"):
-                return {"ok": False, "retry_url": again["url"], "conn_id": p["conn_id"]}
-        detail = f"{error}: {error_description}" if error_description else error
-        return {"ok": False, "conn_id": p["conn_id"], "error": localefmt.chu(
-            "Nhà cung cấp từ chối đăng nhập (" + detail[:300] + "). Bấm Kết nối lại để thử từ đầu.",
-            "The provider refused the sign-in (" + detail[:300] + "). Press Connect again to start over.")}
-    is_meta = (p.get("provider") == "meta")
+        # The provider failed the consent step itself, so there is NO code to swap. NAOSO used to swap an
+        # empty string anyway and show only "invalid_grant", hiding the real error.
+        retryable = error == 'invalid_scope' and pending.get('discovery')
+        if retryable and pending.get('retry', 0) < _SCOPE_RETRIES:
+            retried = await _retry_without_refused_scope(pending, error_description)
+            if retried:
+                return retried
+        detail = f'{error}: {error_description}' if error_description else error
+        refused = _error(
+            'Nhà cung cấp từ chối đăng nhập (' + detail[:300] + '). Bấm Kết nối lại để thử từ đầu.',
+            'The provider refused the sign-in ('
+            + detail[:300]
+            + '). Press Connect again to start over.',
+        )
+        return {'ok': False, 'conn_id': conn_id, 'error': refused['error']}
+    is_meta = pending.get('provider') == 'meta'
     try:
         if is_meta:
-            # Facebook: đổi code→token bằng GET, KHÔNG grant_type/PKCE, client_secret bắt buộc.
-            async with httpx.AsyncClient(timeout=20) as client:
-                r = await client.get(p["token_endpoint"], params={
-                    "client_id": p["client_id"], "client_secret": p.get("client_secret", ""),
-                    "redirect_uri": p["redirect_uri"], "code": code})
-            tk = r.json()
-            if not (isinstance(tk, dict) and tk.get("access_token")):
-                return {"ok": False, "error": _meta_token_error(tk, p["redirect_uri"])}
-            # Upgrade to the ~60-day token right away. A short-lived one lasts 1-2 h, and the Page tokens read with it
-            # die with it, so falling back to it silently made Page tools stop a few hours later with "Session has
-            # expired". Refuse the sign-in with Meta's reason instead.
-            ll, why = await _meta_longlive_detail(p["token_endpoint"], p["client_id"], p.get("client_secret", ""),
-                                                  tk["access_token"])
-            if not ll:
-                return {"ok": False, "error": localefmt.chu(
-                    f"Facebook không cấp mã dài hạn ({why}). Mã ngắn hạn chỉ dùng được 1-2 giờ nên NAOSO không "
-                    f"lưu nó. Kiểm tra App secret khớp đúng app, rồi bấm Kết nối lại.",
-                    f"Facebook did not issue a long-lived token ({why}). A short-lived one lasts only 1-2 hours, so "
-                    f"NAOSO does not keep it. Check the App secret belongs to this app, then press Connect again.")}
-            tk = ll
+            token, failure = await _exchange_with_meta(pending, code)
         else:
-            data = {"grant_type": "authorization_code", "code": code, "redirect_uri": p["redirect_uri"],
-                    "client_id": p["client_id"], "code_verifier": p["verifier"]}
-            if p.get("client_secret"):   # client bảo mật (vd Google Web app) cần secret khi đổi token
-                data["client_secret"] = p["client_secret"]
-            if p.get("resource"):
-                data["resource"] = p["resource"]
-            async with httpx.AsyncClient(timeout=20) as client:
-                r = await client.post(p["token_endpoint"], data=data, headers={"Accept": "application/json"})
-            tk = r.json()
-            if "access_token" not in tk:
-                return {"ok": False, "error": localefmt.chu("Đổi code thất bại: ", "Code exchange failed: ")
-                        + json.dumps(tk, ensure_ascii=False)[:200]}
+            token, failure = await _exchange_code(pending, code)
     except Exception as e:
-        return {"ok": False, "error": localefmt.chu(f"Đổi code thất bại: {type(e).__name__}: {e}",
-                                                    f"Code exchange failed: {type(e).__name__}: {e}")}
-    store = _load()
-    ent = store.get(p["conn_id"]) or {}
-    first_auth = not ent.get("access_token")   # lần đăng nhập ĐẦU (chưa từng có token) mới tự đặt tên
-    # Facebook không cấp refresh_token; long-lived ~60 ngày, gia hạn bằng fb_exchange_token (xem _refresh).
-    ent.update(access_token=secrets_store.encrypt(tk["access_token"]),
-               refresh_token=secrets_store.encrypt(tk.get("refresh_token", "")),
-               provider=p.get("provider", ""),
-               # scope THẬT được cấp (không phải scope đã xin): dùng để phát hiện "đăng nhập
-               # xanh nhưng thiếu quyền" mà không phải chờ một tool cụ thể chết. Không phải bí
-               # mật (chỉ là danh sách phạm vi) nên lưu thẳng, khỏi mã hoá.
-               scopes=str(tk.get("scope") or ""),
-               expires_at=time.time() + float(tk.get("expires_in") or (5184000 if is_meta else 3600)))
-    store[p["conn_id"]] = ent
-    _save(store)
-    return {"ok": True, "conn_id": p["conn_id"], "first_auth": first_auth,
-            "email": _email_from_id_token(tk.get("id_token", "")), "after": p.get("after") or {}}
+        return _error(
+            f'Đổi code thất bại: {type(e).__name__}: {e}',
+            f'Code exchange failed: {type(e).__name__}: {e}',
+        )
+    if failure:
+        return failure
+    saved = _load()
+    ent = saved.get(conn_id) or {}
+    # Only the FIRST sign-in (no token ever saved) names the account automatically.
+    first_auth = not ent.get('access_token')
+    # Facebook sends no refresh token; its ~60-day token is renewed with fb_exchange_token (see _refresh).
+    lifetime = token.get('expires_in') or (5184000 if is_meta else 3600)
+    ent.update(
+        access_token=secrets_store.encrypt(token['access_token']),
+        refresh_token=secrets_store.encrypt(token.get('refresh_token', '')),
+        provider=pending.get('provider', ''),
+        # The scopes REALLY granted (not the ones asked for), so "green but missing a permission" shows
+        # without waiting for a tool to fail. Only a list of names, not a secret, so stored as is.
+        scopes=str(token.get('scope') or ''),
+        expires_at=time.time() + float(lifetime),
+    )
+    saved[conn_id] = ent
+    _save(saved)
+    return {
+        'ok': True,
+        'conn_id': conn_id,
+        'first_auth': first_auth,
+        'email': _email_in_id_token(token.get('id_token', '')),
+        'after': pending.get('after') or {},
+    }
+
+
+# ---- keeping the token fresh --------------------------------------------------------------------
 
 
 async def _refresh(conn_id, ent):
-    # Facebook: KHÔNG có refresh_token - gia hạn bằng cách re-exchange chính access_token hiện tại
-    # qua fb_exchange_token. Hết hạn (~60 ngày) hoặc bị thu hồi thì phải đăng nhập lại.
-    if ent.get("provider") == "meta":
-        cur = secrets_store.decrypt(ent.get("access_token", ""))
-        cs = mcp_store.connection_secrets(conn_id).get("client_secret")
-        ll = await _meta_longlive(ent.get("token_endpoint"), ent.get("client_id"), cs, cur)
-        if not ll:
+    if ent.get('provider') == 'meta':
+        # Facebook has NO refresh token: the current access token itself is exchanged again through
+        # fb_exchange_token. Once it expired (about 60 days) or was revoked, a new sign-in is needed.
+        current = secrets_store.decrypt(ent.get('access_token', ''))
+        secret = mcp_store.connection_secrets(conn_id).get('client_secret')
+        renewed = await _meta_longlive(
+            ent.get('token_endpoint'), ent.get('client_id'), secret, current
+        )
+        if not renewed:
             return None
-        ent.update(access_token=secrets_store.encrypt(ll["access_token"]),
-                   expires_at=time.time() + float(ll.get("expires_in") or 5184000))
-        store = _load()
-        store[conn_id] = ent
-        _save(store)
+        ent.update(
+            access_token=secrets_store.encrypt(renewed['access_token']),
+            expires_at=time.time() + float(renewed.get('expires_in') or 5184000),
+        )
+        _keep_entry(conn_id, ent)
         return ent
-    rt = secrets_store.decrypt(ent.get("refresh_token", ""))
-    if not (rt and ent.get("token_endpoint") and ent.get("client_id")):
+    refresh_token = secrets_store.decrypt(ent.get('refresh_token', ''))
+    if not (refresh_token and ent.get('token_endpoint') and ent.get('client_id')):
         return None
     try:
-        data = {"grant_type": "refresh_token", "refresh_token": rt, "client_id": ent["client_id"]}
-        cs = mcp_store.connection_secrets(conn_id).get("client_secret")
-        if cs:   # BYO client bảo mật (Google) - refresh cũng cần client_secret
-            data["client_secret"] = cs
-        if ent.get("resource"):
-            data["resource"] = ent["resource"]
+        form = {
+            'grant_type': 'refresh_token',
+            'refresh_token': refresh_token,
+            'client_id': ent['client_id'],
+        }
+        secret = mcp_store.connection_secrets(conn_id).get('client_secret')
+        if secret:
+            # A confidential client the owner brought (Google) needs its secret to refresh too.
+            form['client_secret'] = secret
+        if ent.get('resource'):
+            form['resource'] = ent['resource']
         async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.post(ent["token_endpoint"], data=data, headers={"Accept": "application/json"})
-        tk = r.json()
-        if "access_token" not in tk:
+            r = await client.post(
+                ent['token_endpoint'], data=form, headers={'Accept': 'application/json'}
+            )
+        token = r.json()
+        if 'access_token' not in token:
             return None
     except Exception as e:
-        print(f"[oauth refresh] {e}", file=sys.stderr)
+        print(f'[oauth refresh] {e}', file=sys.stderr)
         return None
-    ent.update(access_token=secrets_store.encrypt(tk["access_token"]),
-               expires_at=time.time() + float(tk.get("expires_in") or 3600))
-    if tk.get("scope"):   # Google trả lại scope mỗi lần refresh - giữ bản mới nhất
-        ent["scopes"] = str(tk["scope"])
-    if tk.get("refresh_token"):
-        ent["refresh_token"] = secrets_store.encrypt(tk["refresh_token"])
-    store = _load()
-    store[conn_id] = ent
-    _save(store)
+    ent.update(
+        access_token=secrets_store.encrypt(token['access_token']),
+        expires_at=time.time() + float(token.get('expires_in') or 3600),
+    )
+    if token.get('scope'):
+        # Google repeats the scopes on every refresh: keep the newest list.
+        ent['scopes'] = str(token['scope'])
+    if token.get('refresh_token'):
+        ent['refresh_token'] = secrets_store.encrypt(token['refresh_token'])
+    _keep_entry(conn_id, ent)
     return ent
 
 
 # One refresh at a time per connection. Discovery, the health sweep and parallel tool calls all ask for
-# headers, and near expiry each of them used to refresh on its own with the SAME refresh token. Providers that rotate
-# refresh tokens (Canva: single use) reject the second use, and OAuth 2.1 lets them revoke the whole grant on reuse,
-# which is the "Canva lost its connection mid-session" symptom. Callers that queue behind a refresh
-# read the token it saved instead of refreshing again.
-_refresh_locks: dict = {}
+# headers, and near expiry each of them used to refresh on its own with the SAME refresh token.
+# Providers that rotate refresh tokens (Canva: single use) reject the second use, and OAuth 2.1 lets them
+# revoke the whole grant on reuse: the "Canva lost its connection mid-session" symptom. Whoever queues
+# behind a refresh reads the token it saved instead of refreshing again.
+_refresh_gates: dict = {}
 
 
-def _bearer(ent) -> dict:
-    tok = secrets_store.decrypt((ent or {}).get("access_token", ""))
-    return {"Authorization": f"Bearer {tok}"} if tok else {}
+def _gate(conn_id):
+    return _refresh_gates.setdefault(conn_id, asyncio.Lock())
 
 
-async def auth_headers(conn_id, force=False, rejected=""):
-    """{"Authorization": "Bearer ..."} cho connection oauth; tự refresh khi sắp hết hạn.
+def _bearer_header(ent) -> dict:
+    token = secrets_store.decrypt((ent or {}).get('access_token', ''))
+    if not token:
+        return {}
+    return {'Authorization': f'Bearer {token}'}
+
+
+def _expiring(ent):
+    return time.time() > float(ent.get('expires_at') or 0) - 60
+
+
+async def auth_headers(conn_id, force=False, rejected=''):
+    """{"Authorization": "Bearer ..."} for an OAuth connection, refreshed when close to expiry.
 
     `force`: the server just answered 401 to the header `rejected` (the full "Bearer ..." value). Refresh
-    even though `expires_at` says the token is fresh, unless another caller already replaced that token."""
+    even though `expires_at` says the token is fresh, unless another caller already replaced that token.
+    """
     ent = _load().get(conn_id)
-    if not ent or not ent.get("access_token"):
+    if not ent or not ent.get('access_token'):
         return {}
-    if not force and time.time() <= float(ent.get("expires_at") or 0) - 60:
-        return _bearer(ent)
-    lock = _refresh_locks.setdefault(conn_id, asyncio.Lock())
-    async with lock:
-        ent = _load().get(conn_id) or ent          # someone may have refreshed while we waited
-        due = time.time() > float(ent.get("expires_at") or 0) - 60
-        replaced = force and _bearer(ent).get("Authorization", "") != rejected
-        if due or (force and not replaced):
+    if not force and not _expiring(ent):
+        return _bearer_header(ent)
+    async with _gate(conn_id):
+        # Someone may have refreshed while this caller waited for the lock.
+        ent = _load().get(conn_id) or ent
+        replaced = force and _bearer_header(ent).get('Authorization', '') != rejected
+        if _expiring(ent) or (force and not replaced):
             ent = await _refresh(conn_id, ent) or ent
-    return _bearer(ent)
+    return _bearer_header(ent)
+
+
+# ---- handing a sign-in to a local (stdio) connector ---------------------------------------------
+
+
+def _client_pair(conn_id, ent):
+    """(client_id, client_secret) for a connection: the owner's saved values first, then the stored id."""
+    secrets_saved = mcp_store.connection_secrets(conn_id) or {}
+    client_id = secrets_saved.get('client_id') or ent.get('client_id') or ''
+    return client_id, secrets_saved.get('client_secret') or ''
 
 
 def credentials_file(conn_id, fmt):
-    """Nội dung file credential cho connector STDIO dùng OAuth. Trả chuỗi JSON, hoặc "" nếu chưa
-    đăng nhập / thiếu dữ kiện / format không biết.
+    """Contents of a credentials file for a STDIO connector signed in with OAuth, as JSON text, or '' when
+    not signed in, when something is missing or when the format is unknown.
 
-    Vì sao cần: auth_headers() ở trên phục vụ connector transport=http (nhét Bearer vào header).
-    Connector stdio (vd google-ads) chạy tiến trình con và chỉ nhận credential qua FILE + biến môi
-    trường. Hàm này bắc cầu giữa hai kiểu đó.
+    auth_headers() above serves transport=http connectors (a Bearer header). A stdio connector (e.g.
+    google-ads) runs a child process that only takes credentials through a FILE plus environment
+    variables, and this bridges the two.
 
-    ĐỒNG BỘ, không gọi mạng: file ADC chứa refresh_token, chính tiến trình con sẽ tự đổi lấy
-    access token khi cần. Nên KHÔNG refresh ở đây."""
-    if fmt != "google_adc":
-        return ""
+    SYNCHRONOUS, no network: the ADC file holds the refresh token and the child process trades it for an
+    access token itself, so nothing is refreshed here.
+    """
+    if fmt != 'google_adc':
+        return ''
     ent = _load().get(conn_id) or {}
-    rt = secrets_store.decrypt(ent.get("refresh_token", ""))
-    if not rt:
-        return ""
-    sec = mcp_store.connection_secrets(conn_id) or {}
-    cid = sec.get("client_id") or ent.get("client_id") or ""
-    cs = sec.get("client_secret") or ""
-    if not (cid and cs):
-        return ""
-    # Đúng khuôn file gcloud sinh ra ở ~/.config/gcloud/application_default_credentials.json
-    return json.dumps({"type": "authorized_user", "client_id": cid,
-                       "client_secret": cs, "refresh_token": rt}, ensure_ascii=False, indent=2)
+    refresh_token = secrets_store.decrypt(ent.get('refresh_token', ''))
+    if not refresh_token:
+        return ''
+    client_id, client_secret = _client_pair(conn_id, ent)
+    if not (client_id and client_secret):
+        return ''
+    # Same layout as the file gcloud writes at ~/.config/gcloud/application_default_credentials.json.
+    adc = {
+        'type': 'authorized_user',
+        'client_id': client_id,
+        'client_secret': client_secret,
+        'refresh_token': refresh_token,
+    }
+    return json.dumps(adc, ensure_ascii=False, indent=2)
 
 
-# What a connector's `oauth_env` may hand to its process. A closed list: the access token is left out on purpose,
-# because it dies within the hour and a process given only that would fail an hour after every start.
-OAUTH_ENV_PARTS = ("client_id", "client_secret", "refresh_token")
+# What a connector's `oauth_env` may hand its process. A closed list that leaves the access token out on
+# purpose: it dies within the hour, and a process given only that would fail an hour after each start.
+OAUTH_ENV_PARTS = ('client_id', 'client_secret', 'refresh_token')
 
 
 def credentials_env(conn_id, mapping):
-    """{ENV_NAME: value} for a STDIO connector that reads its Google sign-in from variables, not from a file.
+    """{ENV_NAME: value} for a STDIO connector that reads its Google sign-in from variables, not a file.
 
-    `mapping` is the connector's `oauth_env`, e.g. {"refresh_token": "GOOGLE_REFRESH_TOKEN", "client_id":
-    "GOOGLE_CLIENT_ID", "client_secret": "GOOGLE_CLIENT_SECRET"}. Why it exists: `credentials_file` covers servers
-    that read an ADC file (Google Ads, Analytics), while some servers (Stape's Tag Manager MCP) take the same three
-    values as variables and never look at a file.
+    `mapping` is the connector's `oauth_env`, e.g. {"refresh_token": "GOOGLE_REFRESH_TOKEN",
+    "client_id": "GOOGLE_CLIENT_ID", "client_secret": "GOOGLE_CLIENT_SECRET"}. `credentials_file` serves
+    servers that read an ADC file (Google Ads, Analytics); some servers (Stape's Tag Manager MCP) take the
+    same three values as variables and never look at a file.
 
-    All or nothing: without a refresh token (not signed in yet) or without the client pair, it returns {} so the
-    process starts unconfigured and says so, instead of half-signed-in. No network: the process refreshes the access
-    token itself."""
+    All or nothing: with no refresh token (not signed in yet) or no client pair it returns {}, so the
+    process starts unconfigured and says so instead of being half signed in. No network: the process
+    refreshes its access token itself.
+    """
     if not isinstance(mapping, dict) or not mapping:
         return {}
     ent = _load().get(conn_id) or {}
-    rt = secrets_store.decrypt(ent.get("refresh_token", ""))
-    if not rt:
+    refresh_token = secrets_store.decrypt(ent.get('refresh_token', ''))
+    if not refresh_token:
         return {}
-    sec = mcp_store.connection_secrets(conn_id) or {}
-    parts = {"client_id": sec.get("client_id") or ent.get("client_id") or "",
-             "client_secret": sec.get("client_secret") or "",
-             "refresh_token": rt}
-    if not (parts["client_id"] and parts["client_secret"]):
+    client_id, client_secret = _client_pair(conn_id, ent)
+    if not (client_id and client_secret):
         return {}
-    out = {}
+    values = {
+        'client_id': client_id,
+        'client_secret': client_secret,
+        'refresh_token': refresh_token,
+    }
+    env = {}
     for part, env_name in mapping.items():
-        if part in OAUTH_ENV_PARTS and isinstance(env_name, str) and env_name.strip():
-            out[env_name.strip()] = parts[part]
-    return out
+        if part not in OAUTH_ENV_PARTS or not isinstance(env_name, str) or not env_name.strip():
+            continue
+        env[env_name.strip()] = values[part]
+    return env
+
+
+# ---- expiry, status, removal --------------------------------------------------------------------
 
 
 def renewable(ent) -> bool:
-    """Whether the end date of this sign-in should be left alone (True) or shown and reminded (False). Only Meta is
-    reminded: its ~60-day token can only be re-exchanged while still valid, often with the same end date.
-    Other providers either hold a refresh token or store a guessed one-hour `expires_at` (no `expires_in`
-    in their reply) that says nothing about when the sign-in really stops, so reminding them raised false alarms."""
-    return (ent or {}).get("provider") != "meta"
+    """Whether this sign-in's end date is left alone (True) or shown and reminded (False).
+
+    Only Meta is reminded: its ~60-day token can only be exchanged again while still valid, often keeping
+    the same end date. Other providers either hold a refresh token or store a guessed one-hour
+    `expires_at` (their reply had no `expires_in`) that says nothing about when the sign-in really stops,
+    so reminding them raised false alarms.
+    """
+    return (ent or {}).get('provider') != 'meta'
 
 
 def expiry_info(conn_id) -> dict:
-    """{"expires_at": seconds, "renewable": bool} of a signed-in OAuth connection, {} when not signed in. Never holds a
-    token. A renewable sign-in's `expires_at` is only its short access token (often one hour), not a date to show."""
+    """{"expires_at": seconds, "renewable": bool} of a signed-in OAuth connection, {} when not signed in.
+
+    Never contains a token. A renewable sign-in's `expires_at` is only its short access token (often one
+    hour), not a date to show.
+    """
     ent = _load().get(conn_id) or {}
-    if not ent.get("access_token"):
+    if not ent.get('access_token'):
         return {}
-    return {"expires_at": float(ent.get("expires_at") or 0), "renewable": renewable(ent)}
+    return {'expires_at': float(ent.get('expires_at') or 0), 'renewable': renewable(ent)}
+
+
+async def _push_back_meta_expiry(conn_id, ent, old_end):
+    current = secrets_store.decrypt(ent.get('access_token', ''))
+    secret = mcp_store.connection_secrets(conn_id).get('client_secret')
+    renewed = await _meta_longlive(ent.get('token_endpoint'), ent.get('client_id'), secret, current)
+    # The end date moves only when Meta names a real date at least a day later. Guessing 60 days when
+    # `expires_in` was absent hushed the reminder while the token still expired on schedule, and taking
+    # the same remaining time again every day nudged the date by seconds and rang the bell each morning.
+    new_end = 0
+    if renewed and renewed.get('expires_in'):
+        new_end = time.time() + float(renewed['expires_in'])
+    if renewed and renewed.get('access_token') and new_end > old_end + 86400:
+        ent.update(access_token=secrets_store.encrypt(renewed['access_token']), expires_at=new_end)
+        _keep_entry(conn_id, ent)
 
 
 async def try_extend(conn_id) -> dict:
-    """Try once to push back a non-renewable expiry (Meta: fb_exchange_token while the token is still valid). Returns
-    expiry_info afterwards. Shares the per-connection lock with auth_headers so it never races a refresh."""
+    """Try once to push back a non-renewable expiry (Meta: fb_exchange_token while the token still works).
+
+    Returns expiry_info afterwards. Shares the per-connection lock with auth_headers, so it never races a
+    refresh.
+    """
     ent = _load().get(conn_id)
-    if not ent or not ent.get("access_token"):
+    if not ent or not ent.get('access_token'):
         return {}
-    lock = _refresh_locks.setdefault(conn_id, asyncio.Lock())
-    async with lock:
+    async with _gate(conn_id):
         ent = _load().get(conn_id) or ent
-        old_end = float(ent.get("expires_at") or 0)
-        if ent.get("provider") == "meta" and time.time() < old_end:
+        old_end = float(ent.get('expires_at') or 0)
+        if ent.get('provider') == 'meta' and time.time() < old_end:
             try:
-                cur = secrets_store.decrypt(ent.get("access_token", ""))
-                cs = mcp_store.connection_secrets(conn_id).get("client_secret")
-                ll = await _meta_longlive(ent.get("token_endpoint"), ent.get("client_id"), cs, cur)
-                # Move the end date only when Meta states a real, later one. Without `expires_in` the old code guessed
-                # 60 days, which silenced the reminder while the token still died on its old date; and the same
-                # remaining time measured again each day would shift the date by seconds and ring the bell daily.
-                new_end = time.time() + float(ll["expires_in"]) if ll and ll.get("expires_in") else 0
-                if ll and ll.get("access_token") and new_end > old_end + 86400:
-                    ent.update(access_token=secrets_store.encrypt(ll["access_token"]), expires_at=new_end)
-                    store = _load()
-                    store[conn_id] = ent
-                    _save(store)
+                await _push_back_meta_expiry(conn_id, ent, old_end)
             except Exception as e:  # noqa: BLE001
-                print(f"[oauth extend] {type(e).__name__}", file=sys.stderr)
+                print(f'[oauth extend] {type(e).__name__}', file=sys.stderr)
     return expiry_info(conn_id)
 
 
 def status(conn_id):
     ent = _load().get(conn_id) or {}
-    rep = scope_report(conn_id)
-    return {"connected": bool(ent.get("access_token")), "expires_at": float(ent.get("expires_at") or 0),
-            "scopes_known": rep["known"], "scopes_missing": short_scopes(rep["missing"])}
+    report = scope_report(conn_id)
+    return {
+        'connected': bool(ent.get('access_token')),
+        'expires_at': float(ent.get('expires_at') or 0),
+        'scopes_known': report['known'],
+        'scopes_missing': short_scopes(report['missing']),
+    }
 
 
 def forget(conn_id):
-    store = _load()
-    if conn_id in store:
-        store.pop(conn_id)
-        _save(store)
-    return {"ok": True}
+    saved = _load()
+    if conn_id in saved:
+        del saved[conn_id]
+        _save(saved)
+    return {'ok': True}

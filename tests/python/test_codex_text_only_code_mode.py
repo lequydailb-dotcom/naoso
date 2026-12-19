@@ -1,21 +1,33 @@
-"""A text-only Codex team turn offers the model no code-mode tool.
+"""A Codex team turn made text-only loses code mode completely, not just its host.
 
-Codex 0.171 still handed the model code mode's run-code tool when only `features.code_mode_host` was off. The model
-called it, got "code-mode host is disabled" and told the team it "could not read the config". The text-only turn now
-switches code mode itself off too."""
-from _paths import ROOT, SERVER  # noqa: F401
+With Codex 0.171, turning off `features.code_mode_host` alone left the run-code tool available.
+The model called it, got "code-mode host is disabled" back, and told the team it "could not
+read the config". The text-only variant therefore switches every code mode flag off."""
+
+import _paths  # noqa: F401
 import team_engine
 
+CODE_MODE_FEATURES = ('code_mode', 'code_mode_only', 'code_mode_host')
+# What the team turn had before: code mode on and a model pinned.
+TEAM_TURN_CONFIG = ('features.code_mode=true', 'model="gpt-6-astra"')
 
-class FakeCodex:
+
+class CodexTurnStub:
+    """Only the fields codex_text_only() looks at and changes."""
+
+    profile = 'naota'
+    hub_turn = True
+    sandbox = 'workspace-write'
+
     def __init__(self):
-        self.extra_config = ['features.code_mode=true', 'model="gpt-6-astra"']
-        self.profile, self.hub_turn, self.sandbox = "naota", True, "workspace-write"
+        self.extra_config = list(TEAM_TURN_CONFIG)
 
 
-cc = team_engine.codex_text_only(FakeCodex())
-for feat in ("code_mode", "code_mode_only", "code_mode_host"):
-    assert f"features.{feat}=false" in cc.extra_config, (feat, cc.extra_config)
-assert "features.code_mode=true" not in cc.extra_config, cc.extra_config
-assert cc.profile is None and not cc.hub_turn and cc.sandbox == "read-only"
-print("ALL PASS")
+restricted = team_engine.codex_text_only(CodexTurnStub())
+config = restricted.extra_config
+
+for feature in CODE_MODE_FEATURES:
+    assert f'features.{feature}=false' in config, (feature, config)
+assert 'features.code_mode=true' not in config, config
+assert restricted.profile is None and not restricted.hub_turn and restricted.sandbox == 'read-only'
+print('ALL PASS')

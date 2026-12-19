@@ -17,7 +17,7 @@ Cài NAOSO như một ứng dụng bình thường: tải một file, bấm mở
 
   Thích tải file hơn? Tải [Naota-macOS.dmg](https://github.com/vuongtex/naota/releases/download/desktop/Naota-macOS.dmg), mở ra, kéo **NAOSO** vào **Applications**, rồi mở từ Launchpad. File chưa ký bằng Apple Developer ID, nên lần mở đầu macOS sẽ chặn: cách mở nằm ở mục "bị chặn" bên dưới.
 
-Bấm vào biểu tượng là NAOSO mở thành cửa sổ riêng (không thanh địa chỉ), NAOSO tự chạy cùng máy, nút **Cập nhật** trong app dùng được như thường. Dữ liệu nằm ở thư mục `Naota` trong thư mục người dùng; gỡ app không xoá thư mục này.
+Bấm vào biểu tượng là NAOSO mở thành cửa sổ riêng (không thanh địa chỉ), NAOSO tự chạy cùng máy, nút **Cập nhật** trong app dùng được như thường. Dữ liệu nằm ở thư mục `NAOSO` trong thư mục người dùng; gỡ app không xoá thư mục này.
 
 **Windows: cách cài không bị màn hình cảnh báo (khuyên dùng).** Bộ cài Windows chưa ký số, nên tải bằng trình duyệt thì lần đầu máy sẽ chặn lại. Dán một dòng lệnh thì không bị chặn, vẫn ra đúng bộ cài có logo NAOSO: bấm Start, gõ `PowerShell`, mở lên, dán dòng này rồi Enter:
 ```

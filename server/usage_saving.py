@@ -1,307 +1,367 @@
-"""
-usage_saving.py - Tiet kiem token DO DUOC theo doi chung nguoc, moc su kien, du bao, ngan sach.
+"""Measured token savings, change marks, end-of-period forecast and the monthly budget.
 
-VI SAO MODULE NAY TON TAI
-=========================
-Cach do cu (`main._do_duoc_tiet_kiem`) so trung binh token cua nhung luot di duong CU voi
-nhung luot di duong MOI trong cung 24 gio. Cach do dung, nhung no chi co so khi ca hai duong
-cung chay - tuc la chi trong vai gio chuyen giao ngay sau khi nguoi dung doi muc. Bat che do
-tiet kiem roi de yen mot ngay la moi luot deu di duong moi, khong con luot nao lam doi chung,
-va ca khoi "da tiet kiem bao nhieu" BIEN MAT khoi trang. Che do cang chay tot thi con so cang
-khong bao gio hien - dung cai nguoc lai voi thu nguoi dung can.
+Why savings are computed this way
+---------------------------------
+Comparing old-path turns against new-path turns only works while both paths still run,
+which is a few hours right after the owner switches level. Once saving mode has been on for
+a day there is nothing left to compare against, and the "saved so far" figure vanished from
+the page exactly when the mode was doing its job.
 
-Cach o day khong can luot doi chung nao. Phan tiet kiem cua che do nay nam o CHI PHI CO DINH
-moi luot: bo luat, bo nho, danh sach skill, mo ta cong cu. Phan con lai cua mot luot (cau hoi,
-lich su hoi thoai, noi dung file) giong het nhau du bat muc nao. Nen:
+The approach here needs no control group. A saving level only changes the FIXED cost of a
+turn (rules, memory, skill list, tool descriptions); the question, the history and file
+contents are the same at every level. So for each day:
 
-    tiet kiem = (chi phi co dinh o muc Tat - chi phi co dinh o muc dang chay) x so luot
+    saved = (fixed cost at Off - fixed cost at the level that ran) x turns that day
 
-Ca hai chi phi co dinh deu do duoc bang cach dung THAT prompt cua brain dang dung (xem
-`main._uoc_tinh_tiet_kiem`), va so luot thi dem duoc tu log. Cong thuc chay cho MOI ky - hom
-nay, thang truoc, ca nam - va cong don duoc.
+Both fixed costs come from building the brain's real prompt (`main._uoc_tinh_tiet_kiem`)
+and the turn counts come from the usage log, so the figure works for any period and adds up
+across periods. It is a counterfactual ("Off would have cost this much more"), not a bill,
+and the page words it that way.
 
-Doi lai, phai goi dung ten no: day la mot PHEP DOI CHUNG ("neu luc do chay muc Tat thi da ton
-them chung nay"), khong phai mot hoa don. Giao dien noi dung nhu vay.
+Change marks
+------------
+A level can change in the middle of a period, so the current level cannot be applied to the
+whole range. `usage-marks.jsonl` records every level, model and budget change; that lets us
+recover which level ran on each day, and the same records are drawn as markers on the daily
+chart."""
 
-MOC SU KIEN
-===========
-Muc tiet kiem doi giua ky thi khong the lay muc HIEN TAI ap cho ca ky. `usage-marks.jsonl`
-ghi lai moi lan doi muc / doi model, nen tinh duoc tung ngay chay muc nao. Cung file do ve
-thanh gach moc tren bieu do theo ngay - nhin phat thay cot tut xuong dung hom bat tiet kiem.
-"""
 from __future__ import annotations
 
-import localefmt
 import json
-import os
 import threading
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 
+import localefmt
 from config import STATE_DIR
 
-# Múi giờ để cắt NGÀY của thống kê. Đọc từ cấu hình qua `localefmt`, KHÔNG còn là hằng số.
-#
-# Đổi múi giờ là DỊCH RANH GIỚI NGÀY, nên phải nói rõ hợp đồng: dữ liệu đã ghi giữ nguyên
-# chuỗi ngày của nó, chỉ dữ liệu MỚI mới theo múi giờ mới. Không viết lại lịch sử - một bản
-# ghi "2026-08-14" được tạo ra dưới UTC+7 vẫn là ngày đó, kể cả sau khi người dùng chuyển
-# sang UTC+9. Đổi lại, ngay lúc chuyển sẽ có một chỗ gợn trong chuỗi ngày; đó là hệ quả không
-# tránh được của việc đổi múi giờ, và viết lại lịch sử để làm nó phẳng còn tệ hơn nhiều.
-#
-# Là HÀM chứ không phải hằng: người dùng đổi múi giờ ở trang Cài đặt là ăn ngay, không phải
-# khởi động lại server.
-def _tz():
+
+def _local_zone():
+    """Time zone used to cut days for statistics.
+
+    Read from settings on every call so a change on the Settings page applies without a
+    restart. Records already written keep their stored day string; only new records follow
+    the new zone. The one-off seam this leaves at the switch is accepted, rewriting history
+    to hide it would be worse."""
     return localefmt.tz()
-MOC_PATH = STATE_DIR / "usage-marks.jsonl"
-_LOCK = threading.Lock()
-
-# Giu bao nhieu moc. Moc chi la mot dong ~120 byte, nhung file khong prune thi sau vai nam
-# doc lai ca file de ve mot bieu do 30 ngay la lang phi. 2000 moc du cho nhieu nam doi muc.
-_GIU_MOC = 2000
-
-LOAI_MOC = ("muc", "model", "ngan_sach")
 
 
-def ghi_moc(loai: str, den: str, tu: str = "", nhan: str = "", now: datetime = None) -> dict:
-    """Ghi mot moc su kien. Best-effort: hong thi nuot, KHONG duoc lam vo thao tac gay ra no.
+MARKS_PATH = STATE_DIR / 'usage-marks.jsonl'
+_WRITE_LOCK = threading.Lock()
 
-    `loai`: 'muc' (doi che do tiet kiem) | 'model' (doi bo nao) | 'ngan_sach' (doi tran tien).
-    `tu`/`den`: gia tri truoc va sau. `nhan`: chu de hien tren bieu do.
-    """
-    now = now or datetime.now(_tz())
-    moc = {"ts": int(now.timestamp()), "day": now.astimezone(_tz()).strftime("%Y-%m-%d"),
-           "loai": str(loai or "")[:20], "tu": str(tu or "")[:80],
-           "den": str(den or "")[:80], "nhan": str(nhan or "")[:120]}
+# Only the newest marks are read back. One mark is roughly 120 bytes, and a few thousand
+# covers years of level changes without rereading an ever-growing file for every chart.
+_MARKS_KEPT = 2000
+
+MARK_KINDS = ('muc', 'model', 'ngan_sach')
+
+_DEFAULT_LEVEL = 'off'
+
+
+def _clip(value, limit: int) -> str:
+    return str(value or '')[:limit]
+
+
+def ghi_moc(
+    kind: str, to_value: str, from_value: str = '', label: str = '', now: datetime = None
+) -> dict:
+    """Append one change mark and return it. Never raises: the mark is a side log and must
+    not break the action that produced it.
+
+    `kind` is 'muc' (saving level), 'model' (brain switch) or 'ngan_sach' (budget cap).
+    `from_value` / `to_value` are the values before and after; `label` is the chart caption."""
+    moment = now or datetime.now(_local_zone())
+    mark = {
+        'ts': int(moment.timestamp()),
+        'day': moment.astimezone(_local_zone()).strftime('%Y-%m-%d'),
+        'loai': _clip(kind, 20),
+        'tu': _clip(from_value, 80),
+        'den': _clip(to_value, 80),
+        'nhan': _clip(label, 120),
+    }
+    line = json.dumps(mark, ensure_ascii=False) + '\n'
     try:
-        with _LOCK:
-            with open(MOC_PATH, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(moc, ensure_ascii=False) + "\n")
-    except Exception:   # noqa: BLE001 - nhat ky phu, khong duoc chan viec chinh
+        with _WRITE_LOCK, open(MARKS_PATH, 'a', encoding='utf-8') as handle:
+            handle.write(line)
+    except Exception:  # noqa: BLE001 - side log only
         pass
-    return moc
+    return mark
 
 
-def doc_moc(tu_ngay: str = "", den_ngay: str = "", loai: str = "") -> list:
-    """Moc trong khoang ngay (ISO 'YYYY-MM-DD', rong = khong chan). Cu -> moi."""
-    out = []
+def _read_mark_lines() -> list:
+    if not MARKS_PATH.exists():
+        return []
+    with open(MARKS_PATH, encoding='utf-8', errors='replace') as handle:
+        return handle.readlines()
+
+
+def _parse_mark(raw: str):
+    text = raw.strip()
+    if not text:
+        return None
     try:
-        if not MOC_PATH.exists():
-            return []
-        with open(MOC_PATH, "r", encoding="utf-8", errors="replace") as fh:
-            dong = fh.readlines()
+        return json.loads(text)
+    except Exception:  # noqa: BLE001 - a corrupt line is skipped, the rest still counts
+        return None
+
+
+def doc_moc(start_day: str = '', end_day: str = '', kind: str = '') -> list:
+    """Marks whose day falls within [start_day, end_day] (ISO dates, empty = open ended),
+    optionally of one kind, oldest first."""
+    try:
+        lines = _read_mark_lines()
     except OSError:
         return []
-    for ln in dong[-_GIU_MOC:]:
-        ln = ln.strip()
-        if not ln:
-            continue
-        try:
-            m = json.loads(ln)
-        except Exception:   # noqa: BLE001 - dong rac giua file khong duoc giet ca nhat ky
-            continue
-        d = str(m.get("day") or "")
-        if not d:
-            continue
-        if tu_ngay and d < tu_ngay:
-            continue
-        if den_ngay and d > den_ngay:
-            continue
-        if loai and m.get("loai") != loai:
-            continue
-        out.append(m)
-    out.sort(key=lambda x: x.get("ts") or 0)
-    return out
+
+    def wanted(mark) -> bool:
+        day = str(mark.get('day') or '')
+        if not day or (start_day and day < start_day) or (end_day and day > end_day):
+            return False
+        return not kind or mark.get('loai') == kind
+
+    parsed = (_parse_mark(raw) for raw in lines[-_MARKS_KEPT:])
+    picked = [mark for mark in parsed if mark is not None and wanted(mark)]
+    picked.sort(key=lambda mark: mark.get('ts') or 0)
+    return picked
 
 
-def muc_theo_ngay(ngay: list, muc_hien_tai: str) -> dict:
-    """{ngay: muc_chay_hom_do} suy nguoc tu nhat ky moc.
+def muc_theo_ngay(days: list, current_level: str) -> dict:
+    """Map each day to the saving level that ran on it, rebuilt from the mark log.
 
-    Cach suy: di TU HIEN TAI VE QUA KHU. Muc bay gio ap cho moi ngay tu moc doi muc gan nhat
-    tro di; truoc moc do la gia tri `tu` cua chinh moc do; cu the lui dan.
-
-    Chua co moc nao (may vua nang cap, nhat ky con rong) -> ap muc hien tai cho ca day. Do la
-    gia dinh, va ham `tiet_kiem` bao ra ngoai bang co `suy_doan` de giao dien noi that.
-    """
-    ngay = sorted(set(str(d) for d in (ngay or []) if d))
-    if not ngay:
+    Walk from today backwards: the current level holds back to the latest level change, and
+    before that change the level is the change's `tu` value, and so on further back. With no
+    marks at all every day gets the current level; `tiet_kiem` reports that assumption via
+    `suy_doan` so the page can say so."""
+    ordered = sorted({str(day) for day in (days or []) if day})
+    if not ordered:
         return {}
-    moc = [m for m in doc_moc(loai="muc") if m.get("day")]
-    out = {}
-    hien = str(muc_hien_tai or "off")
-    # Duyet ngay tu MOI ve CU; gap moc nao co day > ngay dang xet thi truoc do la `tu` cua no.
-    for d in reversed(ngay):
-        while moc and str(moc[-1]["day"]) > d:
-            m = moc.pop()
-            hien = str(m.get("tu") or hien)
-        out[d] = hien
-    return out
+    pending = [mark for mark in doc_moc(kind='muc') if mark.get('day')]
+    level = str(current_level or _DEFAULT_LEVEL)
+    levels = {}
+    for day in reversed(ordered):
+        # Undo every change made after this day, newest first.
+        while pending and str(pending[-1]['day']) > day:
+            level = str(pending.pop().get('tu') or level)
+        levels[day] = level
+    return levels
 
 
-def out_rong(goc: int = 0, so_luot: int = 0) -> dict:
-    """Khoi tiet kiem RONG, dung khi khong do duoc. Giu du khoa de giao dien khong phai dem null."""
-    return {"token": 0, "so_luot": so_luot, "moi_luot": 0, "phi_goc": goc, "phi_dang_chay": goc,
-            "muc_chinh": "", "phan_tram": 0, "theo_ngay": [], "suy_doan": False,
-            "du_du_lieu": False, "khong_do_duoc": False,
-            "tien": {"usd": 0.0, "gia_1m_usd": 0.0}}
-
-
-def tiet_kiem(theo_ngay: list, phi_moi_muc: dict, muc_hien_tai: str,
-              gia_1m_usd: float = 3.0) -> dict:
-    """Token tiet kiem duoc trong ky, bang doi chung voi che do Tat.
-
-    `theo_ngay`: [{day, turns}] - lay thang tu `usage_index.summary()["timeseries"]`.
-    `phi_moi_muc`: {muc_id: token_co_dinh_moi_luot} - tu `main._uoc_tinh_tiet_kiem`.
-
-    Tra ve mot khoi noi duoc thanh cau: bao nhieu luot, moi luot re di bao nhieu, tong cong
-    tranh duoc bao nhieu token, va quy ra tien khoang bao nhieu.
-    """
-    phi = {k: int(v or 0) for k, v in (phi_moi_muc or {}).items() if int(v or 0) > 0}
-    goc = phi.get("off") or 0
-    ngay = [str((r or {}).get("day") or "") for r in (theo_ngay or [])]
-    ban_do = muc_theo_ngay(ngay, muc_hien_tai)
-    co_moc = bool(doc_moc(loai="muc"))
-
-    tong_token, tong_luot, chi_tiet = 0, 0, []
-    dem_muc = {}
-    for r in theo_ngay or []:
-        d = str((r or {}).get("day") or "")
-        luot = int((r or {}).get("turns") or 0)
-        if not d or luot <= 0:
-            continue
-        m = ban_do.get(d, muc_hien_tai)
-        chenh = max(0, goc - (phi.get(m, goc)))
-        tok = chenh * luot
-        tong_token += tok
-        tong_luot += luot
-        dem_muc[m] = dem_muc.get(m, 0) + luot
-        chi_tiet.append({"day": d, "muc": m, "turns": luot, "token": tok})
-
-    # `muc_chinh` = muc chiem nhieu luot nhat trong ky (de ke lai ky da qua), con `moi_luot`
-    # va `phan_tram` bam vao muc DANG CHAY. Hai thu khac nhau va deu can: mot nguoi vua bat
-    # tiet kiem hom qua co ky chu yeu la muc Tat, nhung cau ho hoi la "tu gio moi luot re di
-    # bao nhieu" - lay muc chiem da so ma tra loi thi ra 0% ngay sau khi vua bat.
-    muc_chinh = max(dem_muc, key=lambda k: dem_muc[k]) if dem_muc else str(muc_hien_tai or "off")
-    nay = str(muc_hien_tai or "off")
-    # `current_preset` tra ve "custom" khi nguoi dung tu chinh tay tung duong (endpoint
-    # /runtime/canary). Luc do ta KHONG biet chi phi co dinh moi luot cua cau hinh do, nen moi
-    # ngay ra chenh 0 va tong ra 0 token. Bao "du_du_lieu: True" kem so 0 la noi "che do tiet
-    # kiem cua anh khong dang gi" - sai, va sai theo huong lam nguoi ta tat no di.
-    if nay not in phi:
-        return {**out_rong(goc, tong_luot), "muc_chinh": muc_chinh, "khong_do_duoc": True}
-    usd = tong_token / 1_000_000.0 * float(gia_1m_usd or 0)
+def empty_saving(base_cost: int = 0, turns: int = 0) -> dict:
+    """Savings block for when nothing can be measured. Every key is present so the page
+    never has to guard against missing fields."""
     return {
-        "token": tong_token,
-        "so_luot": tong_luot,
-        "moi_luot": max(0, goc - phi.get(nay, goc)),
-        "phi_goc": goc,
-        "phi_dang_chay": phi.get(nay, goc),
-        "muc_chinh": muc_chinh,
-        "phan_tram": round((1 - phi.get(nay, goc) / goc) * 100) if goc else 0,
-        "theo_ngay": chi_tiet,
-        # Chua co moc nao thi ta dang GIA DINH ca ky chay cung mot muc. Noi ra, dung im.
-        "suy_doan": not co_moc,
-        "du_du_lieu": bool(goc and tong_luot),
-        "khong_do_duoc": False,
-        # Chi USD. Gia model deu niem yet bang USD, nen quy doi tiep sang mot don vi khac
-        # bang mot ti gia go cung chi them mot cho de sai ma khong them thong tin nao.
-        "tien": {"usd": round(usd, 4), "gia_1m_usd": float(gia_1m_usd or 0)},
+        'token': 0,
+        'so_luot': turns,
+        'moi_luot': 0,
+        'phi_goc': base_cost,
+        'phi_dang_chay': base_cost,
+        'muc_chinh': '',
+        'phan_tram': 0,
+        'theo_ngay': [],
+        'suy_doan': False,
+        'du_du_lieu': False,
+        'khong_do_duoc': False,
+        'tien': {'usd': 0.0, 'gia_1m_usd': 0.0},
     }
 
 
-# ============================================================
-# Du bao cuoi ky
-# ============================================================
-def du_bao(tokens: int, cost_est: float, tu_ngay: str, den_ngay: str,
-           period: str = "this_month", today: date = None) -> dict:
-    """Chieu muc dung hien tai toi HET ky (thang/tuan/nam), theo dung nhip da chay.
+def _positive_costs(costs: dict) -> dict:
+    cleaned = {}
+    for level, value in (costs or {}).items():
+        amount = int(value or 0)
+        if amount > 0:
+            cleaned[level] = amount
+    return cleaned
 
-    Chi co nghia khi ky VAN DANG CHAY. Ky da dong (thang truoc, tuan truoc) thi khong du bao
-    gi ca - so da chot roi, ve them mot con so "du bao" chi lam nguoi doc tuong no chua xong.
-    """
-    dang_chay = period in ("today", "this_week", "this_month", "this_year", "last_3_months")
-    if not dang_chay:
-        return {"co": False}
-    try:
-        cs = date.fromisoformat(tu_ngay)
-        ce = date.fromisoformat(den_ngay)
-    except (TypeError, ValueError):
-        return {"co": False}
-    d = today or datetime.now(_tz()).date()
-    da_qua = (ce - cs).days + 1
-    if period == "this_month":
-        nxt = (ce.replace(day=28) + timedelta(days=4)).replace(day=1)
-        het = nxt - timedelta(days=1)
-    elif period == "this_week":
-        het = cs + timedelta(days=6)
-    elif period == "this_year":
-        het = date(cs.year, 12, 31)
+
+def tiet_kiem(
+    daily_turns: list, level_costs: dict, current_level: str, gia_1m_usd: float = 3.0
+) -> dict:
+    """Tokens avoided over the period, measured against running at Off.
+
+    `daily_turns` is `[{day, turns}]` (the `timeseries` of `usage_index.summary()`);
+    `level_costs` maps a level id to its fixed tokens per turn (`main._uoc_tinh_tiet_kiem`).
+    The result reads as a sentence: how many turns, how much cheaper each one is, the total
+    avoided and roughly what that is worth."""
+    costs = _positive_costs(level_costs)
+    base = costs.get('off') or 0
+    rows = [row or {} for row in (daily_turns or [])]
+    level_by_day = muc_theo_ngay([str(row.get('day') or '') for row in rows], current_level)
+    has_marks = bool(doc_moc(kind='muc'))
+
+    saved_total = 0
+    turns_total = 0
+    breakdown = []
+    turns_by_level = {}
+    for row in rows:
+        day = str(row.get('day') or '')
+        turns = int(row.get('turns') or 0)
+        if not day or turns <= 0:
+            continue
+        level = level_by_day.get(day, current_level)
+        saved = max(0, base - costs.get(level, base)) * turns
+        saved_total += saved
+        turns_total += turns
+        turns_by_level[level] = turns_by_level.get(level, 0) + turns
+        breakdown.append({'day': day, 'muc': level, 'turns': turns, 'token': saved})
+
+    running = str(current_level or _DEFAULT_LEVEL)
+    # Two different questions: `muc_chinh` describes the period (the level with the most
+    # turns), while `moi_luot` and `phan_tram` describe the level running now. Someone who
+    # turned saving on yesterday spent most of the period at Off, yet asks how much cheaper a
+    # turn is from now on.
+    if turns_by_level:
+        main_level = max(turns_by_level, key=lambda level: turns_by_level[level])
     else:
-        return {"co": False}
-    ca_ky = (het - cs).days + 1
-    if da_qua <= 0 or ca_ky <= da_qua:
-        return {"co": False}
-    he_so = ca_ky / da_qua
-    return {"co": True, "tokens": round(int(tokens or 0) * he_so),
-            "cost": round(float(cost_est or 0) * he_so, 2),
-            "het_ngay": het.isoformat(), "con_ngay": max(0, (het - d).days),
-            "da_qua_ngay": da_qua, "ca_ky_ngay": ca_ky}
+        main_level = running
+    # A hand-tuned "custom" setup has no known fixed cost. Reporting zero savings as real data
+    # would tell the owner the mode is worthless, so flag it as unmeasurable instead.
+    if running not in costs:
+        return {**empty_saving(base, turns_total), 'muc_chinh': main_level, 'khong_do_duoc': True}
+
+    running_cost = costs.get(running, base)
+    price = float(gia_1m_usd or 0)
+    return {
+        'token': saved_total,
+        'so_luot': turns_total,
+        'moi_luot': max(0, base - running_cost),
+        'phi_goc': base,
+        'phi_dang_chay': running_cost,
+        'muc_chinh': main_level,
+        'phan_tram': round((1 - running_cost / base) * 100) if base else 0,
+        'theo_ngay': breakdown,
+        # Without any mark the whole period is assumed to have run one level; say so.
+        'suy_doan': not has_marks,
+        'du_du_lieu': bool(base and turns_total),
+        'khong_do_duoc': False,
+        # USD only: model prices are quoted in USD, a hard-coded exchange rate adds error
+        # without adding information.
+        'tien': {'usd': round(saved_total / 1_000_000.0 * price, 4), 'gia_1m_usd': price},
+    }
 
 
-# ============================================================
-# Ngan sach tien that
-# ============================================================
-NGUONG_CANH_BAO = 0.8      # cham 80% tran thi bat den vang
+# ---------------------------------------------------------------------------
+# End-of-period forecast
+# ---------------------------------------------------------------------------
+
+_OPEN_PERIODS = ('today', 'this_week', 'this_month', 'this_year', 'last_3_months')
 
 
-def ngan_sach(da_tieu_usd: float, tran_usd: float, du_bao_usd: float = 0.0) -> dict:
-    """Trang thai ngan sach thang: {co, tran, da_tieu, con, ty_le, muc_do, du_bao_vuot}.
-
-    `muc_do`: 'ok' | 'sap_het' (>=80%) | 'het' (>=100%). Giao dien to mau theo day, va
-    `main` dung dung nguong nay de quyet dinh co nhac hay khong - mot nguong, mot cho.
-    """
-    tran = max(0.0, float(tran_usd or 0))
-    da = max(0.0, float(da_tieu_usd or 0))
-    if tran <= 0:
-        return {"co": False, "da_tieu": round(da, 2)}
-    ty_le = da / tran
-    muc_do = "het" if ty_le >= 1.0 else ("sap_het" if ty_le >= NGUONG_CANH_BAO else "ok")
-    return {"co": True, "tran": round(tran, 2), "da_tieu": round(da, 2),
-            "con": round(max(0.0, tran - da), 2), "ty_le": round(ty_le, 4),
-            "muc_do": muc_do,
-            "du_bao_vuot": bool(du_bao_usd and float(du_bao_usd) > tran),
-            "du_bao": round(float(du_bao_usd or 0), 2)}
+def _period_end(period: str, start: date):
+    if period == 'this_month':
+        first_of_next = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        return first_of_next - timedelta(days=1)
+    if period == 'this_week':
+        return start + timedelta(days=6)
+    if period == 'this_year':
+        return date(start.year, 12, 31)
+    return None
 
 
-# Trang thai PHANH, dat trong tien trinh. Vong lap nen tinh lai moi 10 phut roi ghi vao day;
-# `aux_engine.read_spec()` chi doc mot bien nen khong ton them truy van nao tren duong nong.
-#
-# Vi sao la trang thai trong RAM chu khong phai co trong settings.json: phanh la HE QUA cua so
-# lieu, khong phai lua chon cua nguoi dung. Ghi vao file thi may khoi dong lai giua thang se
-# giu nguyen phanh cu cho toi luot tinh dau tien - hoac te hon, mot lan tinh sai bi dong bang
-# vinh vien vao cau hinh. De trong RAM thi mac dinh la KHONG phanh, va lan tick dau tien
-# (30 giay sau khi chay) tu dat lai cho dung.
-_PHANH = {"bat": False, "ly_do": "", "ts": 0}
+def du_bao(
+    tokens: int,
+    cost_est: float,
+    start_iso: str,
+    end_iso: str,
+    period: str = 'this_month',
+    today: date = None,
+) -> dict:
+    """Project current usage to the end of a running month, week or year at the same pace.
+
+    A closed period gets no forecast: its figures are final and a projected number would
+    only suggest it is still open."""
+    if period not in _OPEN_PERIODS:
+        return {'co': False}
+    try:
+        start = date.fromisoformat(start_iso)
+        end = date.fromisoformat(end_iso)
+    except (TypeError, ValueError):
+        return {'co': False}
+    reference_day = today or datetime.now(_local_zone()).date()
+    elapsed = (end - start).days + 1
+    last_day = _period_end(period, start)
+    if last_day is None:
+        return {'co': False}
+    full_length = (last_day - start).days + 1
+    if elapsed <= 0 or full_length <= elapsed:
+        return {'co': False}
+    factor = full_length / elapsed
+    return {
+        'co': True,
+        'tokens': round(int(tokens or 0) * factor),
+        'cost': round(float(cost_est or 0) * factor, 2),
+        'het_ngay': last_day.isoformat(),
+        'con_ngay': max(0, (last_day - reference_day).days),
+        'da_qua_ngay': elapsed,
+        'ca_ky_ngay': full_length,
+    }
 
 
-def dat_phanh(bat: bool, ly_do: str = "") -> None:
-    _PHANH["bat"] = bool(bat)
-    _PHANH["ly_do"] = str(ly_do or "")
-    _PHANH["ts"] = int(datetime.now(_tz()).timestamp())
+# ---------------------------------------------------------------------------
+# Monthly budget in real money
+# ---------------------------------------------------------------------------
+
+WARN_RATIO = 0.8  # the amber light comes on at 80% of the cap
+
+
+def _budget_level(ratio: float) -> str:
+    if ratio >= 1.0:
+        return 'het'
+    if ratio >= WARN_RATIO:
+        return 'sap_het'
+    return 'ok'
+
+
+def ngan_sach(spent_usd: float, cap_usd: float, forecast_usd: float = 0.0) -> dict:
+    """Monthly budget state: {co, tran, da_tieu, con, ty_le, muc_do, du_bao_vuot, du_bao}.
+
+    `muc_do` is 'ok', 'sap_het' (80% or more) or 'het' (100% or more). The page colours by
+    it and `main` decides whether to remind from it, so the threshold lives only here."""
+    cap = max(0.0, float(cap_usd or 0))
+    spent = max(0.0, float(spent_usd or 0))
+    if cap <= 0:
+        return {'co': False, 'da_tieu': round(spent, 2)}
+    ratio = spent / cap
+    return {
+        'co': True,
+        'tran': round(cap, 2),
+        'da_tieu': round(spent, 2),
+        'con': round(max(0.0, cap - spent), 2),
+        'ty_le': round(ratio, 4),
+        'muc_do': _budget_level(ratio),
+        'du_bao_vuot': bool(forecast_usd and float(forecast_usd) > cap),
+        'du_bao': round(float(forecast_usd or 0), 2),
+    }
+
+
+# The spending brake lives in process memory. A background loop recomputes it every ten
+# minutes and `aux_engine.read_spec()` only reads this dict, so the hot path pays nothing.
+# It is deliberately not saved to settings.json: the brake follows from the numbers, it is not
+# an owner choice. Persisting it would keep a stale (or wrongly computed) brake across a
+# restart; starting released lets the first tick, about 30 seconds in, set it correctly.
+_BRAKE = {'bat': False, 'ly_do': '', 'ts': 0}
+
+
+def dat_phanh(engaged: bool, reason: str = '') -> None:
+    _BRAKE.update(
+        bat=bool(engaged),
+        ly_do=str(reason or ''),
+        ts=int(datetime.now(_local_zone()).timestamp()),
+    )
 
 
 def dang_phanh() -> dict:
-    """{'bat': bool, 'ly_do': str}. Viec nen doc cai nay de biet co phai ne tien khong."""
-    return {"bat": bool(_PHANH["bat"]), "ly_do": _PHANH["ly_do"], "ts": _PHANH["ts"]}
+    """Snapshot of the brake ({'bat', 'ly_do', 'ts'}); background work reads it to know
+    whether to avoid paid calls."""
+    return {'bat': bool(_BRAKE['bat']), 'ly_do': _BRAKE['ly_do'], 'ts': _BRAKE['ts']}
 
 
-def da_nhac_chua(khoa: str, now: datetime = None) -> bool:
-    """Chong nhac lai cung mot canh bao ngan sach nhieu lan trong THANG.
+def da_nhac_chua(key: str, now: datetime = None) -> bool:
+    """True when the budget reminder `key` was already sent this calendar month.
 
-    Dau nhac luu ngay trong chinh nhat ky moc (loai 'ngan_sach') de khong de them mot file
-    trang thai nua. Tra True neu THANG NAY da nhac khoa do roi.
-    """
-    now = now or datetime.now(_tz())
-    thang = now.strftime("%Y-%m")
-    for m in doc_moc(loai="ngan_sach"):
-        if str(m.get("den") or "") == khoa and str(m.get("day") or "").startswith(thang):
-            return True
-    return False
+    Sent reminders are stored as 'ngan_sach' marks in the same log, so no extra state file
+    is needed."""
+    month = (now or datetime.now(_local_zone())).strftime('%Y-%m')
+    return any(
+        str(mark.get('den') or '') == key and str(mark.get('day') or '').startswith(month)
+        for mark in doc_moc(kind='ngan_sach')
+    )

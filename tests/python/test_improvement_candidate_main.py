@@ -1,4 +1,5 @@
-"""Real application owner/CSRF gates and lazy candidate shutdown wiring."""
+"""Candidate routes inside the real app: owner and CSRF gates, plus lazy shutdown wiring."""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
@@ -9,103 +10,175 @@ from fastapi.testclient import TestClient
 import test_improvement_trial_service as fixtures
 import improvement_candidate_api as API
 
+CANDIDATE_ROUTE_NAMES = {
+    'improvement_candidate_contexts',
+    'improvement_candidates',
+    'improvement_edit_region',
+    'improvement_candidate_stage',
+    'improvement_candidate_review',
+    'improvement_candidate_authorize',
+    'improvement_candidate_authority_revoke',
+    'improvement_artifact_review',
+    'improvement_candidate_baseline_review',
+}
+PATH_PLACEHOLDERS = ('{candidate_id}', '{authority_id}', '{trial_id}', '{experiment_id}')
 
-class MainCandidateTests(unittest.TestCase):
+
+def concrete_path(template):
+    """Fill every path parameter with a value no real record has."""
+    for placeholder in PATH_PLACEHOLDERS:
+        template = template.replace(placeholder, 'invalid')
+    return template
+
+
+class CandidateRoutesInMainTests(unittest.TestCase):
     def setUp(self):
         self.main = fixtures.fixtures.H
-        self.assertTrue(hasattr(self.main, "_improvement_candidate_operations"), "Candidate main wiring is missing")
-        self.f = fixtures.DashboardServiceTests()
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.stack = self.f.stack
-        self.stack.enter_context(patch.object(self.main, "_IMPROVEMENT_CANDIDATE_OPERATIONS", None))
-        self.stack.enter_context(patch.object(self.main, "_IMPROVEMENT_CANDIDATE_SHUTTING_DOWN", False))
+        self.assertTrue(
+            hasattr(self.main, '_improvement_candidate_operations'),
+            'Candidate main wiring is missing',
+        )
+        self.case = fixtures.DashboardServiceTests()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        stack = self.case.stack
+        stack.enter_context(patch.object(self.main, '_IMPROVEMENT_CANDIDATE_OPERATIONS', None))
+        stack.enter_context(patch.object(self.main, '_IMPROVEMENT_CANDIDATE_SHUTTING_DOWN', False))
         self.client = TestClient(self.main.app)
 
-    def routes(self):
-        return [(r.path, sorted(r.methods)[0]) for r in self.main.app.routes
-                if getattr(r, "name", "") in {
-                    "improvement_candidate_contexts", "improvement_candidates", "improvement_edit_region",
-                    "improvement_candidate_stage", "improvement_candidate_review", "improvement_candidate_authorize",
-                    "improvement_candidate_authority_revoke", "improvement_artifact_review", "improvement_candidate_baseline_review"}]
+    def candidate_routes(self):
+        return [
+            (route.path, sorted(route.methods)[0])
+            for route in self.main.app.routes
+            if getattr(route, 'name', '') in CANDIDATE_ROUTE_NAMES
+        ]
 
-    def test_api_token_is_denied_before_all_nine_route_dependencies(self):
-        routes = self.routes()
+    def assert_operations_untouched(self):
+        self.assertIsNone(self.main._IMPROVEMENT_CANDIDATE_OPERATIONS)
+
+    def test_bearer_token_is_refused_before_any_of_the_nine_routes_resolves(self):
+        routes = self.candidate_routes()
         self.assertEqual(len(routes), 9)
-        with patch.object(self.main.cfgmod, "gate_active", return_value=True), \
-                patch.object(self.main.cfgmod, "valid_session", return_value=False), \
-                patch.object(self.main, "_token_ok", return_value=True), \
-                patch.object(API, "SkillCandidates", side_effect=AssertionError("Denied before source")), \
-                patch.object(self.main, "_resonance_store", side_effect=AssertionError("Denied before store")):
-            for path, method in routes:
-                path = path.replace("{candidate_id}", "invalid").replace("{authority_id}", "invalid").replace("{trial_id}", "invalid").replace("{experiment_id}", "invalid")
-                response = self.client.request(method, path, headers={"Authorization": "Bearer synthetic-full-token"}, content=b"invalid")
+        with (
+            patch.object(self.main.cfgmod, 'gate_active', return_value=True),
+            patch.object(self.main.cfgmod, 'valid_session', return_value=False),
+            patch.object(self.main, '_token_ok', return_value=True),
+            patch.object(
+                API, 'SkillCandidates', side_effect=AssertionError('Denied before source')
+            ),
+            patch.object(
+                self.main, '_resonance_store', side_effect=AssertionError('Denied before store')
+            ),
+        ):
+            for template, method in routes:
+                path = concrete_path(template)
+                response = self.client.request(
+                    method,
+                    path,
+                    headers={'Authorization': 'Bearer synthetic-full-token'},
+                    content=b'invalid',
+                )
                 self.assertEqual(response.status_code, 403, (path, response.text))
-        self.assertIsNone(self.main._IMPROVEMENT_CANDIDATE_OPERATIONS)
+        self.assert_operations_untouched()
 
-    def test_actual_global_auth_and_csrf_protect_candidate_mutations(self):
-        with patch.object(self.main.cfgmod, "gate_active", return_value=True), \
-                patch.object(self.main.cfgmod, "valid_session", side_effect=lambda cookie: cookie == "owner-cookie"), \
-                patch.object(self.main, "_token_ok", return_value=False):
-            self.assertEqual(self.client.get("/improvement-candidates").status_code, 401)
-            for path, method in self.routes():
-                if method != "POST":
-                    continue
-                response = self.client.post(path, cookies={"naota_session": "owner-cookie"},
-                    headers={"Origin": "https://foreign.example"}, json={})
+    def test_login_and_csrf_guards_cover_every_candidate_write(self):
+        def owner_cookie_only(cookie):
+            return cookie == 'owner-cookie'
+
+        with (
+            patch.object(self.main.cfgmod, 'gate_active', return_value=True),
+            patch.object(self.main.cfgmod, 'valid_session', side_effect=owner_cookie_only),
+            patch.object(self.main, '_token_ok', return_value=False),
+        ):
+            self.assertEqual(self.client.get('/improvement-candidates').status_code, 401)
+            post_paths = [path for path, method in self.candidate_routes() if method == 'POST']
+            for path in post_paths:
+                response = self.client.post(
+                    path,
+                    cookies={'naota_session': 'owner-cookie'},
+                    headers={'Origin': 'https://foreign.example'},
+                    json={},
+                )
                 self.assertEqual(response.status_code, 403, (path, response.text))
-                self.assertEqual(response.json()["blocked"], "web_security")
-        self.assertIsNone(self.main._IMPROVEMENT_CANDIDATE_OPERATIONS)
+                self.assertEqual(response.json()['blocked'], 'web_security')
+        self.assert_operations_untouched()
 
-    def test_cold_reads_do_not_initialize_store_operations_or_trial_engine(self):
-        with patch.object(self.main.cfgmod, "gate_active", return_value=False), \
-                patch.object(self.main, "_resonance_store", side_effect=AssertionError("No store initialization")), \
-                patch.object(API, "CandidateOperations", side_effect=AssertionError("No operation owner initialization")), \
-                patch.object(self.main.improvement_trial_service, "dashboard_host", side_effect=AssertionError("No engine capture")):
-            for path in ("/improvement-candidates", "/improvement-candidate-contexts"):
-                response = self.client.get(path, params={"brain": str(self.f.f.brain)})
+    def test_cold_reads_build_no_store_operations_or_trial_engine(self):
+        with (
+            patch.object(self.main.cfgmod, 'gate_active', return_value=False),
+            patch.object(
+                self.main, '_resonance_store', side_effect=AssertionError('No store initialization')
+            ),
+            patch.object(
+                API,
+                'CandidateOperations',
+                side_effect=AssertionError('No operation owner initialization'),
+            ),
+            patch.object(
+                self.main.improvement_trial_service,
+                'dashboard_host',
+                side_effect=AssertionError('No engine capture'),
+            ),
+        ):
+            brain = str(self.case.f.brain)
+            for path in ('/improvement-candidates', '/improvement-candidate-contexts'):
+                response = self.client.get(path, params={'brain': brain})
                 self.assertIn(response.status_code, (403, 400, 503))
-        self.assertIsNone(self.main._IMPROVEMENT_CANDIDATE_OPERATIONS)
+        self.assert_operations_untouched()
 
-    def test_shutdown_retains_pending_work_and_closes_before_trial_lifetimes(self):
-        async def check():
-            owner = await asyncio.to_thread(self.main._improvement_candidate_operations)
-            self.assertIs(owner, await asyncio.to_thread(self.main._improvement_candidate_operations))
-            entered, release = asyncio.Event(), asyncio.Event()
-            original = owner.close
-            async def delayed():
-                entered.set()
-                await release.wait()
-                await original()
-            with patch.object(owner, "close", side_effect=delayed):
-                closing = asyncio.create_task(self.main._shutdown_improvement_candidates())
-                await asyncio.wait_for(entered.wait(), 5)
-                closing.cancel()
-                await asyncio.sleep(0)
-                closing.cancel()
-                await asyncio.sleep(0)
-                self.assertFalse(closing.done())
-                release.set()
+    def test_shutdown_finishes_pending_close_and_runs_before_trials(self):
+        build_operations = self.main._improvement_candidate_operations
+
+        async def cancel_during_close():
+            owner = await asyncio.to_thread(build_operations)
+            self.assertIs(owner, await asyncio.to_thread(build_operations))
+            close_started = asyncio.Event()
+            allow_close = asyncio.Event()
+            real_close = owner.close
+
+            async def slow_close():
+                close_started.set()
+                await allow_close.wait()
+                await real_close()
+
+            with patch.object(owner, 'close', side_effect=slow_close):
+                shutdown = asyncio.create_task(self.main._shutdown_improvement_candidates())
+                await asyncio.wait_for(close_started.wait(), 5)
+                for _ in range(2):
+                    shutdown.cancel()
+                    await asyncio.sleep(0)
+                self.assertFalse(shutdown.done())
+                allow_close.set()
                 with self.assertRaises(asyncio.CancelledError):
-                    await closing
+                    await shutdown
             self.assertTrue(owner._closed)
             with self.assertRaises(RuntimeError):
                 self.main._improvement_candidate_operations()
-        asyncio.run(check())
-        observed = []
-        async def candidates(): observed.append("candidates")
-        async def trials(): observed.append("trials")
-        async def other(): observed.append("other")
-        with patch.object(self.main, "_shutdown_improvement_candidates", new=candidates), \
-                patch.object(self.main, "_shutdown_improvement_trials", new=trials), \
-                patch.object(self.main.tasks_feature, "shutdown", new=other), \
-                patch.object(self.main.zalo_personal_channel, "stop"), \
-                patch.object(self.main.owner_channels, "ALL", []), \
-                patch.object(self.main.mcp_client.pool, "close_all", new=other), \
-                patch.object(self.main.terminal.KHO, "dong_het"):
-            asyncio.run(self.main._shutdown_mcp_pool())
-        self.assertEqual(observed[:3], ["candidates", "trials", "other"])
+
+        asyncio.run(cancel_during_close())
+
+        order = []
+
+        def recorder(label):
+            async def record():
+                order.append(label)
+
+            return record
+
+        main = self.main
+        unrelated = recorder('other')
+        with (
+            patch.object(main, '_shutdown_improvement_candidates', new=recorder('candidates')),
+            patch.object(main, '_shutdown_improvement_trials', new=recorder('trials')),
+            patch.object(main.tasks_feature, 'shutdown', new=unrelated),
+            patch.object(main.zalo_personal_channel, 'stop'),
+            patch.object(main.owner_channels, 'ALL', []),
+            patch.object(main.mcp_client.pool, 'close_all', new=unrelated),
+            patch.object(main.terminal.KHO, 'dong_het'),
+        ):
+            asyncio.run(main._shutdown_mcp_pool())
+        self.assertEqual(order[:3], ['candidates', 'trials', 'other'])
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

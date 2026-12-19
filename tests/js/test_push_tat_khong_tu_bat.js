@@ -1,109 +1,197 @@
-// tắt thông báo đẩy rồi thì tải lại trang không được tự bật lại (dashboard/push.js).
+// Once push notifications are switched off, reloading the page must not switch them back on
+// (dashboard/push.js).
 //
 //     node tests/js/test_push_tat_khong_tu_bat.js
 //
-// Ghi nhận: "anh tắt thông báo đẩy ở máy tính xong nó tự bật lên". Tắt chỉ huỷ đăng ký, quyền thông báo
-// của trình duyệt vẫn là "granted", và lúc tải trang push.js thấy quyền còn thì lặng lẽ đăng ký lại.
-// Chạy push.js thật trong một trình duyệt giả, đếm số lần nó gọi /push/subscribe.
-const fs = require("fs");
-const path = require("path");
-const vm = require("vm");
-const SRC = fs.readFileSync(path.join(__dirname, "..", "..", "dashboard", "push.js"), "utf8");
+// The report: push notifications turned off on the computer came back on by themselves. Switching off
+// only removed the subscription; the browser's notification permission stayed "granted", and on load
+// push.js saw that permission and quietly subscribed again. This runs the real push.js in a fake browser
+// and counts how often it reaches for /push/subscribe.
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
 
-const fails = [];
-function check(name, ok, them) {
-  console.log((ok ? "ok   " : "FAIL ") + name + (!ok && them !== undefined ? "  [" + JSON.stringify(them) + "]" : ""));
-  if (!ok) fails.push(name);
+const pushJs = fs.readFileSync(path.join(__dirname, '..', '..', 'dashboard', 'push.js'), 'utf8');
+
+const failed = [];
+function check(label, passed, detail) {
+  const note = !passed && detail !== undefined ? '  [' + JSON.stringify(detail) + ']' : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
 }
 
-const store = {};
-const goi = [];
-let sub = null;
-let khoa = "";
+// State that outlives a page load, like the real browser profile and server.
+const savedSettings = {};
+const requests = [];
+let subscription = null;
+let serverKey = '';
 
-function trinhDuyet() {
-  const timers = [];
-  const pushManager = {
-    getSubscription: async () => sub,
-    subscribe: async () => {
-      sub = { endpoint: "https://push.example/1", options: {}, toJSON: () => ({ endpoint: "https://push.example/1" }),
-              unsubscribe: async () => { sub = null; return true; } };
-      return sub;
+function makeSubscription(withJson) {
+  const fresh = {
+    endpoint: 'https://push.example/1',
+    unsubscribe: async () => {
+      subscription = null;
+      return true;
     },
   };
-  const reg = { pushManager };
-  const win = {
+  if (withJson) {
+    fresh.options = {};
+    fresh.toJSON = () => ({ endpoint: 'https://push.example/1' });
+  }
+  return fresh;
+}
+
+// Run push.js as one page load and hand back its API plus a way to fire its pending timers.
+function loadPage() {
+  const pendingTimers = [];
+  const registration = {
+    pushManager: {
+      getSubscription: async () => subscription,
+      subscribe: async () => {
+        subscription = makeSubscription(true);
+        return subscription;
+      },
+    },
+  };
+  const notification = { permission: 'granted', requestPermission: async () => 'granted' };
+  const fakeNavigator = {
+    userAgent: 'test',
+    serviceWorker: {
+      ready: Promise.resolve(registration),
+      register: async () => registration,
+      addEventListener: () => {},
+    },
+  };
+  const fakeWindow = {
     isSecureContext: true,
     PushManager: function () {},
-    Notification: { permission: "granted", requestPermission: async () => "granted" },
-    t: (k) => k,
+    Notification: notification,
+    navigator: fakeNavigator,
+    t: (key) => key,
   };
-  const ctx = {
-    window: win,
-    navigator: { userAgent: "test", serviceWorker: { register: async () => reg, ready: Promise.resolve(reg),
-                                                      addEventListener: () => {} } },
-    Notification: win.Notification,
-    document: { readyState: "complete", addEventListener: () => {} },
-    localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); },
-                    removeItem: (k) => { delete store[k]; } },
-    fetch: async (url) => {
-      goi.push(url);
-      return { json: async () => (url === "/push/key" ? { key: khoa, devices: [] } : { ok: true }) };
+  const sandbox = vm.createContext({
+    window: fakeWindow,
+    navigator: fakeNavigator,
+    Notification: notification,
+    document: { readyState: 'complete', addEventListener: () => {} },
+    localStorage: {
+      getItem: (key) => (key in savedSettings ? savedSettings[key] : null),
+      setItem: (key, value) => {
+        savedSettings[key] = String(value);
+      },
+      removeItem: (key) => {
+        delete savedSettings[key];
+      },
     },
-    setTimeout: (fn) => { timers.push(fn); return timers.length; },
-    atob, btoa, Uint8Array, String, JSON, Promise,
-  };
-  win.navigator = ctx.navigator;
-  vm.createContext(ctx);
-  vm.runInContext(SRC, ctx);
-  // tuNoiLai gọi bat() mà không trả promise: chạy hẹn giờ rồi nhường vài nhịp cho chuỗi await bên trong đi hết.
-  const nhuong = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
-  return { P: win.NaotaPush, chayHenGio: async () => { for (const f of timers.splice(0)) f(); await nhuong(); } };
+    fetch: async (url) => {
+      requests.push(url);
+      const body = url === '/push/key' ? { key: serverKey, devices: [] } : { ok: true };
+      return { json: async () => body };
+    },
+    setTimeout: (fn) => pendingTimers.push(fn),
+    atob,
+    btoa,
+    Uint8Array,
+    String,
+    JSON,
+    Promise,
+  });
+  vm.runInContext(pushJs, sandbox);
+
+  // The reconnect calls bat() without returning its promise, so after firing the timers give the inner
+  // await chain a number of turns to finish.
+  async function runTimers() {
+    for (const timer of pendingTimers.splice(0)) timer();
+    for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+  }
+  return { push: fakeWindow.NaotaPush, runTimers };
 }
 
-// Khoá server rỗng làm bat() dừng sớm ở bước /push/key: đủ để biết push.js CÓ thử bật lại hay không.
-const soLanThuBat = () => goi.filter((u) => u === "/push/key").length;
+// With an empty server key, bat() stops early at /push/key, which is enough to tell whether push.js
+// TRIED to switch back on.
+const enableAttempts = () => requests.filter((url) => url === '/push/key').length;
+
+async function reload() {
+  requests.length = 0;
+  const page = loadPage();
+  await page.runTimers();
+  return page;
+}
 
 (async () => {
-  // Lần tải đầu, quyền đã cấp từ trước, chưa từng bấm Tắt: vẫn tự nối lại như cũ.
-  let b = trinhDuyet();
-  await b.chayHenGio();
-  check("chưa bấm Tắt: tải trang vẫn tự nối lại đăng ký", soLanThuBat() === 1, goi);
+  // First load with permission already granted and Off never pressed: it reconnects as before.
+  let page = loadPage();
+  await page.runTimers();
+  check(
+    'Off never pressed: a load still reconnects the subscription',
+    enableAttempts() === 1,
+    requests,
+  );
 
-  // Có đăng ký, bấm Tắt.
-  sub = { endpoint: "https://push.example/1", unsubscribe: async () => { sub = null; return true; } };
-  const r = await b.P.tat();
-  check("Tắt: huỷ đăng ký ở trình duyệt", r.ok && sub === null, r);
-  check("Tắt: báo server bỏ thiết bị này", goi.includes("/push/unsubscribe"), goi);
-  check("Tắt: nhớ lựa chọn ở trình duyệt này", store["naota.push.off"] === "1", store);
+  // Subscribed, then Off is pressed.
+  subscription = makeSubscription(false);
+  const offResult = await page.push.tat();
+  check(
+    'Off: the browser subscription is removed',
+    offResult.ok && subscription === null,
+    offResult,
+  );
+  check(
+    'Off: the server is told to drop this device',
+    requests.includes('/push/unsubscribe'),
+    requests,
+  );
+  check(
+    'Off: the choice is remembered in this browser',
+    savedSettings['naota.push.off'] === '1',
+    savedSettings,
+  );
 
-  // Tải lại trang: quyền vẫn "granted" nhưng không được tự bật lại.
-  goi.length = 0;
-  b = trinhDuyet();
-  await b.chayHenGio();
-  check("tải lại sau khi Tắt: KHÔNG tự bật lại", soLanThuBat() === 0 && !goi.includes("/push/subscribe"), goi);
-  check("và vẫn hiện là đang tắt", (await b.P.dangBat()) === false);
+  // Reload: permission is still "granted" but it must not come back on.
+  page = await reload();
+  check(
+    'reload after Off: does NOT switch itself back on',
+    enableAttempts() === 0 && !requests.includes('/push/subscribe'),
+    requests,
+  );
+  check('and still shows as off', (await page.push.dangBat()) === false);
 
-  // Bấm Bật khi server chưa có khoá: bật hỏng thì vẫn giữ dấu đã tắt, lần tải sau không tự bật.
-  const r2 = await b.P.bat();
-  check("bấm Bật hỏng: báo lỗi, giữ nguyên trạng thái tắt", r2.ok === false && store["naota.push.off"] === "1", [r2, store]);
+  // On pressed while the server has no key: the attempt fails and the off mark stays.
+  const failedOn = await page.push.bat();
+  check(
+    'On fails: an error is reported and the off state is kept',
+    failedOn.ok === false && savedSettings['naota.push.off'] === '1',
+    [failedOn, savedSettings],
+  );
 
-  // Bấm Bật được thật: bỏ dấu đã tắt, lần tải sau lại tự nối như trước.
-  khoa = "QUJD";
-  const r3 = await b.P.bat();
-  check("bấm Bật thành công: đăng ký và bỏ dấu đã tắt",
-    r3.ok === true && goi.includes("/push/subscribe") && !("naota.push.off" in store), [r3, store, goi]);
-  goi.length = 0;
-  b = trinhDuyet();
-  await b.chayHenGio();
-  check("bật lại rồi thì tải trang lại tự nối như cũ", soLanThuBat() === 1, goi);
+  // On pressed and it works: the off mark goes, and later loads reconnect as before.
+  serverKey = 'QUJD';
+  const workingOn = await page.push.bat();
+  check(
+    'On succeeds: subscribes and clears the off mark',
+    workingOn.ok === true &&
+      requests.includes('/push/subscribe') &&
+      !('naota.push.off' in savedSettings),
+    [workingOn, savedSettings, requests],
+  );
+  page = await reload();
+  check('switched back on: a reload reconnects as before', enableAttempts() === 1, requests);
 
-  const nguon = SRC;
-  check("chỉ bat() thành công mới bỏ dấu đã tắt", /if \(d\.ok\) nhoTat\(false\);/.test(nguon));
-  check("tat() nhớ trước khi huỷ (huỷ hỏng giữa chừng cũng không tự bật lại)",
-    nguon.indexOf("nhoTat(true)") > nguon.indexOf("async function tat()") &&
-    nguon.indexOf("nhoTat(true)") < nguon.indexOf("pushManager.getSubscription()", nguon.indexOf("async function tat()")));
+  check(
+    'only a successful bat() clears the off mark',
+    /if \(!reply\.ok\)\s*return [^\n]*\n\s*rememberOff\(false\);/.test(pushJs),
+  );
+  const offFnStart = pushJs.indexOf('async function tat()');
+  const rememberAt = pushJs.indexOf('rememberOff(true)');
+  check(
+    'tat() remembers before unsubscribing (a failure half-way still will not switch back on)',
+    rememberAt > offFnStart &&
+      rememberAt < pushJs.indexOf('pushManager.getSubscription()', offFnStart),
+  );
 
-  if (fails.length) { console.log("\nFAIL " + fails.length + ": " + fails.join(", ")); process.exit(1); }
-  console.log("\nOK - test_push_tat_khong_tu_bat: all pass");
+  if (failed.length) {
+    console.log('\nFAIL ' + failed.length + ': ' + failed.join(', '));
+    process.exit(1);
+  }
+  console.log('\nOK - test_push_tat_khong_tu_bat: all pass');
 })();

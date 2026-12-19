@@ -1,31 +1,33 @@
-"""Việc nền không được tự nâng quyền, và việc bị chặn phải có lối ra.
+"""Background jobs may not raise their own permission level, and a blocked job needs a way out.
 
-    python tests/run.py viec_nen_hop_ly      (KHÔNG mạng, không spawn engine)
+    python tests/run.py viec_nen_hop_ly      (no network, no engine spawned)
 
-Lỗi đã gặp: cột "Cần bạn xử lý" đọng 20 ngoại lệ, phần lớn mang đúng một
-câu - "Task cần hành động ra ngoài. Chỉ worker mode=full mới được thực thi." - và chuông thì
-đầy thông báo "Việc ... bị chặn, cần bạn xem".
+What happened: the "Cần bạn xử lý" column piled up 20 exceptions, most of them carrying the
+same sentence ("Task cần hành động ra ngoài. Chỉ worker mode=full mới được thực thi."), and the
+bell was full of "Việc ... bị chặn, cần bạn xem" notices.
 
-Soi ra hai lỗi tách rời nhau, cả hai đều ở tầng THIẾT KẾ chứ không phải một dòng code hỏng:
+Two separate faults, both in the DESIGN rather than in one broken line:
 
-1. NGÕ CỤT CÓ BẢO ĐẢM. Prompt của specifier dặn thẳng: việc cần thao tác ra ngoài thì để mức
-   auto "để kernel chặn và xin quyền". Kernel chặn thật - nhưng chưa từng có đường nào để XIN.
-   `naota_task` cố ý từ chối tạo việc mức full, trang Việc không có ô đổi mức quyền, nên lối
-   thoát duy nhất là xoá. Nút "Thử lại" bày ngay đó thì chạy lại đúng nhánh chặn ấy, chặn lại
-   y hệt, và kêu thêm một tiếng chuông nữa.
+1. A GUARANTEED DEAD END. The specifier prompt said that work touching the outside world should
+   stay at auto "so the kernel blocks it and asks for permission". The kernel did block, but
+   there was never a way to ASK. `naota_task` deliberately refuses to create full-level jobs and
+   the Jobs page had no permission switch, so deleting was the only exit. The "Retry" button
+   right there ran the very same blocked branch, got blocked again and rang the bell once more.
 
-2. NÓI MỘT ĐẰNG CHẠY MỘT NẺO. `prepared()` ghi đè execution_mode bằng thứ specifier trả về.
-   Việc tạo mức `suggest` (chỉ đọc, đúng câu tool báo lại cho người dùng) lặng lẽ chạy ở mức
-   `auto`; và specifier - cũng chỉ là một model - trả về chuỗi "full" là tự cấp cho mình mức
-   tháo sạch rào, đúng mức mà `naota_task` từ chối tạo và CLAUDE.md bắt phải do người tự đặt.
+2. SAYING ONE THING, RUNNING ANOTHER. `prepared()` overwrote execution_mode with whatever the
+   specifier returned. A job created at `suggest` (read only, exactly what the tool told the
+   user) quietly ran at `auto`; and the specifier, itself just a model, could answer "full" and
+   hand itself the level with every guard removed, the level `naota_task` refuses to create and
+   CLAUDE.md says only a person may set.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
 import tempfile
 from pathlib import Path
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-viecnen-"))
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-viecnen-'))
 
 from fastapi import FastAPI  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
@@ -33,298 +35,386 @@ from starlette.testclient import TestClient  # noqa: E402
 import tasks as tasks_mod  # noqa: E402
 from tasks import TasksDeps, TasksFeature  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(ten, dieu_kien, them=""):
-    print(("ok   " if dieu_kien else "FAIL ") + ten
-          + (("  [" + str(them) + "]") if them and not dieu_kien else ""))
-    if not dieu_kien:
-        _fails.append(ten)
+def check(label, passed, detail=''):
+    shown = ('  [' + str(detail) + ']') if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + shown)
+    if not passed:
+        failures.append(label)
 
 
-# ============================================================
-# 1. Kẹp trần quyền: specifier chỉ được HẠ, không được nâng
-# ============================================================
-_kep = TasksFeature._kep_quyen
+# ---------------- 1. The ceiling: a specifier may LOWER the level, never raise it ----------------
+clamp = TasksFeature._kep_quyen
 
-check("việc tạo mức suggest thì specifier đòi auto cũng vẫn là suggest",
-      _kep("suggest", "auto") == "suggest", _kep("suggest", "auto"))
-check("và đòi full cũng vẫn là suggest", _kep("suggest", "full") == "suggest")
-check("việc tạo mức auto thì specifier KHÔNG tự cấp được full",
-      _kep("auto", "full") == "auto", _kep("auto", "full"))
-check("chiều HẠ vẫn mở: trần auto, specifier xin suggest thì được suggest",
-      _kep("auto", "suggest") == "suggest")
-check("người dùng đã đặt full thì specifier dùng full được",
-      _kep("full", "full") == "full")
-check("trần lạ/rỗng rơi về auto chứ không rơi về full",
-      _kep("", "full") == "auto" and _kep("linh tinh", "full") == "auto")
-check("mức xin lạ cũng rơi về auto, không leo lên trần",
-      _kep("full", "linh tinh") == "auto", _kep("full", "linh tinh"))
+check(
+    'việc tạo mức suggest thì specifier đòi auto cũng vẫn là suggest',
+    clamp('suggest', 'auto') == 'suggest',
+    clamp('suggest', 'auto'),
+)
+check('và đòi full cũng vẫn là suggest', clamp('suggest', 'full') == 'suggest')
+check(
+    'việc tạo mức auto thì specifier KHÔNG tự cấp được full',
+    clamp('auto', 'full') == 'auto',
+    clamp('auto', 'full'),
+)
+check(
+    'chiều HẠ vẫn mở: trần auto, specifier xin suggest thì được suggest',
+    clamp('auto', 'suggest') == 'suggest',
+)
+check('người dùng đã đặt full thì specifier dùng full được', clamp('full', 'full') == 'full')
+check(
+    'trần lạ/rỗng rơi về auto chứ không rơi về full',
+    clamp('', 'full') == 'auto' and clamp('linh tinh', 'full') == 'auto',
+)
+check(
+    'mức xin lạ cũng rơi về auto, không leo lên trần',
+    clamp('full', 'linh tinh') == 'auto',
+    clamp('full', 'linh tinh'),
+)
 
-_src = (SERVER / "tasks.py").read_text(encoding="utf-8")
-# chỗ prepared gọi `_muc_chay` - vẫn kẹp qua `_kep_quyen`, CHỈ khác một điều: trần do
-# người dùng đặt là `full` thì giữ full (specifier là model, không bao giờ trả full, nên kẹp
-# theo nó là việc "toàn quyền" tụt xuống auto rồi dừng xin phép - ngược lời đã hứa).
-check("CANARY: kẹp trần nằm ĐÚNG chỗ specifier ghi vào kho (prepared)",
-      "self._muc_chay(task.get(\"execution_mode\"), spec[\"execution_mode\"])" in _src
-      and "return TasksFeature._kep_quyen(tran, xin)" in _src)
-_muc = TasksFeature._muc_chay
-check("người dùng đặt full thì GIỮ full dù specifier đề xuất thấp hơn",
-      _muc("full", "auto") == "full" and _muc("full", "suggest") == "full")
-check("mức khác vẫn kẹp: suggest không leo lên auto, auto không leo lên full",
-      _muc("suggest", "auto") == "suggest" and _muc("auto", "full") == "auto")
-check("trần rỗng/lạ vẫn rơi về auto, không thành full", _muc("", "full") == "auto")
+tasks_source = (SERVER / 'tasks.py').read_text(encoding='utf-8')
+# prepared() calls `_muc_chay`, which still clamps through `_kep_quyen` with one exception: a
+# ceiling of `full` set by the owner stays full. The specifier is a model and never answers
+# full, so clamping to its answer would drop a "full access" job to auto and make it stop to
+# ask, the opposite of what was promised.
+check(
+    'CANARY: kẹp trần nằm ĐÚNG chỗ specifier ghi vào kho (prepared)',
+    "self._muc_chay(task.get('execution_mode'), spec['execution_mode'])" in tasks_source
+    and 'return _clamp_level(tran, xin)' in tasks_source,
+)
+run_level = TasksFeature._muc_chay
+check(
+    'người dùng đặt full thì GIỮ full dù specifier đề xuất thấp hơn',
+    run_level('full', 'auto') == 'full' and run_level('full', 'suggest') == 'full',
+)
+check(
+    'mức khác vẫn kẹp: suggest không leo lên auto, auto không leo lên full',
+    run_level('suggest', 'auto') == 'suggest' and run_level('auto', 'full') == 'auto',
+)
+check('trần rỗng/lạ vẫn rơi về auto, không thành full', run_level('', 'full') == 'auto')
 
 
-# ============================================================
-# 2. Dựng một bảng việc thật để thử endpoint
-# ============================================================
-_tmp = Path(tempfile.mkdtemp(prefix="naota-viecnen-brain-"))
-_brain = _tmp / "Brain Test"
-_brain.mkdir(parents=True)
+# ---------------- 2. A real job board behind the endpoints ----------------
+work_dir = Path(tempfile.mkdtemp(prefix='naota-viecnen-brain-'))
+brain_dir = work_dir / 'Brain Test'
+brain_dir.mkdir(parents=True)
+BRAIN_ROOT = str(brain_dir)
 
 
-def _atomic(path, text):
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding="utf-8")
+def write_text(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
-async def _workflow(*_a, **_k):
+async def no_workflow(*_a, **_k):
     if False:
         yield {}
 
 
-async def _report(*_a, **_k):
+async def report_ok(*_a, **_k):
     return True
 
 
-app = FastAPI()
-deps = TasksDeps(
-    brain_root=lambda v="brain": str(_brain),
-    atomic_write_text=_atomic,
-    execute_workflow=_workflow,
-    workflows_dir=lambda brain: Path(_brain) / "workflows",
-    build_system_prompt=lambda brain: "system",
-    aux_model=lambda: None,
-    safe_tools=["Read", "Write"],
-    state_dir=_tmp / "state",
-    scheduler_brains=lambda: [str(_brain)],
-    report=_report,
+feature = TasksFeature(
+    TasksDeps(
+        brain_root=lambda v='brain': BRAIN_ROOT,
+        atomic_write_text=write_text,
+        execute_workflow=no_workflow,
+        workflows_dir=lambda brain: Path(brain_dir) / 'workflows',
+        build_system_prompt=lambda brain: 'system',
+        aux_model=lambda: None,
+        safe_tools=['Read', 'Write'],
+        state_dir=work_dir / 'state',
+        scheduler_brains=lambda: [BRAIN_ROOT],
+        report=report_ok,
+    )
 )
-feat = TasksFeature(deps)
-app.include_router(feat.router)
-client = TestClient(app, base_url="http://127.0.0.1")
-_root = str(_brain)
+app = FastAPI()
+app.include_router(feature.router)
+client = TestClient(app, base_url='http://127.0.0.1')
+store = feature.store
 
 
-def _tao(title, **kw):
-    tid = feat.enqueue(_root, title, kw.pop("intent", title), "auto", 2, None, False,
-                       "chat", "", kw.pop("capability", "files"),
-                       kw.pop("execution_mode", "auto"), "")
-    return tid
+def new_job(title, capability='files', execution_mode='auto'):
+    return feature.enqueue(
+        BRAIN_ROOT, title, title, 'auto', 2, None, False, 'chat', '', capability, execution_mode, ''
+    )
 
 
-def _chan(tid, kind, reason):
-    """Đưa việc vào đúng trạng thái 'bị chặn vì <kind>' như worker thật để lại."""
-    assert feat.store.claim(tid, "w-test", 60), tid
-    feat.store.block(tid, "w-test", kind, reason)
+def block_job(job_id, kind, reason):
+    """Leave the job blocked for `kind`, just as a real worker would."""
+    assert store.claim(job_id, 'w-test', 60), job_id
+    store.block(job_id, 'w-test', kind, reason)
 
 
-# ---- Cấp quyền: chỉ mở cho việc bị chặn VÌ THIẾU QUYỀN ----
-_t_quyen = _tao("Gửi báo cáo cho khách", capability="external-write", execution_mode="auto")
-_chan(_t_quyen, "capability", tasks_mod.LY_DO_CAN_QUYEN)
-_t_thieu_tin = _tao("Test kịch bản webinar")
-_chan(_t_thieu_tin, "needs_input", "Không có thông tin nào về số lượng buyer hiện tại.")
-
-r = client.post("/kanban/task/grant", data={"id": _t_quyen, "brain": "brain"}).json()
-check("cấp quyền cho việc kẹt vì thiếu quyền: OK", r.get("ok"), r)
-_sau = feat.store.get_task(_t_quyen)
-check("mức quyền lên full", _sau["execution_mode"] == "full", _sau["execution_mode"])
-check("và việc quay lại hàng chờ chạy (ready), không còn nằm ở cột kẹt",
-      _sau["status"] == "ready", _sau["status"])
-check("lý do chặn được xoá sạch", not _sau["block_reason"] and not _sau["block_kind"])
-check("số lần thử đặt lại 0 (không mang theo lần thử đã cháy)", _sau["attempts"] == 0,
-      _sau["attempts"])
-_ev = [e.get("event_type") for e in feat.store.list_events(_t_quyen)]
-check("có dấu vết ai đó đã cấp quyền trong nhật ký vòng đời", "operator_grant" in _ev, _ev)
-
-r2 = client.post("/kanban/task/grant", data={"id": _t_thieu_tin, "brain": "brain"}).json()
-check("KHÔNG cấp quyền được cho việc kẹt vì lý do khác (thiếu dữ liệu)",
-      r2.get("ok") is False, r2)
-check("và việc đó không bị đụng vào mức quyền",
-      feat.store.get_task(_t_thieu_tin)["execution_mode"] == "auto")
-r3 = client.post("/kanban/task/grant", data={"id": "khong-co-that", "brain": "brain"}).json()
-check("id không tồn tại -> báo lỗi, không nổ", r3.get("ok") is False, r3)
+def finish_job(job_id, needs_approval=False):
+    store.claim(job_id, 'w-test', 60)
+    if needs_approval:
+        store.complete(job_id, 'w-test', 'xong', needs_approval=True)
+    else:
+        store.complete(job_id, 'w-test', 'xong')
 
 
-# ---- Xoá tất cả theo khu ----
-_a1 = _tao("Kẹt 1")
-_chan(_a1, "capability", tasks_mod.LY_DO_CAN_QUYEN)
-_a2 = _tao("Chờ duyệt 1")
-feat.store.claim(_a2, "w-test", 60)
-feat.store.complete(_a2, "w-test", "xong", needs_approval=True)
-_h1 = _tao("Đã xong 1")
-feat.store.claim(_h1, "w-test", 60)
-feat.store.complete(_h1, "w-test", "xong")
-
-_bang = feat.board_view("brain")
-check("trước khi dọn: khu Cần bạn xử lý có việc",
-      len(_bang["operations"]["attention"]) >= 2, len(_bang["operations"]["attention"]))
-check("trước khi dọn: khu Lịch sử có việc",
-      len(_bang["operations"]["history"]) >= 1, len(_bang["operations"]["history"]))
-
-rc = client.post("/kanban/panel/clear", data={"panel": "attention", "brain": "brain"}).json()
-check("xoá tất cả khu Cần bạn xử lý: OK", rc.get("ok") and rc.get("removed") >= 2, rc)
-_bang = feat.board_view("brain")
-check("khu Cần bạn xử lý sạch", not _bang["operations"]["attention"],
-      _bang["operations"]["attention"])
-check("nhưng việc chỉ ARCHIVE chứ không xoá hẳn (vẫn tra lại được)",
-      feat.store.get_task(_a1) is not None
-      and feat.store.get_task(_a1)["status"] == "archived",
-      (feat.store.get_task(_a1) or {}).get("status"))
-check("dọn khu này KHÔNG đụng tới khu Lịch sử",
-      len(_bang["operations"]["history"]) >= 1, len(_bang["operations"]["history"]))
-
-rh = client.post("/kanban/panel/clear", data={"panel": "history", "brain": "brain"}).json()
-check("xoá tất cả khu Lịch sử: OK", rh.get("ok") and rh.get("removed") >= 1, rh)
-check("khu Lịch sử là xoá HẲN khỏi kho", feat.store.get_task(_h1) is None)
-rx = client.post("/kanban/panel/clear", data={"panel": "linh-tinh", "brain": "brain"}).json()
-check("panel lạ -> báo lỗi, không dọn bừa", rx.get("ok") is False, rx)
-
-# Việc ĐANG CHẠY không được dọn theo: xoá bản ghi dưới chân worker là để lại worker mồ côi.
-_dang_chay = _tao("Đang chạy")
-feat.store.claim(_dang_chay, "w-live", 600)
-feat.store.archive_by_status(_root, ("blocked", "review", "running"))
-check("việc đang chạy KHÔNG bị dọn dù có gọi kèm",
-      feat.store.get_task(_dang_chay)["status"] == "running",
-      feat.store.get_task(_dang_chay)["status"])
+def post(path, **form):
+    return client.post(path, data={**form, 'brain': 'brain'}).json()
 
 
-# ============================================================
-# 3. Câu báo cho người, không phải câu báo cho máy
-# ============================================================
-check("lý do chặn nói rõ VIỆC PHẢI LÀM chứ không nói 'mode=full'",
-      "mode=full" not in tasks_mod.LY_DO_CAN_QUYEN
-      and "Cho phép chạy thật" in tasks_mod.LY_DO_CAN_QUYEN, tasks_mod.LY_DO_CAN_QUYEN)
-check("và nói luôn lối thoát thứ hai: xoá nếu đã xử lý trong chat",
-      "xoá khỏi bảng" in tasks_mod.LY_DO_CAN_QUYEN.lower())
+# Granting permission is only offered for a job blocked FOR LACK OF PERMISSION.
+needs_permission = new_job('Gửi báo cáo cho khách', capability='external-write')
+block_job(needs_permission, 'capability', tasks_mod.LY_DO_CAN_QUYEN)
+needs_data = new_job('Test kịch bản webinar')
+block_job(needs_data, 'needs_input', 'Không có thông tin nào về số lượng buyer hiện tại.')
 
-# ============================================================
-# 4. Gom chuông: một chùm việc kẹt = MỘT tin, không phải năm tiếng chuông
-# ============================================================
-# Điều phối lấy việc ra chạy theo lô nên việc kẹt hay kẹt thành chùm trong cùng một phút. Mỗi
-# việc một tiếng chuông là kể lại cùng một sự kiện năm lần, và người đang chat bị ngắt năm lần
-# (hòm thư đầy chữ "bị chặn, cần bạn xem").
-_da_bao = []
+granted = post('/kanban/task/grant', id=needs_permission)
+check('cấp quyền cho việc kẹt vì thiếu quyền: OK', granted.get('ok'), granted)
+after_grant = store.get_task(needs_permission)
+check('mức quyền lên full', after_grant['execution_mode'] == 'full', after_grant['execution_mode'])
+check(
+    'và việc quay lại hàng chờ chạy (ready), không còn nằm ở cột kẹt',
+    after_grant['status'] == 'ready',
+    after_grant['status'],
+)
+check('lý do chặn được xoá sạch', not after_grant['block_reason'] and not after_grant['block_kind'])
+check(
+    'số lần thử đặt lại 0 (không mang theo lần thử đã cháy)',
+    after_grant['attempts'] == 0,
+    after_grant['attempts'],
+)
+lifecycle = [event.get('event_type') for event in store.list_events(needs_permission)]
+check(
+    'có dấu vết ai đó đã cấp quyền trong nhật ký vòng đời', 'operator_grant' in lifecycle, lifecycle
+)
+
+refused = post('/kanban/task/grant', id=needs_data)
+check(
+    'KHÔNG cấp quyền được cho việc kẹt vì lý do khác (thiếu dữ liệu)',
+    refused.get('ok') is False,
+    refused,
+)
+check(
+    'và việc đó không bị đụng vào mức quyền',
+    store.get_task(needs_data)['execution_mode'] == 'auto',
+)
+unknown = post('/kanban/task/grant', id='khong-co-that')
+check('id không tồn tại -> báo lỗi, không nổ', unknown.get('ok') is False, unknown)
 
 
-async def _bao_ghi(chat_id, text, quiet=False, **kw):
-    # `**kw` nuốt `ngan` (bản rút gọn cho Telegram/Zalo). Ở đây chỉ soi `text`
-    # vì đó là thứ khung chat web nhận - và nó là bản ĐẦY ĐỦ.
-    _da_bao.append({"chat": chat_id, "text": text, "quiet": quiet, "ngan": kw.get("ngan", "")})
+# Clearing a whole panel at once.
+stuck_job = new_job('Kẹt 1')
+block_job(stuck_job, 'capability', tasks_mod.LY_DO_CAN_QUYEN)
+awaiting_review = new_job('Chờ duyệt 1')
+finish_job(awaiting_review, needs_approval=True)
+done_job = new_job('Đã xong 1')
+finish_job(done_job)
+
+
+def panel(name):
+    return feature.board_view('brain')['operations'][name]
+
+
+check(
+    'trước khi dọn: khu Cần bạn xử lý có việc',
+    len(panel('attention')) >= 2,
+    len(panel('attention')),
+)
+check('trước khi dọn: khu Lịch sử có việc', len(panel('history')) >= 1, len(panel('history')))
+
+cleared = post('/kanban/panel/clear', panel='attention')
+check(
+    'xoá tất cả khu Cần bạn xử lý: OK', cleared.get('ok') and cleared.get('removed') >= 2, cleared
+)
+check('khu Cần bạn xử lý sạch', not panel('attention'), panel('attention'))
+check(
+    'nhưng việc chỉ ARCHIVE chứ không xoá hẳn (vẫn tra lại được)',
+    store.get_task(stuck_job) is not None and store.get_task(stuck_job)['status'] == 'archived',
+    (store.get_task(stuck_job) or {}).get('status'),
+)
+check(
+    'dọn khu này KHÔNG đụng tới khu Lịch sử',
+    len(panel('history')) >= 1,
+    len(panel('history')),
+)
+
+cleared = post('/kanban/panel/clear', panel='history')
+check('xoá tất cả khu Lịch sử: OK', cleared.get('ok') and cleared.get('removed') >= 1, cleared)
+check('khu Lịch sử là xoá HẲN khỏi kho', store.get_task(done_job) is None)
+bogus = post('/kanban/panel/clear', panel='linh-tinh')
+check('panel lạ -> báo lỗi, không dọn bừa', bogus.get('ok') is False, bogus)
+
+# A RUNNING job is never swept up: pulling the record out from under a worker orphans it.
+running_job = new_job('Đang chạy')
+store.claim(running_job, 'w-live', 600)
+store.archive_by_status(BRAIN_ROOT, ('blocked', 'review', 'running'))
+check(
+    'việc đang chạy KHÔNG bị dọn dù có gọi kèm',
+    store.get_task(running_job)['status'] == 'running',
+    store.get_task(running_job)['status'],
+)
+
+
+# ---------------- 3. The message is written for a person, not for a machine ----------------
+check(
+    "lý do chặn nói rõ VIỆC PHẢI LÀM chứ không nói 'mode=full'",
+    'mode=full' not in tasks_mod.LY_DO_CAN_QUYEN
+    and 'Cho phép chạy thật' in tasks_mod.LY_DO_CAN_QUYEN,
+    tasks_mod.LY_DO_CAN_QUYEN,
+)
+check(
+    'và nói luôn lối thoát thứ hai: xoá nếu đã xử lý trong chat',
+    'xoá khỏi bảng' in tasks_mod.LY_DO_CAN_QUYEN.lower(),
+)
+
+
+# ---------------- 4. One burst of blocked jobs = ONE message, not five bells ----------------
+# The scheduler pulls jobs in batches, so blocked jobs tend to arrive in bursts within the same
+# minute. One bell per job tells the same story five times and interrupts the person chatting
+# five times (an inbox full of "bị chặn, cần bạn xem").
+delivered = []
+
+
+async def record_report(chat_id, text, quiet=False, **kw):
+    # `**kw` absorbs `ngan` (the short form for Telegram/Zalo). Only `text` is inspected here,
+    # since that is what the web chat receives, and it is the FULL version.
+    delivered.append({'chat': chat_id, 'text': text, 'quiet': quiet, 'ngan': kw.get('ngan', '')})
     return True
 
 
-feat.deps.report = _bao_ghi
-tasks_mod.BAO_GOM_GIAY = 0.15      # rút cho test; đời thật là 120 giây
+feature.deps.report = record_report
+tasks_mod.BAO_GOM_GIAY = 0.15  # shortened for the test; 120 seconds in real life
 
 
-def _kep(t, chat_id):
-    """Bản ghi việc kẹt tối thiểu, đúng hình dạng `_report` nhận."""
-    return {"id": "x", "title": t, "status": "blocked", "chat_id": chat_id,
-            "block_reason": "Việc này cần thao tác THẬT ra ngoài", "block_kind": "capability"}
+def blocked_record(title, chat_id):
+    """The smallest blocked-job record of the shape `_report` accepts."""
+    return {
+        'id': 'x',
+        'title': title,
+        'status': 'blocked',
+        'chat_id': chat_id,
+        'block_reason': 'Việc này cần thao tác THẬT ra ngoài',
+        'block_kind': 'capability',
+    }
 
 
-async def _thu_gom():
-    _da_bao.clear()
-    await feat._report(_kep("Gửi báo cáo", "web:abc"))
-    await feat._report(_kep("Đăng bài Facebook", "web:abc"))
-    await feat._report(_kep("Tạo đơn hàng", "web:abc"))
-    ngay = list(_da_bao)
+def run_scenario(coro):
+    return asyncio.new_event_loop().run_until_complete(coro)
+
+
+async def report_then_wait(records, wait=0.4):
+    delivered.clear()
+    for record in records:
+        await feature._report(record)
+    await asyncio.sleep(wait)
+    return list(delivered)
+
+
+async def burst_of_three():
+    delivered.clear()
+    for title in ('Gửi báo cáo', 'Đăng bài Facebook', 'Tạo đơn hàng'):
+        await feature._report(blocked_record(title, 'web:abc'))
+    sent_at_once = list(delivered)
     await asyncio.sleep(0.4)
-    return ngay, list(_da_bao)
+    return sent_at_once, list(delivered)
 
 
-_ngay, _sau = asyncio.new_event_loop().run_until_complete(_thu_gom())
-check("ba việc kẹt liền nhau KHÔNG bắn ngay ba tin", _ngay == [], _ngay)
-check("mà gộp thành ĐÚNG MỘT tin", len(_sau) == 1, _sau)
-# these three wait for a PERMISSION, the one thing in a stopped job only the owner decides; the message
-# says so instead of the old "waiting for you to handle".
-check("tin đó đếm đúng số việc", "3 việc đang chờ bạn cho phép" in _sau[0]["text"], _sau[0]["text"])
-check("và kể tên cả ba để biết là việc nào",
-      all(x in _sau[0]["text"] for x in ("Gửi báo cáo", "Đăng bài Facebook", "Tạo đơn hàng")),
-      _sau[0]["text"])
-check("tin gộp vẫn KÊU (đây là thứ cần người ra tay)", _sau[0]["quiet"] is False)
+sent_at_once, sent_later = run_scenario(burst_of_three())
+check('ba việc kẹt liền nhau KHÔNG bắn ngay ba tin', sent_at_once == [], sent_at_once)
+check('mà gộp thành ĐÚNG MỘT tin', len(sent_later) == 1, sent_later)
+digest = sent_later[0]['text']
+# All three wait for a PERMISSION, the one thing about a stopped job only the owner decides, and
+# the message says so instead of the old "waiting for you to handle".
+check('tin đó đếm đúng số việc', '3 việc đang chờ bạn cho phép' in digest, digest)
+check(
+    'và kể tên cả ba để biết là việc nào',
+    all(title in digest for title in ('Gửi báo cáo', 'Đăng bài Facebook', 'Tạo đơn hàng')),
+    digest,
+)
+check('tin gộp vẫn KÊU (đây là thứ cần người ra tay)', sent_later[0]['quiet'] is False)
+
+single = run_scenario(report_then_wait([blocked_record('Chỉ một việc', 'web:abc')]))
+# For a single job, "1 việc đang chờ bạn xử lý:" followed by a bullet would make the sentence
+# worse just to serve a list nobody needs.
+check(
+    'chỉ MỘT việc kẹt thì giữ một câu, không biến thành danh sách',
+    len(single) == 1 and single[0]['text'].startswith("🔐 Việc 'Chỉ một việc' cần bạn cho phép"),
+    single,
+)
+check(
+    'và nói rõ không đồng ý thì không cần làm gì',
+    'không cần làm gì' in single[0]['text'],
+    single[0]['text'],
+)
+check('và vẫn nói lý do', 'Lý do:' in single[0]['text'], single[0]['text'])
+
+two_people = run_scenario(
+    report_then_wait(
+        [blocked_record('Của người A', 'web:aaa'), blocked_record('Của người B', 'web:bbb')]
+    )
+)
+check('hai người nhận khác nhau KHÔNG bị trộn vào một tin', len(two_people) == 2, two_people)
+text_by_chat = {message['chat']: message['text'] for message in two_people}
+check(
+    'mỗi người chỉ nhận việc của mình',
+    'Của người A' in text_by_chat.get('web:aaa', '')
+    and 'Của người A' not in text_by_chat.get('web:bbb', ''),
+    text_by_chat,
+)
 
 
-async def _thu_mot():
-    _da_bao.clear()
-    await feat._report(_kep("Chỉ một việc", "web:abc"))
-    await asyncio.sleep(0.4)
-    return list(_da_bao)
+async def done_and_review():
+    delivered.clear()
+    for job_id, title, status in (('y', 'Xong rồi', 'done'), ('z', 'Chờ duyệt', 'review')):
+        await feature._report(
+            {
+                'id': job_id,
+                'title': title,
+                'status': status,
+                'chat_id': 'web:abc',
+                'result': 'kết quả',
+            }
+        )
+    return list(delivered)
 
 
-_mot = asyncio.new_event_loop().run_until_complete(_thu_mot())
-# Một việc mà cũng in ra "1 việc đang chờ bạn xử lý:" rồi gạch đầu dòng là làm câu văn xấu đi
-# để phục vụ một cái khung không cần thiết.
-check("chỉ MỘT việc kẹt thì giữ một câu, không biến thành danh sách",
-      len(_mot) == 1 and _mot[0]["text"].startswith("🔐 Việc 'Chỉ một việc' cần bạn cho phép"), _mot)
-check("và nói rõ không đồng ý thì không cần làm gì", "không cần làm gì" in _mot[0]["text"], _mot[0]["text"])
-check("và vẫn nói lý do", "Lý do:" in _mot[0]["text"], _mot[0]["text"])
+other_statuses = run_scenario(done_and_review())
+check(
+    'việc XONG vẫn báo ngay và báo lặng',
+    any(message['quiet'] and 'Xong rồi' in message['text'] for message in other_statuses),
+    other_statuses,
+)
+# `review` carries a RESULT the owner needs to read; squeezing it into a bullet list would spoil
+# exactly the part worth reading, so it deliberately skips the batching.
+check(
+    'việc CHỜ DUYỆT vẫn báo ngay, không bị gom',
+    any(not message['quiet'] and 'Chờ duyệt' in message['text'] for message in other_statuses),
+    other_statuses,
+)
 
 
-async def _thu_hai_kenh():
-    _da_bao.clear()
-    await feat._report(_kep("Của người A", "web:aaa"))
-    await feat._report(_kep("Của người B", "web:bbb"))
-    await asyncio.sleep(0.4)
-    return list(_da_bao)
+async def shutdown_before_timer():
+    delivered.clear()
+    await feature._report(blocked_record('Kẹt lúc sắp tắt', 'web:abc'))
+    await feature.xa_het_bao()  # the server stops before the batching timer fires
+    return list(delivered)
 
 
-_hai = asyncio.new_event_loop().run_until_complete(_thu_hai_kenh())
-check("hai người nhận khác nhau KHÔNG bị trộn vào một tin", len(_hai) == 2, _hai)
-_map = {b["chat"]: b["text"] for b in _hai}
-check("mỗi người chỉ nhận việc của mình",
-      "Của người A" in _map.get("web:aaa", "") and "Của người A" not in _map.get("web:bbb", ""),
-      _map)
+flushed = run_scenario(shutdown_before_timer())
+check(
+    'tắt server thì rổ còn treo được bắn nốt, không nuốt mất',
+    len(flushed) == 1 and 'Kẹt lúc sắp tắt' in flushed[0]['text'],
+    flushed,
+)
 
-
-async def _thu_khac_trang_thai():
-    _da_bao.clear()
-    await feat._report({"id": "y", "title": "Xong rồi", "status": "done", "chat_id": "web:abc",
-                        "result": "kết quả"})
-    await feat._report({"id": "z", "title": "Chờ duyệt", "status": "review", "chat_id": "web:abc",
-                        "result": "kết quả"})
-    return list(_da_bao)
-
-
-_khac = asyncio.new_event_loop().run_until_complete(_thu_khac_trang_thai())
-check("việc XONG vẫn báo ngay và báo lặng", any(b["quiet"] and "Xong rồi" in b["text"] for b in _khac),
-      _khac)
-# `review` mang theo KẾT QUẢ người dùng cần đọc; nhét vào danh sách gạch đầu dòng là làm hỏng
-# đúng thứ đáng đọc. Nên nó cố ý KHÔNG đi đường gom.
-check("việc CHỜ DUYỆT vẫn báo ngay, không bị gom",
-      any(not b["quiet"] and "Chờ duyệt" in b["text"] for b in _khac), _khac)
-
-
-async def _thu_tat_may():
-    _da_bao.clear()
-    await feat._report(_kep("Kẹt lúc sắp tắt", "web:abc"))
-    await feat.xa_het_bao()          # tắt server trước khi hẹn giờ kịp nổ
-    return list(_da_bao)
-
-
-_tat = asyncio.new_event_loop().run_until_complete(_thu_tat_may())
-check("tắt server thì rổ còn treo được bắn nốt, không nuốt mất",
-      len(_tat) == 1 and "Kẹt lúc sắp tắt" in _tat[0]["text"], _tat)
-
-check("CANARY: cửa gom nằm ở nhánh blocked của _report",
-      'if status == "blocked":\n            await self._gom_bao(task)' in _src)
+check(
+    'CANARY: cửa gom nằm ở nhánh blocked của _report',
+    "if status == 'blocked':\n            await self._report_blocked(task)" in tasks_source
+    and '        else:\n            await self._gom_bao(task)' in tasks_source,
+)
 
 print()
-if _fails:
-    print(f"FAIL {len(_fails)}: " + "; ".join(_fails))
+if failures:
+    print(f'FAIL {len(failures)}: ' + '; '.join(failures))
     raise SystemExit(1)
-print("TẤT CẢ PASS")
+print('TẤT CẢ PASS')

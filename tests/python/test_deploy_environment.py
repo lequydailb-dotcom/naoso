@@ -1,138 +1,152 @@
-"""Hợp đồng deploy: form Environment chỉ hiện biến người cài cần dùng.
+"""Deploy contract: the Environment form asks the installer only what they really have to decide.
 
-Chạy: python tests/run.py deploy_environment
+Run: python tests/run.py deploy_environment
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-from pathlib import Path
+
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import re
 import sys
 
 import yaml
 
 
-FAIL = []
+failures = []
 
+HOSTINGER_COMPOSE = 'docker-compose.hostinger.yml'
+VPS_COMPOSE = 'docker-compose.yml'
 
-def check(label, ok):
-    print(("PASS" if ok else "FAIL") + ": " + label)
-    if not ok:
-        FAIL.append(label)
-
-
-def compose(name):
-    return yaml.safe_load((ROOT / name).read_text(encoding="utf-8"))
-
-
-hostinger = compose("docker-compose.hostinger.yml")["services"]["naota"]
-hostinger_env = set((hostinger.get("environment") or {}).keys())
-# WATCHTOWER_TOKEN nằm trong khối này (app cần đọc để gọi Watchtower) nhưng ĐÓNG CỨNG chứ
-# không lấy từ `${...}`, nên nó KHÔNG đẻ thêm ô nhập trong Docker Manager. Đó là chỗ phân biệt
-# quan trọng của cả file test này: cái tốn chỗ của người cài là `${...}`, không phải khoá env.
-check(
-    "Hostinger chỉ hiện ba trường nhập có ý nghĩa",
-    hostinger_env
-    == {"DOMAIN_NAME", "NAOTA_ADMIN_USER", "NAOTA_ADMIN_PASSWORD", "WATCHTOWER_TOKEN"},
-)
-check(
-    "CANARY: token Watchtower đóng cứng, không thành một ô nhập nữa",
-    "${WATCHTOWER_TOKEN" not in (ROOT / "docker-compose.hostinger.yml").read_text(encoding="utf-8"),
-)
-check(
-    "biến target Hostinger được giấu khỏi form Environment",
-    "NAOTA_DEPLOY_TARGET=hostinger" in " ".join(hostinger.get("command") or []),
-)
-
-internal = {
-    "NAOTA_HOST",
-    "NAOTA_PORT",
-    "NAOTA_REQUIRE_LOGIN",
-    "NAOTA_STATE_DIR",
-    "BRAIN_PATH",
-    "BRAINS_DIR",
-    "OBSIDIAN_VAULT_PATH",
-    "CLAUDE_CWD",
-    "NAOTA_DEPLOY_TARGET",
+# The image sets these itself; no compose file may expose them again.
+IMAGE_INTERNALS = {
+    'BRAIN_PATH',
+    'BRAINS_DIR',
+    'CLAUDE_CWD',
+    'NAOTA_DEPLOY_TARGET',
+    'NAOTA_HOST',
+    'NAOTA_PORT',
+    'NAOTA_REQUIRE_LOGIN',
+    'NAOTA_STATE_DIR',
+    'OBSIDIAN_VAULT_PATH',
 }
-check("Hostinger không lộ biến kỹ thuật", not (hostinger_env & internal))
-check(
-    "Hostinger không tạo thêm trường COMPOSE_PROJECT_NAME",
-    "${COMPOSE_PROJECT_NAME" not in (ROOT / "docker-compose.hostinger.yml").read_text(encoding="utf-8"),
+IMAGE_DEFAULTS = (
+    'NAOTA_HOST=0.0.0.0',
+    'NAOTA_PORT=7777',
+    'NAOTA_STATE_DIR=/data/state',
+    'BRAINS_DIR=/brains',
+    'OBSIDIAN_VAULT_PATH=/data/vault',
+    'CLAUDE_CWD=/app',
 )
-hostinger_src = (ROOT / "docker-compose.hostinger.yml").read_text(encoding="utf-8")
-hostinger_vars = set(re.findall(r"\$\{([A-Z0-9_]+)", hostinger_src))
-# Có thêm HAI núm deploy để cài được nhiều bản Naota trên cùng một VPS: NAOTA_NAME
-# (tên container + tên router/service Traefik) và NAOTA_HOST_PORT (cổng máy chủ). Chúng KHÔNG
-# phải biến của app - app không đọc chúng - nên không nằm trong khối `environment`, nhưng Docker
-# Manager vẫn hiện thành ô nhập vì có `${...}` trong file.
-#
-# Đây là đánh đổi có chủ ý và là mức tối thiểu: cả hai thứ này Traefik/Docker định danh theo
-# phạm vi TOÀN MÁY, nên không có cách nào suy chúng ra từ ba trường cũ. Bù lại cả hai đều có
-# mặc định, nên người cài bản ĐẦU TIÊN vẫn bỏ trống cả hai và mọi thứ y như trước.
-deploy_knobs = {"NAOTA_NAME", "NAOTA_HOST_PORT"}
-# Núm thứ ba, thêm cùng lúc với service watchtower: NAOTA_AUTO_UPDATE. Nó nằm trong
-# khối environment của WATCHTOWER chứ không phải của app, nên không có trong `hostinger_env`.
-#
-# Vì sao nó xứng đáng một ô nhập, trong khi token thì không: đây là một LỰA CHỌN thật của người
-# cài (để Naota tự khởi động lại khi có bản mới, hay tự bấm nút), đúng loại với ba trường kia.
-# Token thì không ai cần đổi nên đã đóng cứng. Giữ nguyên tinh thần cũ: mỗi ô phải kiếm được
-# chỗ của nó, không phải cứ tiện tay là thêm.
-update_knobs = {"NAOTA_AUTO_UPDATE"}
+ADMIN_FIELDS = {'NAOTA_ADMIN_USER', 'NAOTA_ADMIN_PASSWORD'}
+
+
+def check(label, passed) -> None:
+    print(('PASS' if passed else 'FAIL') + ': ' + label)
+    if not passed:
+        failures.append(label)
+
+
+def read_repo(rel_path):
+    return (ROOT / rel_path).read_text(encoding='utf-8')
+
+
+def app_service(compose_file):
+    return yaml.safe_load(read_repo(compose_file))['services']['naota']
+
+
+def environment_names(service):
+    return set((service.get('environment') or {}).keys())
+
+
+# Hostinger template.
+# What costs the installer a form field is a `${...}` reference, not an environment key.
+# WATCHTOWER_TOKEN is in the app's environment (the app uses it to call Watchtower), but its value
+# is fixed in the file, so Docker Manager shows no input for it.
+hostinger = app_service(HOSTINGER_COMPOSE)
+hostinger_names = environment_names(hostinger)
+hostinger_text = read_repo(HOSTINGER_COMPOSE)
 check(
-    "Hostinger chỉ tham chiếu ba biến nhập liệu + hai núm cài nhiều bản + núm tự cập nhật",
-    hostinger_vars == (hostinger_env - {"WATCHTOWER_TOKEN"}) | deploy_knobs | update_knobs,
+    'Hostinger shows only the three meaningful input fields',
+    hostinger_names == {'DOMAIN_NAME', 'WATCHTOWER_TOKEN'} | ADMIN_FIELDS,
 )
 check(
-    "NAOTA_AUTO_UPDATE có mặc định TẮT → bỏ trống là hành vi cũ, không ai bị tự restart bất ngờ",
-    "${NAOTA_AUTO_UPDATE:-false}" in hostinger_src,
+    'CANARY: the Watchtower token is fixed and no longer an input box',
+    '${WATCHTOWER_TOKEN' not in hostinger_text,
 )
-for knob, mac_dinh in (("NAOTA_NAME", "naota"), ("NAOTA_HOST_PORT", "7777")):
+start_command = ' '.join(hostinger.get('command') or [])
+check(
+    'the Hostinger target variable is kept off the Environment form',
+    'NAOTA_DEPLOY_TARGET=hostinger' in start_command,
+)
+check('Hostinger exposes no technical variable', not (hostinger_names & IMAGE_INTERNALS))
+check(
+    'Hostinger adds no COMPOSE_PROJECT_NAME field',
+    '${COMPOSE_PROJECT_NAME' not in hostinger_text,
+)
+
+# Running several NAOSO copies on one VPS needs two knobs: NAOTA_NAME (container plus Traefik
+# router/service name) and NAOTA_HOST_PORT (port on the host). The app never reads them, so they
+# are not in `environment`, yet their `${...}` makes Docker Manager draw a box. That price is paid
+# on purpose and kept small: Traefik and Docker name these per machine, so nothing else can derive
+# them. Both have defaults, so a first install can leave them empty and behaves as before.
+MULTI_COPY_KNOBS = {'NAOTA_NAME', 'NAOTA_HOST_PORT'}
+# The watchtower service brought a third knob, NAOTA_AUTO_UPDATE, in watchtower's environment
+# rather than the app's. Unlike the token it is a genuine choice (restart on each new release, or
+# press the button), the same kind of decision as the three main fields. Each box must earn its
+# place.
+AUTO_UPDATE_KNOB = {'NAOTA_AUTO_UPDATE'}
+referenced = set(re.findall(r'\$\{([A-Z0-9_]+)', hostinger_text))
+expected_references = (hostinger_names - {'WATCHTOWER_TOKEN'}) | MULTI_COPY_KNOBS | AUTO_UPDATE_KNOB
+check(
+    'Hostinger references only the three inputs, the two multi-copy knobs and the auto-update knob',
+    referenced == expected_references,
+)
+check(
+    'NAOTA_AUTO_UPDATE defaults to OFF, so leaving it empty keeps the old behaviour (no surprise restarts)',
+    '${NAOTA_AUTO_UPDATE:-false}' in hostinger_text,
+)
+for knob, fallback in (('NAOTA_NAME', 'naota'), ('NAOTA_HOST_PORT', '7777')):
     check(
-        f"{knob} có mặc định ({mac_dinh}) → cài bản đầu bỏ trống vẫn chạy y như trước",
-        f"${{{knob}:-{mac_dinh}}}" in hostinger_src,
+        f'{knob} has a default ({fallback}), so a first install left empty runs as before',
+        '${' + knob + ':-' + fallback + '}' in hostinger_text,
     )
 
-vps = compose("docker-compose.yml")["services"]["naota"]
-vps_env = set((vps.get("environment") or {}).keys())
-# Trước đây khối này CHỈ có WATCHTOWER_TOKEN, và hệ quả là người deploy bằng compose thường
-# không có đường nào đặt sẵn admin: họ luôn phải `docker compose logs naota` đọc MÃ THIẾT LẬP
-# rồi dán vào trình duyệt. Hai biến admin là ĐẦU VÀO CỦA NGƯỜI DÙNG, cùng loại với ba trường
-# của Hostinger, không phải mặc định kỹ thuật của image - nên chúng thuộc về đây.
+# Plain VPS compose.
+# This block once held nothing but WATCHTOWER_TOKEN, so compose users could not preset the admin
+# and always had to fish the setup code out of `docker compose logs naota`. The admin pair is user
+# input just like the Hostinger fields, so it belongs here.
+vps_names = environment_names(app_service(VPS_COMPOSE))
+vps_text = read_repo(VPS_COMPOSE)
 check(
-    "VPS production giữ token Watchtower + hai trường tài khoản quản trị",
-    vps_env == {"WATCHTOWER_TOKEN", "NAOTA_ADMIN_USER", "NAOTA_ADMIN_PASSWORD"},
-)
-check("VPS production vẫn không lặp lại biến kỹ thuật của image", not (vps_env & internal))
-check(
-    "và hai trường admin đọc từ .env cạnh compose, có mặc định rỗng",
-    "${NAOTA_ADMIN_USER:-}" in (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    and "${NAOTA_ADMIN_PASSWORD:-}" in (ROOT / "docker-compose.yml").read_text(encoding="utf-8"),
-)
-
-build = compose("docker-compose.build.yml")["services"]["naota"]
-check("compose build không lặp mặc định Docker image", not build.get("environment"))
-
-dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-for key in (
-    "NAOTA_HOST=0.0.0.0",
-    "NAOTA_PORT=7777",
-    "NAOTA_STATE_DIR=/data/state",
-    "BRAINS_DIR=/brains",
-    "OBSIDIAN_VAULT_PATH=/data/vault",
-    "CLAUDE_CWD=/app",
-):
-    check("Docker image vẫn có mặc định " + key, key in dockerfile)
-
-docs = "\n".join(
-    (ROOT / name).read_text(encoding="utf-8")
-    for name in ("docs/i18n/vi/README.md", "DEPLOY.md", "docs/16-cau-hinh-env.md")
+    'production VPS keeps the Watchtower token plus the two admin account fields',
+    vps_names == {'WATCHTOWER_TOKEN'} | ADMIN_FIELDS,
 )
 check(
-    "tài liệu nói rõ ba trường Hostinger",
-    all(k in docs for k in ("DOMAIN_NAME", "NAOTA_ADMIN_USER", "NAOTA_ADMIN_PASSWORD"))
-    and "chỉ còn 3 trường" in docs,
+    "production VPS still does not repeat the image's technical variables",
+    not (vps_names & IMAGE_INTERNALS),
+)
+check(
+    'and the two admin fields come from the .env beside compose, defaulting to empty',
+    '${NAOTA_ADMIN_USER:-}' in vps_text and '${NAOTA_ADMIN_PASSWORD:-}' in vps_text,
 )
 
-if FAIL:
-    print("\nFAILED:", ", ".join(FAIL))
+# Build compose and the image.
+check(
+    "the build compose does not repeat the Docker image's defaults",
+    not app_service('docker-compose.build.yml').get('environment'),
+)
+dockerfile = read_repo('Dockerfile')
+for default_line in IMAGE_DEFAULTS:
+    check('the Docker image still sets ' + default_line, default_line in dockerfile)
+
+# Documentation.
+DOC_FILES = ('docs/i18n/vi/README.md', 'DEPLOY.md', 'docs/16-cau-hinh-env.md')
+docs = '\n'.join(read_repo(rel_path) for rel_path in DOC_FILES)
+check(
+    'the docs spell out the three Hostinger fields',
+    all(name in docs for name in ('DOMAIN_NAME', 'NAOTA_ADMIN_USER', 'NAOTA_ADMIN_PASSWORD'))
+    and 'chỉ còn 3 trường' in docs,
+)
+
+if failures:
+    print('\nFAILED:', ', '.join(failures))
     sys.exit(1)
-print("\nOK - test_deploy_environment: tất cả pass")
+print('\nOK - test_deploy_environment: all passed')

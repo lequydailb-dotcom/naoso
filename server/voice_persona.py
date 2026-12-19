@@ -1,108 +1,125 @@
-"""Voice call with a partner (an assistant of the Partners page): who the call model is.
+"""Who the call model is when the owner phones a partner (an assistant on the Partners page).
 
-A call started from a partner's chat (session channel `agent:<slug>`) used to speak with the plain
-NAOSO voice prompt, which says nothing about that partner: no name, no role, no instructions from
-the partner file. Asked "who are you", the ChatGPT Live model then answered that it was ChatGPT
-. This module turns any of the voice prompts (voice_live, voice_brain)
-into the partner's prompt, and builds the identity block from the partner file.
+A call started from a partner's chat (session channel `agent:<slug>`) once used the plain NAOSO voice
+prompt, which knows nothing about that partner: no name, no role, none of the instructions in the
+partner file. Asked "who are you", the ChatGPT Live model then said it was ChatGPT. This module turns
+any voice prompt (voice_live, voice_brain) into that partner's prompt and builds the identity block
+from the partner file.
 
-Pure functions, no I/O: main.py reads the files and passes the text in.
-"""
-from __future__ import annotations
+Pure functions without I/O: main.py reads the files and passes their text in."""
+
 import os
+from contextlib import suppress
 
-# Every voice prompt opens with this clause (voice_live.SYSTEM_PROMPT, GPT_LIVE_PROMPT,
-# CHATGPT_LIVE_PROMPT, voice_brain.SYSTEM_PROMPT); test_voice_persona.py keeps them in step.
-OPENING = "Bạn là NAOSO, trợ lý cá nhân,"
+# Every voice prompt starts with this clause (voice_live.SYSTEM_PROMPT, GPT_LIVE_PROMPT,
+# CHATGPT_LIVE_PROMPT, voice_brain.SYSTEM_PROMPT); test_voice_persona.py keeps them aligned.
+OPENING = 'Bạn là NAOSO, trợ lý cá nhân,'
 
-# Voice budgets are *NAOSO* defaults, not provider model context limits.
-# Keep a bounded override for long-lived agent profiles (including future telephone gateways).
+_BUDGET_FLOOR = 1000
+_DEFAULT_NAME = 'cộng sự'
+
+
 def _env_budget(name: str, default: int, ceiling: int) -> int:
-    try:
-        configured = int(os.environ.get(name, ""))
-    except (ValueError, TypeError):
-        return default
-    return max(1000, min(configured, ceiling))
+    """A character budget for voice prompts. These are *NAOSO* defaults rather than a provider's
+    context limit, overridable within bounds for long-lived agent profiles (telephone gateways
+    included)."""
+    budget = default
+    # A malformed value leaves the default in place.
+    with suppress(ValueError, TypeError):
+        budget = max(_BUDGET_FLOOR, min(int(os.environ.get(name, '')), ceiling))
+    return budget
 
 
-BODY_CHARS = _env_budget("NAOTA_VOICE_AGENT_BODY_CHARS", 12000, 24000)
-MEMORY_CHARS = _env_budget("NAOTA_VOICE_AGENT_MEMORY_CHARS", 6000, 12000)
-# Optional markers in an agent's Markdown body. Move the enclosed high-priority
-# instructions before ordinary agent prose *before* applying BODY_CHARS.
-VOICE_RULES_START = "<!-- NAOTA_VOICE_RULES_START -->"
-VOICE_RULES_END = "<!-- NAOTA_VOICE_RULES_END -->"
+BODY_CHARS = _env_budget('NAOTA_VOICE_AGENT_BODY_CHARS', 12000, 24000)
+MEMORY_CHARS = _env_budget('NAOTA_VOICE_AGENT_MEMORY_CHARS', 6000, 12000)
+# Optional markers inside an agent's Markdown body. The high-priority instructions between them
+# move ahead of the ordinary agent prose *before* BODY_CHARS is applied.
+VOICE_RULES_START = '<!-- NAOTA_VOICE_RULES_START -->'
+VOICE_RULES_END = '<!-- NAOTA_VOICE_RULES_END -->'
 
-# These operational integrity rules are never subject to body or memory truncation.
-# Worded for any partner (not only a sales one): the caller is the owner, not a customer.
-ALWAYS_ON = (
-    "Quy tắc luôn giữ trong cuộc gọi: số liệu thật và thông tin hay thay đổi (giá, tồn kho, lịch hẹn, "
-    "tiến độ công việc...) thì lấy từ công cụ, không đoán, không bịa; chưa lấy được thì nói rõ là chưa "
-    "kiểm tra. Chỉ báo một việc đã xong (gửi tin, tạo đơn, đặt lịch...) khi công cụ đã trả kết quả "
-    "thành công; việc đang chạy hay mới ghi nhận thì nói đúng là đang chạy hay mới ghi nhận."
+# Integrity rules for every call, never cut by the body or memory budget. Written for any partner
+# (not only a sales one): the caller is the owner, not a customer.
+ALWAYS_ON: str = (
+    'Quy tắc luôn giữ trong cuộc gọi: số liệu thật và thông tin hay thay đổi (giá, tồn kho, lịch '
+    'hẹn, tiến độ công việc...) thì lấy từ công cụ, không đoán, không bịa; chưa lấy được thì nói rõ '
+    'là chưa kiểm tra. Chỉ báo một việc đã xong (gửi tin, tạo đơn, đặt lịch...) khi công cụ đã trả '
+    'kết quả thành công; việc đang chạy hay mới ghi nhận thì nói đúng là đang chạy hay mới ghi nhận.'
 )
 
 
-def _priority_body(text: str) -> str:
-    """Move one opt-in pinned section before the rest; do not duplicate it."""
-    text = str(text or "").strip()
-    start = text.find(VOICE_RULES_START)
-    if start < 0:
-        return text
-    content_start = start + len(VOICE_RULES_START)
-    end = text.find(VOICE_RULES_END, content_start)
-    if end < 0:
-        return text  # An unmatched marker must not eat the agent instructions.
-    pinned = text[content_start:end].strip()
-    if not pinned:
-        return text
-    remainder = (text[:start] + "\n" + text[end + len(VOICE_RULES_END):]).strip()
-    return pinned + ("\n\n" + remainder if remainder else "")
+def _clean(value) -> str:
+    return str(value or '').strip()
 
 
-def _cut(text: str, cap: int) -> str:
-    text = str(text or "").strip()
-    return text if len(text) <= cap else text[:cap].rstrip() + " ..."
+def _priority_body(text: str | None) -> str:
+    """Bring one opt-in pinned section to the front without repeating it."""
+    body = _clean(text)
+    opened = body.find(VOICE_RULES_START)
+    inner_from = opened + len(VOICE_RULES_START)
+    closed = body.find(VOICE_RULES_END, inner_from) if opened >= 0 else -1
+    # No marker, or an unmatched one: leave the instructions alone rather than eat them.
+    pinned = body[inner_from:closed].strip() if closed >= 0 else ''
+    if pinned == '':
+        return body
+    rest = (body[:opened] + '\n' + body[closed + len(VOICE_RULES_END) :]).strip()
+    return pinned + '\n\n' + rest if rest else pinned
 
 
-def identity_block(name: str, role: str = "", body: str = "", memory: str = "") -> str:
-    """Who the partner is, for a call model: the NAOSO context, the partner's role and its own instructions."""
-    name = str(name or "").strip() or "cộng sự"
-    role = str(role or "").strip()
-    parts = [
-        "# Bạn là ai trong cuộc gọi này",
-        f"Bạn là **{name}**, một cộng sự (trợ lý chuyên trách) trong NAOSO, hệ trợ lý AI cá nhân của chủ."
-        + (f" Vai trò: {role}." if role else ""),
-        "NAOSO là hệ thống bạn đang chạy bên trong, không phải tên của bạn. Chủ đang gọi thoại riêng với bạn "
-        "từ khung chat của bạn trên dashboard. Mọi chỗ ở trên nói 'Naota' là nói về chính bạn trong vai này.",
-        f"Khi được hỏi bạn là ai, trả lời bạn là {name}, cộng sự trong NAOSO của chủ, và nói ngắn vai của mình. "
-        "KHÔNG tự nhận là ChatGPT, Claude, Gemini, Grok hay một trợ lý AI chung chung. Chỉ khi chủ hỏi rõ đang "
-        "chạy model hay engine nào mới nói tên đó.",
-        f"When asked in English \"Who are you?\", answer \"I'm {name}, an AI assistant working within NAOSO.\" "
-        "Do not identify as ChatGPT or another underlying model unless the user specifically asks which model powers this call.",
-        "Việc cần dữ liệu thật, công cụ hay hành động thì vẫn giao như hướng dẫn ở trên: phần đó do chính bạn "
-        f"({name}) làm tiếp với đủ công cụ của NAOSO, nên kết quả trả về là của bạn, thuật lại như lời mình.",
-        ALWAYS_ON,
+def _cut(text: str | None, cap: int) -> str:
+    clipped = _clean(text)
+    if len(clipped) > cap:
+        clipped = clipped[:cap].rstrip() + ' ...'
+    return clipped
+
+
+def _who_lines(name: str, role: str) -> list[str]:
+    introduction = (
+        f'Bạn là **{name}**, một cộng sự (trợ lý chuyên trách) trong NAOSO, hệ trợ lý AI cá nhân '
+        'của chủ.'
+    )
+    if role:
+        introduction += f' Vai trò: {role}.'
+    return [
+        '# Bạn là ai trong cuộc gọi này',
+        introduction,
+        'NAOSO là hệ thống bạn đang chạy bên trong, không phải tên của bạn. Chủ đang gọi thoại '
+        "riêng với bạn từ khung chat của bạn trên dashboard. Mọi chỗ ở trên nói 'NAOSO' là nói về "
+        'chính bạn trong vai này.',
+        f'Khi được hỏi bạn là ai, trả lời bạn là {name}, cộng sự trong NAOSO của chủ, và nói ngắn vai '
+        'của mình. KHÔNG tự nhận là ChatGPT, Claude, Gemini, Grok hay một trợ lý AI chung chung. Chỉ '
+        'khi chủ hỏi rõ đang chạy model hay engine nào mới nói tên đó.',
+        f'When asked in English "Who are you?", answer "I\'m {name}, an AI assistant working within '
+        'NAOSO" Do not identify as ChatGPT or another underlying model unless the user specifically '
+        'asks which model powers this call.',
+        'Việc cần dữ liệu thật, công cụ hay hành động thì vẫn giao như hướng dẫn ở trên: phần đó do '
+        f'chính bạn ({name}) làm tiếp với đủ công cụ của NAOSO, nên kết quả trả về là của bạn, thuật '
+        'lại như lời mình.',
     ]
-    if str(body or "").strip():
-        parts += ["", "# Hướng dẫn riêng của bạn (file cộng sự)", _cut(_priority_body(body), BODY_CHARS)]
-    if str(memory or "").strip():
-        parts += ["", "# Bộ nhớ của bạn (luật chủ dặn, bài học)", _cut(memory, MEMORY_CHARS)]
-    return "\n".join(parts)
+
+
+def identity_block(name: str, role: str = '', body: str = '', memory: str = '') -> str:
+    """Who the partner is, for a call model: the NAOSO context, its role and its own instructions."""
+    shown_name = _clean(name) or _DEFAULT_NAME
+    lines = _who_lines(shown_name, _clean(role)) + [ALWAYS_ON]
+    if _clean(body):
+        lines += ['', '# Hướng dẫn riêng của bạn (file cộng sự)']
+        lines.append(_cut(_priority_body(body), BODY_CHARS))
+    if _clean(memory):
+        lines += ['', '# Bộ nhớ của bạn (luật chủ dặn, bài học)', _cut(memory, MEMORY_CHARS)]
+    return '\n'.join(lines)
 
 
 def apply(base: str, name: str, block: str) -> str:
-    """`base` voice prompt spoken as the partner `name`: the opening clause names the partner, the block follows.
+    """The `base` voice prompt spoken as the partner `name`: the opening clause names the partner
+    and the identity block goes first.
 
-    A prompt without the usual opening (a custom one) keeps its text and gets the block in front, so the identity
-    still comes first."""
-    base = str(base or "")
-    name = str(name or "").strip() or "cộng sự"
-    block = str(block or "").strip()
-    head = f"Bạn là {name}, một cộng sự của chủ trong NAOSO,"
-    if OPENING in base:
-        out = base.replace(OPENING, head, 1)
-        # Front-load the partner identity: ChatGPT Live reads this realtime prompt on every turn.
-        # Previously the identity sat after the long generic voice instructions, where a
-        # truncated or weakly followed prompt could fall back to the provider's own identity.
-        return (block + "\n\n" + out) if block else out
-    return (block + "\n\n" + base) if block else base
+    A prompt without the usual opening (a custom one) keeps its text and gets the block placed in
+    front, so the identity still leads. Putting it first matters because ChatGPT Live rereads this
+    realtime prompt every turn; buried after the long generic voice instructions, a truncated or
+    loosely followed prompt could slide back to the provider's own identity."""
+    prompt = str(base or '')
+    partner = _clean(name) or _DEFAULT_NAME
+    if OPENING in prompt:
+        prompt = prompt.replace(OPENING, f'Bạn là {partner}, một cộng sự của chủ trong NAOSO,', 1)
+    identity = _clean(block)
+    return identity + '\n\n' + prompt if identity else prompt

@@ -1,17 +1,17 @@
 """Bundled plugin: tool `naota_improve`, improvement on the owner's request (2026-11-15).
 
 Owner: "khi anh yêu cầu nó cải tiến thì nó cũng có thể thay đổi được chính nó và cải tiến toàn bộ hệ thống được",
-scope chosen: everything in the brain and Naota's own source code. The work is in `server/self_upgrade.py`.
+scope chosen: everything in the brain and NAOSO's own source code. The work is in `server/self_upgrade.py`.
 
 Ops:
-- status: what can be improved here (paths of the brain, this assistant's own file), recent changes, Naota's source
+- status: what can be improved here (paths of the brain, this assistant's own file), recent changes, NAOSO's source
   repo (GitHub connected, attached to this chat), current and latest version.
 - save path content|edits reason: write one file of the brain (agents, skills, workflows, Naota/loops, memory, the
   brain's CLAUDE.md) with a backup; returns the change id and a short diff.
 - undo id: put a change back. history: recent changes.
-- source: attach Naota's own repo to this chat (GitHub in chat does the checks, PR, CI and merge after the turn). Only
+- source: attach NAOSO's own repo to this chat (GitHub in chat does the checks, PR, CI and merge after the turn). Only
   on an install that can push to it; anywhere else nothing is attached and the answer asks for op=report.
-- report title body: a link opening a prefilled issue on Naota's repo, for an install that cannot push. Nothing is
+- report title body: a link opening a prefilled issue on NAOSO's repo, for an install that cannot push. Nothing is
   sent: the person reads it and presses Submit (owner, 20/11/2026: keep users' fixes coming, without the failed push).
 - update: once the release with the change is out, update this install after the current turn ends.
 
@@ -102,7 +102,7 @@ async def _status(args, ctx, turn) -> str:
     try:
         src = await asyncio.to_thread(SU.source_status, _sid(args, ctx, turn), root)
         if not src["connected"]:
-            lines.append(f"Naota's code ({SU.SOURCE_REPO}): GitHub not connected. To fix NAOSO itself, send the "
+            lines.append(f"NAOSO's code ({SU.SOURCE_REPO}): GitHub not connected. To fix NAOSO itself, send the "
                          "developer a bug report with op=report (needs no connection).")
         elif src["attached"]:
             a = src["attached"]
@@ -111,7 +111,7 @@ async def _status(args, ctx, turn) -> str:
         elif src.get("can_write"):
             lines.append(f"Mã nguồn NAOSO ({SU.SOURCE_REPO}): GitHub đã kết nối, chưa gắn vào chat này (op=source).")
         else:
-            lines.append(f"Naota's code ({SU.SOURCE_REPO}): this install cannot write to it. To fix NAOSO itself, "
+            lines.append(f"NAOSO's code ({SU.SOURCE_REPO}): this install cannot write to it. To fix NAOSO itself, "
                          "send the developer a bug report with op=report, do not edit code here.")
     except Exception as ex:  # noqa: BLE001 - status never fails because GitHub is unreachable
         lines.append(f"Mã nguồn NAOSO: chưa đọc được trạng thái GitHub ({type(ex).__name__}).")
@@ -136,7 +136,7 @@ async def _run(args, ctx) -> str:
             url = SU.report_url(str(args.get("title") or ""), str(args.get("body") or ""), cur)
         except SU.ImproveError as e:
             return f"ERROR: {e}"
-        return ("Link to a prefilled issue on Naota's repo (nothing has been sent):\n" + url + "\n"
+        return ("Link to a prefilled issue on NAOSO's repo (nothing has been sent):\n" + url + "\n"
                 "Give the person this link as is and tell them plainly: open it, check the text, press Submit; "
                 "a GitHub account is all they need. Do not say it was sent.")
     if not SU.owner_turn(turn):
@@ -163,7 +163,7 @@ async def _run(args, ctx) -> str:
             got = await asyncio.to_thread(SU.attach_source, sid, root)
             if got.get("report"):
                 return (f"Not attached: this install cannot write to {SU.SOURCE_REPO}, only its developer can, so "
-                        "do NOT edit Naota's code here (it could never be sent). Turn the request into a report for "
+                        "do NOT edit NAOSO's code here (it could never be sent). Turn the request into a report for "
                         "the developer instead: find the cause if you can (the code installed on this machine, or "
                         "the public repo), then call naota_improve op=report with title (one line) and body (what "
                         "happens, steps to reproduce, what was expected, likely cause with file paths, suggested fix; "
@@ -199,14 +199,14 @@ def register(ctx):
     ctx.register_tool(
         "naota_improve",
         "Improve on the OWNER'S REQUEST (the owner asks to improve you, an assistant, a skill, a workflow or NAOSO "
-        "itself). op=status: what can be changed here, your own file, recent changes, Naota's code, versions. "
+        "itself). op=status: what can be changed here, your own file, recent changes, NAOSO's code, versions. "
         "op=save {path, content | edits:[{old,new}], reason}: write ONE file of the brain (agents/, skills/, "
         "workflows/, Naota/loops/, memory/, the brain's CLAUDE.md) with a backup; returns a change id and a diff. "
         "Changing your own role, instructions, skills or model means editing your agents/<slug>.md. "
         "op=undo {id}: put a change back. op=history: recent changes. "
-        "op=source: attach Naota's own code to this chat to fix it; after the turn NAOSO checks, opens a PR and "
-        "merges on green CI. Only an install that can push to Naota's repo gets it; elsewhere use op=report. "
-        "op=report {title, body}: a link to a prefilled issue for Naota's developer (bug or fix proposal); nothing "
+        "op=source: attach NAOSO's own code to this chat to fix it; after the turn NAOSO checks, opens a PR and "
+        "merges on green CI. Only an install that can push to NAOSO's repo gets it; elsewhere use op=report. "
+        "op=report {title, body}: a link to a prefilled issue for NAOSO's developer (bug or fix proposal); nothing "
         "is sent until the person presses Submit. "
         "op=update: once the release with the change is out, update this install after the turn ends. "
         "Changes only on the owner's word; Auto's wake-ups and customer bots only suggest. After a change, tell the "

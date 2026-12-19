@@ -14,7 +14,7 @@ NAOSO is a self-hosted personal AI assistant for "business and life". It runs as
 FastAPI server with a plain-JavaScript dashboard, and keeps everything it knows in a folder of
 markdown files (the "Second Brain", Obsidian-compatible). The model behind it is swappable: the
 user picks a "brain" (a subscription CLI such as Claude Code, or an API provider such as
-OpenRouter) and every brain gets the same tools through Naota's own MCP Hub. NAOSO is an
+OpenRouter) and every brain gets the same tools through NAOSO's own MCP Hub. NAOSO is an
 orchestration layer, not an inference layer: when an answer is wrong, look first at the prompt
 it built, the tools it allowed and the brain folder it pointed at.
 
@@ -118,7 +118,7 @@ User docs: [docs/en/10-models-and-engines.md](docs/en/10-models-and-engines.md).
   in order: `system/plugins/` (bundled), installed packs, `STATE_DIR/plugins/` (global user
   plugins) and `<brain>/plugins/`. User plugins load by default when their manifest is enabled;
   `NAOTA_ENABLE_USER_PLUGINS=false` turns them off.
-  Naota's own tools (`naota_task`, `naota_schedule`, `naota_ui`, ...) are bundled plugins.
+  NAOSO's own tools (`naota_task`, `naota_schedule`, `naota_ui`, ...) are bundled plugins.
 - **Packs.** `packs.py` loads extension packs from `STATE_DIR/packs/` so connectors and plugins
   can ship without a new release; `pack_install.py`, `packs_fetch.py` (HTTPS only, SSRF
   guarded), `packs_store.py` and `pack_vault.py` handle install, download, the store index and
@@ -168,7 +168,7 @@ line each, grouped by area.
 - `sdk_update.py`: the same daily tick moves the `claude-agent-sdk` package to newer releases of
   its series (cooled down, checked in a fresh process, rolled back when the check fails).
 - `secret_guard.py`, `claude_secret_hook.py`, `claude_write_scope_hook.py`: keep engines away from
-  Naota's secret files at every level, and keep Claude Code's own Write/Edit inside the brain on
+  NAOSO's secret files at every level, and keep Claude Code's own Write/Edit inside the brain on
   a run below Full access.
 - `purge.py`, `core_off.py`: delete a connection cleanly; make default capabilities removable.
 - `fastyaml.py`, `winproc.py`, `bench_hotpath.py`: C YAML loader, silent Windows subprocesses,

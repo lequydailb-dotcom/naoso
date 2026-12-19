@@ -1,301 +1,446 @@
-/* background-strip.js - the "running in the background" pill.
+/* background-strip.js: the header pill that says whether background work is running for this chat.
  *
- * Why (owner): background work left no trace in the chat, so there was no telling whether it ran at all.
- * The pill answers one question, "is something running for me right now": green dot while work really runs, amber
- * when work was handed over but sits in the queue because self-driving is off (the case people misread as running),
- * nothing at all otherwise. Reminders waiting for their time never show ("nine reminders is noise").
- * One line, details in a pop-up on a press. it lives in the header status line across
- * the whole width, the pop-up drops down under it (status-line.js shares the line).
+ * The owner could not tell whether a job handed over in chat ever started, so the pill shows exactly one
+ * of three states:
+ *   - green dot: work is really running now;
+ *   - amber triangle: work was handed over but waits in the queue because self-driving is off
+ *     (the case that is easy to mistake for running);
+ *   - nothing: no work, or only reminders waiting for their time (they are noise here).
+ * One line in the top status line (shared with status-line.js); pressing it drops a list below.
  */
 (function () {
-  "use strict";
+	'use strict';
 
-  // Words from the dictionary: window.t in a browser; under node (tests) `window` is undeclared, so ask with typeof
-  // and read vi.json directly.
-  function tw(khoa, bien) {
-    if (typeof window !== "undefined" && window.t) return window.t(khoa, bien);
-    try {
-      var s = require("./i18n/vi.json")[khoa] || khoa;
-      return String(s).replace(/\{(\w+)\}/g, function (m, ten) {
-        return (bien && bien[ten] != null) ? String(bien[ten]) : m;
-      });
-    } catch (e) { return khoa; }
-  }
+	// Dictionary lookup. In the page this is window.t; under node (the tests) `window` does not exist,
+	// so probe it with typeof and fall back to reading vi.json.
+	function tw(key, params) {
+		if (typeof window !== 'undefined' && window.t) return window.t(key, params);
+		try {
+			const phrase = require('./i18n/vi.json')[key] || key;
+			return String(phrase).replace(/\{(\w+)\}/g, (whole, name) =>
+				params && params[name] != null ? String(params[name]) : whole,
+			);
+		} catch (err) {
+			return key;
+		}
+	}
 
-  var POLL_LIVE_MS = 6000;    // dải đang hiện việc: theo sát, trạng thái đổi từng nhịp
-  var POLL_QUIET_MS = 20000;  // không có gì để hiện: vẫn hỏi nhưng thưa, đỡ quấy máy chủ
-  var POLL_HIDDEN_MS = 60000; // tab ẩn: quay lại là hỏi ngay một nhát nên để rất thưa
-  var MAX_CHIP = 4;           // dải là chỗ liếc mắt; muốn xem hết thì có nút sang trang Việc
-  var timer = null, inflight = false, lastKey = "", dangHien = false, dangChay = false;
+	// Poll pace: close while the pill is up, sparse when there is nothing to show, very sparse in a
+	// hidden tab (coming back to the tab asks at once anyway).
+	const PACE_SHOWN_MS = 6000;
+	const PACE_EMPTY_MS = 20000;
+	const PACE_HIDDEN_TAB_MS = 60000;
+	// The pill is a glance; the full list lives on the Tasks page.
+	const MAX_CHIP = 4;
 
-  // Dictionary keys, looked up at draw time (the file also loads under node).
-  var NHAN = {
-    running: "bgs.status.running", review: "bgs.status.review", blocked: "bgs.status.blocked",
-    ready: "bgs.status.ready", todo: "bgs.status.todo", triage: "bgs.status.triage",
-    enabled: "bgs.status.enabled", pending: "bgs.status.pending"
-  };
-  var LOAI = { task: "bgs.kind.task", loop: "bgs.kind.loop", reminder: "bgs.kind.reminder",
-               job: "bgs.kind.job" };
-  function nhan(x) { return NHAN[x] ? tw(NHAN[x]) : x; }
-  function loai(x) { return LOAI[x] ? tw(LOAI[x]) : x; }
+	const STATUS_KEYS = {
+		running: 'bgs.status.running',
+		review: 'bgs.status.review',
+		blocked: 'bgs.status.blocked',
+		ready: 'bgs.status.ready',
+		todo: 'bgs.status.todo',
+		triage: 'bgs.status.triage',
+		enabled: 'bgs.status.enabled',
+		pending: 'bgs.status.pending',
+	};
+	const KIND_KEYS = {
+		task: 'bgs.kind.task',
+		loop: 'bgs.kind.loop',
+		reminder: 'bgs.kind.reminder',
+		job: 'bgs.kind.job',
+	};
+	const statusLabel = (status) => (STATUS_KEYS[status] ? tw(STATUS_KEYS[status]) : status);
+	const kindLabel = (kind) => (KIND_KEYS[kind] ? tw(KIND_KEYS[kind]) : kind);
 
-  /* Phần QUYẾT ĐỊNH tách thành hàm thuần: không đụng DOM nên test bằng node được, và mọi luật
-     "hiện hay không, hiện cái gì" nằm gọn một chỗ thay vì rải trong lúc dựng HTML. */
-  function quyetDinh(d) {
-    var data = d || {};
-    var items = data.items || [];
-    // Older servers send no `level`: infer it from the counts.
-    var muc = data.level || (data.running_count ? "run"
-      : (data.stalled_count ? "stall" : "idle"));
-    if (!items.length || (muc !== "run" && muc !== "stall")) {
-      return { hien: false, muc: "idle", dau: "", chips: [], them: 0, warn: "" };
-    }
+	/* Every "show or not, and what" rule, as a pure function: no DOM, so node can test it. */
+	function quyetDinh(answer) {
+		const data = answer || {};
+		const items = data.items || [];
+		// A server without `level` still sends the counts.
+		let level = data.level;
+		if (!level) {
+			if (data.running_count) level = 'run';
+			else if (data.stalled_count) level = 'stall';
+			else level = 'idle';
+		}
+		const visibleLevel = level === 'run' || level === 'stall';
+		if (!items.length || !visibleLevel) {
+			return { hien: false, muc: 'idle', dau: '', chips: [], them: 0, warn: '' };
+		}
 
-    var chips = items.filter(function (x) {
-      return muc === "run" ? x.status === "running" : !!x.stalled;
-    });
-    if (!chips.length) chips = items;   // máy chủ cũ không đánh dấu `stalled`
-    var them = Math.max(0, chips.length - MAX_CHIP);
-    chips = chips.slice(0, MAX_CHIP);
+		const isRun = level === 'run';
+		// Only the jobs that cause this level; an old server marks none as `stalled`, then take all.
+		let picked = items.filter((item) => (isRun ? item.status === 'running' : !!item.stalled));
+		if (picked.length === 0) picked = items;
+		const extra = Math.max(0, picked.length - MAX_CHIP);
+		const chips = picked.slice(0, MAX_CHIP);
 
-    var dau;
-    if (muc === "run") dau = tw("bgs.dau_run", { count: data.running_count || chips.length });
-    else dau = tw("bgs.dau_stall", { count: data.stalled_count || chips.length });
-    var cua_toi = 0;
-    for (var i = 0; i < chips.length; i++) if (chips[i].mine) cua_toi++;
-    if (cua_toi) dau += " · " + tw("bgs.cua_hoi_thoai", { count: cua_toi });
+		const total = (isRun ? data.running_count : data.stalled_count) || chips.length;
+		let headline = tw(isRun ? 'bgs.dau_run' : 'bgs.dau_stall', { count: total });
+		const mineCount = chips.filter((chip) => chip.mine).length;
+		if (mineCount > 0) headline += ' · ' + tw('bgs.cua_hoi_thoai', { count: mineCount });
 
-    var warn = "";
-    if (muc === "stall") {
-      warn = tw("bgs.warn_xep_hang", { muc: data.orchestration || "off" });
-    }
-    // The pill names this chat's own job first: the owner just handed it over here.
-    var chinh = chips[0];
-    for (var j = 0; j < chips.length; j++) if (chips[j].mine) { chinh = chips[j]; break; }
-    var tong = muc === "run" ? (data.running_count || chips.length) : (data.stalled_count || chips.length);
-    return { hien: true, muc: muc, dau: dau, chips: chips, them: them, warn: warn,
-             chinh: chinh, con: Math.max(0, tong - 1) };
-  }
+		const warning = isRun ? '' : tw('bgs.warn_xep_hang', { muc: data.orchestration || 'off' });
+		// The job this chat handed over is the one the owner is waiting for, so it leads.
+		const lead = chips.find((chip) => chip.mine) || chips[0];
+		return {
+			hien: true,
+			muc: level,
+			dau: headline,
+			chips: chips,
+			them: extra,
+			warn: warning,
+			chinh: lead,
+			con: Math.max(0, total - 1),
+		};
+	}
 
-  /* "đã chạy bao lâu" cho một việc đang chạy. `at` là giây (máy chủ), `bayGio` là mili-giây. */
-  function tuoi(at, bayGio) {
-    var giay = Math.max(0, Math.floor(((bayGio || Date.now()) / 1000) - (Number(at) || 0)));
-    if (!at || giay < 60) return tw("bgs.age_now");
-    var phut = Math.floor(giay / 60);
-    if (phut < 60) return tw("bgs.age_min", { n: phut });
-    return tw("bgs.age_hour", { h: Math.floor(phut / 60), m: phut % 60 });
-  }
+	// "How long has it run", from `at` in server seconds and `nowMs` in milliseconds. One body for the
+	// long wording (tuoi) and the short one of the status line (shortAge).
+	function ageWording(at, nowMs, keys) {
+		const nowSec = (nowMs || Date.now()) / 1000;
+		const elapsed = Math.max(0, Math.floor(nowSec - (Number(at) || 0)));
+		if (!at || elapsed < 60) return tw(keys.now);
+		const minutes = Math.floor(elapsed / 60);
+		if (minutes < 60) return tw(keys.min, { n: minutes });
+		return tw(keys.hour, { h: Math.floor(minutes / 60), m: minutes % 60 });
+	}
+	const LONG_AGE = { now: 'bgs.age_now', min: 'bgs.age_min', hour: 'bgs.age_hour' };
+	const SHORT_AGE = {
+		now: 'bgs.age_short_now',
+		min: 'bgs.age_short_min',
+		hour: 'bgs.age_short_hour',
+	};
+	const tuoi = (at, nowMs) => ageWording(at, nowMs, LONG_AGE);
+	// "12 min", "1 h 7 min", "just started".
+	const shortAge = (at, nowMs) => ageWording(at, nowMs, SHORT_AGE);
 
-  /* The short age the top status line shows: "12 min", "1 h 7 min", "just started". */
-  function shortAge(at, nowMs) {
-    var sec = Math.max(0, Math.floor(((nowMs || Date.now()) / 1000) - (Number(at) || 0)));
-    if (!at || sec < 60) return tw("bgs.age_short_now");
-    var min = Math.floor(sec / 60);
-    if (min < 60) return tw("bgs.age_short_min", { n: min });
-    return tw("bgs.age_short_hour", { h: Math.floor(min / 60), m: min % 60 });
-  }
+	if (typeof module !== 'undefined' && module.exports) {
+		module.exports = { quyetDinh: quyetDinh, tuoi: tuoi, shortAge: shortAge };
+	}
+	// Under node only the pure helpers above are wanted.
+	if (typeof document === 'undefined') return;
 
-  if (typeof module !== "undefined" && module.exports) module.exports = { quyetDinh: quyetDinh, tuoi: tuoi, shortAge: shortAge };
-  if (typeof document === "undefined") return;   // chạy bằng node (test): chỉ lấy hàm thuần
+	let pollTimer = null;
+	let requestOpen = false;
+	let lastKey = '';
+	let pillShown = false;
+	let polling = false;
+	// The drop-down stays open across polls until the owner closes it.
+	let popOpen = false;
+	// The last answer drawn, drawn again once the dictionary arrives.
+	let lastData = null;
 
-  function el() { return document.getElementById("bgStrip"); }
+	const host = () => document.getElementById('bgStrip');
 
-  function sid() {
-    try { return (window.NaotaSessions && window.NaotaSessions.current()) || ""; }
-    catch (e) { return ""; }
-  }
+	function currentSession() {
+		try {
+			return (window.NaotaSessions && window.NaotaSessions.current()) || '';
+		} catch (err) {
+			return '';
+		}
+	}
 
-  function brain() {
-    try { return (window.NaotaSessions && window.NaotaSessions.brain()) || "brain"; }
-    catch (e) { return "brain"; }
-  }
+	function currentBrain() {
+		try {
+			return (window.NaotaSessions && window.NaotaSessions.brain()) || 'brain';
+		} catch (err) {
+			return 'brain';
+		}
+	}
 
-  function esc(t) {
-    return String(t == null ? "" : t).replace(/&/g, "&amp;").replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  }
+	const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+	const esc = (value) =>
+		String(value == null ? '' : value).replace(/[&<>"]/g, (ch) => HTML_ESCAPES[ch]);
 
-  var moPop = false;          // khung chi tiết đang mở: giữ nguyên qua các nhịp hỏi máy chủ
+	function clearStrip() {
+		const box = host();
+		if (box) {
+			box.hidden = true;
+			box.innerHTML = '';
+		}
+		lastKey = '';
+		pillShown = false;
+		popOpen = false;
+	}
 
-  function hide() {
-    var e = el();
-    if (e) { e.hidden = true; e.innerHTML = ""; }
-    lastKey = "";
-    dangHien = false;
-    moPop = false;
-  }
+	function refreshAges() {
+		const box = host();
+		if (!box) return;
+		for (const node of box.querySelectorAll('.bg-age[data-at]')) {
+			node.textContent = shortAge(Number(node.getAttribute('data-at')));
+		}
+	}
 
-  function datPop(mo) {
-    var e = el();
-    if (!e) return;
-    moPop = !!mo;
-    var pop = e.querySelector(".bg-pop"), pill = e.querySelector(".bg-pill");
-    if (pop) pop.hidden = !moPop;
-    if (pill) pill.setAttribute("aria-expanded", moPop ? "true" : "false");
-    if (moPop) capNhatTuoi();
-  }
+	function setPopOpen(open) {
+		const box = host();
+		if (!box) return;
+		popOpen = !!open;
+		const pop = box.querySelector('.bg-pop');
+		const pill = box.querySelector('.bg-pill');
+		if (pop) pop.hidden = !popOpen;
+		if (pill) pill.setAttribute('aria-expanded', popOpen ? 'true' : 'false');
+		if (popOpen) refreshAges();
+	}
 
-  function capNhatTuoi() {
-    var e = el();
-    if (!e) return;
-    var ds = e.querySelectorAll(".bg-age[data-at]");
-    for (var i = 0; i < ds.length; i++) ds[i].textContent = shortAge(Number(ds[i].getAttribute("data-at")));
-  }
+	// A press outside the strip, or Escape, closes the drop-down.
+	document.addEventListener('click', (ev) => {
+		const box = host();
+		if (!popOpen || !box || box.contains(ev.target)) return;
+		setPopOpen(false);
+	});
+	document.addEventListener('keydown', (ev) => {
+		if (!popOpen || ev.key !== 'Escape') return;
+		setPopOpen(false);
+		const box = host();
+		const pill = box && box.querySelector('.bg-pill');
+		if (pill) pill.focus();
+	});
 
-  document.addEventListener("click", function (ev) {
-    var e = el();
-    if (moPop && e && !e.contains(ev.target)) datPop(false);
-  });
-  document.addEventListener("keydown", function (ev) {
-    if (moPop && ev.key === "Escape") {
-      datPop(false);
-      var pill = el() && el().querySelector(".bg-pill");
-      if (pill) pill.focus();
-    }
-  });
+	// A stalled job wears this triangle where a running one has the green dot.
+	const WARN_SVG =
+		'<svg class="bg-warn-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 2.5 20h19L12 3.5Z"/>' +
+		'<path d="M12 10v4.5M12 17.2v.3"/></svg>';
+	const DOT = '<span class="bg-dot" aria-hidden="true"></span>';
 
-  // The warning triangle a stalled job shows in place of the green dot (no "not running" tag, the
-  // icon says it).
-  var WARN_SVG = '<svg class="bg-warn-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 2.5 20h19L12 3.5Z"/>' +
-    '<path d="M12 10v4.5M12 17.2v.3"/></svg>';
+	function openTasksPage() {
+		setPopOpen(false);
+		try {
+			window.Alpine.store('nav').go('kanban');
+		} catch (err) {
+			location.hash = '#p=kanban';
+		}
+	}
 
-  function goTasks() {
-    datPop(false);
-    try { window.Alpine.store("nav").go("kanban"); } catch (err) { location.hash = "#p=kanban"; }
-  }
+	// The Tasks page's self-driving switch, one press away in the warning.
+	function switchSelfDrivingOn(button) {
+		button.disabled = true;
+		const form = new FormData();
+		form.append('brain', currentBrain());
+		form.append('mode', 'auto');
+		const release = () => {
+			button.disabled = false;
+		};
+		fetch('/kanban/orchestration', { method: 'POST', body: form, credentials: 'same-origin' })
+			.then((res) => res.json())
+			.then((reply) => {
+				if (!reply || !reply.ok) return release();
+				lastKey = '';
+				fetchAndDraw();
+			})
+			.catch(release);
+	}
 
-  // "Turn on self-driving": the Tasks page's switch, one press here.
-  function turnOn(btn) {
-    btn.disabled = true;
-    var fd = new FormData();
-    fd.append("brain", brain());
-    fd.append("mode", "auto");
-    fetch("/kanban/orchestration", { method: "POST", body: fd, credentials: "same-origin" })
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
-        if (!d || !d.ok) { btn.disabled = false; return; }
-        lastKey = "";
-        refresh();
-      })
-      .catch(function () { btn.disabled = false; });
-  }
+	// Feed the orb its two counters; a broken orb must not stop the strip.
+	function tellOrb(answer) {
+		const running = (answer && answer.running_count) || 0;
+		const voiceJobs = (answer && answer.voice_count) || 0;
+		try {
+			if (window.NaotaOrb) window.NaotaOrb.setBackground(running);
+		} catch (err) {}
+		try {
+			if (window.NaotaOrb && window.NaotaOrb.setVoiceJobs) window.NaotaOrb.setVoiceJobs(voiceJobs);
+		} catch (err) {}
+	}
 
-  var lastData = null;   // the last answer drawn, to draw it again when the dictionary arrives
-  /* the pill lives in the top status line, across its whole width, not above the composer. One
-     line: dot (or a warning triangle), the main job, how long it has run on the right, "+N", a caret. The pop-up drops
-     down under it, one line per job. `.bg-pill-short` is what shows when an appointment countdown takes the line
-     (status-line.js) and the pill shrinks to a chip on the right. */
-  function render(d) {
-    var e = el();
-    if (!e) return;
-    lastData = d;
-    try { if (window.NaotaOrb) window.NaotaOrb.setBackground((d && d.running_count) || 0); } catch (err) {}
-    try { if (window.NaotaOrb && window.NaotaOrb.setVoiceJobs) window.NaotaOrb.setVoiceJobs((d && d.voice_count) || 0); } catch (err) {}
-    var q = quyetDinh(d);
-    if (!q.hien) { hide(); return; }
+	const ageSpan = (cls, at) =>
+		'<span class="' + cls + '" data-at="' + esc(at) + '">' + esc(shortAge(at)) + '</span>';
 
-    var key = JSON.stringify([q.muc, q.dau, q.them, q.chips.map(function (x) {
-      return [x.kind, x.id, x.status, x.mine, x.title].join("|");
-    })]);
-    dangHien = true;
-    if (key === lastKey) { capNhatTuoi(); return; }
-    lastKey = key;
+	function rowHtml(chip, mark) {
+		const live = chip.status === 'running';
+		const tip = kindLabel(chip.kind) + ' · ' + statusLabel(chip.status) + ': ' + chip.title;
+		let cls = 'bg-row';
+		if (chip.mine) cls += ' mine';
+		if (live) cls += ' on';
+		// A loop has no start time (`at` is 0), so it gets its status rather than an age since 1970.
+		const tail =
+			live && chip.at
+				? ageSpan('bg-age', chip.at)
+				: '<span class="bg-row-st">' + esc(statusLabel(chip.status)) + '</span>';
+		const mineTag = chip.mine
+			? '<span class="bg-row-mine">' + esc(tw('bgs.chip_mine_short')) + '</span>'
+			: '';
+		return [
+			'<li class="' + cls + '" title="' + esc(tip) + '">',
+			mark,
+			'<span class="bg-row-title">' + esc(chip.title) + '</span>',
+			mineTag,
+			tail,
+			'</li>',
+		].join('');
+	}
 
-    var stall = q.muc === "stall";
-    var mark = stall ? WARN_SVG : '<span class="bg-dot" aria-hidden="true"></span>';
-    var c = q.chinh || {};
-    var chu = c.title || q.dau;
-    var tong = stall ? q.chips.length + q.them : q.con + 1;
-    var hang = q.chips.map(function (x) {
-      var on = x.status === "running";
-      // A loop has no start time (`at` 0): no age from 1970.
-      var right = on && x.at ? '<span class="bg-age" data-at="' + esc(x.at) + '">' + esc(shortAge(x.at)) + "</span>"
-        : '<span class="bg-row-st">' + esc(nhan(x.status)) + "</span>";
-      return '<li class="bg-row' + (x.mine ? " mine" : "") + (on ? " on" : "") + '" title="' +
-        esc(loai(x.kind) + " · " + nhan(x.status) + ": " + x.title) + '">' +
-        (stall ? WARN_SVG : '<span class="bg-dot" aria-hidden="true"></span>') +
-        '<span class="bg-row-title">' + esc(x.title) + "</span>" +
-        (x.mine ? '<span class="bg-row-mine">' + esc(tw("bgs.chip_mine_short")) + "</span>" : "") + right + "</li>";
-    }).join("");
-    if (q.them) hang += '<li class="bg-row bg-row-more">' + esc(tw("bgs.chip_more", { so: q.them })) + "</li>";
+	/* The pill: mark, the lead job, its age on the right, "+N", a caret. `.bg-pill-short` is the chip form
+	   used when an appointment countdown takes the line (status-line.js). */
+	function pillHtml(plan, stalled, mark) {
+		const lead = plan.chinh || {};
+		const count = stalled ? plan.chips.length + plan.them : plan.con + 1;
+		let meta = '';
+		if (stalled) meta = '<span class="bg-pill-meta">' + esc(tw('bgs.meta_stall')) + '</span>';
+		else if (lead.at) meta = ageSpan('bg-pill-meta bg-age', lead.at);
+		const more = !stalled && plan.con ? '<span class="bg-pill-more">+' + plan.con + '</span>' : '';
+		const shortForm = tw(stalled ? 'bgs.short_stall' : 'bgs.short_run', { count: count });
+		return [
+			'<button type="button" class="bg-pill" aria-haspopup="dialog" aria-controls="bgPop"',
+			' aria-expanded="false" title="' + esc(plan.dau + ' · ' + tw('bgs.pill_hint')) + '">',
+			mark,
+			'<span class="bg-pill-txt">' + esc(lead.title || plan.dau) + '</span>',
+			'<span class="bg-pill-short">' + esc(shortForm) + '</span>',
+			'<span class="bg-pill-n">' + count + '</span>',
+			meta,
+			more,
+			'<span class="bg-caret" aria-hidden="true"></span></button>',
+		].join('');
+	}
 
-    e.hidden = false;
-    e.className = "bg-strip bg-" + q.muc;
-    e.innerHTML =
-      '<button type="button" class="bg-pill" aria-haspopup="dialog" aria-controls="bgPop" aria-expanded="false"' +
-      ' title="' + esc(q.dau + " · " + tw("bgs.pill_hint")) + '">' + mark +
-      '<span class="bg-pill-txt">' + esc(chu) + "</span>" +
-      '<span class="bg-pill-short">' + esc(tw(stall ? "bgs.short_stall" : "bgs.short_run", { count: tong })) + "</span>" +
-      '<span class="bg-pill-n">' + tong + "</span>" +
-      (stall ? '<span class="bg-pill-meta">' + esc(tw("bgs.meta_stall")) + "</span>"
-        : (c.at ? '<span class="bg-pill-meta bg-age" data-at="' + esc(c.at) + '">' + esc(shortAge(c.at)) + "</span>" : "")) +
-      (!stall && q.con ? '<span class="bg-pill-more">+' + q.con + "</span>" : "") +
-      '<span class="bg-caret" aria-hidden="true"></span></button>' +
-      '<div class="bg-pop" id="bgPop" role="dialog" aria-label="' + esc(q.dau) + '" hidden>' +
-      '<div class="bg-pop-head"><b>' + esc(q.dau) + '</b><button type="button" class="bg-link">' +
-      esc(tw("bgs.open_short")) + "</button></div>" +
-      '<ul class="bg-list">' + hang + "</ul>" +
-      (q.warn ? '<div class="bg-warn"><span>' + esc(tw("bgs.warn_short")) + '</span><button type="button" class="bg-warn-btn">' +
-        esc(tw("bgs.turn_on")) + "</button></div>" : "") + "</div>";
+	function popHtml(plan, mark) {
+		const rows = plan.chips.map((chip) => rowHtml(chip, mark));
+		if (plan.them) {
+			rows.push(
+				'<li class="bg-row bg-row-more">' + esc(tw('bgs.chip_more', { so: plan.them })) + '</li>',
+			);
+		}
+		const warning = plan.warn
+			? '<div class="bg-warn"><span>' +
+				esc(tw('bgs.warn_short')) +
+				'</span><button type="button" class="bg-warn-btn">' +
+				esc(tw('bgs.turn_on')) +
+				'</button></div>'
+			: '';
+		return [
+			'<div class="bg-pop" id="bgPop" role="dialog" aria-label="' + esc(plan.dau) + '" hidden>',
+			'<div class="bg-pop-head"><b>' + esc(plan.dau) + '</b>',
+			'<button type="button" class="bg-link">' + esc(tw('bgs.open_short')) + '</button></div>',
+			'<ul class="bg-list">' + rows.join('') + '</ul>',
+			warning,
+			'</div>',
+		].join('');
+	}
 
-    var pill = e.querySelector(".bg-pill");
-    if (pill) pill.onclick = function (ev) { ev.stopPropagation(); datPop(!moPop); };
-    var link = e.querySelector(".bg-link");
-    if (link) link.onclick = goTasks;
-    var on = e.querySelector(".bg-warn-btn");
-    if (on) on.onclick = function (ev) { ev.stopPropagation(); turnOn(on); };
-    if (moPop) datPop(true);
-  }
+	function wireButtons(box) {
+		const pill = box.querySelector('.bg-pill');
+		if (pill) {
+			pill.onclick = (ev) => {
+				ev.stopPropagation();
+				setPopOpen(!popOpen);
+			};
+		}
+		const link = box.querySelector('.bg-link');
+		if (link) link.onclick = openTasksPage;
+		const switchButton = box.querySelector('.bg-warn-btn');
+		if (switchButton) {
+			switchButton.onclick = (ev) => {
+				ev.stopPropagation();
+				switchSelfDrivingOn(switchButton);
+			};
+		}
+	}
 
-  function refresh() {
-    var e = el();
-    if (!e || inflight) return null;
-    var s = sid();
-    inflight = true;
-    var url = "/background?brain=" + encodeURIComponent(brain()) +
-      "&chat_id=" + encodeURIComponent(s ? "web:" + s : "");
-    return fetch(url, { credentials: "same-origin" })
-      .then(function (r) { return r.json(); })
-      .then(function (d) { if (d && d.ok) render(d); })
-      .catch(function () { /* mất mạng thì giữ nguyên dải cũ, đừng nháy */ })
-      .then(function () { inflight = false; });
-  }
+	function draw(answer) {
+		const box = host();
+		if (!box) return;
+		lastData = answer;
+		tellOrb(answer);
+		const plan = quyetDinh(answer);
+		if (!plan.hien) return clearStrip();
 
-  function tick() {
-    if (timer) { clearTimeout(timer); timer = null; }
-    // Next poll AFTER the answer: its pace depends on `dangHien`, known only once drawn.
-    var hen = function () {
-      if (!dangChay) return;
-      timer = setTimeout(tick, document.hidden ? POLL_HIDDEN_MS
-        : (dangHien ? POLL_LIVE_MS : POLL_QUIET_MS));
-    };
-    var p = refresh();
-    if (p && p.then) p.then(hen, hen); else hen();
-  }
+		pillShown = true;
+		// Same state as last time: only the ages move, the DOM stays (no flicker).
+		const stateKey = JSON.stringify([
+			plan.muc,
+			plan.dau,
+			plan.them,
+			plan.chips.map((chip) => [chip.kind, chip.id, chip.status, chip.mine, chip.title].join('|')),
+		]);
+		if (stateKey === lastKey) return refreshAges();
+		lastKey = stateKey;
 
-  function start() { if (!dangChay) { dangChay = true; tick(); } }
-  function stop() {
-    dangChay = false;
-    if (timer) { clearTimeout(timer); timer = null; }
-  }
+		const stalled = plan.muc === 'stall';
+		const mark = stalled ? WARN_SVG : DOT;
+		box.hidden = false;
+		box.className = 'bg-strip bg-' + plan.muc;
+		box.innerHTML = pillHtml(plan, stalled, mark) + popHtml(plan, mark);
+		wireButtons(box);
+		if (popOpen) setPopOpen(true);
+	}
 
-  document.addEventListener("visibilitychange", function () {
-    // Back on the tab: ask at once, a stale count reads as "not running again".
-    if (!document.hidden) tick();
-  });
+	function fetchAndDraw() {
+		if (!host() || requestOpen) return null;
+		const session = currentSession();
+		requestOpen = true;
+		const url =
+			'/background?brain=' +
+			encodeURIComponent(currentBrain()) +
+			'&chat_id=' +
+			encodeURIComponent(session ? 'web:' + session : '');
+		return (
+			fetch(url, { credentials: 'same-origin' })
+				.then((res) => res.json())
+				.then((answer) => {
+					if (answer && answer.ok) draw(answer);
+				})
+				// Offline: keep the strip as it is rather than blink it away.
+				.catch(() => {})
+				.then(() => {
+					requestOpen = false;
+				})
+		);
+	}
 
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
-  else start();
-  // 2026-11-12: the strip's words come from the dictionary, and its first answer can arrive before the dictionary
-  // does (a slow phone, a server that has just restarted). Drawn then, it showed bare keys such as `bgs.dau_stall`
-  // until its next poll; draw the same answer again as soon as the words are there, and on a language change.
-  window.addEventListener("naota:i18n", function () { if (lastData) render(lastData); });
+	// The next poll is planned only after the answer, since its pace depends on whether the pill is up.
+	function pollRound() {
+		if (pollTimer) {
+			clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+		const planNext = () => {
+			if (!polling) return;
+			let wait = pillShown ? PACE_SHOWN_MS : PACE_EMPTY_MS;
+			if (document.hidden) wait = PACE_HIDDEN_TAB_MS;
+			pollTimer = setTimeout(pollRound, wait);
+		};
+		const pending = fetchAndDraw();
+		if (pending && pending.then) pending.then(planNext, planNext);
+		else planNext();
+	}
 
-  // Another chat: clear at once and ask again, the last chat's jobs must not linger.
-  window.NaotaBackground = {
-    refresh: refresh,
-    reset: function () { hide(); refresh(); },
-    start: start,
-    stop: stop
-  };
+	function startPolling() {
+		if (polling) return;
+		polling = true;
+		pollRound();
+	}
+
+	function stopPolling() {
+		polling = false;
+		if (pollTimer) {
+			clearTimeout(pollTimer);
+			pollTimer = null;
+		}
+	}
+
+	// Back on the tab: ask now, an old count would read as "it stopped".
+	document.addEventListener('visibilitychange', () => {
+		if (!document.hidden) pollRound();
+	});
+
+	if (document.readyState === 'loading')
+		document.addEventListener('DOMContentLoaded', startPolling);
+	else startPolling();
+
+	// The first answer can beat the dictionary (slow phone, freshly restarted server) and would show bare
+	// keys such as `bgs.dau_stall` until the next poll; redraw it when the words land or the language changes.
+	window.addEventListener('naota:i18n', () => {
+		if (lastData) draw(lastData);
+	});
+
+	// Switching chats clears the strip at once, so the previous chat's jobs never linger.
+	window.NaotaBackground = {
+		refresh: fetchAndDraw,
+		reset: () => {
+			clearStrip();
+			fetchAndDraw();
+		},
+		start: startPolling,
+		stop: stopPolling,
+	};
 })();

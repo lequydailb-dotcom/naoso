@@ -1,231 +1,273 @@
-"""Tên trang và nhóm trên thanh bên, cùng cách đổi LỜI NÓI thành id máy hiểu.
+"""Sidebar page and group names, and how SPOKEN words turn into the ids the dashboard knows.
 
-Vì sao tách thành module riêng: chỗ cần tra tên trang có HAI đường, và trước đây chỉ một đường
-có bảng bí danh.
-  - Bộ não chính gọi tool `naota_ui` (system/plugins/naota-ui/plugin.py) - đường này vẫn tra.
-  - Bộ não GIỌNG NÓI tự phát dòng `NAOTA_UI: open_page ...` rồi main.py gọi thẳng dashboard
-    (đường tắt của Voice V2). Đường này trước đây đẩy nguyên chữ model viết ra, nên hễ model
-    nói "công cụ" hay "kỹ năng" thay vì id tiếng Anh là dashboard trả "trang không tồn tại".
+Why this lives in its own module: page names are looked up on TWO paths, and only one of them
+used to have the alias table.
+  - The main brain calls the `naota_ui` tool (system/plugins/naota-ui/plugin.py), which looks
+    names up.
+  - The VOICE brain writes a `NAOTA_UI: open_page ...` line itself and main.py hands it straight
+    to the dashboard (the Voice V2 shortcut). That path used to pass on whatever the model wrote,
+    so whenever the model said "công cụ" or "kỹ năng" instead of the English id the dashboard
+    answered "page does not exist".
 
-Thanh bên đã Việt hoá (Trợ lý, Kỹ năng, Quy trình, Công cụ), nên bí danh ở đây phải phủ ĐÚNG
-những chữ người dùng nhìn thấy và đọc lên - thấy "Công cụ" mà nói "mở trang công cụ" thì phải
-tới trang plugins.
+The sidebar is in Vietnamese (Trợ lý, Kỹ năng, Quy trình, Công cụ), so the aliases must cover
+EXACTLY the words people see and read aloud: seeing "Công cụ" and saying "mở trang công cụ" has
+to land on the plugins page.
+
+The tables below keep double quotes and their line layout on purpose: the dashboard tests read
+this file as text and look for those exact pairs.
 """
+
 from __future__ import annotations
 
 import unicodedata
 
-# Trang hợp lệ = RAIL_ITEMS trong dashboard/console.js và PAGES trong dashboard/ui-actions.js.
-# Thêm trang mới thì thêm ở cả ba chỗ.
+# fmt: off
+# Valid pages = RAIL_ITEMS in dashboard/console.js and PAGES in dashboard/ui-actions.js, in that
+# order. A new page goes into all three.
 PAGES = (
-    "home", "chat", "settings", "workspace", "teams", "skills", "chatbots", "conversations", "files",
-    "terminal", "coding", "browser", "tasks", "webhooks", "learn", "office", "models", "channels", "mcp", "plugins",
-    "packs", "logs", "account", "usage", "logins", "pet", "share",
+    "home", "chat", "settings", "workspace", "teams", "skills",
+    "chatbots", "conversations", "files", "terminal", "coding", "browser",
+    "tasks", "webhooks", "learn", "office", "models", "channels", "mcp",
+    "plugins", "packs", "logs", "account", "usage", "logins", "pet", "share",
 )
 
-# Bí danh người dùng hay nói, ánh xạ về id trang. Thường hoá không dấu trước khi tra, nên viết
-# khoá ở đây KHÔNG DẤU. Nhãn tiếng Việt đang hiện trên thanh bên phải có mặt trong bảng này.
+# Words people say, mapped to a page id. Lookups fold text to plain ASCII first, so every key is
+# written WITHOUT Vietnamese marks. Every Vietnamese label shown on the sidebar must be here.
+# Grouped by the page they open.
 ALIASES = {
-    # Kanban and Scheduled became the Tasks page ("Nhiem vu"); the old ids stay as aliases.
-    "viec": "tasks", "cong viec": "tasks", "bang viec": "tasks", "task": "tasks", "tasks": "tasks",
-    "nhiem vu": "tasks", "kanban": "tasks", "selfimprove": "tasks", "lap lai": "tasks", "thoi quen": "tasks",
-    "tep": "files", "tep tin": "files", "file": "files", "thu muc": "files", "brain": "files",
+    # Kanban and Scheduled merged into the Tasks page ("Nhiệm vụ"); their old ids stay as words.
+    "viec": "tasks", "cong viec": "tasks", "bang viec": "tasks", "task": "tasks",
+    "tasks": "tasks", "nhiem vu": "tasks", "kanban": "tasks", "selfimprove": "tasks",
+    "lap lai": "tasks", "thoi quen": "tasks", "tu hoc": "tasks", "self improve": "tasks",
+    "viec dinh ky": "tasks", "nhac hen": "tasks",
+    "tep": "files", "tep tin": "files", "file": "files", "thu muc": "files",
+    "brain": "files", "tai lieu": "files",
     "cai dat": "settings", "setting": "settings", "thiet lap": "settings",
     "mo hinh": "models", "model": "models", "bo nao": "models", "engine": "models",
+    "models ai": "models",
     "ket noi": "mcp", "nguon": "mcp", "connect": "mcp", "nguon du lieu": "mcp",
-    "goi": "packs", "kho": "packs", "store": "packs", "pack": "packs", "naota store": "packs",
+    "goi": "packs", "kho": "packs", "store": "packs", "pack": "packs",
+    "naota store": "packs", "cho ung dung": "packs",
     "kenh": "channels", "telegram": "channels", "zalo": "channels",
+    "kenh cua toi": "channels",
     "muc dung": "usage", "token": "usage", "chi phi": "usage",
-    "tro chuyen": "chat", "hoi thoai": "chat", "trang chu": "home", "naota": "home",
-    "do thi": "home", "graph": "home", "khoang nao": "home", "do thi tri thuc": "home",
+    # A bare "hoi thoai" stays the chat page (people are used to it); the customer inbox needs
+    # "khách" or "hộp thư" in the phrase (see conversations below).
+    "tro chuyen": "chat", "hoi thoai": "chat",
+    "trang chu": "home", "naota": "home", "do thi": "home", "graph": "home",
+    "khoang nao": "home", "do thi tri thuc": "home", "so do": "home",
     "linh vat": "pet", "mascot": "pet", "con pet": "pet", "pet": "pet", "thu cung": "pet",
     "chia se": "share", "share": "share", "link chia se": "share", "duong link": "share",
     "shared links": "share", "quan ly chia se": "share",
-    "tu hoc": "tasks", "self improve": "tasks", "hoc": "learn",
-    "viec dinh ky": "tasks", "nhac hen": "tasks",
+    "hoc": "learn", "ghi nho": "learn",
     "webhook": "webhooks", "webhooks": "webhooks", "hook": "webhooks",
+    "tich hop": "webhooks", "integration": "webhooks", "integrations": "webhooks",
+    "token api": "webhooks", "api token": "webhooks", "api": "webhooks",
     "van phong": "office", "office": "office", "phong ban": "office", "nhan su so": "office",
-    "tich hop": "webhooks", "integration": "webhooks", "integrations": "webhooks", "token api": "webhooks",
-    "api token": "webhooks", "api": "webhooks",
     "kho dang nhap": "logins", "dang nhap": "logins", "cookie": "logins", "cookies": "logins",
     "logins": "logins", "login vault": "logins", "tai khoan dang nhap": "logins",
-    "trinh duyet": "browser", "browser": "browser", "chrome": "browser", "chromium": "browser",
-    "duyet web": "browser", "luot web": "browser",
-    "code": "terminal", "ma": "terminal", "nhat ky": "logs", "log": "logs",
-    # "code" trần GIỮ NGUYÊN nghĩa cũ là Terminal: người dùng đã quen từ trước, đổi
-    # nghĩa một bí danh đang dùng là lấy đi thứ họ gõ hàng ngày để tặng một trang mới.
+    "phien dang nhap": "logins",
+    "trinh duyet": "browser", "browser": "browser", "chrome": "browser",
+    "chromium": "browser", "duyet web": "browser", "luot web": "browser",
+    # A bare "code" KEEPS its old meaning, Terminal: people typed it daily long before the coding
+    # page existed, and moving a word in use takes it away from them.
+    "code": "terminal", "ma": "terminal",
     "coding": "coding", "lap trinh": "coding", "sua code": "coding", "repo": "coding",
-    "cap nhat": "logs", "phien ban": "logs",
-    "tai khoan": "account", "quy trinh": "workspace", "workflow": "workspace",
-    "ky nang": "skills", "skill": "skills", "agent": "workspace", "chatbot": "chatbots", "bot": "chatbots",
-    # Nhãn thanh bên sau khi Việt hoá - nói sao thấy vậy thì mở được.
+    "nhat ky": "logs", "log": "logs", "cap nhat": "logs", "phien ban": "logs",
+    "tai khoan": "account",
+    # Assistants and Workflows merged into one page (Cộng sự); the earlier labels and the old
+    # plural ids ("agents", "workflows") from older prompts and bookmarks still open it.
+    "quy trinh": "workspace", "workflow": "workspace", "agent": "workspace",
     "tro ly": "workspace", "tro ly rieng": "workspace", "vai": "workspace",
-    "cong cu": "plugins", "plugin": "plugins", "tien ich": "plugins",
-    "bot tra loi khach": "chatbots", "tra loi khach": "chatbots",
-    # Trang Hội thoại (hộp thư khách, Chatbot V2). "hoi thoai" trần vẫn là trang Trò chuyện
-    # (bí danh cũ, người dùng quen nói vậy); phải nói rõ "khách" hoặc "hộp thư" mới tới đây.
-    "hoi thoai khach": "conversations", "hop thu khach": "conversations",
-    "tin nhan khach": "conversations", "conversations": "conversations", "inbox khach": "conversations",
-    "hop thu hoi thoai": "conversations", "khach nhan": "conversations",
-    # Nhãn mới của trang và ba tab: thanh bên gọi trang này là "Chatbot", ba tab là
-    # Hòm thư bot / Tài khoản bot / Tạo chatbot. Nói sao thấy vậy.
-    "hom thu bot": "conversations", "tai khoan bot": "conversations",
-    # Tab đổi tên "Tài khoản bot" -> "Kênh của bot"; tên cũ giữ để lệnh quen tay không chết.
-    "kenh cua bot": "conversations", "kenh bot": "conversations",
-    "tao chatbot": "chatbots",
-    # Trang Trợ lý và Quy trình gộp thành Cộng sự, bí danh cũ giữ để lệnh nói quen tay
-    # không chết.
     "cong su": "workspace", "workspace": "workspace", "tro ly va quy trinh": "workspace",
-    # Id trang số nhiều cũ - prompt/bookmark cũ gọi thẳng "agents"/"workflows"
-    # vẫn phải ra đúng trang, không chỉ id chuẩn "workspace".
     "agents": "workspace", "workflows": "workspace",
-    # Trang Nhóm (nhóm chat team): thanh bên gọi là "Nhóm". "nhom" trơn KHÔNG nằm ở đây (xem _EXACT_PAGE).
+    "ky nang": "skills", "skill": "skills",
+    "chatbot": "chatbots", "bot": "chatbots", "bot tra loi khach": "chatbots",
+    "tra loi khach": "chatbots", "tao chatbot": "chatbots",
+    "cong cu": "plugins", "plugin": "plugins", "tien ich": "plugins",
+    # The customer inbox (Chatbot V2). The sidebar calls the page "Chatbot" with tabs Hòm thư bot
+    # / Kênh của bot (formerly Tài khoản bot, kept so familiar commands still work) / Tạo chatbot.
+    "hoi thoai khach": "conversations", "hop thu khach": "conversations",
+    "tin nhan khach": "conversations", "conversations": "conversations",
+    "inbox khach": "conversations", "hop thu hoi thoai": "conversations",
+    "khach nhan": "conversations",
+    "hom thu bot": "conversations", "tai khoan bot": "conversations",
+    "kenh cua bot": "conversations", "kenh bot": "conversations",
+    # The team chat page, "Nhóm" on the sidebar. A bare "nhom" is NOT here (see _WHOLE_PHRASE).
     "nhom chat": "teams", "team": "teams", "teams": "teams",
-    # Rail labels renamed on 2026-11-02; the old labels above stay so familiar commands keep working.
-    "so do": "home", "tai lieu": "files", "ghi nho": "learn", "cho ung dung": "packs",
-    "kenh cua toi": "channels", "phien dang nhap": "logins", "models ai": "models",
 }
 
-# Bí danh chỉ khớp khi CẢ CÂU (sau khi bỏ "mở", "trang"...) đúng bằng nó, không khớp cụm con. "nhom" khớp cụm con thì cướp
-# mọi câu nói về nhóm thanh bên ("nhóm việc" -> Việc, "nhóm code" -> Code), làm hỏng lệnh nói quen tay.
-_EXACT_PAGE = {"nhom": "teams"}
-
-# Nhóm trên thanh bên = RAIL_GROUPS trong dashboard/console.js (khoá `id`) và GROUPS trong
-# dashboard/ui-actions.js. Mở NHÓM khác mở TRANG: người dùng hay muốn bung phần đang gập để
-# nhìn xem trong đó có gì, chứ chưa chọn trang nào.
+# Sidebar groups = RAIL_GROUPS in dashboard/console.js (`id` keys) and GROUPS in
+# dashboard/ui-actions.js. Opening a GROUP is not opening a PAGE: people often want to unfold a
+# collapsed section to see what is inside before picking anything.
 GROUPS = ("bo_nao", "nang_luc", "viec", "ket_noi", "nang_cao", "he_thong")
 
 GROUP_ALIASES = {
-    # Nhóm "Trợ lý" đã bỏ (gộp vào Bộ não); giữ bí danh cũ trỏ sang Bộ não để
-    # câu lệnh bằng lời quen tay không chết.
-    "tro ly": "bo_nao", "assistant": "bo_nao",
-    "bo nao": "bo_nao", "second brain": "bo_nao", "brain": "bo_nao",
-    # The "Code" group left the rail; Terminal now sits in Advanced, so the old
-    # words open that group instead of failing.
-    "code": "nang_cao", "lap trinh": "nang_cao",
-    "nang luc": "nang_luc", "kha nang": "nang_luc", "capability": "nang_luc", "doi ngu": "nang_luc",
-    "nang cao": "nang_cao", "advanced": "nang_cao", "mo rong": "nang_cao",
+    # The "Trợ lý" group was folded into Bộ não; its old words point there so spoken commands
+    # keep working.
+    "tro ly": "bo_nao", "assistant": "bo_nao", "bo nao": "bo_nao",
+    "second brain": "bo_nao", "brain": "bo_nao",
+    # The "Code" group left the rail and Terminal moved to Advanced, so those words open
+    # Advanced instead of failing.
+    "code": "nang_cao", "lap trinh": "nang_cao", "nang cao": "nang_cao",
+    "advanced": "nang_cao", "mo rong": "nang_cao",
+    "nang luc": "nang_luc", "kha nang": "nang_luc", "capability": "nang_luc",
+    "doi ngu": "nang_luc",
     "viec": "viec", "cong viec": "viec", "task": "viec",
     "ket noi": "ket_noi", "connect": "ket_noi", "ket noi va model": "ket_noi",
     "he thong": "he_thong", "system": "he_thong", "cai dat chung": "he_thong",
 }
 
-# Tiền tố người nói hay kèm theo. Lột LẶP LẠI: "mở trang kỹ năng" có hai lớp, lột một lớp thì
-# còn "trang ky nang" và bí danh hai chữ không bao giờ khớp (lỗi cũ).
-_TIEN_TO_TRANG = ("trang ", "page ", "mo ", "open ", "muc ", "tab ", "cho xem ", "xem ", "vao ")
-_TIEN_TO_NHOM = ("nhom ", "group ", "muc ", "phan ", "mo ", "open ", "bung ", "cho xem ", "xem ")
+# Scroll scopes. "cuộn xuống" must scroll WHAT THE PERSON IS LOOKING AT; the command once always
+# scrolled the chat, so on the Learning or Scheduled page the list stood still while the chat
+# beside it jumped (BUG-001). The target now carries a scope:
+#   top | bottom              - automatic: the open content page if there is one, else the chat
+#   page_top | page_bottom    - force the content of the open page
+#   chat_top | chat_bottom    - force the conversation pane
+SCROLL_TARGETS = ("top", "bottom", "page_top", "page_bottom", "chat_top", "chat_bottom")
+# fmt: on
+
+# Aliases that match only when the WHOLE phrase (after stripping "mở", "trang"...) equals them,
+# never as a sub-phrase. Matching "nhom" inside a phrase would capture every sentence about a
+# sidebar group ("nhóm việc" -> Tasks, "nhóm code" -> Code) and break familiar commands.
+_WHOLE_PHRASE = {'nhom': 'teams'}
+
+# Lead-in words people put in front. Stripped REPEATEDLY: "mở trang kỹ năng" has two layers, and
+# stripping only one left "trang ky nang", which a two-word alias never matched (old bug).
+_PAGE_LEAD_INS = ('trang ', 'page ', 'mo ', 'open ', 'muc ', 'tab ', 'cho xem ', 'xem ', 'vao ')
+_GROUP_LEAD_INS = (
+    'nhom ',
+    'group ',
+    'muc ',
+    'phan ',
+    'mo ',
+    'open ',
+    'bung ',
+    'cho xem ',
+    'xem ',
+)
+
+_UP_WORDS = frozenset({'top', 'len', 'dau', 'tren', 'up', 'cung'})
+_DOWN_WORDS = frozenset({'bottom', 'xuong', 'cuoi', 'duoi', 'down', 'het'})
+# Words allowed alongside, so "scroll left" is still refused instead of quietly becoming
+# "bottom".
+_CHAT_WORDS = frozenset({'chat', 'hoi', 'thoai', 'tro', 'chuyen', 'tin', 'nhan'})
+_PAGE_WORDS = frozenset(
+    'page trang noi dung man hinh danh sach bang cua so pane khung list'.split()
+)
+_FILLER_WORDS = frozenset(
+    (
+        'cuon scroll keo cai nay do dang xem giup ho minh em anh chi ban di ve toi o cho phan '
+        'muc luon chut ti mot chuc mai tiep them nua va roi'
+    ).split()
+)
+_SCROLL_VOCABULARY = _UP_WORDS | _DOWN_WORDS | _CHAT_WORDS | _PAGE_WORDS | _FILLER_WORDS
+# Phrases that name the SCOPE. Matched as phrases (not loose words) because "khung chat" and
+# "khung nội dung" share "khung": splitting into words guesses wrong at once.
+_CHAT_PHRASES = ('chat', 'hoi thoai', 'tro chuyen', 'tin nhan', 'cuoc noi chuyen')
+_PAGE_PHRASES = (
+    'trang',
+    'page',
+    'noi dung',
+    'man hinh',
+    'danh sach',
+    'cua so',
+    'pane',
+    'bang',
+    'list',
+)
+_CLOSE_WORDS = ('close', 'dong', 'thu', 'thu gon', 'gap')
 
 
 def khong_dau(s: str) -> str:
-    s = str(s or "").strip().lower().replace("đ", "d")
-    s = unicodedata.normalize("NFKD", s)
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in s)
-    return " ".join(s.split())
+    """Lowercase ASCII words: marks removed (đ -> d), punctuation turned into spaces."""
+    lowered = str(s or '').strip().lower().replace('đ', 'd')
+    decomposed = unicodedata.normalize('NFKD', lowered)
+    kept = (
+        char if char.isalnum() or char.isspace() else ' '
+        for char in decomposed
+        if not unicodedata.combining(char)
+    )
+    return ' '.join(''.join(kept).split())
 
 
-def _lot_tien_to(t: str, tien_to) -> str:
-    doi = True
-    while doi:
-        doi = False
-        for tt in tien_to:
-            if t.startswith(tt):
-                t = t[len(tt):].strip()
-                doi = True
-    return t
+def _strip_lead_ins(text: str, lead_ins) -> str:
+    """Remove any of `lead_ins` from the front, again and again until none is left."""
+    while True:
+        prefix = next((lead for lead in lead_ins if text.startswith(lead)), None)
+        if prefix is None:
+            return text
+        text = text[len(prefix) :].strip()
 
 
-def _tra(t: str, bang: dict, hop_le) -> str:
-    """Tra cả cụm trước, rồi tới các cụm con dài nhất ("trang viec kanban" -> "kanban")."""
-    if t in hop_le:
-        return t
-    if t in bang:
-        return bang[t]
-    tu = t.split()
-    for n in range(len(tu) - 1, 0, -1):          # cụm dài trước, cụm ngắn sau
-        for i in range(len(tu) - n + 1):
-            cum = " ".join(tu[i:i + n])
-            if cum in hop_le:
-                return cum
-            if cum in bang:
-                return bang[cum]
-    return ""
+def _phrases_longest_first(words: list):
+    """Every contiguous sub-phrase shorter than the whole, longest first, left to right."""
+    for size in range(len(words) - 1, 0, -1):
+        for start in range(len(words) - size + 1):
+            yield ' '.join(words[start : start + size])
+
+
+def _lookup(text: str, table: dict, valid) -> str:
+    """Try the whole phrase first, then the longest sub-phrases ("trang viec kanban" -> "kanban")."""
+    for phrase in (text, *_phrases_longest_first(text.split())):
+        if phrase in valid:
+            return phrase
+        if phrase in table:
+            return table[phrase]
+    return ''
 
 
 def resolve_page(target: str) -> str:
-    """Trả id trang hợp lệ hoặc chuỗi rỗng."""
-    t = _lot_tien_to(khong_dau(target), _TIEN_TO_TRANG)
-    if t in _EXACT_PAGE:
-        return _EXACT_PAGE[t]
-    return _tra(t, ALIASES, PAGES)
+    """A valid page id, or ""."""
+    spoken = _strip_lead_ins(khong_dau(target), _PAGE_LEAD_INS)
+    exact = _WHOLE_PHRASE.get(spoken)
+    if exact is not None:
+        return exact
+    return _lookup(spoken, ALIASES, PAGES)
 
 
 def resolve_group(target: str) -> str:
-    """Trả id nhóm thanh bên hợp lệ hoặc chuỗi rỗng."""
-    t = _lot_tien_to(khong_dau(target), _TIEN_TO_NHOM)
-    if t.replace(" ", "_") in GROUPS:
-        return t.replace(" ", "_")
-    return _tra(t, GROUP_ALIASES, GROUPS)
-
-
-# ---------------------------------------------------------------- cuộn
-# "cuộn xuống" phải cuộn THỨ NGƯỜI TA ĐANG NHÌN. Trước đây lệnh này luôn cuộn khung chat, nên
-# đứng ở trang Tự học hay Việc định kỳ mà bảo "cuộn xuống dưới" thì danh sách đứng im còn khung
-# chat bên cạnh nhảy (BUG-001). Nay target mang theo PHẠM VI:
-#   top | bottom              - tự chọn: trang nội dung đang mở thì cuộn trang, không thì cuộn chat
-#   page_top | page_bottom    - ép cuộn phần nội dung của trang đang mở
-#   chat_top | chat_bottom    - ép cuộn khung hội thoại
-SCROLL_TARGETS = ("top", "bottom", "page_top", "page_bottom", "chat_top", "chat_bottom")
-
-_HUONG_LEN = {"top", "len", "dau", "tren", "up", "cung"}
-_HUONG_XUONG = {"bottom", "xuong", "cuoi", "duoi", "down", "het"}
-# Token được phép xuất hiện kèm, để "scroll left" vẫn bị chặn thay vì lặng lẽ thành "bottom".
-_TU_CHAT = {"chat", "hoi", "thoai", "tro", "chuyen", "tin", "nhan"}
-_TU_TRANG = {"page", "trang", "noi", "dung", "man", "hinh", "danh", "sach", "bang", "cua", "so",
-             "pane", "khung", "list"}
-_TU_THUA = {"cuon", "scroll", "keo", "cai", "nay", "do", "dang", "xem", "giup", "ho", "minh", "em",
-            "anh", "chi", "ban", "di", "ve", "toi", "o", "cho", "phan", "muc", "luon", "chut", "ti",
-            "mot", "chuc", "mai", "tiep", "them", "nua", "va", "roi"}
-# Cụm nói lên PHẠM VI. Tra theo cụm (không theo token rời) vì "khung chat" và "khung nội dung"
-# chung chữ "khung" - tách token là đoán sai ngay.
-_CUM_CHAT = ("chat", "hoi thoai", "tro chuyen", "tin nhan", "cuoc noi chuyen")
-_CUM_TRANG = ("trang", "page", "noi dung", "man hinh", "danh sach", "cua so", "pane", "bang", "list")
+    """A valid sidebar group id, or ""."""
+    spoken = _strip_lead_ins(khong_dau(target), _GROUP_LEAD_INS)
+    as_id = spoken.replace(' ', '_')
+    if as_id in GROUPS:
+        return as_id
+    return _lookup(spoken, GROUP_ALIASES, GROUPS)
 
 
 def scroll_hop_le(target: str) -> bool:
-    """Chỉ nhận chữ NÓI VỀ CUỘN. Token lạ (left, right, 50%) bị chặn ngay ở server."""
-    t = khong_dau(target)
-    if not t:
-        return False
-    biet = _HUONG_LEN | _HUONG_XUONG | _TU_CHAT | _TU_TRANG | _TU_THUA
-    return all(w in biet for w in t.split())
+    """Accept only words ABOUT SCROLLING. Unknown words (left, right, 50%) are refused right here
+    on the server."""
+    words = khong_dau(target).split()
+    return bool(words) and all(word in _SCROLL_VOCABULARY for word in words)
 
 
 def resolve_scroll(target: str) -> str:
-    """Trả một trong SCROLL_TARGETS, hoặc rỗng nếu câu không phải lệnh cuộn."""
-    t = khong_dau(target)
-    if not scroll_hop_le(t):
-        return ""
-    tu = set(t.split())
-    huong = "top" if (tu & _HUONG_LEN) and not (tu & _HUONG_XUONG) else "bottom"
-    if any(c in t for c in _CUM_CHAT):
-        return "chat_" + huong
-    if any(c in t for c in _CUM_TRANG):
-        return "page_" + huong
-    return huong
+    """One of SCROLL_TARGETS, or "" when the phrase is not a scroll command."""
+    folded = khong_dau(target)
+    if not scroll_hop_le(folded):
+        return ''
+    words = set(folded.split())
+    upward = bool(words & _UP_WORDS) and not words & _DOWN_WORDS
+    direction = 'top' if upward else 'bottom'
+    if any(phrase in folded for phrase in _CHAT_PHRASES):
+        return f'chat_{direction}'
+    if any(phrase in folded for phrase in _PAGE_PHRASES):
+        return f'page_{direction}'
+    return direction
 
 
 def normalize_target(action: str, target: str) -> str:
-    """Đưa target về đúng thứ dashboard nhận (ui-actions.js chỉ chấp nhận id chuẩn)."""
-    t = str(target or "").strip()
-    if action == "open_page":
-        return resolve_page(t)
-    if action == "open_file":
-        return t.replace("\\", "/").lstrip("./")
-    if action == "scroll":
-        return resolve_scroll(t)
-    if action == "open_group":
-        return resolve_group(t)
-    if action == "sidebar":
-        return "close" if khong_dau(t) in ("close", "dong", "thu", "thu gon", "gap") else "open"
-    return t
+    """Bring a target into the form the dashboard accepts (ui-actions.js takes canonical ids only)."""
+    raw = str(target or '').strip()
+    if action == 'open_page':
+        return resolve_page(raw)
+    if action == 'open_group':
+        return resolve_group(raw)
+    if action == 'scroll':
+        return resolve_scroll(raw)
+    if action == 'open_file':
+        return raw.replace('\\', '/').lstrip('./')
+    if action == 'sidebar':
+        return 'close' if khong_dau(raw) in _CLOSE_WORDS else 'open'
+    return raw

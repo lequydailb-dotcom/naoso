@@ -1,66 +1,79 @@
-"""Nhắc hẹn phải LÀM ĐƯỢC việc user đã hẹn.
+"""A reminder must be ABLE to do the job the user scheduled.
 
-    python tests/run.py nhac_hen_muc_quyen      (KHÔNG mạng, không spawn engine)
+    python tests/run.py nhac_hen_muc_quyen      (NO network, no engine is spawned)
 
-Lỗi đã gặp khi soát lại một loạt nhắc hẹn: ngày giờ đặt đúng hết, nhưng tới
-giờ không có cái nào làm được việc, vì mức quyền bị ghim cứng ở chỉ-đọc. Nhóm tool hành động
-ra ngoài (gửi tin, đăng bài, đặt lịch) bị hub xếp loại nguy hiểm nên ở mức đó agent không
-những gọi không được mà còn KHÔNG NHÌN THẤY chúng, và prompt còn dặn thêm "tuyệt đối không gửi
-tin ra ngoài". Kết cục: đúng giờ nó vẫn thức dậy, chạy, rồi báo về là không làm được - còn
-việc thì vẫn chưa ai làm.
+Found while reviewing a batch of reminders: every date and time was right, yet
+none of them could do its job when it fired, because the permission level was
+hard-wired to read-only. The hub files outside actions (sending a message,
+publishing a post, booking a slot) as dangerous, so at that level the agent could
+not call those tools and could not even SEE them, and the prompt added "never
+send anything outside" on top. So each reminder woke up on time, ran, and
+reported it could not do the job, which stayed undone.
 
-Hướng đã chốt: bỏ các quyền chặn, có cảnh báo là được. Sau đó bỏ luôn luật an toàn "không giao tự động tiền/đơn/đăng bài/nhắn khách" trên
-toàn Naota: câu cảnh báo lúc tạo (`canh_bao`) và hộp cảnh báo đỏ trên form được gỡ, loop cũng
-mặc định toàn quyền như nhắc hẹn.
+The decision: drop the blocking levels, a warning is enough. Later the safety
+rule "never hand money/orders/posts/customer messages to automation" was dropped
+across NAOSO as well: the warning returned on creation (`canh_bao`) and the red
+warning box on the form were removed, and loops default to full permission just
+like reminders.
 
-Test này khoá ba thứ: mặc định toàn quyền, ba mức dựng engine khác nhau thật, và phần cảnh báo
-cũ đã gỡ hết (không còn nửa bản nào sót lại trong server, plugin, CLAUDE.md hay giao diện).
-"""
+Three things are locked here: full permission by default, the three levels really
+build the engine differently, and the old warning is gone everywhere (no stray
+copy left in the server, the plugin, CLAUDE.md or the dashboard)."""
+
 import asyncio
 import os
+import re
 import sys
 import tempfile
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 
-_STATE = tempfile.mkdtemp(prefix="naota-nhachen-")
-os.environ.setdefault("NAOTA_STATE_DIR", _STATE)
+state_dir = tempfile.mkdtemp(prefix='naota-nhachen-')
+os.environ.setdefault('NAOTA_STATE_DIR', state_dir)
 
 try:
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
 import reminders as R  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-# ---- 1. Mặc định và chuẩn hoá ----
-check("mặc định là toàn quyền", R.MUC_QUYEN_MAC_DINH == "full")
-check("ba mức, cùng bộ từ với loop",
-      R.VALID_MUC_QUYEN == {"suggest", "auto", "full"})
-check("bản ghi CŨ (chưa có trường này) chạy theo mặc định, không rơi vào chỉ-đọc",
-      R.muc_quyen_cua({"id": "r_cu"}) == "full")
-check("mức lạ trong file cũng quy về mặc định chứ không nổ",
-      R.muc_quyen_cua({"muc_quyen": "linh tinh"}) == "full")
-check("mức hợp lệ thì giữ nguyên",
-      R.muc_quyen_cua({"muc_quyen": "suggest"}) == "suggest"
-      and R.muc_quyen_cua({"muc_quyen": "auto"}) == "auto")
+# ---- 1. Default level and how stored values are read ----
+expect('mặc định là toàn quyền', R.MUC_QUYEN_MAC_DINH == 'full')
+expect('ba mức, cùng bộ từ với loop', R.VALID_MUC_QUYEN == {'suggest', 'auto', 'full'})
+expect(
+    'bản ghi CŨ (chưa có trường này) chạy theo mặc định, không rơi vào chỉ-đọc',
+    R.muc_quyen_cua({'id': 'r_cu'}) == 'full',
+)
+expect(
+    'mức lạ trong file cũng quy về mặc định chứ không nổ',
+    R.muc_quyen_cua({'muc_quyen': 'linh tinh'}) == 'full',
+)
+expect(
+    'mức hợp lệ thì giữ nguyên',
+    all(R.muc_quyen_cua({'muc_quyen': level}) == level for level in ('suggest', 'auto')),
+)
+
+# ---- 2. The three levels really build different engines ----
+# The part most worth guarding: if the card shows the right label while the engine is
+# still built the old way, the bug is back, only quieter.
+captured = {}
 
 
-# ---- 2. Ba mức dựng engine KHÁC NHAU thật ----
-# Đây là phần đáng canh nhất: nhãn trên thẻ đúng mà engine vẫn dựng như cũ thì lỗi y nguyên,
-# chỉ khác là giờ nó im lặng.
-class _CLI:
-    def __init__(self, **kw):
-        self.kw = kw
+class RecordingCli:
+    """Stands in for the Claude CLI engine; records the prompt it is given."""
+
+    def __init__(self, **kwargs):
+        self.kw = kwargs
         self.max_wall_s = None
         self.mcp_config = None
         self.mcp_strict = False
@@ -70,114 +83,158 @@ class _CLI:
         return True
 
     async def query(self, prompt):
-        _GHI["prompt"] = prompt
-        yield {"type": "final", "content": "xong"}
+        captured['prompt'] = prompt
+        yield {'type': 'final', 'content': 'xong'}
 
 
-_GHI = {}
-
-
-class _Deps:
-    safe_tools = ["Read", "Write", "Edit"]
-    readonly_tools = ["Read", "Glob", "Grep"]
-    mcp_allow_patterns = staticmethod(lambda: ["mcp__naota__*"])
+class FakeDeps:
+    safe_tools = ['Read', 'Write', 'Edit']
+    readonly_tools = ['Read', 'Glob', 'Grep']
+    mcp_allow_patterns = staticmethod(lambda: ['mcp__naota__*'])
     aux_swap = None
     aux_model = staticmethod(lambda: None)
 
     @staticmethod
     def brain_root(brain):
-        return _STATE
+        return state_dir
 
     @staticmethod
     def build_system_prompt(brain):
-        return "sysprompt"
+        return 'sysprompt'
 
     @staticmethod
-    def apply_mcp(cli, mode="full", brain=None):
-        _GHI["hub_mode"] = mode
-        _GHI["hub_brain"] = brain
+    def apply_mcp(cli, mode='full', brain=None):
+        captured['hub_mode'] = mode
+        captured['hub_brain'] = brain
 
 
-def _chay(muc_quyen):
-    _GHI.clear()
+def build_engine_for(level):
+    """Run one reminder task at `level` and return what the engine was built with."""
+    captured.clear()
 
-    def _fake_engine(**kw):
-        cli = _CLI(**kw)
-        _GHI["allowed_tools"] = kw.get("allowed_tools")
-        return cli
+    def make_engine(**kwargs):
+        captured['allowed_tools'] = kwargs.get('allowed_tools')
+        return RecordingCli(**kwargs)
 
-    that = R.claude_engine
-    R.claude_engine = _fake_engine
+    real_engine = R.claude_engine
+    R.claude_engine = make_engine
     try:
-        feat = R.RemindersFeature.__new__(R.RemindersFeature)
-        feat.deps = _Deps()
-        asyncio.run(feat._run_task("brain", "gửi link vào nhóm", muc_quyen))
+        feature = R.RemindersFeature.__new__(R.RemindersFeature)
+        feature.deps = FakeDeps()
+        asyncio.run(feature._run_task('brain', 'gửi link vào nhóm', level))
     finally:
-        R.claude_engine = that
-    return dict(_GHI)
+        R.claude_engine = real_engine
+    return dict(captured)
 
 
-g = _chay("full")
-check("toàn quyền: KHÔNG khoá allowlist (thấy được cả nhóm tool hành động ra ngoài)",
-      g["allowed_tools"] is None)
-check("toàn quyền: hub chạy ở mức full", g["hub_mode"] == "full")
-check("toàn quyền: có truyền brain (plugin in-process cần biết vault nào)",
-      g["hub_brain"] == "brain")
-check("toàn quyền: prompt KHÔNG còn câu cấm gửi tin ra ngoài",
-      "do NOT create orders" not in g["prompt"] and "send messages outside" not in g["prompt"])
-check("toàn quyền: prompt dặn đừng hỏi lại rồi ngồi đợi (không ai ngồi cạnh)",
-      "Nobody is there to approve" in g["prompt"] and "Never ask back and wait" in g["prompt"])
+built = build_engine_for('full')
+prompt = built['prompt']
+expect(
+    'toàn quyền: KHÔNG khoá allowlist (thấy được cả nhóm tool hành động ra ngoài)',
+    built['allowed_tools'] is None,
+)
+expect('toàn quyền: hub chạy ở mức full', built['hub_mode'] == 'full')
+expect(
+    'toàn quyền: có truyền brain (plugin in-process cần biết vault nào)',
+    built['hub_brain'] == 'brain',
+)
+expect(
+    'toàn quyền: prompt KHÔNG còn câu cấm gửi tin ra ngoài',
+    'do NOT create orders' not in prompt and 'send messages outside' not in prompt,
+)
+expect(
+    'toàn quyền: prompt dặn đừng hỏi lại rồi ngồi đợi (không ai ngồi cạnh)',
+    'Nobody is there to approve' in prompt and 'Never ask back and wait' in prompt,
+)
 
-g = _chay("auto")
-check("ghi file: allowlist là bộ tool ghi được", "Write" in (g["allowed_tools"] or []))
-check("ghi file: vẫn kèm pattern MCP để gọi được tool đọc",
-      "mcp__naota__*" in (g["allowed_tools"] or []))
-check("ghi file: hub chạy ở mức auto", g["hub_mode"] == "auto")
-check("ghi file: prompt vẫn cấm hành động ra ngoài",
-      "do NOT create orders" in g["prompt"] and "send messages outside" in g["prompt"])
+built = build_engine_for('auto')
+allowed = built['allowed_tools'] or []
+expect('ghi file: allowlist là bộ tool ghi được', 'Write' in allowed)
+expect('ghi file: vẫn kèm pattern MCP để gọi được tool đọc', 'mcp__naota__*' in allowed)
+expect('ghi file: hub chạy ở mức auto', built['hub_mode'] == 'auto')
+expect(
+    'ghi file: prompt vẫn cấm hành động ra ngoài',
+    'do NOT create orders' in built['prompt'] and 'send messages outside' in built['prompt'],
+)
 
-g = _chay("suggest")
-check("chỉ đọc: allowlist KHÔNG có tool ghi", "Write" not in (g["allowed_tools"] or []))
-check("chỉ đọc: hub chạy ở mức suggest", g["hub_mode"] == "suggest")
-check("chỉ đọc: prompt nói rõ không ghi file", "do NOT write files" in g["prompt"])
+built = build_engine_for('suggest')
+expect('chỉ đọc: allowlist KHÔNG có tool ghi', 'Write' not in (built['allowed_tools'] or []))
+expect('chỉ đọc: hub chạy ở mức suggest', built['hub_mode'] == 'suggest')
+expect('chỉ đọc: prompt nói rõ không ghi file', 'do NOT write files' in built['prompt'])
 
-g = _chay("")     # mức rỗng -> mặc định
-check("không nói mức thì chạy theo mặc định (toàn quyền)",
-      g["allowed_tools"] is None and g["hub_mode"] == "full")
+built = build_engine_for('')  # no level given: the default applies
+expect(
+    'không nói mức thì chạy theo mặc định (toàn quyền)',
+    built['allowed_tools'] is None and built['hub_mode'] == 'full',
+)
 
+# ---- 3. The old warning is gone from every place ----
+# A safety rule kept in two copies means the forgotten copy is wrong; a dropped rule
+# with one copy left means users still read a warning the app no longer follows.
+expect(
+    'reminders.py không còn hằng cảnh báo toàn quyền',
+    not hasattr(R, 'CANH_BAO_TOAN_QUYEN'),
+)
+reminders_src = (SERVER / 'reminders.py').read_text(encoding='utf-8')
+expect('endpoint tạo không còn trả canh_bao', '"canh_bao"' not in reminders_src)
 
-# ---- 3. Cảnh báo cũ đã gỡ hết, không sót nửa bản nào ----
-# Một luật an toàn có hai bản thì bản bị quên là bản sai; luật đã bỏ mà còn sót một bản thì
-# người dùng vẫn đọc thấy một cảnh báo mà app không còn làm theo.
-check("reminders.py không còn hằng cảnh báo toàn quyền", not hasattr(R, "CANH_BAO_TOAN_QUYEN"))
-SRC = (SERVER / "reminders.py").read_text(encoding="utf-8")
-check("endpoint tạo không còn trả canh_bao", '"canh_bao"' not in SRC)
+plugin_src = (ROOT / 'system' / 'plugins' / 'naota-schedule' / 'plugin.py').read_text(
+    encoding='utf-8'
+)
+expect('tool naota_schedule không còn đọc lại cảnh báo', 'data.get("canh_bao")' not in plugin_src)
+expect(
+    'tool naota_schedule nói mức quyền của nhắc hẹn vừa tạo',
+    'data.get("muc_quyen")' in plugin_src,
+)
+expect('tool nhận tham số muc_quyen', '"muc_quyen"' in plugin_src)
 
-PLUGIN = (ROOT / "system" / "plugins" / "naota-schedule" / "plugin.py").read_text(encoding="utf-8")
-check("tool naota_schedule không còn đọc lại cảnh báo", 'data.get("canh_bao")' not in PLUGIN)
-check("tool naota_schedule nói mức quyền của nhắc hẹn vừa tạo", 'data.get("muc_quyen")' in PLUGIN)
-check("tool nhận tham số muc_quyen", '"muc_quyen"' in PLUGIN)
+claude_md = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
+for label, needle, present in (
+    ('CLAUDE.md không còn bắt đọc lại nguyên văn cảnh báo', 'read it back VERBATIM', False),
+    ('CLAUDE.md vẫn dạy tham số muc_quyen', 'muc_quyen', True),
+    ('CLAUDE.md: loop tạo từ chat mặc định full', 'defaults to `mode: full`', True),
+    ('CLAUDE.md không còn cấm tự đặt full', 'NEVER set `mode: full`', False),
+):
+    expect(label, (needle in claude_md) == present)
 
-CLAUDEMD = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
-check("CLAUDE.md không còn bắt đọc lại nguyên văn cảnh báo", "read it back VERBATIM" not in CLAUDEMD)
-check("CLAUDE.md vẫn dạy tham số muc_quyen", "muc_quyen" in CLAUDEMD)
-check("CLAUDE.md: loop tạo từ chat mặc định full", "defaults to `mode: full`" in CLAUDEMD)
-check("CLAUDE.md không còn cấm tự đặt full", "NEVER set `mode: full`" not in CLAUDEMD)
+# ---- 4. Dashboard: the level is shown, the red box and confirm() are gone ----
+# Reminders are created and edited on the Tasks page (dashboard/tasks.js); console.js
+# keeps no old form.
+tasks_js = (ROOT / 'dashboard' / 'tasks.js').read_text(encoding='utf-8')
+expect(
+    'chi tiết nhắc hẹn và loop hiện mức quyền',
+    re.search(r"pairHtml\(\s*phrase\('nv\.lp\.mode'\),\s*\[\s*`<span class=\"nv-lvl", tasks_js)
+    is not None
+    and "(entry.raw || {}).muc_quyen || 'full'" in tasks_js,
+)
+expect('form có ô chọn mức quyền', 'data-k="mq"' in tasks_js)
+expect(
+    'không còn confirm() khi lưu toàn quyền',
+    'si_full_confirm' not in tasks_js and 'si_toggle_confirm' not in tasks_js,
+)
+expect('lời nhắc mới mặc định toàn quyền trên form', "const lv = file.mq || 'full';" in tasks_js)
+expect(
+    'loop sửa trên form giữ mức của nó, thiếu thì toàn quyền',
+    "lmode: loop.mode || 'full'" in tasks_js,
+)
+expect(
+    'ô mức quyền chỉ hiện với kiểu tự-làm',
+    re.search(
+        r"file\.mode === 'do'\s*\? `<div class=\"nv-fld\"><span>\$\{escapeHtml\(phrase\('nv\.lp\.mode'\)\)\}",
+        tasks_js,
+    )
+    is not None,
+)
+expect(
+    'form gửi muc_quyen lên server khi tạo và khi sửa',
+    re.search(r"muc_quyen: file\.mq \|\| 'full',\s*call: !!file\.call", tasks_js) is not None
+    and "muc_quyen: file.mq || 'full',\n" in tasks_js,
+)
+expect(
+    'mức toàn quyền nổi bật bằng dòng ghi chú đậm hơn',
+    "lv === 'full' ? ' full' : ''" in tasks_js,
+)
 
-
-# ---- 4. Giao diện: mức quyền phải hiện ra, hộp cảnh báo đỏ và confirm() đã gỡ ----
-# reminders are added and edited on the Tasks page (dashboard/tasks.js); console.js keeps no old form.
-JS = (ROOT / "dashboard" / "tasks.js").read_text(encoding="utf-8")
-check("chi tiết nhắc hẹn và loop hiện mức quyền", 'kv(tw("nv.lp.mode"), \'<span class="nv-lvl\'' in JS and "((it.raw || {}).muc_quyen || \"full\")" in JS)
-check("form có ô chọn mức quyền", 'data-k="mq"' in JS)
-check("không còn confirm() khi lưu toàn quyền", "si_full_confirm" not in JS and "si_toggle_confirm" not in JS)
-check("lời nhắc mới mặc định toàn quyền trên form", 'var lv = f.mq || "full";' in JS)
-check("loop sửa trên form giữ mức của nó, thiếu thì toàn quyền", 'lmode: lp.mode || "full"' in JS)
-check("ô mức quyền chỉ hiện với kiểu tự-làm", '(f.mode === "do" ? \'<div class="nv-fld"><span>\' + esc(tw("nv.lp.mode"))' in JS)
-check("form gửi muc_quyen lên server khi tạo và khi sửa",
-      'muc_quyen: f.mq || "full", call: !!f.call' in JS and 'muc_quyen: f.mq || "full",\n' in JS)
-check("mức toàn quyền nổi bật bằng dòng ghi chú đậm hơn", 'lv === "full" ? " full" : ""' in JS)
-
-if _fails:
-    raise SystemExit(f"\nFAIL - test_nhac_hen_muc_quyen: {len(_fails)} lỗi: {_fails}")
-print("\nOK - test_nhac_hen_muc_quyen: tất cả pass")
+if failed_labels:
+    raise SystemExit(f'\nFAIL - test_nhac_hen_muc_quyen: {len(failed_labels)} lỗi: {failed_labels}')
+print('\nOK - test_nhac_hen_muc_quyen: tất cả pass')
